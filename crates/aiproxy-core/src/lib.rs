@@ -20,6 +20,7 @@
 //! - [`lkg`] last-known-good replay + the degrade decision, keyed on full request
 //!   identity ([`canonical`] gives the deterministic bytes the key hashes).
 
+pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
 pub mod failure;
@@ -30,6 +31,9 @@ pub mod proxy;
 pub mod splice;
 pub mod transform;
 
+pub use cache_probe::{
+    decode_body, parse_message_start_usage, usage_from_capture, CacheReport, TurnRow, Usage,
+};
 pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
 pub use failure::{FailureSink, FailureState};
