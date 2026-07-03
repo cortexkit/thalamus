@@ -55,6 +55,7 @@ struct RealDaemon {
     rig: PathBuf,
     connection_file: PathBuf,
     capture_dir: PathBuf,
+    data_home: PathBuf,
 }
 
 impl Drop for RealDaemon {
@@ -156,12 +157,18 @@ async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
+    let data_home = rig.join("data");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&data_home).unwrap();
 
+    // A top-level storage section makes the daemon resolve a MANAGED sqlite
+    // descriptor to <data_home>/cortexkit/<module_id>/store.db and deliver it in
+    // the HELLO_ACK — the managed-storage path the module's LKG store opens.
     // Port 0 → the module binds an ephemeral port and reports it via proxy.status.
     let subc_jsonc = serde_json::json!({
         "version": 1,
+        "storage": { "backend": "sqlite", "data_home": data_home },
         "modules": {
             MODULE_ID: {
                 "program": aiproxy_module,
@@ -184,6 +191,7 @@ async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
     let child = Command::new(&subc_core)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_DATA_HOME", &data_home)
         .env("SUBC_PORT", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -206,6 +214,7 @@ async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
         rig,
         connection_file,
         capture_dir,
+        data_home,
     }
 }
 
@@ -256,6 +265,52 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
         "bound_addr should be a loopback addr, got {bound_addr}"
     );
     assert_eq!(status["failure_count"], 0, "proxy should start healthy");
+
+    // The module opened its managed LKG store from the daemon-delivered descriptor,
+    // under the single-writer lease, and its write/read self-check round-tripped.
+    let lkg = &status["lkg"];
+    assert_eq!(
+        lkg["ok"], true,
+        "LKG store must boot ok under supervision: {lkg}"
+    );
+    assert_eq!(
+        lkg["descriptor_source"], "daemon",
+        "the descriptor must come from the daemon (managed storage), not the dev fallback: {lkg}"
+    );
+    let store_path = lkg["store_path"]
+        .as_str()
+        .expect("lkg.store_path must be reported");
+    // The store lives under the daemon's data_home (managed path), proving the
+    // HELLO_ACK descriptor drove the open — not a local dev dir.
+    assert!(
+        store_path.starts_with(&daemon.data_home.to_string_lossy().to_string()),
+        "store path {store_path} must be under the daemon data_home {}",
+        daemon.data_home.display()
+    );
+    // Independent verification: the store DB exists on disk, and the module holds
+    // the single-writer lease — a second open from THIS test process is rejected.
+    assert!(
+        std::path::Path::new(store_path).exists(),
+        "the LKG store db must exist on disk at {store_path}"
+    );
+    // Reconstruct the EXACT descriptor the daemon delivered (module_id +
+    // storage_namespace "default" + sqlite path) so the lease key matches; a
+    // mismatched namespace would key a different lease and not contend.
+    let descriptor = cortexkit_store::StorageDescriptor {
+        module_id: MODULE_ID.to_string(),
+        storage_namespace: "default".to_string(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: store_path.to_string(),
+        },
+    };
+    match cortexkit_store::open_sqlite(&descriptor) {
+        Err(cortexkit_store::StoreError::Lease(_)) => {} // expected: module holds the lease
+        Err(other) => panic!("second open failed for the wrong reason: {other:?}"),
+        Ok(_) => panic!(
+            "the supervised module must hold the single-writer lease, but a second open succeeded"
+        ),
+    }
 
     // 3. Real HTTP traffic THROUGH the proxy, forwarded verbatim to the upstream.
     let request_body =

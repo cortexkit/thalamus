@@ -27,8 +27,9 @@ use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mute
 
 use aiproxy_core::{
     build_upstream_client, parse_listen_addr, proxy::ProxyState, run_listener, CaptureSink,
-    FailureSink, Upstream,
+    FailureSink, LkgStore, Upstream,
 };
+use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::json;
 use subc_protocol::{
@@ -150,6 +151,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         capture_dir: config.capture_dir.as_ref().map(|d| d.display().to_string()),
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
+        lkg: Mutex::new(None),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -157,7 +159,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
     let writer = tokio::spawn(drain_writer(write_half, rx));
 
-    let loop_result = module_loop(&mut read_half, tx.clone(), &config, status).await;
+    let loop_result = module_loop(&mut read_half, tx.clone(), &config, status, &failure).await;
     drop(tx);
     proxy_task.abort();
 
@@ -172,6 +174,21 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     }
 }
 
+/// The result of the LKG store boot: whether the managed store opened under the
+/// single-writer lease and the self-check round-trip passed. Reported via
+/// `proxy.status` so a consumer can independently verify managed storage is live.
+#[derive(Debug, Clone)]
+struct LkgBootReport {
+    /// True when the store opened + migrated + a write/read self-check round-tripped.
+    ok: bool,
+    /// The resolved sqlite path (so a gate can inspect the real database on disk).
+    store_path: String,
+    /// Whether the descriptor came from the daemon (managed) or a local dev fallback.
+    descriptor_source: &'static str,
+    /// A readable reason when `ok` is false.
+    error: Option<String>,
+}
+
 /// A read-only snapshot source for `proxy.status`.
 struct StatusView {
     listen: String,
@@ -179,6 +196,8 @@ struct StatusView {
     capture_dir: Option<String>,
     state_path: String,
     failure: Arc<Mutex<FailureSink>>,
+    /// Filled after HELLO_ACK when the LKG store boot completes.
+    lkg: Mutex<Option<LkgBootReport>>,
 }
 
 impl StatusView {
@@ -189,6 +208,7 @@ impl StatusView {
             .ok()
             .map(|sink| sink.state().clone())
             .unwrap_or_default();
+        let lkg = self.lkg.lock().ok().and_then(|g| g.clone());
         json!({
             "listen": self.listen,
             "bound_addr": self.bound_addr,
@@ -198,6 +218,12 @@ impl StatusView {
             "last_error": failure.last_error,
             "last_failure_at_ms": failure.last_failure_at_ms,
             "last_ok_at_ms": failure.last_ok_at_ms,
+            "lkg": lkg.map(|r| json!({
+                "ok": r.ok,
+                "store_path": r.store_path,
+                "descriptor_source": r.descriptor_source,
+                "error": r.error,
+            })),
         })
     }
 }
@@ -231,12 +257,40 @@ async fn module_loop<R>(
     writer: mpsc::Sender<Frame>,
     config: &ModuleConfig,
     status: Arc<StatusView>,
+    failure: &Arc<Mutex<FailureSink>>,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
 {
     send_hello(&writer, config).await?;
-    expect_hello_ack(read_half).await?;
+    let ack = expect_hello_ack(read_half).await?;
+
+    // The HELLO_ACK carries the resolved storage descriptor (when the daemon
+    // configures managed storage). Open the LKG store under the single-writer
+    // lease and self-check it; record the outcome in the durable failure state
+    // and the status surface. A store failure is a startup failure — the proxy
+    // cannot degrade correctly without its last-known-good store.
+    //
+    // The opened store is HELD in `_lkg_store` for the whole serve loop: it owns
+    // the single-writer lease, which must stay held for the module's lifetime (a
+    // dropped store releases the lease and would let a second writer in).
+    let (boot, lkg_store) = boot_lkg_store(&ack, config);
+    if !boot.ok {
+        if let Some(err) = &boot.error {
+            if let Ok(mut sink) = failure.lock() {
+                sink.fail(format!("lkg store boot: {err}"));
+            }
+        }
+    }
+    if let Ok(mut slot) = status.lkg.lock() {
+        *slot = Some(boot.clone());
+    }
+    if !boot.ok {
+        return Err(ModuleError::Message(
+            boot.error.unwrap_or_else(|| "lkg store boot failed".into()),
+        ));
+    }
+    let _lkg_store = lkg_store; // held for the serve loop's lifetime (owns the lease)
 
     loop {
         let Some(frame) = read_frame(read_half)
@@ -249,6 +303,108 @@ where
             return Ok(());
         }
     }
+}
+
+/// Resolve the storage descriptor (daemon-provided, else a local dev fallback),
+/// open the LKG store under the single-writer lease, migrate it, and run a
+/// write/read self-check round-trip. Returns the boot report AND the opened store
+/// (which the caller must HOLD to keep the single-writer lease). On failure the
+/// store handle is `None`. Never panics.
+fn boot_lkg_store(
+    ack: &ModuleHelloAckBody,
+    config: &ModuleConfig,
+) -> (LkgBootReport, Option<LkgStore>) {
+    let (descriptor, source) = resolve_descriptor(ack, config);
+    // The proxy's LKG store is sqlite (the module opens a bundled-sqlite store);
+    // a non-sqlite descriptor is reported as such and LkgStore::open rejects it.
+    let store_path = match &descriptor.backend {
+        StorageBackend::Sqlite { path } => path.clone(),
+        other => format!("<non-sqlite backend: {}>", other.label()),
+    };
+    match LkgStore::open(&descriptor) {
+        Ok(store) => {
+            // Self-check: write then read a sentinel under a reserved boot session,
+            // proving the migrated table + single-writer lease are live end-to-end.
+            let now = now_ms_i64();
+            let check = store
+                .put("__aiproxy_boot__", "__self_check__", b"ok", 200, now)
+                .and_then(|_| store.get("__aiproxy_boot__", "__self_check__", now));
+            match check {
+                Ok(Some(entry)) if entry.transformed == b"ok" => (
+                    LkgBootReport {
+                        ok: true,
+                        store_path,
+                        descriptor_source: source,
+                        error: None,
+                    },
+                    Some(store),
+                ),
+                Ok(_) => (
+                    LkgBootReport {
+                        ok: false,
+                        store_path,
+                        descriptor_source: source,
+                        error: Some("lkg self-check read did not match write".into()),
+                    },
+                    None,
+                ),
+                Err(e) => (
+                    LkgBootReport {
+                        ok: false,
+                        store_path,
+                        descriptor_source: source,
+                        error: Some(format!("lkg self-check: {e:?}")),
+                    },
+                    None,
+                ),
+            }
+        }
+        Err(e) => (
+            LkgBootReport {
+                ok: false,
+                store_path,
+                descriptor_source: source,
+                error: Some(format!("open store: {e:?}")),
+            },
+            None,
+        ),
+    }
+}
+
+/// Resolve the LKG store descriptor: prefer the daemon-delivered `ack.storage`,
+/// else a local dev descriptor under the state dir (standalone / no managed
+/// storage configured).
+fn resolve_descriptor(
+    ack: &ModuleHelloAckBody,
+    config: &ModuleConfig,
+) -> (StorageDescriptor, &'static str) {
+    if let Some(value) = ack.storage.as_ref() {
+        if let Ok(descriptor) = serde_json::from_value::<StorageDescriptor>(value.clone()) {
+            return (descriptor, "daemon");
+        }
+    }
+    (dev_descriptor(config), "dev-fallback")
+}
+
+/// A local dev descriptor placing the store under the state dir. Used standalone
+/// or when the daemon delivers no managed storage.
+fn dev_descriptor(config: &ModuleConfig) -> StorageDescriptor {
+    let path = config.state_dir.join("store.db");
+    StorageDescriptor {
+        module_id: config.module_id.clone(),
+        storage_namespace: "aiproxy".to_string(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn now_ms_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>
@@ -480,9 +636,9 @@ fn control_flags() -> Flags {
 /// The module's capability manifest: a ManagementSurface exposing `proxy.status`.
 ///
 /// Scoped per project + per session because the proxy's compaction identity is
-/// `{project_root, harness, session}` (the session-id key ruling). Storage is
-/// declared `owns_schema: false` for P0 — capture + failure state are plain
-/// files; the LKG store (P1) will revisit this.
+/// `{project_root, harness, session}` (the session-id key model). Storage
+/// `owns_schema: true` — the module owns the LKG table schema in its managed
+/// sqlite store (opened from the daemon-delivered descriptor).
 fn manifest(module_id: &str) -> ModuleManifest {
     ModuleManifest {
         module_id: module_id.to_string(),
@@ -504,7 +660,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
                 scope: StorageScope::Project,
-                owns_schema: false,
+                owns_schema: true,
             },
             vault_grants: Vec::new(),
             identity: IdentityBinding {

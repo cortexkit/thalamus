@@ -15,18 +15,25 @@
 //!   invisible under process supervision).
 //! - [`identity`] wire-request → compaction identity (session-id key +
 //!   project_root scope) for the downstream route binding.
-//!
-//! Later work (last-known-good replay, transform splice, restart persistence)
-//! builds on this spine.
+//! - [`transform`] the transform boundary (rewrite / passthrough / unavailable)
+//!   that the compaction transform wires into; ships the identity impl.
+//! - [`lkg`] last-known-good replay + the degrade decision, keyed on full request
+//!   identity ([`canonical`] gives the deterministic bytes the key hashes).
 
+pub mod canonical;
 pub mod capture;
 pub mod failure;
 pub mod identity;
+pub mod lkg;
 pub mod proxy;
+pub mod transform;
 
+pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
 pub use failure::{FailureSink, FailureState};
 pub use identity::{extract_identity, RequestIdentity, HARNESS_CLAUDE_CODE};
+pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore};
 pub use proxy::{
     build_upstream_client, parse_listen_addr, run_listener, ProxyState, Upstream, UpstreamClient,
 };
+pub use transform::{IdentityTransform, Transform, TransformInput, TransformOutcome};

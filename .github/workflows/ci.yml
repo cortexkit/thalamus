@@ -36,11 +36,12 @@ jobs:
         with:
           path: ai-proxy
 
-      # aiproxy-module path-deps the private cortexkit/subconscious sibling
-      # (subc-protocol/subc-transport, plus subc-core as a dev-dep). The default
-      # GITHUB_TOKEN is scoped to this repo only, so mint a short-lived token from the
-      # org-installed cortexkit-ci GitHub App (Contents: read) to check it out.
-      # ai-proxy path-deps ONLY subconscious, so this is a single-sibling checkout.
+      # aiproxy-module path-deps two private siblings: cortexkit/subconscious (subc
+      # wire — subc-protocol/subc-transport, subc-core as a dev-dep) and
+      # cortexkit/commons (managed LKG storage — cortexkit-store, -store-types,
+      # -lease). The default GITHUB_TOKEN is scoped to this repo only, so mint a
+      # short-lived token from the org-installed cortexkit-ci GitHub App
+      # (Contents: read) to check both out.
       - name: Mint cross-repo read token
         id: app-token
         uses: actions/create-github-app-token@v2
@@ -48,15 +49,22 @@ jobs:
           app-id: ${{ secrets.CK_CI_APP_ID }}
           private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
           owner: cortexkit
-          repositories: subconscious
+          repositories: subconscious,commons
 
-      # The path-dep layout is ../subconscious relative to the workspace, so check the
-      # sibling out next to ai-proxy.
+      # The path-dep layout is ../subconscious and ../commons relative to the
+      # workspace, so check both siblings out next to ai-proxy.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
           path: subconscious
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Checkout commons
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/commons
+          path: commons
           token: ${{ steps.app-token.outputs.token }}
 
       - uses: dtolnay/rust-toolchain@stable

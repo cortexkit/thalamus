@@ -15,11 +15,13 @@ A standalone cargo workspace, subc module per the 2-crate template:
 
 - **`aiproxy-core`** — pure logic, no subc dependency: the byte-honest proxy spine
   (loopback HTTP listener → verbatim forward over TLS → streamed SSE passthrough),
-  the request/response capture seam, durable failure-state reporting, and
-  wire-request → compaction-identity extraction. Unit-testable in isolation.
+  the request/response capture seam, durable failure-state reporting, wire-request
+  → compaction-identity extraction, the transform boundary, and the last-known-good
+  store + degrade decision. Unit-testable in isolation.
 - **`aiproxy-module`** — the subc wire binary: HELLO-registers a ManagementSurface
-  exposing `proxy.status`, launches the proxy listener, and is spawned + supervised
-  by a real `subc-core` daemon.
+  exposing `proxy.status`, launches the proxy listener, opens its managed LKG store
+  from the daemon-delivered storage descriptor under a single-writer lease, and is
+  spawned + supervised by a real `subc-core` daemon.
 
 ## How Claude Code reaches the proxy
 
@@ -40,9 +42,10 @@ streamed intact.)
   request/response capture to disk, session mapping, subc registration +
   supervision. Exit gate: a real Claude Code session runs THROUGH the proxy
   indistinguishably, captures on disk.
-- **P1 replay + LKG**: full-request-identity last-known-good store; degrade
-  correctly when the MC transform route is down (never fail-open, never a wrong
-  array).
+- **P1 replay + LKG** (done): the transform boundary seam, a full-request-identity
+  last-known-good store in managed sqlite, and the degrade decision — replay an
+  exact match when the transform is down, else pass through raw, never fail-open,
+  never a wrong array. See [docs/p1-lkg-design.md](docs/p1-lkg-design.md).
 - **P2 transform integration**: decode the prefix via the MC codec, route to MC's
   transform over subc, splice, forward. Cache-stability proven with a real CC
   session.

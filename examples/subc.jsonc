@@ -9,10 +9,16 @@
 // var itself — do NOT add those to args/env here. The map KEY ("ai-proxy") is the
 // module id the daemon registers it under.
 //
+// The top-level `storage` section makes the daemon resolve a managed sqlite store
+// (<data_home>/cortexkit/ai-proxy/store.db) and deliver its descriptor in the
+// HELLO_ACK; the module opens its last-known-good store there under a single-writer
+// lease. Without it, the module falls back to a dev store under AIPROXY_STATE_DIR.
+//
 // Then point Claude Code at the proxy:
 //   ANTHROPIC_BASE_URL=http://127.0.0.1:8377 claude
 {
   "version": 1,
+  "storage": { "backend": "sqlite", "data_home": "~/.local/share" },
   "modules": {
     "ai-proxy": {
       "program": "/abs/path/to/ai-proxy/target/release/aiproxy-module",

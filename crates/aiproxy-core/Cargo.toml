@@ -15,6 +15,15 @@ http-body-util = { workspace = true }
 bytes = { workspace = true }
 hyper-rustls = { workspace = true }
 
+# Managed LKG storage (P1): the lease-guarded, migrated sqlite store the module
+# opens from the daemon-delivered descriptor. Lives in core (pure logic, bundled
+# sqlite, no daemon) so the LKG table stays unit-testable — the credentials-core
+# pattern. sha2 hashes the canonical request bytes into the identity key.
+cortexkit-store = { workspace = true }
+cortexkit-store-types = { workspace = true }
+sha2 = { workspace = true }
+async-trait = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

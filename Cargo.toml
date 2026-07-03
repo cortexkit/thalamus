@@ -12,15 +12,27 @@ members = ["crates/aiproxy-core", "crates/aiproxy-module"]
 #   aiproxy-module = the subc wire binary (HELLO handshake + frame loop + listener)
 #
 # subc wire contract crates are PATH dependencies on the sibling subconscious
-# monorepo; subc-core is a dev-only dep for the real-daemon e2e test.
+# monorepo; subc-core is a dev-only dep for the real-daemon e2e test. Managed
+# storage (the LKG store) path-deps the sibling commons monorepo, exactly like
+# cortexkit-credentials: cortexkit-store (lease-guarded, migrated sqlite),
+# cortexkit-store-types (the StorageDescriptor wire shape), cortexkit-lease.
 [workspace.dependencies]
 subc-protocol = { path = "../subconscious/crates/subc-protocol" }
 subc-transport = { path = "../subconscious/crates/subc-transport" }
 subc-core = { path = "../subconscious/crates/subc-core" }
+cortexkit-store = { path = "../commons/crates/cortexkit-store" }
+cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
+cortexkit-lease = { path = "../commons/crates/cortexkit-lease" }
+
+# The LKG identity hash (SHA-256 over canonical request bytes) and the sqlite
+# backend cortexkit-store uses (bundled, version-aligned with commons).
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
+async-trait = "0.1"
 
 # HTTP stack for the proxy listener + upstream forwarding. hyper (not a higher-
 # level framework): the proxy must be byte-honest — raw body bytes in, raw body

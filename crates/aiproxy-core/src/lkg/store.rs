@@ -1,0 +1,288 @@
+//! The last-known-good store: a lease-guarded sqlite table keyed on
+//! `(session_id, identity_hash)` → the last-known-good forwarded bytes.
+//!
+//! Opened from the daemon-delivered [`StorageDescriptor`] via `cortexkit-store`,
+//! so it is single-writer-leased and durable across restarts. The table holds one
+//! row per distinct request identity per session, bounded by a per-session cap
+//! and a session TTL so a long-lived proxy never accumulates dead-session state.
+//!
+//! Write discipline (the correctness pin): a row is written ONLY for a forward
+//! whose bytes came from a HEALTHY transform decision that the upstream accepted.
+//! A degrade-path forward (replay or raw pass-through) is NEVER written — writing
+//! it would let a degrade output poison the store. The caller enforces this by
+//! only calling [`LkgStore::put`] on a healthy+accepted forward.
+
+use cortexkit_store::{Migration, SqliteStore, StorageDescriptor, StoreError};
+
+/// The maximum number of LKG rows retained per session. On write, the
+/// least-recently-seen rows beyond this cap are evicted. Sized to cover the
+/// title-generation sub-request + the main request + a few same-turn retries with
+/// slack — the LKG value is same-turn retry-resilience, a seconds-wide window.
+pub const PER_SESSION_CAP: usize = 8;
+
+/// Rows whose `last_seen_ms` is older than this are evicted on write. Bounds a
+/// long-lived proxy's accumulation of dead-session state. 24 hours.
+pub const SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The migration namespace for the LKG domain within the module's store.
+const LKG_NAMESPACE: &str = "lkg";
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+        CREATE TABLE lkg (
+            session_id      TEXT NOT NULL,
+            identity_hash   TEXT NOT NULL,
+            transformed     BLOB NOT NULL,
+            upstream_status INTEGER NOT NULL,
+            created_at_ms   INTEGER NOT NULL,
+            last_seen_ms    INTEGER NOT NULL,
+            PRIMARY KEY (session_id, identity_hash)
+        );
+        CREATE INDEX lkg_session_recency ON lkg (session_id, last_seen_ms);
+    ",
+}];
+
+/// A stored last-known-good entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LkgEntry {
+    pub transformed: Vec<u8>,
+    pub upstream_status: u16,
+}
+
+/// The LKG store, wrapping a lease-guarded sqlite connection.
+pub struct LkgStore {
+    store: SqliteStore,
+}
+
+impl LkgStore {
+    /// Open the store from a resolved descriptor and apply the LKG migrations.
+    /// Acquires the single-writer lease; a second live writer is rejected.
+    pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
+        let store = cortexkit_store::open_sqlite(descriptor)?;
+        store.migrate(LKG_NAMESPACE, MIGRATIONS)?;
+        Ok(Self { store })
+    }
+
+    /// Wrap an already-open store (for a module that owns several domains in one
+    /// database, or tests that supply their own store).
+    pub fn from_store(store: SqliteStore) -> Result<Self, StoreError> {
+        store.migrate(LKG_NAMESPACE, MIGRATIONS)?;
+        Ok(Self { store })
+    }
+
+    /// Retrieve the last-known-good entry for an exact `(session_id,
+    /// identity_hash)`. Bumps `last_seen_ms` so a retrieved entry is treated as
+    /// recently-used for retention. Returns `None` on a miss (no partial match).
+    pub fn get(
+        &self,
+        session_id: &str,
+        identity_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<LkgEntry>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT transformed, upstream_status FROM lkg \
+                 WHERE session_id = ?1 AND identity_hash = ?2",
+            )?;
+            let row = stmt
+                .query_row((session_id, identity_hash), |r| {
+                    Ok(LkgEntry {
+                        transformed: r.get::<_, Vec<u8>>(0)?,
+                        upstream_status: r.get::<_, i64>(1)? as u16,
+                    })
+                })
+                .ok();
+            if row.is_some() {
+                conn.execute(
+                    "UPDATE lkg SET last_seen_ms = ?3 \
+                     WHERE session_id = ?1 AND identity_hash = ?2",
+                    (session_id, identity_hash, now_ms),
+                )?;
+            }
+            Ok(row)
+        })
+    }
+
+    /// Write (or refresh) the last-known-good entry for an identity, then apply
+    /// retention (TTL sweep + per-session LRU cap). Call this ONLY for a forward
+    /// whose bytes came from a healthy transform decision the upstream accepted.
+    pub fn put(
+        &self,
+        session_id: &str,
+        identity_hash: &str,
+        transformed: &[u8],
+        upstream_status: u16,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO lkg \
+                   (session_id, identity_hash, transformed, upstream_status, created_at_ms, last_seen_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+                 ON CONFLICT(session_id, identity_hash) DO UPDATE SET \
+                   transformed = excluded.transformed, \
+                   upstream_status = excluded.upstream_status, \
+                   last_seen_ms = excluded.last_seen_ms",
+                (
+                    session_id,
+                    identity_hash,
+                    transformed,
+                    upstream_status as i64,
+                    now_ms,
+                ),
+            )?;
+
+            // TTL sweep: drop any session's rows older than the TTL.
+            conn.execute(
+                "DELETE FROM lkg WHERE last_seen_ms < ?1",
+                (now_ms - SESSION_TTL_MS,),
+            )?;
+
+            // Per-session LRU cap: keep the most-recently-seen PER_SESSION_CAP rows
+            // for this session, evict the rest.
+            conn.execute(
+                "DELETE FROM lkg \
+                 WHERE session_id = ?1 AND identity_hash NOT IN ( \
+                     SELECT identity_hash FROM lkg WHERE session_id = ?1 \
+                     ORDER BY last_seen_ms DESC LIMIT ?2 \
+                 )",
+                (session_id, PER_SESSION_CAP as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The number of rows stored for a session (for tests/observability).
+    pub fn session_row_count(&self, session_id: &str) -> Result<usize, StoreError> {
+        self.store.with_conn(|conn| {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM lkg WHERE session_id = ?1",
+                (session_id,),
+                |r| r.get(0),
+            )?;
+            Ok(n as usize)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_store::{Isolation, StorageBackend};
+
+    fn temp_descriptor(label: &str) -> (std::path::PathBuf, StorageDescriptor) {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("aiproxy-lkg-{label}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let descriptor = StorageDescriptor {
+            module_id: "ai-proxy".to_string(),
+            storage_namespace: "aiproxy".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+            },
+        };
+        (dir, descriptor)
+    }
+
+    fn open(label: &str) -> (std::path::PathBuf, LkgStore) {
+        let (dir, descriptor) = temp_descriptor(label);
+        let store = LkgStore::open(&descriptor).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn put_then_get_round_trips() {
+        let (dir, store) = open("roundtrip");
+        store
+            .put("s1", "hash-a", b"transformed-bytes", 200, 1000)
+            .unwrap();
+        let got = store.get("s1", "hash-a", 1001).unwrap().unwrap();
+        assert_eq!(got.transformed, b"transformed-bytes");
+        assert_eq!(got.upstream_status, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_miss_is_none_no_partial() {
+        let (dir, store) = open("miss");
+        store.put("s1", "hash-a", b"x", 200, 1000).unwrap();
+        // Different session, same hash → miss. Different hash, same session → miss.
+        assert!(store.get("s2", "hash-a", 1001).unwrap().is_none());
+        assert!(store.get("s1", "hash-b", 1001).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_session_cap_evicts_least_recently_seen() {
+        let (dir, store) = open("cap");
+        // Insert CAP+2 distinct identities, increasing last_seen each time.
+        for i in 0..(PER_SESSION_CAP + 2) {
+            store
+                .put("s1", &format!("hash-{i}"), b"v", 200, 1000 + i as i64)
+                .unwrap();
+        }
+        assert_eq!(store.session_row_count("s1").unwrap(), PER_SESSION_CAP);
+        // The two oldest (hash-0, hash-1) were evicted.
+        assert!(store.get("s1", "hash-0", 9999).unwrap().is_none());
+        assert!(store.get("s1", "hash-1", 9999).unwrap().is_none());
+        // The newest survive.
+        assert!(store
+            .get("s1", &format!("hash-{}", PER_SESSION_CAP + 1), 9999)
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttl_sweep_evicts_stale_sessions() {
+        let (dir, store) = open("ttl");
+        // An old entry, then a fresh put far in the future triggers the TTL sweep.
+        store.put("old-session", "h", b"v", 200, 1000).unwrap();
+        assert_eq!(store.session_row_count("old-session").unwrap(), 1);
+        let far_future = 1000 + SESSION_TTL_MS + 1;
+        store
+            .put("new-session", "h", b"v", 200, far_future)
+            .unwrap();
+        // The old session's entry aged past the TTL and was swept.
+        assert_eq!(store.session_row_count("old-session").unwrap(), 0);
+        assert_eq!(store.session_row_count("new-session").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_bumps_recency_protecting_from_eviction() {
+        let (dir, store) = open("recency");
+        // Fill to cap.
+        for i in 0..PER_SESSION_CAP {
+            store
+                .put("s1", &format!("hash-{i}"), b"v", 200, 1000 + i as i64)
+                .unwrap();
+        }
+        // Touch the oldest (hash-0) so it becomes most-recently-seen.
+        store.get("s1", "hash-0", 5000).unwrap();
+        // Insert one more → the now-oldest (hash-1) is evicted, hash-0 survives.
+        store.put("s1", "hash-new", b"v", 200, 6000).unwrap();
+        assert!(store.get("s1", "hash-0", 7000).unwrap().is_some());
+        assert!(store.get("s1", "hash-1", 7000).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_overwrites_same_identity() {
+        let (dir, store) = open("overwrite");
+        store.put("s1", "h", b"first", 200, 1000).unwrap();
+        store.put("s1", "h", b"second", 201, 1001).unwrap();
+        let got = store.get("s1", "h", 1002).unwrap().unwrap();
+        assert_eq!(got.transformed, b"second");
+        assert_eq!(got.upstream_status, 201);
+        assert_eq!(store.session_row_count("s1").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

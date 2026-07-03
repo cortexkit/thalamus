@@ -1,0 +1,86 @@
+//! The transform boundary — the seam the compaction transform wires into.
+//!
+//! The proxy forwards a request either verbatim or rewritten. This trait is where
+//! that decision is made. In this milestone the only implementation is the
+//! IDENTITY transform (always declines to rewrite); later work replaces it with a
+//! real route to an external compaction transform over the module's downstream
+//! connection. Isolating it as a trait means the degrade logic (last-known-good
+//! replay) can be built and tested against a controllable transform now, without
+//! waiting on the external transform or its codec.
+
+use async_trait::async_trait;
+
+/// A request as seen by the transform: the raw forwarded bytes plus the extracted
+/// compaction identity. The transform reads the body to decide a rewrite; the
+/// identity scopes any stored state.
+#[derive(Debug, Clone)]
+pub struct TransformInput {
+    /// The raw request body bytes (the self-contained Anthropic request).
+    pub body: Vec<u8>,
+}
+
+/// The transform's decision for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformOutcome {
+    /// Forward these (transformed) bytes instead of the raw request.
+    Rewritten(Vec<u8>),
+    /// The transform is healthy but declined to change this request; forward it
+    /// verbatim. (Under the identity transform this is always the outcome.)
+    Passthrough,
+    /// The transform is unavailable (route down / errored). Carries a readable
+    /// reason for the durable failure state. The proxy must degrade, never fail.
+    Unavailable(String),
+}
+
+impl TransformOutcome {
+    /// True when the outcome came from a HEALTHY transform (a real decision about
+    /// what to forward), as opposed to the degrade signal. Only healthy outcomes
+    /// are eligible to be written to the last-known-good store.
+    pub fn is_healthy(&self) -> bool {
+        matches!(self, Self::Rewritten(_) | Self::Passthrough)
+    }
+}
+
+/// The transform seam. A single async method: given a request, decide how to
+/// forward it (or report unavailable).
+#[async_trait]
+pub trait Transform: Send + Sync {
+    async fn apply(&self, input: &TransformInput) -> TransformOutcome;
+}
+
+/// The identity transform: healthy, always declines to rewrite. This is the P1
+/// implementation and the integration-test stand-in until the real transform
+/// route lands.
+#[derive(Debug, Default, Clone)]
+pub struct IdentityTransform;
+
+#[async_trait]
+impl Transform for IdentityTransform {
+    async fn apply(&self, _input: &TransformInput) -> TransformOutcome {
+        TransformOutcome::Passthrough
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn identity_always_passes_through() {
+        let t = IdentityTransform;
+        let out = t
+            .apply(&TransformInput {
+                body: b"{}".to_vec(),
+            })
+            .await;
+        assert_eq!(out, TransformOutcome::Passthrough);
+        assert!(out.is_healthy());
+    }
+
+    #[test]
+    fn unavailable_is_not_healthy() {
+        assert!(!TransformOutcome::Unavailable("down".into()).is_healthy());
+        assert!(TransformOutcome::Rewritten(vec![1]).is_healthy());
+        assert!(TransformOutcome::Passthrough.is_healthy());
+    }
+}
