@@ -27,8 +27,8 @@ use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mute
 
 use aiproxy_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
-    CaptureSink, FailureSink, LkgStore, MidStore, PipelineSlot, TransformPipeline, Upstream,
-    UsageStore,
+    CaptureSink, FailureSink, LkgStore, MidStore, PipelineSlot, TransformPipeline, TransformStats,
+    Upstream, UsageStore,
 };
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
@@ -193,6 +193,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
         lkg: Mutex::new(None),
+        transform_stats: Mutex::new(None),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -247,6 +248,10 @@ struct StatusView {
     failure: Arc<Mutex<FailureSink>>,
     /// Filled after HELLO_ACK when the LKG store boot completes.
     lkg: Mutex<Option<LkgBootReport>>,
+    /// Filled after HELLO_ACK when the transform pipeline installs; the shared
+    /// per-outcome counters (rewritten / passthrough / unavailable) that let a live
+    /// drive prove the transform was reached. `None` when no transform is configured.
+    transform_stats: Mutex<Option<Arc<TransformStats>>>,
 }
 
 impl StatusView {
@@ -273,6 +278,14 @@ impl StatusView {
                 "descriptor_source": r.descriptor_source,
                 "error": r.error,
             })),
+            "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
+                let (rewritten, passthrough, unavailable) = s.snapshot();
+                json!({
+                    "rewritten": rewritten,
+                    "passthrough": passthrough,
+                    "unavailable": unavailable,
+                })
+            }),
         })
     }
 }
@@ -351,6 +364,9 @@ where
     if let Some(target) = config.transform_target.as_deref() {
         match install_pipeline(config, target, Arc::clone(&lkg_store)).await {
             Ok(pipeline) => {
+                if let Ok(mut slot) = status.transform_stats.lock() {
+                    *slot = Some(pipeline.stats());
+                }
                 if let Ok(mut slot) = pipeline_slot.write() {
                     *slot = Some(Arc::new(pipeline));
                 }

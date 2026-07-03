@@ -15,7 +15,10 @@
 //! configured the pipeline is a pure pass-through (P0 behavior), so wiring it in
 //! never changes the byte path unless a transform is present.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use crate::{
     identity::RequestIdentity,
@@ -39,6 +42,42 @@ pub struct ForwardPlan {
     pub degraded: bool,
 }
 
+/// Per-outcome counters for observability — so a live drive can PROVE the
+/// transform was actually reached (a `rewritten` or `passthrough` count > 0) and
+/// distinguish "transform declined to fold" (`passthrough`) from "transform
+/// unreachable → degrade" (`unavailable`). Without this a raw-forwarded request is
+/// indistinguishable from a degrade at the cache layer, so the counts are what
+/// make a passthrough drive non-vacuous. Reported via `proxy.status`.
+#[derive(Debug, Default)]
+pub struct TransformStats {
+    /// Healthy transform returned rewritten (compacted) bytes.
+    pub rewritten: AtomicU64,
+    /// Healthy transform declined to change the request (no fold this pass).
+    pub passthrough: AtomicU64,
+    /// Transform unavailable → degrade (LKG replay or raw pass-through).
+    pub unavailable: AtomicU64,
+}
+
+impl TransformStats {
+    fn record(&self, outcome: &TransformOutcome) {
+        let counter = match outcome {
+            TransformOutcome::Rewritten(_) => &self.rewritten,
+            TransformOutcome::Passthrough => &self.passthrough,
+            TransformOutcome::Unavailable(_) => &self.unavailable,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A snapshot `(rewritten, passthrough, unavailable)` for `proxy.status`.
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.rewritten.load(Ordering::Relaxed),
+            self.passthrough.load(Ordering::Relaxed),
+            self.unavailable.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// The transform pipeline. Holds the transform seam and the optional LKG store.
 ///
 /// The LKG store is shared (`Arc`) because the module's serve loop also holds it
@@ -47,12 +86,22 @@ pub struct ForwardPlan {
 pub struct TransformPipeline {
     transform: Box<dyn Transform>,
     lkg: Option<Arc<LkgStore>>,
+    stats: Arc<TransformStats>,
 }
 
 impl TransformPipeline {
     /// Build a pipeline from a transform and an optional shared LKG store.
     pub fn new(transform: Box<dyn Transform>, lkg: Option<Arc<LkgStore>>) -> Self {
-        Self { transform, lkg }
+        Self {
+            transform,
+            lkg,
+            stats: Arc::new(TransformStats::default()),
+        }
+    }
+
+    /// The shared outcome counters (for `proxy.status` observability).
+    pub fn stats(&self) -> Arc<TransformStats> {
+        Arc::clone(&self.stats)
     }
 
     /// Phase 1: run the transform and resolve the forward decision.
@@ -79,6 +128,7 @@ impl TransformPipeline {
                 usage,
             })
             .await;
+        self.stats.record(&outcome);
         let degraded = matches!(outcome, TransformOutcome::Unavailable(_));
 
         // On the degrade path, look up an exact LKG match for this identity.

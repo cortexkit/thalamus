@@ -670,6 +670,19 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         .unwrap()
         .contains("Primary working directory"));
 
+    // proxy.status telemetry proves the transform was REACHED and rewrote (not a
+    // degrade that happened to look identical): exactly one rewritten, no
+    // unavailable yet. This is what makes a live passthrough/fold drive non-vacuous.
+    let status_rw = proxy_status(&mut consumer, route_channel, 5).await;
+    assert_eq!(
+        status_rw["transform"]["rewritten"], 1,
+        "status must report the healthy rewrite"
+    );
+    assert_eq!(
+        status_rw["transform"]["unavailable"], 0,
+        "no degrade has happened yet"
+    );
+
     // Now flip the transform UNAVAILABLE. The exact same request must degrade to
     // the LKG replay: the upstream receives the SAME spliced bytes (last-known-good),
     // NOT the raw request.
@@ -699,6 +712,18 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     assert_eq!(
         passthrough, body2,
         "a no-LKG-match degrade must pass through the RAW request verbatim"
+    );
+
+    // Telemetry now shows the two degrades (LKG replay + raw passthrough) as
+    // unavailable, distinct from the earlier rewrite — the counts tell the arms apart.
+    let status_deg = proxy_status(&mut consumer, route_channel, 6).await;
+    assert_eq!(
+        status_deg["transform"]["rewritten"], 1,
+        "still exactly one rewrite"
+    );
+    assert_eq!(
+        status_deg["transform"]["unavailable"], 2,
+        "both degrades counted as unavailable"
     );
 
     let _ = std::fs::remove_dir_all(&project_root);
