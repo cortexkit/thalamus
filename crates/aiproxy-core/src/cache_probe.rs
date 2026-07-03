@@ -307,4 +307,43 @@ mod tests {
         let sse = "event: error\ndata: {\"type\":\"error\"}\n\n";
         assert!(parse_message_start_usage(sse).is_none());
     }
+
+    #[test]
+    fn partial_usage_fields_fail_soft_to_zero() {
+        // Anthropic omits the cache fields when they are zero, so a message_start
+        // whose usage carries only input_tokens/output_tokens must parse (not
+        // panic), with the absent cache fields read as 0 (the correct meaning of
+        // "omitted when zero"), not a crash.
+        let sse = "event: message_start\n\
+            data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42,\"output_tokens\":7}}}\n\n";
+        let usage = parse_message_start_usage(sse).unwrap();
+        assert_eq!(usage.input_tokens, 42);
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.cache_creation_input_tokens, 0);
+        assert_eq!(usage.cache_read_input_tokens, 0);
+        // total_input is just the present input; ratio is 0 (no cache read), not NaN.
+        assert_eq!(usage.total_input(), 42);
+        assert_eq!(usage.cache_read_ratio(), 0.0);
+    }
+
+    #[test]
+    fn message_start_without_usage_object_is_none() {
+        // A message_start that carries no usage object at all (malformed / an
+        // unexpected shape) yields None (skipped), never a panic.
+        let sse = "event: message_start\n\
+            data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\"}}\n\n";
+        assert!(parse_message_start_usage(sse).is_none());
+    }
+
+    #[test]
+    fn non_json_data_lines_are_skipped_not_fatal() {
+        // A stray non-JSON data: line (ping/keepalive) must not crash the scan;
+        // the real message_start is still found.
+        let sse = "event: ping\n\
+            data: not-json-just-a-ping\n\n\
+            event: message_start\n\
+            data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n";
+        let usage = parse_message_start_usage(sse).unwrap();
+        assert_eq!(usage.input_tokens, 5);
+    }
 }
