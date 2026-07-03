@@ -1,0 +1,266 @@
+//! The transform pipeline: transform → degrade decision → forward → record.
+//!
+//! Ties the P1 pieces into the request path. Two phases, because the last-known-
+//! good record needs the upstream's response status:
+//!
+//!   1. [`TransformPipeline::plan`] (pre-forward): run the transform, resolve the
+//!      degrade decision (consulting LKG only when the transform is unavailable),
+//!      and return the bytes to forward plus whether the result is LKG-eligible.
+//!   2. [`TransformPipeline::record`] (post-forward, on a successful upstream
+//!      response): if the plan was LKG-eligible, write the forwarded bytes as the
+//!      new last-known-good for this identity.
+//!
+//! Stays transport-agnostic: it holds a `dyn Transform` (the module supplies the
+//! real subc-backed one) and an optional [`LkgStore`]. When no transform is
+//! configured the pipeline is a pure pass-through (P0 behavior), so wiring it in
+//! never changes the byte path unless a transform is present.
+
+use std::sync::Arc;
+
+use crate::{
+    identity::RequestIdentity,
+    lkg::{decide_forward, identity_hash, ForwardDecision, LkgStore},
+    transform::{Transform, TransformInput, TransformOutcome},
+};
+
+/// The forwarding plan produced before the upstream call.
+#[derive(Debug, Clone)]
+pub struct ForwardPlan {
+    /// The exact bytes to forward upstream.
+    pub bytes: Vec<u8>,
+    /// The identity hash for this request (LKG key), computed once and reused for
+    /// the post-forward record.
+    pub identity_hash: String,
+    /// True when a successful forward of `bytes` should be recorded as LKG (the
+    /// bytes came from a healthy transform decision).
+    pub record_lkg: bool,
+    /// True when the transform reported unavailable (for the durable failure
+    /// state / observability). The plan still forwards (degrade), never fails.
+    pub degraded: bool,
+}
+
+/// The transform pipeline. Holds the transform seam and the optional LKG store.
+///
+/// The LKG store is shared (`Arc`) because the module's serve loop also holds it
+/// to keep the single-writer lease alive; the pipeline is one reader/writer of
+/// that same leased connection.
+pub struct TransformPipeline {
+    transform: Box<dyn Transform>,
+    lkg: Option<Arc<LkgStore>>,
+}
+
+impl TransformPipeline {
+    /// Build a pipeline from a transform and an optional shared LKG store.
+    pub fn new(transform: Box<dyn Transform>, lkg: Option<Arc<LkgStore>>) -> Self {
+        Self { transform, lkg }
+    }
+
+    /// Phase 1: run the transform and resolve the forward decision.
+    ///
+    /// `raw` is the intercepted request body; `identity` is its extracted
+    /// compaction identity (session-id key + project-root scope). `now_ms` stamps
+    /// an LKG read's recency.
+    pub async fn plan(
+        &self,
+        raw: &[u8],
+        identity: &RequestIdentity,
+        body_json: &serde_json::Value,
+        now_ms: i64,
+    ) -> ForwardPlan {
+        let hash = identity_hash(body_json);
+        let outcome = self
+            .transform
+            .apply(&TransformInput {
+                body: raw.to_vec(),
+                session_id: identity.session_id.clone(),
+                project_root: identity.project_root.clone(),
+            })
+            .await;
+        let degraded = matches!(outcome, TransformOutcome::Unavailable(_));
+
+        // On the degrade path, look up an exact LKG match for this identity.
+        let lkg_lookup = || {
+            self.lkg.as_ref().and_then(|store| {
+                store
+                    .get(&identity.session_id, &hash, now_ms)
+                    .ok()
+                    .flatten()
+            })
+        };
+        let decision = decide_forward(outcome, raw, lkg_lookup);
+        let ForwardDecision::Forward { bytes, record_lkg } = decision;
+
+        ForwardPlan {
+            bytes,
+            identity_hash: hash,
+            record_lkg,
+            degraded,
+        }
+    }
+
+    /// Phase 2: after a successful upstream forward, record the plan's bytes as
+    /// the new last-known-good — but only when the plan is LKG-eligible and a
+    /// store is configured. A degrade-path forward is never recorded.
+    pub fn record(&self, plan: &ForwardPlan, session_id: &str, upstream_status: u16, now_ms: i64) {
+        if !plan.record_lkg {
+            return;
+        }
+        if let Some(store) = self.lkg.as_ref() {
+            let _ = store.put(
+                session_id,
+                &plan.identity_hash,
+                &plan.bytes,
+                upstream_status,
+                now_ms,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transform::TransformOutcome;
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    /// A transform that returns a fixed outcome, for driving the pipeline.
+    struct FixedTransform(TransformOutcome);
+
+    #[async_trait]
+    impl Transform for FixedTransform {
+        async fn apply(&self, _input: &TransformInput) -> TransformOutcome {
+            self.0.clone()
+        }
+    }
+
+    fn identity() -> RequestIdentity {
+        RequestIdentity {
+            session_id: "s1".to_string(),
+            project_root: Some("/w/p".to_string()),
+        }
+    }
+
+    fn body() -> serde_json::Value {
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    }
+
+    fn temp_store(label: &str) -> Arc<LkgStore> {
+        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("aiproxy-pipe-{label}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let descriptor = StorageDescriptor {
+            module_id: "ai-proxy".to_string(),
+            storage_namespace: "aiproxy".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        Arc::new(LkgStore::open(&descriptor).unwrap())
+    }
+
+    #[tokio::test]
+    async fn healthy_passthrough_forwards_raw_and_records_on_success() {
+        let store = temp_store("healthy");
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Passthrough)),
+            Some(store),
+        );
+        let raw = b"raw-bytes";
+        let plan = pipe.plan(raw, &identity(), &body(), 1000).await;
+        assert_eq!(plan.bytes, raw);
+        assert!(plan.record_lkg);
+        assert!(!plan.degraded);
+
+        // After a successful forward, the bytes are recorded as LKG.
+        pipe.record(&plan, "s1", 200, 1000);
+        let got = pipe
+            .lkg
+            .as_ref()
+            .unwrap()
+            .get("s1", &plan.identity_hash, 1001)
+            .unwrap();
+        assert_eq!(got.unwrap().transformed, raw);
+    }
+
+    #[tokio::test]
+    async fn rewritten_forwards_transformed_and_records() {
+        let store = temp_store("rewritten");
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Rewritten(
+                b"compacted".to_vec(),
+            ))),
+            Some(store),
+        );
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        assert_eq!(plan.bytes, b"compacted");
+        assert!(plan.record_lkg);
+        pipe.record(&plan, "s1", 200, 1000);
+        let got = pipe
+            .lkg
+            .as_ref()
+            .unwrap()
+            .get("s1", &plan.identity_hash, 1001)
+            .unwrap();
+        assert_eq!(got.unwrap().transformed, b"compacted");
+    }
+
+    #[tokio::test]
+    async fn unavailable_with_lkg_match_replays_and_does_not_record() {
+        let store = temp_store("replay");
+        // Pre-seed a last-known-good for this identity.
+        let hash = identity_hash(&body());
+        store
+            .put("s1", &hash, b"last-good-compacted", 200, 500)
+            .unwrap();
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
+            Some(store),
+        );
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        assert_eq!(plan.bytes, b"last-good-compacted", "should replay LKG");
+        assert!(!plan.record_lkg, "degrade path must not record");
+        assert!(plan.degraded);
+    }
+
+    #[tokio::test]
+    async fn unavailable_without_lkg_match_passes_through_raw_and_does_not_record() {
+        let store = temp_store("nomatch");
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
+            Some(store),
+        );
+        let plan = pipe.plan(b"raw-fallback", &identity(), &body(), 1000).await;
+        assert_eq!(plan.bytes, b"raw-fallback", "should pass through raw");
+        assert!(!plan.record_lkg);
+        assert!(plan.degraded);
+        // record() is a no-op for a degrade plan even if called.
+        pipe.record(&plan, "s1", 200, 1000);
+        assert!(pipe
+            .lkg
+            .as_ref()
+            .unwrap()
+            .get("s1", &plan.identity_hash, 1001)
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn no_store_healthy_still_forwards() {
+        // A pipeline without an LKG store still forwards (record is a no-op).
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Passthrough)),
+            None,
+        );
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        assert_eq!(plan.bytes, b"raw");
+        assert!(plan.record_lkg);
+        pipe.record(&plan, "s1", 200, 1000); // no panic, no store
+    }
+}

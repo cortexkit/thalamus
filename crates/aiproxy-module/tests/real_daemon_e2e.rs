@@ -25,10 +25,14 @@ use std::{
     convert::Infallible,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::{
@@ -36,6 +40,11 @@ use hyper::{
     Request, Response,
 };
 use hyper_util::rt::TokioIo;
+use subc_client_rs::{serve_with, HandlerOutcome, ModuleHandler, RequestCtx};
+use subc_protocol::manifest::{
+    Bindings, IdentityBinding, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
+    StorageScope, Tool, TrustTier,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     process::{Child, Command},
@@ -46,6 +55,15 @@ use common::{
     connect_consumer, proxy_status, route_open, unique_temp_dir, wait_for_catalog, MODULE_ID,
     SETUP_TIMEOUT,
 };
+
+/// A transformed-bytes prefix the mock transform prepends, so the transform's
+/// output is byte-distinct from the raw request (making replay-vs-passthrough
+/// observable in the assertions).
+const COMPACTED_PREFIX: &[u8] = b"COMPACTED:";
+
+/// The module id the mock transform registers under (the proxy is pointed here
+/// via AIPROXY_TRANSFORM_TARGET).
+const MOCK_TRANSFORM_ID: &str = "mock-transform";
 
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 
@@ -147,8 +165,10 @@ async fn mock_respond(
 
 /// Launch a real subc-core daemon whose subc.jsonc supervises our freshly-built
 /// aiproxy-module, configured to bind an ephemeral proxy port, capture to a dump
-/// dir, and forward to the mock upstream.
-async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
+/// dir, and forward to the mock upstream. `transform_target` sets
+/// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
+/// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
+async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
     let subc_core = build_subc_core();
     let aiproxy_module = PathBuf::from(env!("CARGO_BIN_EXE_aiproxy-module"));
     assert!(aiproxy_module.exists());
@@ -166,6 +186,7 @@ async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
     // descriptor to <data_home>/cortexkit/<module_id>/store.db and deliver it in
     // the HELLO_ACK — the managed-storage path the module's LKG store opens.
     // Port 0 → the module binds an ephemeral port and reports it via proxy.status.
+    // AIPROXY_TRANSFORM_TARGET="" disables the transform; a target id enables it.
     let subc_jsonc = serde_json::json!({
         "version": 1,
         "storage": { "backend": "sqlite", "data_home": data_home },
@@ -178,6 +199,7 @@ async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
                     "AIPROXY_CAPTURE_DIR": capture_dir,
                     "AIPROXY_STATE_DIR": rig.join("state"),
                     "AIPROXY_UPSTREAM_HTTP": format!("127.0.0.1:{upstream_port}"),
+                    "AIPROXY_TRANSFORM_TARGET": transform_target.unwrap_or(""),
                 }
             }
         }
@@ -245,7 +267,8 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
 #[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
 async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon(upstream_port).await;
+    // Pure pass-through: no transform installed, so the byte-honest path is asserted.
+    let daemon = start_real_daemon(upstream_port, None).await;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
 
     // 1. Real supervision: the module registers in the catalog.
@@ -364,7 +387,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
 #[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
 async fn real_daemon_unknown_method_returns_error_frame() {
     let (upstream_port, _rec) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon(upstream_port).await;
+    let daemon = start_real_daemon(upstream_port, None).await;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
@@ -386,6 +409,209 @@ async fn real_daemon_unknown_method_returns_error_frame() {
     );
     let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body.code, "unknown_method");
+
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+// The transform pipeline over a real subc consumer: the proxy routes a request
+// to a mock transform module, forwards its output, and degrades correctly when
+// the transform goes down.
+
+/// A mock magic-context transform: a ToolProvider whose `handle` either returns
+/// COMPACTED-prefixed bytes (healthy) or an Error frame (unavailable), toggled by
+/// a shared flag so one test can exercise both the healthy and degrade paths.
+struct MockTransform {
+    unavailable: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ModuleHandler for MockTransform {
+    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return HandlerOutcome::Error {
+                code: "transform_unavailable".to_string(),
+                message: "mock transform is down".to_string(),
+            };
+        }
+        // Healthy: return a byte-distinct "compacted" form so a replay of this is
+        // observably different from the raw request.
+        let mut out = COMPACTED_PREFIX.to_vec();
+        out.extend_from_slice(&body);
+        HandlerOutcome::Response(out)
+    }
+}
+
+fn mock_transform_manifest() -> ModuleManifest {
+    ModuleManifest {
+        module_id: MOCK_TRANSFORM_ID.to_string(),
+        module_version: "0.0.0".to_string(),
+        protocol_ver: subc_protocol::PROTOCOL_VERSION,
+        trust_tier: TrustTier::FirstParty,
+        provides: vec![ProviderRole::ToolProvider {
+            tools: vec![Tool {
+                name: "transform".to_string(),
+                execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
+                schema: serde_json::json!({ "type": "object" }),
+            }],
+            identity_scope: Vec::new(),
+            concurrency: subc_protocol::manifest::Concurrency::StatelessParallel,
+            emits_push: false,
+            sub_supervises: false,
+        }],
+        consumes: Vec::new(),
+        scheduled_tasks: Vec::new(),
+        bindings: Bindings {
+            storage: StorageBinding {
+                kind: StorageKind::Sqlite,
+                scope: StorageScope::Project,
+                owns_schema: false,
+            },
+            vault_grants: Vec::new(),
+            identity: IdentityBinding {
+                requires: Vec::new(),
+                optional: Vec::new(),
+            },
+        },
+    }
+}
+
+/// Spawn the in-process mock transform: it self-connects to the daemon and
+/// HELLO-registers as `mock-transform`. Returns its shared unavailable flag.
+fn spawn_mock_transform(connection_file: &Path) -> Arc<AtomicBool> {
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let handler = MockTransform {
+        unavailable: Arc::clone(&unavailable),
+    };
+    let conn = connection_file.to_path_buf();
+    tokio::spawn(async move {
+        let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
+    });
+    unavailable
+}
+
+/// A CC-shaped request body: carries the transform-relevant fields and a system
+/// block with the "Primary working directory" line so the proxy extracts a
+/// project_root (making it compactable).
+fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "system": [
+            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
+        ],
+        "messages": [{ "role": "user", "content": marker }],
+        "stream": true
+    }))
+    .unwrap()
+}
+
+/// Drive a CC request through the proxy carrying the given session-id header.
+async fn drive_cc_request(proxy_addr: &str, session_id: &str, body: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let request = format!(
+        "POST /v1/messages?beta=true HTTP/1.1\r\n\
+         Host: api.anthropic.com\r\n\
+         Authorization: Bearer sk-ant-oat01-E2ETOKEN\r\n\
+         Content-Type: application/json\r\n\
+         X-Claude-Code-Session-Id: {session_id}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    buf
+}
+
+/// The module's consumer routes to a real (mock) transform over subc, the healthy
+/// path forwards the transformed bytes and records them as LKG, and the degrade
+/// path (transform flipped unavailable) replays the exact LKG entry — all verified
+/// against the UPSTREAM's view of what the proxy actually forwarded.
+#[tokio::test]
+#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+
+    // Stand up the mock transform so the proxy's consumer route can bind to it.
+    let unavailable = spawn_mock_transform(&daemon.connection_file);
+
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+
+    // Discover the proxy's bound listener + confirm the pipeline installed.
+    let project_root = unique_temp_dir("aiproxy-p2-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let project_root_s = project_root.to_string_lossy().to_string();
+    let route_channel = route_open(&mut consumer, &project_root, "sess-p2", 1).await;
+    let status = proxy_status(&mut consumer, route_channel, 2).await;
+    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
+
+    let body = cc_request_body(&project_root_s, "turn-1");
+
+    // The consumer route to the transform opens lazily on first request; give it a
+    // moment after the mock registered by retrying the healthy drive until the
+    // upstream sees the COMPACTED bytes (route-open has a retry deadline in the
+    // consumer, so this converges quickly).
+    let mut healthy_ok = false;
+    for _ in 0..40 {
+        let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
+        let got = upstream_record.lock().unwrap().clone();
+        if let Some(got) = got {
+            if got.starts_with(COMPACTED_PREFIX) {
+                healthy_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        healthy_ok,
+        "healthy transform must forward COMPACTED-prefixed bytes to the upstream"
+    );
+    // The upstream saw the transformed body (raw + COMPACTED prefix), NOT the raw.
+    let transformed = upstream_record.lock().unwrap().clone().unwrap();
+    let mut expected = COMPACTED_PREFIX.to_vec();
+    expected.extend_from_slice(&body);
+    assert_eq!(
+        transformed, expected,
+        "the proxy must forward the transform's compacted bytes"
+    );
+
+    // Now flip the transform UNAVAILABLE. The exact same request must degrade to
+    // the LKG replay: the upstream should receive the SAME compacted bytes (the
+    // last-known-good), NOT the raw request.
+    unavailable.store(true, Ordering::SeqCst);
+    *upstream_record.lock().unwrap() = None;
+    let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
+    let degraded = upstream_record
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("upstream received the degraded forward");
+    assert_eq!(
+        degraded, expected,
+        "degrade must replay the exact LKG (compacted) bytes, not raw"
+    );
+
+    // A DIFFERENT request under the same session, with the transform still down and
+    // NO LKG entry for its identity, degrades to RAW passthrough (never fails).
+    let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
+    *upstream_record.lock().unwrap() = None;
+    let _ = drive_cc_request(&bound_addr, "sess-p2", &body2).await;
+    let passthrough = upstream_record
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("upstream received the raw passthrough");
+    assert_eq!(
+        passthrough, body2,
+        "a no-LKG-match degrade must pass through the RAW request verbatim"
+    );
 
     let _ = std::fs::remove_dir_all(&project_root);
 }

@@ -25,7 +25,9 @@ pub mod capture;
 pub mod failure;
 pub mod identity;
 pub mod lkg;
+pub mod pipeline;
 pub mod proxy;
+pub mod splice;
 pub mod transform;
 
 pub use canonical::canonical_json_bytes;
@@ -33,7 +35,10 @@ pub use capture::CaptureSink;
 pub use failure::{FailureSink, FailureState};
 pub use identity::{extract_identity, RequestIdentity, HARNESS_CLAUDE_CODE};
 pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore};
+pub use pipeline::{ForwardPlan, TransformPipeline};
 pub use proxy::{
-    build_upstream_client, parse_listen_addr, run_listener, ProxyState, Upstream, UpstreamClient,
+    build_upstream_client, empty_pipeline_slot, parse_listen_addr, run_listener, PipelineSlot,
+    ProxyState, Upstream, UpstreamClient,
 };
+pub use splice::{check_splice, ArcKind, ArcRef, ArcRole, SpliceElement, SpliceError};
 pub use transform::{IdentityTransform, Transform, TransformInput, TransformOutcome};

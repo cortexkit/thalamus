@@ -12,11 +12,17 @@ use async_trait::async_trait;
 
 /// A request as seen by the transform: the raw forwarded bytes plus the extracted
 /// compaction identity. The transform reads the body to decide a rewrite; the
-/// identity scopes any stored state.
+/// identity scopes the downstream route + any stored state. The identity fields
+/// are plain strings (not a wire type) so this crate stays transport-agnostic —
+/// the module's real transform maps them onto a subc BindIdentity.
 #[derive(Debug, Clone)]
 pub struct TransformInput {
     /// The raw request body bytes (the self-contained Anthropic request).
     pub body: Vec<u8>,
+    /// The compaction session key (the wire session-id).
+    pub session_id: String,
+    /// The project root scope (the working directory), when present.
+    pub project_root: Option<String>,
 }
 
 /// The transform's decision for one request.
@@ -71,6 +77,8 @@ mod tests {
         let out = t
             .apply(&TransformInput {
                 body: b"{}".to_vec(),
+                session_id: "s1".to_string(),
+                project_root: Some("/w/p".to_string()),
             })
             .await;
         assert_eq!(out, TransformOutcome::Passthrough);

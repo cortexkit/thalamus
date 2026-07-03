@@ -138,6 +138,8 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         failure: Arc::new(Mutex::new(FailureSink::open(
             capture_dir.join("failure.json"),
         ))),
+        // No transform: this test asserts the pure byte-honest pass-through path.
+        pipeline: aiproxy_core::empty_pipeline_slot(),
     };
     tokio::spawn(async move {
         let _ = run_listener(listener, state).await;

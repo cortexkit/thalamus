@@ -26,12 +26,15 @@
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mutex};
 
 use aiproxy_core::{
-    build_upstream_client, parse_listen_addr, proxy::ProxyState, run_listener, CaptureSink,
-    FailureSink, LkgStore, Upstream,
+    build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
+    CaptureSink, FailureSink, LkgStore, PipelineSlot, TransformPipeline, Upstream,
 };
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::json;
+use subc_client_rs::{ConsumerOptions, SubcConsumer};
+
+mod subc_transform;
 use subc_protocol::{
     manifest::{
         Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
@@ -41,6 +44,7 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
+use subc_transform::SubcTransform;
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -50,6 +54,7 @@ use tokio::{
 
 const DEFAULT_MODULE_ID: &str = "ai-proxy";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8377";
+const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
@@ -67,6 +72,10 @@ struct ModuleConfig {
     capture_dir: Option<PathBuf>,
     state_dir: PathBuf,
     upstream_override: Option<String>,
+    /// The module id of the compaction transform to route to (a ToolProvider,
+    /// e.g. "magic-context"). When unset, no transform is installed and the proxy
+    /// is a pure byte-honest pass-through.
+    transform_target: Option<String>,
 }
 
 impl ModuleConfig {
@@ -92,6 +101,14 @@ impl ModuleConfig {
         let upstream_override = std::env::var("AIPROXY_UPSTREAM_HTTP")
             .ok()
             .filter(|v| !v.trim().is_empty());
+        // The compaction transform target module id (a ToolProvider). Default:
+        // magic-context. Set AIPROXY_TRANSFORM_TARGET="" to disable the transform
+        // (pure pass-through), or to another module id for tests.
+        let transform_target = match std::env::var("AIPROXY_TRANSFORM_TARGET") {
+            Ok(v) if v.trim().is_empty() => None,
+            Ok(v) => Some(v),
+            Err(_) => Some(DEFAULT_TRANSFORM_TARGET.to_string()),
+        };
         Ok(Self {
             connection_file_path,
             module_id,
@@ -99,6 +116,7 @@ impl ModuleConfig {
             capture_dir,
             state_dir,
             upstream_override,
+            transform_target,
         })
     }
 
@@ -132,11 +150,16 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         Some(hostport) => Upstream::http_from_hostport(hostport),
         None => Upstream::default(),
     };
+    // The pipeline slot is filled AFTER the handshake (it needs the leased store +
+    // the consumer connection). The listener starts now with an empty slot, so an
+    // early request forwards raw until the transform is installed.
+    let pipeline_slot = empty_pipeline_slot();
     let proxy_state = ProxyState {
         upstream,
         client: build_upstream_client(),
         capture: capture.clone(),
         failure: Arc::clone(&failure),
+        pipeline: Arc::clone(&pipeline_slot),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -159,7 +182,15 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
     let writer = tokio::spawn(drain_writer(write_half, rx));
 
-    let loop_result = module_loop(&mut read_half, tx.clone(), &config, status, &failure).await;
+    let loop_result = module_loop(
+        &mut read_half,
+        tx.clone(),
+        &config,
+        status,
+        &failure,
+        &pipeline_slot,
+    )
+    .await;
     drop(tx);
     proxy_task.abort();
 
@@ -258,6 +289,7 @@ async fn module_loop<R>(
     config: &ModuleConfig,
     status: Arc<StatusView>,
     failure: &Arc<Mutex<FailureSink>>,
+    pipeline_slot: &PipelineSlot,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
@@ -290,7 +322,31 @@ where
             boot.error.unwrap_or_else(|| "lkg store boot failed".into()),
         ));
     }
-    let _lkg_store = lkg_store; // held for the serve loop's lifetime (owns the lease)
+    let lkg_store = lkg_store.expect("boot.ok implies a store handle");
+
+    // Install the transform pipeline into the running proxy: open a SECOND subc
+    // connection as a CONSUMER, build a SubcTransform routing to the configured
+    // transform target, and wire it with the (shared) leased store. When no
+    // transform target is configured, the proxy stays a pure pass-through. A
+    // consumer-connect failure is NOT fatal — the proxy degrades to pass-through
+    // (better an uncompacted turn than a dead proxy), recorded in the failure state.
+    if let Some(target) = config.transform_target.as_deref() {
+        match install_pipeline(config, target, Arc::clone(&lkg_store)).await {
+            Ok(pipeline) => {
+                if let Ok(mut slot) = pipeline_slot.write() {
+                    *slot = Some(Arc::new(pipeline));
+                }
+            }
+            Err(e) => {
+                if let Ok(mut sink) = failure.lock() {
+                    sink.fail(format!("transform consumer connect: {e}"));
+                }
+            }
+        }
+    }
+    // The store is held for the serve loop's lifetime via the pipeline (or here
+    // directly when no transform is installed) — it owns the single-writer lease.
+    let _lkg_store = lkg_store;
 
     loop {
         let Some(frame) = read_frame(read_half)
@@ -313,7 +369,7 @@ where
 fn boot_lkg_store(
     ack: &ModuleHelloAckBody,
     config: &ModuleConfig,
-) -> (LkgBootReport, Option<LkgStore>) {
+) -> (LkgBootReport, Option<Arc<LkgStore>>) {
     let (descriptor, source) = resolve_descriptor(ack, config);
     // The proxy's LKG store is sqlite (the module opens a bundled-sqlite store);
     // a non-sqlite descriptor is reported as such and LkgStore::open rejects it.
@@ -337,7 +393,7 @@ fn boot_lkg_store(
                         descriptor_source: source,
                         error: None,
                     },
-                    Some(store),
+                    Some(Arc::new(store)),
                 ),
                 Ok(_) => (
                     LkgBootReport {
@@ -405,6 +461,20 @@ fn now_ms_i64() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Open the consumer connection to the daemon and build the transform pipeline
+/// routing to `target` (a ToolProvider module id), sharing the leased LKG store.
+async fn install_pipeline(
+    config: &ModuleConfig,
+    target: &str,
+    store: Arc<LkgStore>,
+) -> Result<TransformPipeline, ModuleError> {
+    let consumer = SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
+        .await
+        .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?;
+    let transform = SubcTransform::new(Arc::new(consumer), target.to_string());
+    Ok(TransformPipeline::new(Box::new(transform), Some(store)))
 }
 
 async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>

@@ -42,6 +42,8 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
     failure::FailureSink,
+    identity::extract_identity,
+    pipeline::TransformPipeline,
 };
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1) plus the two
@@ -138,6 +140,23 @@ pub struct ProxyState {
     pub client: UpstreamClient,
     pub capture: CaptureSink,
     pub failure: Arc<Mutex<FailureSink>>,
+    /// The transform pipeline (transform → degrade decision → LKG), behind a
+    /// shared slot filled AFTER the module's HELLO_ACK (the pipeline needs the
+    /// leased store + the consumer connection, both available only post-handshake).
+    /// While empty — and always, when no transform is configured — the proxy is a
+    /// pure byte-honest pass-through (P0/P1 behavior). The listener binds before
+    /// the handshake, so an early request simply forwards raw.
+    pub pipeline: PipelineSlot,
+}
+
+/// A shared, late-filled holder for the transform pipeline. The listener starts
+/// before the handshake completes; this lets the module install the pipeline once
+/// the store + consumer exist without restarting the listener.
+pub type PipelineSlot = Arc<std::sync::RwLock<Option<Arc<TransformPipeline>>>>;
+
+/// An empty pipeline slot (no transform installed yet / ever).
+pub fn empty_pipeline_slot() -> PipelineSlot {
+    Arc::new(std::sync::RwLock::new(None))
 }
 
 /// Run the proxy accept loop on `listener` until it errors. Each accepted
@@ -224,8 +243,38 @@ async fn forward(
         );
     }
 
-    // Build the upstream request: verbatim body, headers minus hop-by-hop, Host
-    // recomputed for the upstream.
+    // Transform pipeline (opt-in): when a pipeline is configured AND the request
+    // is a compactable Anthropic request (decodable JSON carrying a session-id and
+    // a project_root), route it through the transform → degrade decision. The
+    // resulting bytes are what we forward; a successful forward is recorded as
+    // last-known-good afterward. When no pipeline is configured, or the request is
+    // not compactable, the raw body is forwarded verbatim (P0/P1 byte-honesty).
+    let mut forward_plan = None;
+    let mut forward_bytes = body_bytes.clone();
+    let pipeline = state.pipeline.read().ok().and_then(|g| g.clone());
+    if let Some(pipeline) = pipeline.as_ref() {
+        if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            let header_refs: Vec<(&str, &str)> = req_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            if let Some(identity) = extract_identity(header_refs, &body_json) {
+                // A request with a session-id but no project_root is a
+                // non-compactable sub-request (e.g. title-gen); forward it raw.
+                if identity.project_root.is_some() {
+                    let plan = pipeline
+                        .plan(&body_bytes, &identity, &body_json, now_ms() as i64)
+                        .await;
+                    forward_bytes = Bytes::from(plan.bytes.clone());
+                    forward_plan = Some((identity.session_id.clone(), plan));
+                }
+            }
+        }
+    }
+
+    // Build the upstream request: forward body (raw or transformed), headers minus
+    // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
+    // the exact bytes we send (a transform changes the length).
     let uri = format!(
         "{}://{}{}",
         state.upstream.scheme, state.upstream.host, path
@@ -243,7 +292,7 @@ async fn forward(
             .map_err(|e| format!("build host header: {e}"))?,
     );
     let upstream_req = builder
-        .body(Full::new(body_bytes))
+        .body(Full::new(forward_bytes))
         .map_err(|e| format!("build upstream request: {e}"))?;
 
     // Forward and get the streaming response.
@@ -260,6 +309,17 @@ async fn forward(
     // hand; the body streams afterward.
     if let Ok(mut sink) = state.failure.lock() {
         sink.ok();
+    }
+
+    // Record last-known-good: a healthy transform decision the upstream accepted
+    // becomes the LKG for this identity. A degrade-path forward records nothing.
+    if let (Some(pipeline), Some((session_id, plan))) = (pipeline.as_ref(), forward_plan.as_ref()) {
+        pipeline.record(
+            plan,
+            session_id,
+            resp_parts.status.as_u16(),
+            now_ms() as i64,
+        );
     }
 
     // Stream the response back through a tee that captures the verbatim bytes and
