@@ -20,6 +20,7 @@
 //! - [`lkg`] last-known-good replay + the degrade decision, keyed on full request
 //!   identity ([`canonical`] gives the deterministic bytes the key hashes).
 
+pub mod byte_splice;
 pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
@@ -32,6 +33,10 @@ pub mod proxy;
 pub mod splice;
 pub mod transform;
 
+pub use byte_splice::{
+    locate_messages, render_summary, splice_messages_prefix, tail_is_verbatim, LocatedMessages,
+    SummaryMessage, SummaryRole,
+};
 pub use cache_probe::{
     decode_body, parse_message_start_usage, usage_from_capture, CacheReport, TurnRow, Usage,
 };
