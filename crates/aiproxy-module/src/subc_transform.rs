@@ -1,53 +1,116 @@
-//! `SubcTransform` — the real transform seam: a subc consumer route to the
-//! external compaction transform (magic-context), behind aiproxy-core's
-//! `Transform` trait.
+//! `SubcTransform` — the value-leg transform: decode the intercepted Anthropic
+//! request into CK, route it to magic-context's transform over subc, and
+//! byte-splice the compacted prefix back into the original request bytes.
 //!
-//! This is the integration-milestone shape: it opens a consumer route to the
-//! magic-context ToolProvider, sends the request payload, and maps the managed
-//! call result onto a `TransformOutcome` that aiproxy-core's degrade decision
-//! (`decide_forward`) consumes. The `CallError` variants matter:
+//! Flow (see docs/p2-value-design.md):
+//!   decode(raw) → strip leading system → assign per-message mids (sidecar) →
+//!   submit v2 {mid,ordinal,ck} envelope (serializer_profile "claude-code-anthropic",
+//!   full_array_fingerprint, usage) → parse TransformResponse → split by
+//!   coverage_ordinal → verbatim-tail tripwire → map synthetic prefix to
+//!   SummaryMessage → byte-splice → Rewritten.
 //!
-//! - `NotSent` — the request never left → treat as Unavailable (degrade); no risk
-//!   of a double-applied transform.
-//! - `OutcomeUnknown` — the request may have been processed but no response was
-//!   seen → Unavailable. Safe to degrade: the transform module never consumes its
-//!   own output (it re-derives from the raw input + durable state every pass), so
-//!   discarding this turn's result is indistinguishable from steady state.
-//! - `Module` — the transform handler returned an Error frame → Unavailable (a
-//!   clean transform failure degrades, never fails the turn).
-//!
-//! At the integration milestone the downstream transform is a byte-passthrough
-//! stand-in (a mock magic-context that echoes the request), so a successful call
-//! returns the bytes to forward directly. At the value milestone this method's
-//! body becomes `decode → MC transform → encode(render)`; the `Transform` trait
-//! and every caller are unchanged (the swap is internal here).
+//! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
+//!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
+//!   - CallError NotSent/OutcomeUnknown/Module → Unavailable.
+//!   - a tripwire mismatch / unsupported summary shape / need_full_sync →
+//!     Unavailable (degrade loud; never splice a mismatch).
+//!   - coverage_ordinal None (MC did not fold this pass) → Passthrough (forward
+//!     the raw request verbatim; nothing was compacted).
 
 use std::sync::Arc;
 
-use aiproxy_core::{Transform, TransformInput, TransformOutcome};
+use aiproxy_core::{
+    byte_splice::{locate_messages, splice_messages_prefix, SummaryMessage},
+    MidStore, Transform, TransformInput, TransformOutcome,
+};
 use async_trait::async_trait;
+use llmr_ck::{CkMessage, Role};
+use llmr_provider::families::anthropic_decode;
+use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
-/// The harness label stamped into the downstream BindIdentity for CC traffic.
-const HARNESS_CLAUDE_CODE: &str = "claude-code";
+use crate::ck_map::{content_fingerprint_ck, is_synthetic, summary_message};
 
-/// A transform backed by a subc consumer route to the compaction transform.
+const HARNESS_CLAUDE_CODE: &str = "claude-code";
+const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
+
+/// One submitted message on the transform wire: the `{mid, ordinal, ck}` envelope
+/// (mid/ordinal are sidecar fields, never part of the rendered CK).
+#[derive(Debug, Clone, Serialize)]
+struct WireMessage<'a> {
+    mid: String,
+    ordinal: u64,
+    ck: &'a CkMessage,
+}
+
+/// The v2 transform request (mirrors MC's TransformRequest — the fields ai-proxy
+/// sends; MC-owned fields it ignores are omitted). `usage` and
+/// `full_array_fingerprint` ARE sent (this leg is the LKG consumer).
+#[derive(Debug, Clone, Serialize)]
+struct TransformRequest<'a> {
+    kind: &'static str,
+    v: u32,
+    serializer_profile: &'static str,
+    session_id: &'a str,
+    render_config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_array_fingerprint: Option<String>,
+    messages: Vec<WireMessage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WireUsage {
+    current_total_input_tokens: u64,
+    context_limit_tokens: u64,
+}
+
+/// The v2 transform response (the fields ai-proxy reads; MC diagnostics are
+/// ignored via serde's unknown-field default).
+#[derive(Debug, Clone, Deserialize)]
+struct TransformResponse {
+    status: String,
+    #[serde(default)]
+    full_array_fingerprint: Option<String>,
+    #[serde(default)]
+    coverage_ordinal: Option<u64>,
+    #[serde(default)]
+    ck_messages: Option<Vec<CkMessage>>,
+}
+
+/// The transform backed by a subc consumer route to magic-context, plus the mid
+/// sidecar it assigns per-message identities with.
 pub struct SubcTransform {
     consumer: Arc<SubcConsumer>,
-    /// The route target: the magic-context transform ToolProvider.
     module_id: String,
     call_opts: CallOptions,
+    mids: Arc<MidStore>,
 }
 
 impl SubcTransform {
-    /// Build a transform over an existing consumer, targeting `module_id`'s
-    /// ToolProvider surface (e.g. "magic-context").
-    pub fn new(consumer: Arc<SubcConsumer>, module_id: impl Into<String>) -> Self {
+    pub fn new(
+        consumer: Arc<SubcConsumer>,
+        module_id: impl Into<String>,
+        mids: Arc<MidStore>,
+    ) -> Self {
         Self {
             consumer,
             module_id: module_id.into(),
-            call_opts: CallOptions::default(),
+            // The 1500s timeout is a bug-backstop, not a working deadline: the
+            // remote compaction transform's near-full (≥95% context) emergency
+            // path can legitimately take up to ~22 minutes, and the transform
+            // documents ~1500s as its worst-case request budget. This proxy
+            // forwards the RAW (uncompacted) request when the transform errors,
+            // which at ≥95% fill would itself likely be rejected for context
+            // overflow — so the deadline matters more here than for a consumer that
+            // fails the turn on error. A trip means the transform broke its own bound.
+            call_opts: CallOptions {
+                timeout: std::time::Duration::from_secs(1500),
+                ..CallOptions::default()
+            },
+            mids,
         }
     }
 
@@ -59,10 +122,6 @@ impl SubcTransform {
 
     fn identity(&self, input: &TransformInput) -> BindIdentity {
         BindIdentity {
-            // project_root is the SCOPE component; when the request carried no
-            // working-directory line, fall back to an empty path (the transform
-            // keys per-session, project_root scopes memory — an absent scope is
-            // valid for a non-compactable sub-request).
             project_root: input
                 .project_root
                 .as_deref()
@@ -77,35 +136,353 @@ impl SubcTransform {
 #[async_trait]
 impl Transform for SubcTransform {
     async fn apply(&self, input: &TransformInput) -> TransformOutcome {
-        let result = self
+        // 1. decode the intercepted request into CK. Structural garbage → degrade.
+        let decoded = match anthropic_decode::decode(&input.body) {
+            Ok(d) => d,
+            Err(e) => return TransformOutcome::Unavailable(format!("decode: {e}")),
+        };
+
+        // 2. strip the leading Role::System run decode prepends — submit
+        //    conversation messages only (1:1 with the wire messages array).
+        let conversation: Vec<CkMessage> = decoded
+            .messages
+            .into_iter()
+            .skip_while(|m| m.role == Role::System)
+            .collect();
+
+        // 3. assign per-message mids from marker-insensitive CK fingerprints.
+        let fps: Vec<String> = conversation.iter().map(content_fingerprint_ck).collect();
+        let assigned = match self
+            .mids
+            .assign_and_persist_fps(&input.session_id, &fps, now_ms())
+        {
+            Ok(a) => a,
+            Err(e) => return TransformOutcome::Unavailable(format!("mid assign: {e:?}")),
+        };
+
+        // 4. build + send the v2 request.
+        let messages: Vec<WireMessage> = conversation
+            .iter()
+            .zip(&assigned)
+            .map(|(ck, a)| WireMessage {
+                mid: a.mid.clone(),
+                ordinal: a.ordinal,
+                ck,
+            })
+            .collect();
+        let fingerprint = array_fingerprint(&conversation);
+        let request = TransformRequest {
+            kind: "transform",
+            v: 2,
+            serializer_profile: SERIALIZER_PROFILE,
+            session_id: &input.session_id,
+            render_config: format!("{SERIALIZER_PROFILE}\u{241f}claude-code"),
+            full_array_fingerprint: Some(fingerprint.clone()),
+            messages,
+            usage: input.usage.map(|u| WireUsage {
+                current_total_input_tokens: u.current_total_input_tokens,
+                context_limit_tokens: u.context_limit_tokens,
+            }),
+        };
+        let body = match serde_json::to_vec(&request) {
+            Ok(b) => b,
+            Err(e) => return TransformOutcome::Unavailable(format!("encode request: {e}")),
+        };
+
+        let resp_bytes = match self
             .consumer
             .call(
                 self.target(),
                 self.identity(input),
-                input.body.clone(),
+                body,
                 self.call_opts.clone(),
             )
-            .await;
-        match result {
-            // A successful call returns the transform's decision bytes. At the
-            // integration milestone (byte-passthrough stand-in) these are the
-            // bytes to forward; Rewritten is the honest outcome (the transform
-            // returned bytes for us to forward). At the value milestone the decode
-            // → MC → render path produces these bytes.
-            Ok(bytes) => TransformOutcome::Rewritten(bytes),
-            // Every failure mode degrades (never fails the turn). NotSent and
-            // OutcomeUnknown are both safe to discard (see module docs); a Module
-            // error is a clean transform failure that also degrades.
+            .await
+        {
+            Ok(b) => b,
             Err(CallError::NotSent(e)) => {
-                TransformOutcome::Unavailable(format!("transform route not sent: {e}"))
+                return TransformOutcome::Unavailable(format!("transform not sent: {e}"))
             }
             Err(CallError::OutcomeUnknown(e)) => {
-                TransformOutcome::Unavailable(format!("transform outcome unknown: {e}"))
+                return TransformOutcome::Unavailable(format!("transform outcome unknown: {e}"))
             }
-            Err(CallError::Module(err)) => TransformOutcome::Unavailable(format!(
-                "transform returned error: {} — {}",
-                err.code, err.message
-            )),
+            Err(CallError::Module(err)) => {
+                return TransformOutcome::Unavailable(format!(
+                    "transform error: {} — {}",
+                    err.code, err.message
+                ))
+            }
+        };
+        let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
+            Ok(r) => r,
+            Err(e) => return TransformOutcome::Unavailable(format!("decode response: {e}")),
+        };
+
+        // 5. plan the byte-splice from the response (pure).
+        plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp)
+    }
+}
+
+/// Resolve MC's response into a forward outcome. Pure over (original body,
+/// submitted conversation CK, their assigned mids/ordinals, the sent fingerprint,
+/// the response) so the whole decode→split→tripwire→splice decision is testable
+/// without a live consumer.
+fn plan_outcome(
+    body: &[u8],
+    conversation: &[CkMessage],
+    assigned: &[aiproxy_core::AssignedMid],
+    sent_fingerprint: &str,
+    resp: &TransformResponse,
+) -> TransformOutcome {
+    // need_full_sync (we send full arrays, so this is a staleness signal) → degrade;
+    // the next pass re-sends full and recovers.
+    if resp.status != "ok" {
+        return TransformOutcome::Unavailable(format!("transform status {}", resp.status));
+    }
+    // The echoed fingerprint is a cross-check, never the key.
+    if let Some(echo) = &resp.full_array_fingerprint {
+        if echo != sent_fingerprint {
+            return TransformOutcome::Unavailable("fingerprint echo mismatch".into());
         }
+    }
+    // coverage_ordinal absent → MC did not fold this pass → forward raw verbatim.
+    let Some(coverage) = resp.coverage_ordinal else {
+        return TransformOutcome::Passthrough;
+    };
+    let Some(ck_messages) = resp.ck_messages.as_deref() else {
+        return TransformOutcome::Unavailable("ok response missing ck_messages".into());
+    };
+
+    // wire_boundary = count of submitted messages with ordinal <= coverage (the
+    // compacted prefix). Ordinals increase monotonically with position, so this is
+    // a clean leading count.
+    let wire_boundary = assigned.iter().filter(|a| a.ordinal <= coverage).count();
+
+    // Split MC's returned array: leading synthetic messages are the summary; the
+    // rest is the returned tail.
+    let synthetic_count = ck_messages.iter().take_while(|m| is_synthetic(m)).count();
+    let returned_tail = &ck_messages[synthetic_count..];
+    let original_tail = &conversation[wire_boundary..];
+
+    // Verbatim-tail tripwire: MC must return my tail unchanged (v1). A mismatch is
+    // an MC gate violation → degrade loud, never splice.
+    if returned_tail.len() != original_tail.len() {
+        return TransformOutcome::Unavailable(format!(
+            "tail length mismatch: returned {} vs original {}",
+            returned_tail.len(),
+            original_tail.len()
+        ));
+    }
+    for (r, o) in returned_tail.iter().zip(original_tail) {
+        if content_fingerprint_ck(r) != content_fingerprint_ck(o) {
+            return TransformOutcome::Unavailable("verbatim-tail tripwire: tail modified".into());
+        }
+    }
+
+    // Map the synthetic summary prefix to renderable SummaryMessages (text-only).
+    let mut summary: Vec<SummaryMessage> = Vec::with_capacity(synthetic_count);
+    for m in &ck_messages[..synthetic_count] {
+        match summary_message(m) {
+            Ok(s) => summary.push(s),
+            Err(e) => return TransformOutcome::Unavailable(format!("summary shape: {}", e.0)),
+        }
+    }
+
+    // Nothing to compact (no leading prefix covered) → forward raw.
+    if wire_boundary == 0 {
+        return TransformOutcome::Passthrough;
+    }
+
+    // Byte-splice the summary into the original request bytes.
+    let located = match locate_messages(body) {
+        Ok(l) => l,
+        Err(e) => return TransformOutcome::Unavailable(format!("locate messages: {e:?}")),
+    };
+    match splice_messages_prefix(body, &located, wire_boundary, &summary) {
+        Ok(bytes) => TransformOutcome::Rewritten(bytes),
+        Err(e) => TransformOutcome::Unavailable(format!("splice: {e:?}")),
+    }
+}
+
+/// A stable fingerprint over the submitted CK array's marker-insensitive content
+/// (the LKG identity cross-check the response echoes).
+fn array_fingerprint(conversation: &[CkMessage]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for m in conversation {
+        h.update(content_fingerprint_ck(m).as_bytes());
+        h.update(b"\x1e");
+    }
+    let d = h.finalize();
+    let mut s = String::with_capacity(d.len() * 2);
+    for b in d {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aiproxy_core::AssignedMid;
+    use llmr_ck::{ContentBlock, ContentKind, HarnessMeta};
+
+    fn text(role: Role, t: &str, synthetic: bool) -> CkMessage {
+        CkMessage {
+            role,
+            content: vec![ContentBlock {
+                kind: ContentKind::Text { text: t.into() },
+                provider_extras: Default::default(),
+            }],
+            origin: None,
+            provider_extras: Default::default(),
+            meta: HarnessMeta {
+                synthetic,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
+        ords.iter()
+            .map(|&o| AssignedMid {
+                mid: format!("ccm-{o}"),
+                ordinal: o,
+            })
+            .collect()
+    }
+
+    fn body_with(n: usize) -> Vec<u8> {
+        let msgs: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"role":"user","content":"m{i}"}}"#))
+            .collect();
+        format!(r#"{{"messages":[{}],"system":"s"}}"#, msgs.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn coverage_none_is_passthrough() {
+        let conv = vec![text(Role::User, "a", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: None,
+            coverage_ordinal: None,
+            ck_messages: None,
+        };
+        assert_eq!(
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
+            TransformOutcome::Passthrough
+        );
+    }
+
+    #[test]
+    fn need_full_sync_degrades() {
+        let conv = vec![text(Role::User, "a", false)];
+        let resp = TransformResponse {
+            status: "need_full_sync".into(),
+            full_array_fingerprint: None,
+            coverage_ordinal: None,
+            ck_messages: None,
+        };
+        assert!(matches!(
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
+            TransformOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn fold_splices_summary_and_keeps_tail() {
+        // 3 conversation messages [m0,m1,m2]; MC folds [m0,m1] into one synthetic
+        // summary, keeps m2 as the verbatim tail. coverage_ordinal=1 → wire_boundary=2.
+        let conv = vec![
+            text(Role::User, "m0", false),
+            text(Role::User, "m1", false),
+            text(Role::User, "m2", false),
+        ];
+        let ck_messages = vec![
+            text(Role::User, "SUMMARY", true), // synthetic prefix
+            text(Role::User, "m2", false),     // returned tail == original tail
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(1),
+            ck_messages: Some(ck_messages),
+        };
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &resp);
+        match out {
+            TransformOutcome::Rewritten(bytes) => {
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let msgs = v["messages"].as_array().unwrap();
+                assert_eq!(msgs.len(), 2, "summary + 1 tail");
+                assert_eq!(msgs[0]["content"][0]["text"], "SUMMARY");
+                assert_eq!(msgs[1]["content"], "m2");
+                assert_eq!(v["system"], "s", "top-level preserved");
+            }
+            other => panic!("expected Rewritten, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tail_mutation_fires_tripwire() {
+        // MC returns a MODIFIED tail (m2 → m2_CHANGED) — the tripwire must fire.
+        let conv = vec![text(Role::User, "m0", false), text(Role::User, "m2", false)];
+        let ck_messages = vec![
+            text(Role::User, "SUMMARY", true),
+            text(Role::User, "m2_CHANGED", false),
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(0),
+            ck_messages: Some(ck_messages),
+        };
+        assert!(matches!(
+            plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", &resp),
+            TransformOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn fingerprint_echo_mismatch_degrades() {
+        let conv = vec![text(Role::User, "a", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("WRONG".into()),
+            coverage_ordinal: Some(0),
+            ck_messages: Some(vec![]),
+        };
+        assert!(matches!(
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", &resp),
+            TransformOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn non_text_summary_degrades() {
+        let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
+        let mut bad_summary = text(Role::User, "x", true);
+        bad_summary.content[0].kind = ContentKind::ToolCall {
+            id: "t".into(),
+            name: "n".into(),
+            input: serde_json::json!({}),
+            provider_executed: false,
+        };
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(0),
+            ck_messages: Some(vec![bad_summary, text(Role::User, "m1", false)]),
+        };
+        assert!(matches!(
+            plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", &resp),
+            TransformOutcome::Unavailable(_)
+        ));
     }
 }

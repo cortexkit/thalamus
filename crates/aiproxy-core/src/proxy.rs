@@ -44,7 +44,13 @@ use crate::{
     failure::FailureSink,
     identity::extract_identity,
     pipeline::TransformPipeline,
+    usage_store::UsageStore,
 };
+
+/// The Anthropic model context window used as the fill denominator for the
+/// transform's usage signal. A single value is adequate for CC (haiku/sonnet
+/// share a 200k window); a per-model table can refine this later.
+const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1) plus the two
 /// we always recompute (`host`, `content-length`).
@@ -147,6 +153,10 @@ pub struct ProxyState {
     /// pure byte-honest pass-through (P0/P1 behavior). The listener binds before
     /// the handshake, so an early request simply forwards raw.
     pub pipeline: PipelineSlot,
+    /// Per-session latest-usage tracker (the transform's fold pressure signal),
+    /// updated from each response's `message_start` usage. `None` when no transform
+    /// is configured (usage is only meaningful for the fold decision).
+    pub usage_store: Option<UsageStore>,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -262,8 +272,16 @@ async fn forward(
                 // A request with a session-id but no project_root is a
                 // non-compactable sub-request (e.g. title-gen); forward it raw.
                 if identity.project_root.is_some() {
+                    // The token-pressure signal for the transform's fold decision.
+                    // Threaded from the prior turn's observed usage (the usage
+                    // store), so turn 1 is None (no fold, correct) and later turns
+                    // carry the freshest fill.
+                    let usage = state
+                        .usage_store
+                        .as_ref()
+                        .and_then(|u| u.latest(&identity.session_id));
                     let plan = pipeline
-                        .plan(&body_bytes, &identity, &body_json, now_ms() as i64)
+                        .plan(&body_bytes, &identity, &body_json, usage, now_ms() as i64)
                         .await;
                     forward_bytes = Bytes::from(plan.bytes.clone());
                     forward_plan = Some((identity.session_id.clone(), plan));
@@ -323,13 +341,19 @@ async fn forward(
     }
 
     // Stream the response back through a tee that captures the verbatim bytes and
-    // flushes the response capture when the stream ends.
+    // flushes the response capture (and records the session's usage) at end-of-stream.
+    let usage_record = state.usage_store.as_ref().and_then(|store| {
+        forward_plan
+            .as_ref()
+            .map(|(session_id, _)| (store.clone(), session_id.clone()))
+    });
     let tee = TeeBody::new(
         resp_body,
         state.capture.clone(),
         exchange_id,
         resp_parts.status.as_u16(),
         resp_headers,
+        usage_record,
     );
 
     let mut response = Response::builder().status(resp_parts.status);
@@ -419,6 +443,9 @@ pub struct TeeBody {
     status: u16,
     resp_headers: Vec<(String, String)>,
     flushed: bool,
+    /// When set, the accumulated body's `message_start` usage is recorded for
+    /// `session_id` on end-of-stream (the transform's fold pressure signal).
+    usage_record: Option<(UsageStore, String)>,
 }
 
 impl TeeBody {
@@ -428,6 +455,7 @@ impl TeeBody {
         exchange_id: Option<u64>,
         status: u16,
         resp_headers: Vec<(String, String)>,
+        usage_record: Option<(UsageStore, String)>,
     ) -> Self {
         Self {
             upstream,
@@ -437,7 +465,15 @@ impl TeeBody {
             status,
             resp_headers,
             flushed: false,
+            usage_record,
         }
+    }
+
+    fn content_encoding(&self) -> Option<&str> {
+        self.resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str())
     }
 
     fn flush_capture(&mut self) {
@@ -456,6 +492,19 @@ impl TeeBody {
                 },
                 &self.accumulated,
             );
+        }
+        // Record the turn's usage for the session so the NEXT turn's request carries
+        // the transform's fold pressure signal. Only on a successful response.
+        if self.status == 200 {
+            if let Some((store, session_id)) = &self.usage_record {
+                let enc = self.content_encoding().map(|s| s.to_string());
+                store.record_from_response(
+                    session_id,
+                    &self.accumulated,
+                    enc.as_deref(),
+                    DEFAULT_CONTEXT_LIMIT_TOKENS,
+                );
+            }
         }
     }
 }

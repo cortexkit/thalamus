@@ -32,6 +32,7 @@ pub mod pipeline;
 pub mod proxy;
 pub mod splice;
 pub mod transform;
+pub mod usage_store;
 
 pub use byte_splice::{
     locate_messages, render_summary, splice_messages_prefix, tail_is_verbatim, LocatedMessages,
@@ -52,4 +53,7 @@ pub use proxy::{
     ProxyState, Upstream, UpstreamClient,
 };
 pub use splice::{check_splice, ArcKind, ArcRef, ArcRole, SpliceElement, SpliceError};
-pub use transform::{IdentityTransform, Transform, TransformInput, TransformOutcome};
+pub use transform::{
+    IdentityTransform, Transform, TransformInput, TransformOutcome, TransformUsage,
+};
+pub use usage_store::UsageStore;

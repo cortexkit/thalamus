@@ -27,13 +27,15 @@ use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mute
 
 use aiproxy_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
-    CaptureSink, FailureSink, LkgStore, PipelineSlot, TransformPipeline, Upstream,
+    CaptureSink, FailureSink, LkgStore, MidStore, PipelineSlot, TransformPipeline, Upstream,
+    UsageStore,
 };
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::json;
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 
+mod ck_map;
 mod subc_transform;
 use subc_protocol::{
     manifest::{
@@ -154,12 +156,16 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // the consumer connection). The listener starts now with an empty slot, so an
     // early request forwards raw until the transform is installed.
     let pipeline_slot = empty_pipeline_slot();
+    // The usage tracker feeds the transform's fold pressure signal; only relevant
+    // when a transform is configured.
+    let usage_store = config.transform_target.as_ref().map(|_| UsageStore::new());
     let proxy_state = ProxyState {
         upstream,
         client: build_upstream_client(),
         capture: capture.clone(),
         failure: Arc::clone(&failure),
         pipeline: Arc::clone(&pipeline_slot),
+        usage_store: usage_store.clone(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -464,17 +470,21 @@ fn now_ms_i64() -> i64 {
 }
 
 /// Open the consumer connection to the daemon and build the transform pipeline
-/// routing to `target` (a ToolProvider module id), sharing the leased LKG store.
+/// routing to `target` (a ToolProvider module id). The mid sidecar and the LKG
+/// table SHARE the one leased sqlite store (via the LKG store's Arc), so a second
+/// open never contends the single-writer lease.
 async fn install_pipeline(
     config: &ModuleConfig,
     target: &str,
-    store: Arc<LkgStore>,
+    lkg: Arc<LkgStore>,
 ) -> Result<TransformPipeline, ModuleError> {
     let consumer = SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
         .await
         .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?;
-    let transform = SubcTransform::new(Arc::new(consumer), target.to_string());
-    Ok(TransformPipeline::new(Box::new(transform), Some(store)))
+    let mids = MidStore::from_shared(lkg.shared_store())
+        .map_err(|e| ModuleError::Message(format!("mid store open: {e:?}")))?;
+    let transform = SubcTransform::new(Arc::new(consumer), target.to_string(), Arc::new(mids));
+    Ok(TransformPipeline::new(Box::new(transform), Some(lkg)))
 }
 
 async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>

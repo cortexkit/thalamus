@@ -12,6 +12,8 @@
 //! it would let a degrade output poison the store. The caller enforces this by
 //! only calling [`LkgStore::put`] on a healthy+accepted forward.
 
+use std::sync::Arc;
+
 use cortexkit_store::{Migration, SqliteStore, StorageDescriptor, StoreError};
 
 /// The maximum number of LKG rows retained per session. On write, the
@@ -50,25 +52,35 @@ pub struct LkgEntry {
     pub upstream_status: u16,
 }
 
-/// The LKG store, wrapping a lease-guarded sqlite connection.
+/// The LKG store over a SHARED lease-guarded sqlite store. The store is `Arc`d so
+/// the LKG table and the mid sidecar ([`crate::mid`]) share ONE leased connection
+/// — opening a second store for a second domain would contend the single-writer
+/// lease (the module holds exactly one open store for its whole lifetime).
 pub struct LkgStore {
-    store: SqliteStore,
+    store: Arc<SqliteStore>,
 }
 
 impl LkgStore {
     /// Open the store from a resolved descriptor and apply the LKG migrations.
     /// Acquires the single-writer lease; a second live writer is rejected.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
-        let store = cortexkit_store::open_sqlite(descriptor)?;
+        let store = Arc::new(cortexkit_store::open_sqlite(descriptor)?);
         store.migrate(LKG_NAMESPACE, MIGRATIONS)?;
         Ok(Self { store })
     }
 
-    /// Wrap an already-open store (for a module that owns several domains in one
-    /// database, or tests that supply their own store).
-    pub fn from_store(store: SqliteStore) -> Result<Self, StoreError> {
+    /// Attach the LKG table to an already-open SHARED store, applying its
+    /// migration. Use this when the module opens one store and hands the same
+    /// `Arc` to both the LKG table and the mid sidecar.
+    pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
         store.migrate(LKG_NAMESPACE, MIGRATIONS)?;
         Ok(Self { store })
+    }
+
+    /// The shared store handle, so a second domain (the mid sidecar) can attach to
+    /// the same leased connection.
+    pub fn shared_store(&self) -> Arc<SqliteStore> {
+        Arc::clone(&self.store)
     }
 
     /// Retrieve the last-known-good entry for an exact `(session_id,

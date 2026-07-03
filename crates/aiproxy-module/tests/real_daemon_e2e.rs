@@ -56,11 +56,6 @@ use common::{
     SETUP_TIMEOUT,
 };
 
-/// A transformed-bytes prefix the mock transform prepends, so the transform's
-/// output is byte-distinct from the raw request (making replay-vs-passthrough
-/// observable in the assertions).
-const COMPACTED_PREFIX: &[u8] = b"COMPACTED:";
-
 /// The module id the mock transform registers under (the proxy is pointed here
 /// via AIPROXY_TRANSFORM_TARGET).
 const MOCK_TRANSFORM_ID: &str = "mock-transform";
@@ -417,9 +412,10 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 // to a mock transform module, forwards its output, and degrades correctly when
 // the transform goes down.
 
-/// A mock magic-context transform: a ToolProvider whose `handle` either returns
-/// COMPACTED-prefixed bytes (healthy) or an Error frame (unavailable), toggled by
-/// a shared flag so one test can exercise both the healthy and degrade paths.
+/// A mock magic-context transform speaking the v2 wire: parse the TransformRequest,
+/// FOLD the first submitted message into one synthetic summary and keep the rest as
+/// the verbatim tail (echoing their `ck` unchanged so the proxy's tripwire passes),
+/// and return a TransformResponse. An `unavailable` flag flips it to an Error frame.
 struct MockTransform {
     unavailable: Arc<AtomicBool>,
 }
@@ -433,12 +429,85 @@ impl ModuleHandler for MockTransform {
                 message: "mock transform is down".to_string(),
             };
         }
-        // Healthy: return a byte-distinct "compacted" form so a replay of this is
-        // observably different from the raw request.
-        let mut out = COMPACTED_PREFIX.to_vec();
-        out.extend_from_slice(&body);
-        HandlerOutcome::Response(out)
+        let req: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HandlerOutcome::Error {
+                    code: "bad_request".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        let echo = req.get("full_array_fingerprint").cloned();
+        let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+        // Fewer than 2 messages → nothing to fold with a tail; report no coverage
+        // (the proxy treats coverage_ordinal absent as passthrough).
+        if msgs.len() < 2 {
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&transform_response(echo, None, None)).unwrap(),
+            );
+        }
+        // Fold message[0]; keep [1..] as the verbatim tail (echo their ck).
+        let coverage = msgs[0]["ordinal"].as_u64();
+        let mut ck_out = vec![synthetic_summary_ck()];
+        for m in &msgs[1..] {
+            ck_out.push(m["ck"].clone());
+        }
+        HandlerOutcome::Response(
+            serde_json::to_vec(&transform_response(echo, coverage, Some(ck_out))).unwrap(),
+        )
     }
+}
+
+/// A synthetic summary CkMessage as JSON, built from the real llmr_ck type so it
+/// deserializes back into a CkMessage with `meta.synthetic == true` in the proxy.
+fn synthetic_summary_ck() -> serde_json::Value {
+    use llmr_ck::{CkMessage, ContentBlock, ContentKind, HarnessMeta, Role};
+    let msg = CkMessage {
+        role: Role::User,
+        content: vec![ContentBlock {
+            kind: ContentKind::Text {
+                text: "SUMMARY".to_string(),
+            },
+            provider_extras: Default::default(),
+        }],
+        origin: None,
+        provider_extras: Default::default(),
+        meta: HarnessMeta {
+            synthetic: true,
+            ..Default::default()
+        },
+    };
+    serde_json::to_value(&msg).unwrap()
+}
+
+/// Build a minimal v2 TransformResponse JSON (only the fields the proxy reads plus
+/// the required ones; diagnostics filled with benign values).
+fn transform_response(
+    full_array_fingerprint: Option<serde_json::Value>,
+    coverage_ordinal: Option<u64>,
+    ck_messages: Option<Vec<serde_json::Value>>,
+) -> serde_json::Value {
+    let mut resp = serde_json::json!({
+        "status": "ok",
+        "served_from": "transform",
+        "action": "FOLD",
+        "boundary_id": "ccm-0#0",
+        "reconcile_pending": false,
+        "version": 1,
+        "row_version": 1,
+        "committed": true,
+    });
+    if let Some(fp) = full_array_fingerprint {
+        resp["full_array_fingerprint"] = fp;
+    }
+    if let Some(c) = coverage_ordinal {
+        resp["coverage_ordinal"] = serde_json::json!(c);
+    }
+    if let Some(ck) = ck_messages {
+        resp["ck_messages"] = serde_json::json!(ck);
+    }
+    resp
 }
 
 fn mock_transform_manifest() -> ModuleManifest {
@@ -489,16 +558,20 @@ fn spawn_mock_transform(connection_file: &Path) -> Arc<AtomicBool> {
     unavailable
 }
 
-/// A CC-shaped request body: carries the transform-relevant fields and a system
-/// block with the "Primary working directory" line so the proxy extracts a
-/// project_root (making it compactable).
+/// A CC-shaped request body: the transform-relevant fields, a system block with
+/// the "Primary working directory" line so the proxy extracts a project_root
+/// (making it compactable), and TWO messages so the mock fold has a real prefix
+/// (message 0, compacted) + verbatim tail (message 1).
 fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root}") }
         ],
-        "messages": [{ "role": "user", "content": marker }],
+        "messages": [
+            { "role": "user", "content": format!("first-{marker}") },
+            { "role": "user", "content": format!("second-{marker}") }
+        ],
         "stream": true
     }))
     .unwrap()
@@ -553,16 +626,29 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
 
     let body = cc_request_body(&project_root_s, "turn-1");
 
-    // The consumer route to the transform opens lazily on first request; give it a
-    // moment after the mock registered by retrying the healthy drive until the
-    // upstream sees the COMPACTED bytes (route-open has a retry deadline in the
-    // consumer, so this converges quickly).
+    // The consumer route to the transform opens lazily on first request; retry the
+    // healthy drive until the upstream sees the byte-spliced body (route-open has a
+    // retry deadline in the consumer, so this converges quickly). The spliced body
+    // carries the synthetic "SUMMARY" in place of message 0 and message 1 verbatim.
+    let is_spliced = |bytes: &[u8]| -> bool {
+        serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|v| {
+                let msgs = v["messages"].as_array()?.clone();
+                Some(
+                    msgs.len() == 2
+                        && msgs[0]["content"][0]["text"] == "SUMMARY"
+                        && msgs[1]["content"] == "second-turn-1",
+                )
+            })
+            .unwrap_or(false)
+    };
     let mut healthy_ok = false;
     for _ in 0..40 {
         let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
         let got = upstream_record.lock().unwrap().clone();
         if let Some(got) = got {
-            if got.starts_with(COMPACTED_PREFIX) {
+            if is_spliced(&got) {
                 healthy_ok = true;
                 break;
             }
@@ -571,20 +657,22 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     }
     assert!(
         healthy_ok,
-        "healthy transform must forward COMPACTED-prefixed bytes to the upstream"
+        "healthy transform must forward the byte-spliced (summary + verbatim tail) body"
     );
-    // The upstream saw the transformed body (raw + COMPACTED prefix), NOT the raw.
+    // The spliced body the upstream saw: summary replaced message 0, message 1 and
+    // the top-level (system) are byte-verbatim.
     let transformed = upstream_record.lock().unwrap().clone().unwrap();
-    let mut expected = COMPACTED_PREFIX.to_vec();
-    expected.extend_from_slice(&body);
-    assert_eq!(
-        transformed, expected,
-        "the proxy must forward the transform's compacted bytes"
-    );
+    let tv: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
+    assert_eq!(tv["messages"][0]["content"][0]["text"], "SUMMARY");
+    assert_eq!(tv["messages"][1]["content"], "second-turn-1");
+    assert!(tv["system"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Primary working directory"));
 
     // Now flip the transform UNAVAILABLE. The exact same request must degrade to
-    // the LKG replay: the upstream should receive the SAME compacted bytes (the
-    // last-known-good), NOT the raw request.
+    // the LKG replay: the upstream receives the SAME spliced bytes (last-known-good),
+    // NOT the raw request.
     unavailable.store(true, Ordering::SeqCst);
     *upstream_record.lock().unwrap() = None;
     let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
@@ -594,8 +682,8 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         .clone()
         .expect("upstream received the degraded forward");
     assert_eq!(
-        degraded, expected,
-        "degrade must replay the exact LKG (compacted) bytes, not raw"
+        degraded, transformed,
+        "degrade must replay the exact LKG (spliced) bytes, not raw"
     );
 
     // A DIFFERENT request under the same session, with the transform still down and

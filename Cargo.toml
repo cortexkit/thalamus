@@ -21,6 +21,14 @@ subc-protocol = { path = "../subconscious/crates/subc-protocol" }
 subc-transport = { path = "../subconscious/crates/subc-transport" }
 subc-core = { path = "../subconscious/crates/subc-core" }
 subc-client-rs = { path = "../subconscious/crates/subc-client-rs" }
+
+# The Anthropic /v1/messages codec (the value leg's decode side) lives in
+# llm-runner: llmr-ck carries the CK message types (a golden-pinned wire contract
+# shared with magic-context's transform), llmr-provider carries the feature-free
+# anthropic decode(). Default features only — the `live` feature (reqwest/SSE) is
+# OFF, so the decode path drags no transport into ai-proxy's build.
+llmr-ck = { path = "../llm-runner/crates/llmr-ck" }
+llmr-provider = { path = "../llm-runner/crates/llmr-provider" }
 cortexkit-store = { path = "../commons/crates/cortexkit-store" }
 cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
 cortexkit-lease = { path = "../commons/crates/cortexkit-lease" }

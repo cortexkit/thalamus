@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::{
     identity::RequestIdentity,
     lkg::{decide_forward, identity_hash, ForwardDecision, LkgStore},
-    transform::{Transform, TransformInput, TransformOutcome},
+    transform::{Transform, TransformInput, TransformOutcome, TransformUsage},
 };
 
 /// The forwarding plan produced before the upstream call.
@@ -58,13 +58,15 @@ impl TransformPipeline {
     /// Phase 1: run the transform and resolve the forward decision.
     ///
     /// `raw` is the intercepted request body; `identity` is its extracted
-    /// compaction identity (session-id key + project-root scope). `now_ms` stamps
-    /// an LKG read's recency.
+    /// compaction identity (session-id key + project-root scope); `usage` is the
+    /// freshest token-pressure signal for the session (the transform's fold input,
+    /// `None` on turn 1). `now_ms` stamps an LKG read's recency.
     pub async fn plan(
         &self,
         raw: &[u8],
         identity: &RequestIdentity,
         body_json: &serde_json::Value,
+        usage: Option<TransformUsage>,
         now_ms: i64,
     ) -> ForwardPlan {
         let hash = identity_hash(body_json);
@@ -74,6 +76,7 @@ impl TransformPipeline {
                 body: raw.to_vec(),
                 session_id: identity.session_id.clone(),
                 project_root: identity.project_root.clone(),
+                usage,
             })
             .await;
         let degraded = matches!(outcome, TransformOutcome::Unavailable(_));
@@ -173,7 +176,7 @@ mod tests {
             Some(store),
         );
         let raw = b"raw-bytes";
-        let plan = pipe.plan(raw, &identity(), &body(), 1000).await;
+        let plan = pipe.plan(raw, &identity(), &body(), None, 1000).await;
         assert_eq!(plan.bytes, raw);
         assert!(plan.record_lkg);
         assert!(!plan.degraded);
@@ -198,7 +201,7 @@ mod tests {
             ))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
         assert_eq!(plan.bytes, b"compacted");
         assert!(plan.record_lkg);
         pipe.record(&plan, "s1", 200, 1000);
@@ -223,7 +226,7 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
         assert_eq!(plan.bytes, b"last-good-compacted", "should replay LKG");
         assert!(!plan.record_lkg, "degrade path must not record");
         assert!(plan.degraded);
@@ -236,7 +239,9 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw-fallback", &identity(), &body(), 1000).await;
+        let plan = pipe
+            .plan(b"raw-fallback", &identity(), &body(), None, 1000)
+            .await;
         assert_eq!(plan.bytes, b"raw-fallback", "should pass through raw");
         assert!(!plan.record_lkg);
         assert!(plan.degraded);
@@ -258,7 +263,7 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Passthrough)),
             None,
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
         assert_eq!(plan.bytes, b"raw");
         assert!(plan.record_lkg);
         pipe.record(&plan, "s1", 200, 1000); // no panic, no store

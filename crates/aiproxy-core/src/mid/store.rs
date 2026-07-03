@@ -71,21 +71,22 @@ impl MidStore {
         Ok(Self { store })
     }
 
-    /// Assign mids for `messages` (the current wire message array, in order),
-    /// persisting the advanced pin state for `session_id`. Returns the per-message
-    /// assignments in array order. This is the one call the pipeline makes per
-    /// pass; it is atomic (load + compute + store under the store mutex).
-    pub fn assign_and_persist(
+    /// Assign mids from the current messages' pre-computed content fingerprints
+    /// (in array order), persisting the advanced pin state for `session_id`. This
+    /// is the primary interface: the caller computes fingerprints on whatever
+    /// representation it holds, so mid assignment can share one fingerprint basis
+    /// with the caller's other content checks. Atomic (load + compute + store under
+    /// the store mutex).
+    pub fn assign_and_persist_fps(
         &self,
         session_id: &str,
-        messages: &[Value],
+        current_fps: &[String],
         now_ms: i64,
     ) -> Result<Vec<AssignedMid>, StoreError> {
-        let current_fps: Vec<String> = messages.iter().map(content_fingerprint).collect();
         self.store.with_conn(|conn| {
             let prior = load_pins(conn, session_id)?;
             let next_ordinal = load_next_ordinal(conn, session_id)?;
-            let result = assign_mids(&prior, &current_fps, next_ordinal);
+            let result = assign_mids(&prior, current_fps, next_ordinal);
 
             let rows: Vec<PinRow> = result.pinned.iter().map(PinRow::from).collect();
             let pins_json = serde_json::to_string(&rows)
@@ -101,6 +102,19 @@ impl MidStore {
             )?;
             Ok(result.assigned)
         })
+    }
+
+    /// Assign mids directly from message `Value`s (fingerprints them with the
+    /// core marker-insensitive [`content_fingerprint`]). Convenience over
+    /// [`Self::assign_and_persist_fps`] for callers holding serde values.
+    pub fn assign_and_persist(
+        &self,
+        session_id: &str,
+        messages: &[Value],
+        now_ms: i64,
+    ) -> Result<Vec<AssignedMid>, StoreError> {
+        let fps: Vec<String> = messages.iter().map(content_fingerprint).collect();
+        self.assign_and_persist_fps(session_id, &fps, now_ms)
     }
 
     /// The pinned entries for a session (for tests / observability).

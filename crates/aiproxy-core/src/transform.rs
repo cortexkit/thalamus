@@ -10,6 +10,17 @@
 
 use async_trait::async_trait;
 
+/// A generic token-pressure signal, provider-neutral so this crate stays
+/// transport-agnostic. The module maps it onto the transform wire's `usage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformUsage {
+    /// The most recent total input tokens observed for this session (the fill
+    /// numerator: non-cached + cache-read + cache-write input).
+    pub current_total_input_tokens: u64,
+    /// The model's context window (the fill denominator).
+    pub context_limit_tokens: u64,
+}
+
 /// A request as seen by the transform: the raw forwarded bytes plus the extracted
 /// compaction identity. The transform reads the body to decide a rewrite; the
 /// identity scopes the downstream route + any stored state. The identity fields
@@ -23,6 +34,11 @@ pub struct TransformInput {
     pub session_id: String,
     /// The project root scope (the working directory), when present.
     pub project_root: Option<String>,
+    /// The token-pressure signal for the transform's fold/emergency decisions
+    /// (the freshest usage observed for this session — turn N carries turn N-1's).
+    /// `None` on the first turn / when no usage has been observed yet; the
+    /// transform reads 0% fill and does not fold, which is correct for turn 1.
+    pub usage: Option<TransformUsage>,
 }
 
 /// The transform's decision for one request.
@@ -79,6 +95,7 @@ mod tests {
                 body: b"{}".to_vec(),
                 session_id: "s1".to_string(),
                 project_root: Some("/w/p".to_string()),
+                usage: None,
             })
             .await;
         assert_eq!(out, TransformOutcome::Passthrough);
