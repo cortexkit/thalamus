@@ -21,6 +21,9 @@ hyper-rustls = { workspace = true }
 # pattern. sha2 hashes the canonical request bytes into the identity key.
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
+# Same bundled rusqlite cortexkit-store uses (version-unified), so the mid sidecar
+# can name Connection/Error types directly in its with_conn closures.
+rusqlite = { workspace = true }
 sha2 = { workspace = true }
 async-trait = { workspace = true }
 

@@ -26,6 +26,7 @@ pub mod capture;
 pub mod failure;
 pub mod identity;
 pub mod lkg;
+pub mod mid;
 pub mod pipeline;
 pub mod proxy;
 pub mod splice;
@@ -39,6 +40,7 @@ pub use capture::CaptureSink;
 pub use failure::{FailureSink, FailureState};
 pub use identity::{extract_identity, RequestIdentity, HARNESS_CLAUDE_CODE};
 pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore};
+pub use mid::{assign_mids, content_fingerprint, AssignedMid, MidStore, PinnedMid};
 pub use pipeline::{ForwardPlan, TransformPipeline};
 pub use proxy::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, run_listener, PipelineSlot,
