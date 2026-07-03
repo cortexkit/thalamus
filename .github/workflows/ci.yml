@@ -36,12 +36,13 @@ jobs:
         with:
           path: ai-proxy
 
-      # aiproxy-module path-deps two private siblings: cortexkit/subconscious (subc
-      # wire — subc-protocol/subc-transport, subc-core as a dev-dep) and
-      # cortexkit/commons (managed LKG storage — cortexkit-store, -store-types,
-      # -lease). The default GITHUB_TOKEN is scoped to this repo only, so mint a
-      # short-lived token from the org-installed cortexkit-ci GitHub App
-      # (Contents: read) to check both out.
+      # aiproxy path-deps three private siblings: cortexkit/subconscious (subc wire
+      # — subc-protocol/subc-transport/subc-client-rs, subc-core as a dev-dep),
+      # cortexkit/commons (managed LKG storage — cortexkit-store/-store-types/-lease),
+      # and cortexkit/llm-runner (the value-leg codec — llmr-ck + the feature-free
+      # anthropic decode in llmr-provider). The default GITHUB_TOKEN is scoped to this
+      # repo only, so mint a short-lived token from the org-installed cortexkit-ci
+      # GitHub App (Contents: read) to check all three out.
       - name: Mint cross-repo read token
         id: app-token
         uses: actions/create-github-app-token@v2
@@ -49,10 +50,12 @@ jobs:
           app-id: ${{ secrets.CK_CI_APP_ID }}
           private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
           owner: cortexkit
-          repositories: subconscious,commons
+          repositories: subconscious,commons,llm-runner
 
-      # The path-dep layout is ../subconscious and ../commons relative to the
-      # workspace, so check both siblings out next to ai-proxy.
+      # The path-dep layout is ../subconscious, ../commons, ../llm-runner relative to
+      # the workspace, so check all three siblings out next to ai-proxy. (llm-runner's
+      # own path-deps on ../subconscious and ../commons resolve to these same
+      # sibling checkouts.)
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
@@ -65,6 +68,13 @@ jobs:
         with:
           repository: cortexkit/commons
           path: commons
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Checkout llm-runner
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/llm-runner
+          path: llm-runner
           token: ${{ steps.app-token.outputs.token }}
 
       - uses: dtolnay/rust-toolchain@stable
