@@ -13,15 +13,28 @@
 //!   2. no render ASSEMBLY GROUP / SEGMENT is split — a consecutive-assistant
 //!      merge-group, a user+tool group, or a thinking-segment boundary. Splitting
 //!      one reflows neighboring blocks across the cut = a different request.
-//!   3. signed-thinking CONTINUITY — a compacted earlier assistant turn must not
-//!      strand a signed thinking block the next (tail) turn's validation needs.
+//!   3. signed-thinking CONTINUITY — the LAST prefix element (the assistant turn
+//!      immediately preceding the tail, whose tool_use the tail answers) must not
+//!      carry a signed thinking block, because summarizing that element strands
+//!      the signature the tail's validation reaches for. The invariant is
+//!      specifically the last-prefix-element, NOT every prefix element: an
+//!      earlier assistant turn's thinking is already stripped by the interleaved
+//!      rule, so only the immediate predecessor is a strand risk. (For a v1 FOLD
+//!      the whole prefix becomes plain-text summary, so no signed thinking
+//!      survives into the prefix at all — this check is then a defensive guard on
+//!      the boundary back-off search.)
 //!   4. whole-message PRESENCE — the boundary falls BETWEEN elements, never
 //!      mid-element. (Structural here: the boundary index is always an element
 //!      index, so this is a range check.)
 //!
 //! These are pure functions over boundary METADATA the codec derives on decode.
-//! P2's integration milestone exercises them with synthetic metadata; the value
-//! milestone maps real `DecodedRequest` element metadata onto [`SpliceElement`].
+//! The value milestone maps real `DecodedRequest` element metadata onto
+//! [`SpliceElement`]. NOTE for that mapping: the Anthropic decoder derives Tool
+//! arcs but NOT Approval arcs, so the CK→`SpliceElement` mapping must derive
+//! Approval arcs (from `mcp_approval_request` / `mcp_approval_response` opaque
+//! blocks, keyed by `approvalId`) itself, or approval pairs go unchecked here.
+//! The `check_no_arc_cut` logic below already protects Approval arcs WHEN GIVEN
+//! them (keyed by `(id, ArcKind)`).
 
 /// Which family a correlated arc belongs to. Reclaim never groups across families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -319,6 +332,40 @@ mod tests {
         // does not strand.
         assert!(check_splice(&els, 0).is_ok());
         assert!(check_splice(&els, 2).is_ok());
+    }
+
+    #[test]
+    fn signed_thinking_only_the_last_prefix_element_is_a_strand_risk() {
+        // A signed-thinking block in an EARLIER prefix element (not the last one
+        // before the tail) is NOT a strand risk — the invariant is specifically the
+        // immediate predecessor of the tail. m0 has signed thinking, m1 does not,
+        // cutting at boundary 2 (tail=[m2]) puts m1 (clean) last in the prefix.
+        let mut m0 = el("m0");
+        m0.has_signed_thinking = true;
+        let m1 = el("m1");
+        let m2 = el("m2");
+        assert!(
+            check_splice(&[m0, m1, m2], 2).is_ok(),
+            "signed thinking in a non-last prefix element must not trip the guard"
+        );
+    }
+
+    #[test]
+    fn approval_arc_is_protected_when_mapped() {
+        // The decoder does not derive Approval arcs, but check_no_arc_cut protects
+        // them WHEN the mapping supplies them (keyed by (id, ArcKind::Approval)).
+        // This pins that the splice layer is ready for the phase-4 mapping.
+        let mut req = el("m0");
+        req.arcs = vec![arc("appr-1", ArcKind::Approval, ArcRole::Request)];
+        let mut resp = el("m1");
+        resp.arcs = vec![arc("appr-1", ArcKind::Approval, ArcRole::Response)];
+        assert_eq!(
+            check_splice(&[req, resp], 1),
+            Err(SpliceError::ArcCut {
+                kind: ArcKind::Approval,
+                id: "appr-1".to_string()
+            })
+        );
     }
 
     #[test]
