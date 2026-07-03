@@ -1,0 +1,24 @@
+[package]
+name = "aiproxy-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Byte-honest MITM proxy spine (capture + forward + SSE tee) plus pure session-mapping / failure-state logic for the ai-proxy subc module. Wire-agnostic: no subc dependency."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+hyper-rustls = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+bytes = { workspace = true }

@@ -1,0 +1,336 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end supervision + forwarding proof: a real subc-core daemon supervises
+//! the ai-proxy module, and real HTTP traffic flows THROUGH the proxy
+//! byte-verbatim to a mock upstream, captured to disk.
+//!
+//! What this proves:
+//!   - the standalone `subc-core` binary reads a `subc.jsonc`, spawns + supervises
+//!     `aiproxy-module` as a child it owns, and the module HELLO-registers;
+//!   - `proxy.status` routes end-to-end (real spawn + route), reporting the
+//!     module's live bound listener address;
+//!   - a real HTTP request sent to that listener is forwarded VERBATIM to the
+//!     upstream and the response streamed back;
+//!   - the exchange is captured to the dump dir.
+//!
+//! Hermetic: no network, no TLS, no real Claude Code — a loopback mock upstream
+//! stands in for api.anthropic.com (via the AIPROXY_UPSTREAM_HTTP escape hatch). A
+//! drive against a real Claude Code binary is verified separately, out of band.
+//! `#[ignore]` because it builds subc-core in the sibling ../subconscious checkout
+//! and binds loopback ports.
+
+mod common;
+
+use std::{
+    convert::Infallible,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
+use hyper::{
+    body::{Frame, Incoming},
+    Request, Response,
+};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::mpsc,
+};
+
+use common::{
+    connect_consumer, proxy_status, route_open, unique_temp_dir, wait_for_catalog, MODULE_ID,
+    SETUP_TIMEOUT,
+};
+
+const SUBCONSCIOUS_REL: &str = "../../../subconscious";
+
+/// A real `subc-core` daemon process plus its isolated rig dir; killed on drop.
+struct RealDaemon {
+    child: Child,
+    rig: PathBuf,
+    connection_file: PathBuf,
+    capture_dir: PathBuf,
+}
+
+impl Drop for RealDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = std::fs::remove_dir_all(&self.rig);
+    }
+}
+
+fn subconscious_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(SUBCONSCIOUS_REL)
+        .canonicalize()
+        .expect("sibling ../subconscious repo must exist for the real-daemon test")
+}
+
+fn build_subc_core() -> PathBuf {
+    let root = subconscious_root();
+    let status = std::process::Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args(["build", "--bin", "subc-core"])
+        .status()
+        .expect("run cargo build for subc-core");
+    assert!(status.success(), "building subc-core failed");
+    let bin = root.join("target/debug/subc-core");
+    assert!(
+        bin.exists(),
+        "subc-core binary missing at {}",
+        bin.display()
+    );
+    bin
+}
+
+/// A loopback mock upstream that records the request it received and streams back
+/// a two-event SSE response. Returns (bound port, record handle).
+async fn spawn_mock_upstream() -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
+    let record: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let rec = Arc::clone(&record);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let rec = Arc::clone(&rec);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let rec = Arc::clone(&rec);
+                    async move { Ok::<_, Infallible>(mock_respond(req, rec).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, service)
+                    .await;
+            });
+        }
+    });
+    (port, record)
+}
+
+async fn mock_respond(
+    req: Request<Incoming>,
+    rec: Arc<Mutex<Option<Vec<u8>>>>,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+    *rec.lock().unwrap() = Some(body);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Frame::data(Bytes::from_static(
+                b"event: message_start\ndata: {\"ok\":true}\n\n",
+            ))))
+            .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tx
+            .send(Ok(Frame::data(Bytes::from_static(
+                b"event: message_stop\ndata: {}\n\n",
+            ))))
+            .await;
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(StreamBody::new(stream).boxed())
+        .unwrap()
+}
+
+/// Launch a real subc-core daemon whose subc.jsonc supervises our freshly-built
+/// aiproxy-module, configured to bind an ephemeral proxy port, capture to a dump
+/// dir, and forward to the mock upstream.
+async fn start_real_daemon(upstream_port: u16) -> RealDaemon {
+    let subc_core = build_subc_core();
+    let aiproxy_module = PathBuf::from(env!("CARGO_BIN_EXE_aiproxy-module"));
+    assert!(aiproxy_module.exists());
+
+    let rig = unique_temp_dir("aiproxy-real-daemon");
+    let config_dir = rig.join("config/cortexkit");
+    let runtime_dir = rig.join("runtime");
+    let capture_dir = rig.join("captures");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    // Port 0 → the module binds an ephemeral port and reports it via proxy.status.
+    let subc_jsonc = serde_json::json!({
+        "version": 1,
+        "modules": {
+            MODULE_ID: {
+                "program": aiproxy_module,
+                "args": [],
+                "env": {
+                    "AIPROXY_LISTEN": "127.0.0.1:0",
+                    "AIPROXY_CAPTURE_DIR": capture_dir,
+                    "AIPROXY_STATE_DIR": rig.join("state"),
+                    "AIPROXY_UPSTREAM_HTTP": format!("127.0.0.1:{upstream_port}"),
+                }
+            }
+        }
+    });
+    std::fs::write(
+        config_dir.join("subc.jsonc"),
+        serde_json::to_vec_pretty(&subc_jsonc).unwrap(),
+    )
+    .unwrap();
+
+    let child = Command::new(&subc_core)
+        .env("XDG_CONFIG_HOME", rig.join("config"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("SUBC_PORT", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn real subc-core daemon");
+
+    let connection_file = runtime_dir.join("subc-connection.json");
+    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    while !connection_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon did not publish a connection file within {SETUP_TIMEOUT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    RealDaemon {
+        child,
+        rig,
+        connection_file,
+        capture_dir,
+    }
+}
+
+/// Drive a raw HTTP/1.1 POST through the proxy at `proxy_addr` and return the
+/// response body (chunked-decoded if needed).
+async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let request = format!(
+        "POST /v1/messages?beta=true HTTP/1.1\r\n\
+         Host: api.anthropic.com\r\n\
+         Authorization: Bearer sk-ant-oat01-E2ETOKEN\r\n\
+         Content-Type: application/json\r\n\
+         X-Claude-Code-Session-Id: sess-e2e\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    buf
+}
+
+#[tokio::test]
+#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+async fn real_daemon_supervises_proxy_and_forwards_traffic() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port).await;
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+
+    // 1. Real supervision: the module registers in the catalog.
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+
+    // 2. route.open + proxy.status routes end-to-end, revealing the bound listener.
+    let project_root = unique_temp_dir("aiproxy-e2e-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route_channel = route_open(&mut consumer, &project_root, "sess-e2e", 1).await;
+    let status = proxy_status(&mut consumer, route_channel, 2).await;
+    let bound_addr = status["bound_addr"]
+        .as_str()
+        .expect("proxy.status must report the bound listener address")
+        .to_string();
+    assert!(
+        bound_addr.starts_with("127.0.0.1:"),
+        "bound_addr should be a loopback addr, got {bound_addr}"
+    );
+    assert_eq!(status["failure_count"], 0, "proxy should start healthy");
+
+    // 3. Real HTTP traffic THROUGH the proxy, forwarded verbatim to the upstream.
+    let request_body =
+        br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"e2e"}],"stream":true}"#;
+    let response = drive_through_proxy(&bound_addr, request_body).await;
+    let response_text = String::from_utf8_lossy(&response);
+    assert!(
+        response_text.contains("message_start") && response_text.contains("message_stop"),
+        "SSE response must stream back through the proxy: {response_text}"
+    );
+
+    // Upstream received the body verbatim.
+    let upstream_got = upstream_record
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("upstream received the forwarded request");
+    assert_eq!(
+        upstream_got, request_body,
+        "the proxy must forward the request body byte-verbatim"
+    );
+
+    // 4. The exchange is captured to disk (dump dir).
+    let req_capture = std::fs::read(daemon.capture_dir.join("000-req-body")).unwrap();
+    assert_eq!(
+        req_capture, request_body,
+        "the captured request body must be verbatim"
+    );
+    assert!(
+        daemon.capture_dir.join("000-req-meta.json").exists(),
+        "request metadata sidecar must be captured"
+    );
+    assert!(
+        daemon.capture_dir.join("000-resp-body").exists(),
+        "response body must be captured"
+    );
+
+    // 5. proxy.status now reflects a successful exchange.
+    let status2 = proxy_status(&mut consumer, route_channel, 3).await;
+    assert!(
+        status2["last_ok_at_ms"].is_number(),
+        "proxy.status must record the successful exchange"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+/// The module-level error contract holds through a REAL daemon: an unknown method
+/// on the route channel returns a canonical Error frame, not a Response.
+#[tokio::test]
+#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+async fn real_daemon_unknown_method_returns_error_frame() {
+    let (upstream_port, _rec) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port).await;
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+
+    let project_root = unique_temp_dir("aiproxy-e2e-err");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route_channel = route_open(&mut consumer, &project_root, "sess-err", 1).await;
+
+    let frame = common::raw_route_frame(
+        &mut consumer,
+        route_channel,
+        2,
+        serde_json::json!({ "method": "does.not.exist" }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        subc_protocol::FrameType::Error,
+        "unknown method must return an Error frame"
+    );
+    let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body.code, "unknown_method");
+
+    let _ = std::fs::remove_dir_all(&project_root);
+}

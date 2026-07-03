@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Linux-only. ai-proxy has no cfg(windows) code: the proxy spine is portable
+  # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
+  # (needs a real Claude Code binary + credentials, not CI). macOS stays the
+  # development platform (local cargo test + clippy).
+  #
+  # Runners are Blacksmith, not GitHub-hosted: these repos are owned by a free-plan
+  # organization where GitHub bills private-repo Actions minutes and blocks jobs once
+  # the (zero) spending limit is hit. Blacksmith third-party runners do not consume
+  # GitHub's included minutes. Revert `runner` to GitHub-hosted `ubuntu-latest` if the
+  # repo becomes public (public-repo Actions minutes are free).
+  test:
+    name: Test (ubuntu)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: ai-proxy
+    steps:
+      - name: Checkout ai-proxy
+        uses: actions/checkout@v5
+        with:
+          path: ai-proxy
+
+      # aiproxy-module path-deps the private cortexkit/subconscious sibling
+      # (subc-protocol/subc-transport, plus subc-core as a dev-dep). The default
+      # GITHUB_TOKEN is scoped to this repo only, so mint a short-lived token from the
+      # org-installed cortexkit-ci GitHub App (Contents: read) to check it out.
+      # ai-proxy path-deps ONLY subconscious, so this is a single-sibling checkout.
+      - name: Mint cross-repo read token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CK_CI_APP_ID }}
+          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
+          owner: cortexkit
+          repositories: subconscious
+
+      # The path-dep layout is ../subconscious relative to the workspace, so check the
+      # sibling out next to ai-proxy.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          path: subconscious
+          token: ${{ steps.app-token.outputs.token }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --all-targets
+
+      # The real-daemon e2e is #[ignore] by default: it builds the sibling subc-core
+      # binary and binds loopback ports. Run it explicitly so the P0 supervision +
+      # byte-honest-forward gate is exercised in CI (hermetic — a loopback mock stands
+      # in for api.anthropic.com, no network/TLS/real Claude Code).
+      - name: Real-daemon e2e (P0 exit gate)
+        run: cargo test -p aiproxy-module --test real_daemon_e2e -- --ignored --nocapture

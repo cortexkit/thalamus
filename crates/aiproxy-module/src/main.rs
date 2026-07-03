@@ -1,0 +1,554 @@
+#![forbid(unsafe_code)]
+
+//! The ai-proxy module: the wire binary that a subc daemon spawns and supervises.
+//!
+//! Lifecycle:
+//!   1. read `--subc <connection-file>`, HMAC-authenticate as a client to the
+//!      daemon;
+//!   2. launch the byte-honest MITM proxy listener (aiproxy-core) on a loopback
+//!      port — the wire-tap: Claude Code, pointed at it via ANTHROPIC_BASE_URL,
+//!      has its Anthropic traffic captured + forwarded verbatim;
+//!   3. send `HELLO { manifest }` registering a ManagementSurface exposing
+//!      `proxy.status`, await `HELLO_ACK`;
+//!   4. serve channel-0 control (`route.bind` → ack, `PING` → `PONG`) and
+//!      route-channel `proxy.status` → the live proxy health snapshot.
+//!
+//! Configuration is env-driven (a config-file layer lands later):
+//!   AIPROXY_LISTEN       listen spec (bare port or host:port), default 127.0.0.1:8377
+//!   AIPROXY_CAPTURE_DIR  request/response dump dir; capture disabled when unset
+//!   AIPROXY_STATE_DIR    dir for the durable failure-state file; default a temp
+//!                        subdir keyed by module id
+//!
+//! The daemon owns this process's stdio, so stderr is invisible; every failure
+//! path instead writes a readable reason into the durable failure state
+//! (aiproxy-core::failure).
+
+use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mutex};
+
+use aiproxy_core::{
+    build_upstream_client, parse_listen_addr, proxy::ProxyState, run_listener, CaptureSink,
+    FailureSink, Upstream,
+};
+use serde::Deserialize;
+use serde_json::json;
+use subc_protocol::{
+    manifest::{
+        Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
+        ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
+    },
+    session::{ModuleControlRequest, ModuleControlResponse},
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
+    PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
+};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
+
+const DEFAULT_MODULE_ID: &str = "ai-proxy";
+const DEFAULT_LISTEN: &str = "127.0.0.1:8377";
+const PROXY_STATUS_OP: &str = "proxy.status";
+const HELLO_CORR: u64 = 1;
+const EGRESS_BUFFER: usize = 64;
+
+#[tokio::main]
+async fn main() -> Result<(), ModuleError> {
+    let config = ModuleConfig::from_env()?;
+    run(config).await
+}
+
+struct ModuleConfig {
+    connection_file_path: PathBuf,
+    module_id: String,
+    listen: String,
+    capture_dir: Option<PathBuf>,
+    state_dir: PathBuf,
+    upstream_override: Option<String>,
+}
+
+impl ModuleConfig {
+    fn from_env() -> Result<Self, ModuleError> {
+        let connection_file_path = parse_subc_arg(std::env::args_os().skip(1))?;
+        let module_id = std::env::var(SUBC_MODULE_ID_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_MODULE_ID.to_string());
+        let listen = std::env::var("AIPROXY_LISTEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+        let capture_dir = std::env::var_os("AIPROXY_CAPTURE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let state_dir = std::env::var_os("AIPROXY_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("aiproxy-state-{module_id}")));
+        // Hermetic-test escape hatch: point the upstream at a loopback mock instead
+        // of api.anthropic.com. `host:port` form; forwarded over plain HTTP.
+        let upstream_override = std::env::var("AIPROXY_UPSTREAM_HTTP")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        Ok(Self {
+            connection_file_path,
+            module_id,
+            listen,
+            capture_dir,
+            state_dir,
+            upstream_override,
+        })
+    }
+
+    fn failure_state_path(&self) -> PathBuf {
+        self.state_dir.join("failure-state.json")
+    }
+}
+
+async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
+    // Build the shared proxy state (capture + durable failure sink + upstream
+    // client) and bind the listener BEFORE registering, so a bind failure is a
+    // startup error the daemon sees, not a silent no-listener.
+    let capture = match &config.capture_dir {
+        Some(dir) => CaptureSink::to_dir(dir),
+        None => CaptureSink::disabled(),
+    };
+    let failure = Arc::new(Mutex::new(FailureSink::open(config.failure_state_path())));
+    let listen_addr = parse_listen_addr(&config.listen)
+        .map_err(|e| record_and_wrap(&failure, format!("parse listen addr: {e}")))?;
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| record_and_wrap(&failure, format!("bind {listen_addr}: {e}")))?;
+    // The bound address may differ from the requested spec (port 0 → ephemeral);
+    // report the real one so a consumer can discover where the proxy is listening.
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| record_and_wrap(&failure, format!("resolve bound addr: {e}")))?
+        .to_string();
+
+    let upstream = match &config.upstream_override {
+        Some(hostport) => Upstream::http_from_hostport(hostport),
+        None => Upstream::default(),
+    };
+    let proxy_state = ProxyState {
+        upstream,
+        client: build_upstream_client(),
+        capture: capture.clone(),
+        failure: Arc::clone(&failure),
+    };
+    let proxy_task = tokio::spawn(async move {
+        if let Err(e) = run_listener(listener, proxy_state).await {
+            // The accept loop only returns on a fatal listener error.
+            eprintln!("ai-proxy listener stopped: {e}");
+        }
+    });
+
+    let status = Arc::new(StatusView {
+        listen: config.listen.clone(),
+        bound_addr,
+        capture_dir: config.capture_dir.as_ref().map(|d| d.display().to_string()),
+        state_path: config.failure_state_path().display().to_string(),
+        failure: Arc::clone(&failure),
+    });
+
+    let stream = connect_to_subc(&config.connection_file_path).await?;
+    let (mut read_half, write_half) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
+    let writer = tokio::spawn(drain_writer(write_half, rx));
+
+    let loop_result = module_loop(&mut read_half, tx.clone(), &config, status).await;
+    drop(tx);
+    proxy_task.abort();
+
+    let writer_result = writer
+        .await
+        .map_err(|e| ModuleError::Message(e.to_string()));
+    match (loop_result, writer_result) {
+        (Err(loop_err), _) => Err(loop_err),
+        (Ok(()), Ok(Ok(()))) => Ok(()),
+        (Ok(()), Ok(Err(writer_err))) => Err(ModuleError::Message(writer_err.to_string())),
+        (Ok(()), Err(join_err)) => Err(join_err),
+    }
+}
+
+/// A read-only snapshot source for `proxy.status`.
+struct StatusView {
+    listen: String,
+    bound_addr: String,
+    capture_dir: Option<String>,
+    state_path: String,
+    failure: Arc<Mutex<FailureSink>>,
+}
+
+impl StatusView {
+    fn snapshot(&self) -> serde_json::Value {
+        let failure = self
+            .failure
+            .lock()
+            .ok()
+            .map(|sink| sink.state().clone())
+            .unwrap_or_default();
+        json!({
+            "listen": self.listen,
+            "bound_addr": self.bound_addr,
+            "capture_dir": self.capture_dir,
+            "state_path": self.state_path,
+            "failure_count": failure.failure_count,
+            "last_error": failure.last_error,
+            "last_failure_at_ms": failure.last_failure_at_ms,
+            "last_ok_at_ms": failure.last_ok_at_ms,
+        })
+    }
+}
+
+fn record_and_wrap(failure: &Arc<Mutex<FailureSink>>, reason: String) -> ModuleError {
+    if let Ok(mut sink) = failure.lock() {
+        sink.fail(reason.clone());
+    }
+    ModuleError::Message(reason)
+}
+
+async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, ModuleError> {
+    let conn = connection_file::read(connection_file_path)
+        .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
+    let endpoint = conn
+        .endpoints
+        .first()
+        .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
+    let addr = format!("{}:{}", endpoint.host, endpoint.port);
+    let mut stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
+    authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(2))
+        .await
+        .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+    Ok(stream)
+}
+
+async fn module_loop<R>(
+    read_half: &mut R,
+    writer: mpsc::Sender<Frame>,
+    config: &ModuleConfig,
+    status: Arc<StatusView>,
+) -> Result<(), ModuleError>
+where
+    R: AsyncRead + Unpin,
+{
+    send_hello(&writer, config).await?;
+    expect_hello_ack(read_half).await?;
+
+    loop {
+        let Some(frame) = read_frame(read_half)
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?
+        else {
+            return Ok(()); // clean EOF: subc closed the connection.
+        };
+        if !handle_frame(frame, &writer, &status).await? {
+            return Ok(());
+        }
+    }
+}
+
+async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut writer = BufWriter::new(write_half);
+    while let Some(frame) = rx.recv().await {
+        write_frame(&mut writer, &frame)
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+        while let Ok(frame) = rx.try_recv() {
+            write_frame(&mut writer, &frame)
+                .await
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    Ok(())
+}
+
+async fn send_hello(
+    writer: &mpsc::Sender<Frame>,
+    config: &ModuleConfig,
+) -> Result<(), ModuleError> {
+    let body = serde_json::to_vec(&ModuleHelloBody {
+        manifest: manifest(&config.module_id),
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: None,
+        launch_nonce: std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV)
+            .ok()
+            .filter(|value| !value.is_empty()),
+    })
+    .map_err(ModuleError::Json)?;
+    let frame = Frame::build(FrameType::Hello, control_flags(), 0, HELLO_CORR, body)
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, frame).await
+}
+
+async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
+where
+    R: AsyncRead + Unpin,
+{
+    let frame = read_frame(reader)
+        .await
+        .map_err(|e| ModuleError::Message(e.to_string()))?
+        .ok_or_else(|| ModuleError::Message("connection closed before HELLO_ACK".into()))?;
+    match frame.header.ty {
+        FrameType::HelloAck => serde_json::from_slice(&frame.body).map_err(ModuleError::Json),
+        FrameType::Error => {
+            let body =
+                serde_json::from_slice::<ErrorBody>(&frame.body).map_err(ModuleError::Json)?;
+            Err(ModuleError::Message(format!(
+                "subc rejected HELLO: {} — {}",
+                body.code, body.message
+            )))
+        }
+        ty => Err(ModuleError::Message(format!(
+            "unexpected frame {ty:?} awaiting HELLO_ACK"
+        ))),
+    }
+}
+
+/// Returns `Ok(false)` to stop the loop (graceful goodbye / EOF).
+async fn handle_frame(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    status: &Arc<StatusView>,
+) -> Result<bool, ModuleError> {
+    match frame.header.ty {
+        FrameType::Ping if frame.header.channel == 0 => {
+            let pong = Frame::build_with_version(
+                frame.header.ver,
+                FrameType::Pong,
+                frame.header.flags,
+                0,
+                frame.header.corr,
+                Vec::new(),
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            send(writer, pong).await?;
+            Ok(true)
+        }
+        FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
+        FrameType::Goodbye => Ok(true), // route goodbye: no per-route state to tear down.
+        FrameType::Request if frame.header.channel == 0 => {
+            handle_control_request(frame, writer).await?;
+            Ok(true)
+        }
+        FrameType::Request => {
+            let writer = writer.clone();
+            let status = Arc::clone(status);
+            tokio::spawn(async move {
+                let _ = handle_status_request(frame, &writer, &status).await;
+            });
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+async fn handle_control_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+) -> Result<(), ModuleError> {
+    let request =
+        serde_json::from_slice::<ModuleControlRequest>(&frame.body).map_err(ModuleError::Json)?;
+    match request {
+        ModuleControlRequest::RouteBind { .. } => {
+            // The proxy status surface is machine-global: accept every bind.
+            let body = serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
+                .map_err(ModuleError::Json)?;
+            let response = Frame::build_with_version(
+                frame.header.ver,
+                FrameType::Response,
+                control_flags(),
+                0,
+                frame.header.corr,
+                body,
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            send(writer, response).await
+        }
+    }
+}
+
+/// A `proxy.status` request body: `{ "method": "proxy.status" }`.
+#[derive(Debug, Deserialize)]
+struct StatusRequest {
+    method: String,
+}
+
+async fn handle_status_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    status: &Arc<StatusView>,
+) -> Result<(), ModuleError> {
+    let channel = frame.header.channel;
+    let corr = frame.header.corr;
+    let ver = frame.header.ver;
+
+    let request: StatusRequest = match serde_json::from_slice(&frame.body) {
+        Ok(r) => r,
+        Err(e) => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                corr,
+                "invalid_request",
+                &format!("status request body not decodable: {e}"),
+            )
+            .await;
+        }
+    };
+
+    if request.method != PROXY_STATUS_OP {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            corr,
+            "unknown_method",
+            &format!(
+                "unknown method '{}', expected '{PROXY_STATUS_OP}'",
+                request.method
+            ),
+        )
+        .await;
+    }
+
+    let body =
+        serde_json::to_vec(&json!({ "result": status.snapshot() })).map_err(ModuleError::Json)?;
+    let response = Frame::build_with_version(
+        ver,
+        FrameType::Response,
+        Flags::new(false, Priority::Interactive, false),
+        channel,
+        corr,
+        body,
+    )
+    .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, response).await
+}
+
+async fn send_route_error(
+    writer: &mpsc::Sender<Frame>,
+    ver: u8,
+    channel: u16,
+    corr: u64,
+    code: &str,
+    message: &str,
+) -> Result<(), ModuleError> {
+    let body = serde_json::to_vec(&ErrorBody {
+        code: code.to_string(),
+        message: message.to_string(),
+    })
+    .map_err(ModuleError::Json)?;
+    let frame = Frame::build_with_version(
+        ver,
+        FrameType::Error,
+        Flags::new(false, Priority::Interactive, false),
+        channel,
+        corr,
+        body,
+    )
+    .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, frame).await
+}
+
+async fn send(writer: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), ModuleError> {
+    writer
+        .send(frame)
+        .await
+        .map_err(|_| ModuleError::Message("egress channel closed".into()))
+}
+
+fn control_flags() -> Flags {
+    Flags::new(false, Priority::Passive, false)
+}
+
+/// The module's capability manifest: a ManagementSurface exposing `proxy.status`.
+///
+/// Scoped per project + per session because the proxy's compaction identity is
+/// `{project_root, harness, session}` (the session-id key ruling). Storage is
+/// declared `owns_schema: false` for P0 — capture + failure state are plain
+/// files; the LKG store (P1) will revisit this.
+fn manifest(module_id: &str) -> ModuleManifest {
+    ModuleManifest {
+        module_id: module_id.to_string(),
+        module_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_ver: PROTOCOL_VERSION,
+        trust_tier: TrustTier::FirstParty,
+        provides: vec![ProviderRole::ManagementSurface {
+            operations: vec![ManagementOperation {
+                name: PROXY_STATUS_OP.to_string(),
+                kind: ManagementOperationKind::Query,
+            }],
+            config_schema: json!({ "type": "object" }),
+            observability: Vec::new(),
+            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+        }],
+        consumes: Vec::new(),
+        scheduled_tasks: Vec::new(),
+        bindings: Bindings {
+            storage: StorageBinding {
+                kind: StorageKind::Sqlite,
+                scope: StorageScope::Project,
+                owns_schema: false,
+            },
+            vault_grants: Vec::new(),
+            identity: IdentityBinding {
+                requires: Vec::new(),
+                optional: Vec::new(),
+            },
+        },
+    }
+}
+
+fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--subc" {
+            let value = args
+                .next()
+                .ok_or_else(|| ModuleError::Message("--subc requires a value".into()))?;
+            return Ok(PathBuf::from(value));
+        }
+        if let Some(raw) = arg.to_str().and_then(|a| a.strip_prefix("--subc=")) {
+            if raw.is_empty() {
+                return Err(ModuleError::Message("--subc= requires a value".into()));
+            }
+            return Ok(PathBuf::from(raw));
+        }
+    }
+    Err(ModuleError::Message(
+        "--subc <connection-file> is required".into(),
+    ))
+}
+
+#[derive(Debug)]
+enum ModuleError {
+    Message(String),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for ModuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(m) => write!(f, "{m}"),
+            Self::Json(e) => write!(f, "json: {e}"),
+        }
+    }
+}
+
+impl Error for ModuleError {}

@@ -1,0 +1,213 @@
+//! Byte-level request/response capture to a dump directory.
+//!
+//! Every intercepted exchange is dumped to disk verbatim so a reviewer can diff
+//! the exact bytes the proxy forwarded against what the harness sent, and prove
+//! byte-verbatim pass-through. The capture is deliberately dumb — raw bytes plus
+//! a small JSON sidecar of metadata — so it never rewrites the wire.
+//!
+//! Layout, per exchange `NNN` (monotonic, zero-padded):
+//!   NNN-req-meta.json     method, path, headers, body length, timestamps
+//!   NNN-req-body          the raw request body bytes (verbatim)
+//!   NNN-resp-meta.json    status, headers, streamed byte count
+//!   NNN-resp-body         the raw response body bytes (verbatim, incl. gzip/SSE)
+//!
+//! Capture is opt-in via a directory: when no dir is configured the sink is a
+//! no-op and costs nothing on the hot path.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::Serialize;
+
+/// A monotonic exchange-id allocator plus the target directory. Cloneable and
+/// shared across concurrent exchanges; each exchange gets a unique id.
+#[derive(Debug, Clone)]
+pub struct CaptureSink {
+    inner: Option<Arc<CaptureInner>>,
+}
+
+#[derive(Debug)]
+struct CaptureInner {
+    dir: PathBuf,
+    counter: AtomicU64,
+}
+
+/// Metadata sidecar for a captured request.
+#[derive(Debug, Serialize)]
+pub struct RequestMeta<'a> {
+    pub exchange_id: u64,
+    pub method: &'a str,
+    pub path: &'a str,
+    /// Header name/value pairs in wire order.
+    pub headers: &'a [(String, String)],
+    pub body_len: usize,
+    pub received_at_ms: u64,
+}
+
+/// Metadata sidecar for a captured response.
+#[derive(Debug, Serialize)]
+pub struct ResponseMeta<'a> {
+    pub exchange_id: u64,
+    pub status: u16,
+    pub headers: &'a [(String, String)],
+    /// Total bytes streamed back to the client.
+    pub body_len: usize,
+    pub completed_at_ms: u64,
+}
+
+impl CaptureSink {
+    /// A disabled sink: every method is a cheap no-op.
+    pub fn disabled() -> Self {
+        Self { inner: None }
+    }
+
+    /// Enable capture into `dir`, creating it if needed. On a create failure the
+    /// sink degrades to disabled (capture must never crash the proxy).
+    pub fn to_dir(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Self::disabled();
+        }
+        Self {
+            inner: Some(Arc::new(CaptureInner {
+                dir,
+                counter: AtomicU64::new(0),
+            })),
+        }
+    }
+
+    /// True when capture is active.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Allocate the next exchange id (monotonic across concurrent exchanges).
+    /// Returns `None` when disabled.
+    pub fn next_exchange(&self) -> Option<u64> {
+        self.inner
+            .as_ref()
+            .map(|i| i.counter.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Persist a request's metadata + verbatim body bytes.
+    pub fn write_request(&self, meta: &RequestMeta<'_>, body: &[u8]) {
+        let Some(inner) = &self.inner else { return };
+        let stem = format!("{:03}", meta.exchange_id);
+        write_json(&inner.dir.join(format!("{stem}-req-meta.json")), meta);
+        let _ = std::fs::write(inner.dir.join(format!("{stem}-req-body")), body);
+    }
+
+    /// Persist a response's metadata + verbatim body bytes.
+    pub fn write_response(&self, meta: &ResponseMeta<'_>, body: &[u8]) {
+        let Some(inner) = &self.inner else { return };
+        let stem = format!("{:03}", meta.exchange_id);
+        write_json(&inner.dir.join(format!("{stem}-resp-meta.json")), meta);
+        let _ = std::fs::write(inner.dir.join(format!("{stem}-resp-body")), body);
+    }
+
+    /// The capture directory, when enabled.
+    pub fn dir(&self) -> Option<&Path> {
+        self.inner.as_ref().map(|i| i.dir.as_path())
+    }
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(value) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// Unix-millis now, for capture timestamps.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(label: &str) -> PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "aiproxy-capture-{label}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn disabled_sink_is_noop() {
+        let sink = CaptureSink::disabled();
+        assert!(!sink.is_enabled());
+        assert_eq!(sink.next_exchange(), None);
+        // Writing through a disabled sink must not panic or create anything.
+        sink.write_request(
+            &RequestMeta {
+                exchange_id: 0,
+                method: "POST",
+                path: "/v1/messages",
+                headers: &[],
+                body_len: 0,
+                received_at_ms: 0,
+            },
+            b"",
+        );
+    }
+
+    #[test]
+    fn captures_request_and_response_bytes() {
+        let dir = tmp_dir("rt");
+        let sink = CaptureSink::to_dir(&dir);
+        let id = sink.next_exchange().unwrap();
+        assert_eq!(id, 0);
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
+        sink.write_request(
+            &RequestMeta {
+                exchange_id: id,
+                method: "POST",
+                path: "/v1/messages?beta=true",
+                headers: &headers,
+                body_len: 4,
+                received_at_ms: now_ms(),
+            },
+            b"body",
+        );
+        sink.write_response(
+            &ResponseMeta {
+                exchange_id: id,
+                status: 200,
+                headers: &headers,
+                body_len: 3,
+                completed_at_ms: now_ms(),
+            },
+            b"sse",
+        );
+
+        assert_eq!(std::fs::read(dir.join("000-req-body")).unwrap(), b"body");
+        assert_eq!(std::fs::read(dir.join("000-resp-body")).unwrap(), b"sse");
+        let meta = std::fs::read_to_string(dir.join("000-req-meta.json")).unwrap();
+        assert!(meta.contains("/v1/messages?beta=true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exchange_ids_are_monotonic() {
+        let dir = tmp_dir("mono");
+        let sink = CaptureSink::to_dir(&dir);
+        assert_eq!(sink.next_exchange(), Some(0));
+        assert_eq!(sink.next_exchange(), Some(1));
+        assert_eq!(sink.next_exchange(), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

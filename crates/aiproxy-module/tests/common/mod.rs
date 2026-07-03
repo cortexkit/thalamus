@@ -1,0 +1,205 @@
+#![allow(dead_code)]
+//! Shared consumer-side wire driver for the aiproxy-module e2e tests.
+//!
+//! Mirrors the ai-provider-quota template: authenticate as a client, `catalog.list`,
+//! `route.open` the ManagementSurface, then drive `proxy.status` on the route
+//! channel. Kept as a shared module so the real-daemon harness and any future
+//! in-process harness use one consumer implementation.
+
+use std::{
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use serde_json::Value;
+use subc_core::{read_frame, write_frame, Frame};
+use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
+use subc_transport::{authenticate_client, connection_file};
+use tokio::{
+    net::TcpStream,
+    time::{timeout, Instant},
+};
+
+pub const MODULE_ID: &str = "ai-proxy";
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A process-unique temp path under the OS temp dir (no collision across tests).
+pub fn unique_temp_dir(label: &str) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{label}-{}-{n}", process::id()))
+}
+
+/// Connect to a daemon from its connection file and complete the client HMAC
+/// handshake.
+pub async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
+    let conn = connection_file::read(connection_file_path).unwrap();
+    let endpoint = conn.endpoints.first().unwrap();
+    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .unwrap();
+    authenticate_client(&mut stream, &conn, Duration::from_secs(2))
+        .await
+        .unwrap();
+    stream
+}
+
+/// Send a channel-0 control request and read until its channel-0 reply for `corr`.
+pub async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> Frame {
+    let frame = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    read_until_channel0(stream, corr).await
+}
+
+async fn read_until_channel0(stream: &mut TcpStream, corr: u64) -> Frame {
+    loop {
+        let frame = read_frame_timeout(stream).await;
+        if frame.header.channel == 0
+            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            && frame.header.corr == corr
+        {
+            return frame;
+        }
+    }
+}
+
+pub async fn read_frame_timeout(stream: &mut TcpStream) -> Frame {
+    timeout(READ_TIMEOUT, async {
+        read_frame(stream)
+            .await
+            .unwrap()
+            .expect("connection should stay open")
+    })
+    .await
+    .expect("timed out waiting for a frame")
+}
+
+/// `catalog.list` → the `modules` array.
+pub async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
+    let frame = control_rpc(stream, corr, serde_json::json!({ "op": "catalog.list" })).await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    value["modules"].as_array().cloned().unwrap_or_default()
+}
+
+/// Poll `catalog.list` until the proxy module appears (real daemon spawns the
+/// module asynchronously, so registration is not immediate after connect).
+pub async fn wait_for_catalog(stream: &mut TcpStream, module_id: &str, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    let mut corr = 1000;
+    loop {
+        let modules = catalog_list(stream, corr).await;
+        if modules.iter().any(|m| m["module_id"] == module_id) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "module {module_id} did not appear in catalog within {wait:?}"
+        );
+        corr += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn json_route_open(project_root: &Path, session: &str) -> Value {
+    let target = RouteTarget::ManagementSurface {
+        module_id: MODULE_ID.to_string(),
+    };
+    let identity = BindIdentity {
+        project_root: project_root.to_path_buf(),
+        harness: "aiproxy-e2e".to_string(),
+        session: session.to_string(),
+    };
+    serde_json::json!({
+        "op": "route.open",
+        "target": target,
+        "identity": identity,
+    })
+}
+
+/// `route.open` the management surface; returns the route channel.
+pub async fn route_open(
+    stream: &mut TcpStream,
+    project_root: &Path,
+    session: &str,
+    corr: u64,
+) -> u16 {
+    let frame = control_rpc(stream, corr, json_route_open(project_root, session)).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "route.open should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    value["route_channel"].as_u64().unwrap() as u16
+}
+
+/// Send a `proxy.status` request on the route channel and return the `result`.
+pub async fn proxy_status(stream: &mut TcpStream, route_channel: u16, corr: u64) -> Value {
+    let body = raw_route_request(
+        stream,
+        route_channel,
+        corr,
+        serde_json::json!({ "method": "proxy.status" }),
+    )
+    .await;
+    body["result"].clone()
+}
+
+/// Send a raw data-plane request on the route channel; returns the decoded body of
+/// the terminal Response (panics on Error).
+pub async fn raw_route_request(
+    stream: &mut TcpStream,
+    route_channel: u16,
+    corr: u64,
+    body: Value,
+) -> Value {
+    let frame = raw_route_frame(stream, route_channel, corr, body).await;
+    match frame.header.ty {
+        FrameType::Response => serde_json::from_slice(&frame.body).unwrap(),
+        FrameType::Error => panic!(
+            "route request returned error: {}",
+            String::from_utf8_lossy(&frame.body)
+        ),
+        ty => panic!("unexpected route frame {ty:?}"),
+    }
+}
+
+/// Like [`raw_route_request`] but returns the raw terminal frame (Response OR
+/// Error) for callers asserting the error contract.
+pub async fn raw_route_frame(
+    stream: &mut TcpStream,
+    route_channel: u16,
+    corr: u64,
+    body: Value,
+) -> Frame {
+    let frame = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        route_channel,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    loop {
+        let frame = read_frame_timeout(stream).await;
+        if frame.header.corr == corr
+            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+        {
+            return frame;
+        }
+    }
+}

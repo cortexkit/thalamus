@@ -1,0 +1,30 @@
+# Rust
+/target
+**/target
+Cargo.lock
+
+# Node
+node_modules
+package-lock.json
+bun.lockb
+
+# Agent tooling
+.alfonso
+.opencode
+.cortexkit
+_bmad-output
+.bmad
+
+# OS / editor
+.DS_Store
+*.swp
+
+# Probe + proxy capture output and durable state (evidence dumps / runtime state,
+# regenerated on demand — never source)
+/probes/captures
+/dump
+/state
+
+# Cross-repo doc-gen artifacts (regenerated, not source)
+/ARCHITECTURE.md
+/STRUCTURE.md

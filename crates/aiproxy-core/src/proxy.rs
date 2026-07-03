@@ -1,0 +1,471 @@
+//! The byte-honest proxy engine.
+//!
+//! Accept a Claude Code request on a plain-HTTP loopback listener, capture it
+//! verbatim, forward it to `api.anthropic.com` over TLS, and stream the response
+//! back unchanged while teeing the bytes to the capture dir. No transform yet —
+//! this is the wire-tap that later work splices into.
+//!
+//! Byte-honesty rules:
+//!   - The request body is forwarded verbatim; only hop-by-hop headers and the
+//!     Host (which the upstream requires) are recomputed. Content-Length is
+//!     restated from the exact bytes we send.
+//!   - The response is STREAMED, not buffered: SSE token-by-token delivery is a
+//!     behavior we must preserve, so we pass frames through as they arrive and
+//!     capture a copy, rather than collecting-then-replaying.
+//!
+//! The request body IS fully read before forwarding. Anthropic's Messages API is
+//! self-contained (no chunked upload), and later work must rewrite the prefix,
+//! which requires the whole array in hand — so buffering the request is correct,
+//! not a shortcut. The RESPONSE is what must never be buffered.
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    body::{Body, Frame, Incoming},
+    header::{HeaderName, HeaderValue, HOST},
+    Request, Response, StatusCode,
+};
+use hyper_util::{
+    client::legacy::{connect::HttpConnector, Client},
+    rt::{TokioExecutor, TokioIo},
+};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::{
+    capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
+    failure::FailureSink,
+};
+
+/// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1) plus the two
+/// we always recompute (`host`, `content-length`).
+const STRIP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+];
+
+/// Upstream target for forwarding.
+#[derive(Debug, Clone)]
+pub struct Upstream {
+    /// URL scheme, `https` for the real Anthropic path, `http` only for hermetic
+    /// tests against a loopback mock upstream.
+    pub scheme: String,
+    /// Host header + TLS SNI, e.g. `api.anthropic.com`.
+    pub host: String,
+    /// Upstream port (443 for Anthropic).
+    pub port: u16,
+}
+
+impl Default for Upstream {
+    fn default() -> Self {
+        Self {
+            scheme: "https".to_string(),
+            host: "api.anthropic.com".to_string(),
+            port: 443,
+        }
+    }
+}
+
+impl Upstream {
+    /// A plain-HTTP loopback upstream, for hermetic proxy tests only.
+    pub fn http_loopback(port: u16) -> Self {
+        Self {
+            scheme: "http".to_string(),
+            host: format!("127.0.0.1:{port}"),
+            port,
+        }
+    }
+
+    /// A plain-HTTP upstream from a `host:port` string, for hermetic e2e where the
+    /// module forwards to a loopback mock (via AIPROXY_UPSTREAM_HTTP). The port is
+    /// parsed for completeness; the host string (with port) drives forwarding.
+    pub fn http_from_hostport(hostport: &str) -> Self {
+        let port = hostport
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(80);
+        Self {
+            scheme: "http".to_string(),
+            host: hostport.to_string(),
+            port,
+        }
+    }
+
+    /// The Host header value to send upstream. For the real HTTPS path this is the
+    /// bare host; for a `host:port` loopback it carries the port (mocks bind an
+    /// ephemeral one).
+    fn host_header(&self) -> &str {
+        &self.host
+    }
+}
+
+/// The HTTPS client used to forward to the upstream. Built once, cloned per
+/// request (cheap: it wraps an Arc'd connection pool).
+pub type UpstreamClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// Build the rustls-backed client for upstream forwarding. Allows both `https`
+/// (the real Anthropic path) and `http` (loopback mock upstreams in hermetic
+/// tests); the real config always points at an `https` upstream.
+pub fn build_upstream_client() -> UpstreamClient {
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .expect("native root certificates must load for upstream TLS")
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Client::builder(TokioExecutor::new()).build(https)
+}
+
+/// Shared per-proxy state handed to each connection.
+#[derive(Clone)]
+pub struct ProxyState {
+    pub upstream: Upstream,
+    pub client: UpstreamClient,
+    pub capture: CaptureSink,
+    pub failure: Arc<Mutex<FailureSink>>,
+}
+
+/// Run the proxy accept loop on `listener` until it errors. Each accepted
+/// connection is served concurrently; a per-connection error is recorded to the
+/// failure sink and does not stop the listener.
+pub async fn run_listener(listener: TcpListener, state: ProxyState) -> std::io::Result<()> {
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let state = state.clone();
+        tokio::spawn(async move {
+            serve_connection(stream, state).await;
+        });
+    }
+}
+
+async fn serve_connection(stream: TcpStream, state: ProxyState) {
+    let io = TokioIo::new(stream);
+    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let state = state.clone();
+        async move { Ok::<_, Infallible>(handle(req, state).await) }
+    });
+    if let Err(err) = hyper::server::conn::http1::Builder::new()
+        .serve_connection(io, service)
+        .await
+    {
+        // A connection-level protocol error (client hangup mid-stream, etc.) is
+        // expected churn, not a proxy failure; we don't pollute the failure file
+        // with it.
+        let _ = err;
+    }
+}
+
+/// Handle one intercepted request end-to-end: capture, forward, stream back.
+///
+/// Never returns `Err` — a failure is turned into a 502 response AND recorded in
+/// the durable failure state, because a panic/Err here would take down the
+/// connection with an invisible reason.
+pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
+    match forward(req, &state).await {
+        Ok(resp) => resp,
+        Err(reason) => {
+            if let Ok(mut sink) = state.failure.lock() {
+                sink.fail(reason.clone());
+            }
+            bad_gateway(&reason)
+        }
+    }
+}
+
+async fn forward(
+    req: Request<Incoming>,
+    state: &ProxyState,
+) -> Result<Response<ProxyBody>, String> {
+    let exchange_id = state.capture.next_exchange();
+
+    let (parts, body) = req.into_parts();
+    let method = parts.method.clone();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| parts.uri.path().to_string());
+
+    // Buffer the request body verbatim (self-contained Anthropic request).
+    let body_bytes = body
+        .collect()
+        .await
+        .map_err(|e| format!("read request body: {e}"))?
+        .to_bytes();
+
+    // Capture the inbound request (headers in wire order).
+    let req_headers = header_pairs(&parts.headers);
+    if let Some(id) = exchange_id {
+        state.capture.write_request(
+            &RequestMeta {
+                exchange_id: id,
+                method: method.as_str(),
+                path: &path,
+                headers: &req_headers,
+                body_len: body_bytes.len(),
+                received_at_ms: now_ms(),
+            },
+            &body_bytes,
+        );
+    }
+
+    // Build the upstream request: verbatim body, headers minus hop-by-hop, Host
+    // recomputed for the upstream.
+    let uri = format!(
+        "{}://{}{}",
+        state.upstream.scheme, state.upstream.host, path
+    );
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in parts.headers.iter() {
+        if STRIP_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+    builder = builder.header(
+        HOST,
+        HeaderValue::from_str(state.upstream.host_header())
+            .map_err(|e| format!("build host header: {e}"))?,
+    );
+    let upstream_req = builder
+        .body(Full::new(body_bytes))
+        .map_err(|e| format!("build upstream request: {e}"))?;
+
+    // Forward and get the streaming response.
+    let upstream_resp = state
+        .client
+        .request(upstream_req)
+        .await
+        .map_err(|e| format!("upstream request to {}: {e}", state.upstream.host))?;
+
+    let (resp_parts, resp_body) = upstream_resp.into_parts();
+    let resp_headers = header_pairs(&resp_parts.headers);
+
+    // Mark this exchange OK now that the upstream accepted it and headers are in
+    // hand; the body streams afterward.
+    if let Ok(mut sink) = state.failure.lock() {
+        sink.ok();
+    }
+
+    // Stream the response back through a tee that captures the verbatim bytes and
+    // flushes the response capture when the stream ends.
+    let tee = TeeBody::new(
+        resp_body,
+        state.capture.clone(),
+        exchange_id,
+        resp_parts.status.as_u16(),
+        resp_headers,
+    );
+
+    let mut response = Response::builder().status(resp_parts.status);
+    for (name, value) in resp_parts.headers.iter() {
+        // Preserve upstream headers verbatim EXCEPT hop-by-hop framing, which the
+        // client's own connection dictates; hyper recomputes content-length /
+        // transfer-encoding from the body we hand it.
+        if is_hop_by_hop(name.as_str()) {
+            continue;
+        }
+        response = response.header(name, value);
+    }
+    response
+        .body(ProxyBody::Tee(tee))
+        .map_err(|e| format!("build client response: {e}"))
+}
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
+fn header_pairs(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn bad_gateway(reason: &str) -> Response<ProxyBody> {
+    let body = format!("ai-proxy upstream error: {reason}");
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(HeaderName::from_static("content-type"), "text/plain")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static bad-gateway response is always valid")
+}
+
+/// The response body type the proxy returns: either a streaming tee of the
+/// upstream body, or a fixed error body.
+pub enum ProxyBody {
+    Tee(TeeBody),
+    Fixed(Full<Bytes>),
+}
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = String;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        // Safety-free projection: both variants are Unpin (Incoming and Full are
+        // Unpin), so we can match on the mutable reference directly.
+        match self.get_mut() {
+            ProxyBody::Tee(tee) => Pin::new(tee).poll_frame(cx),
+            ProxyBody::Fixed(full) => Pin::new(full)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        }
+    }
+}
+
+/// A response body that passes upstream frames through to the client while
+/// accumulating a verbatim copy, flushing the response capture on end-of-stream.
+pub struct TeeBody {
+    upstream: Incoming,
+    accumulated: Vec<u8>,
+    capture: CaptureSink,
+    exchange_id: Option<u64>,
+    status: u16,
+    resp_headers: Vec<(String, String)>,
+    flushed: bool,
+}
+
+impl TeeBody {
+    fn new(
+        upstream: Incoming,
+        capture: CaptureSink,
+        exchange_id: Option<u64>,
+        status: u16,
+        resp_headers: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            upstream,
+            accumulated: Vec::new(),
+            capture,
+            exchange_id,
+            status,
+            resp_headers,
+            flushed: false,
+        }
+    }
+
+    fn flush_capture(&mut self) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+        if let Some(id) = self.exchange_id {
+            self.capture.write_response(
+                &ResponseMeta {
+                    exchange_id: id,
+                    status: self.status,
+                    headers: &self.resp_headers,
+                    body_len: self.accumulated.len(),
+                    completed_at_ms: now_ms(),
+                },
+                &self.accumulated,
+            );
+        }
+    }
+}
+
+impl Body for TeeBody {
+    type Data = Bytes;
+    type Error = String;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.upstream).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    this.accumulated.extend_from_slice(data);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                // Upstream stream error: flush what we captured, surface the error.
+                this.flush_capture();
+                Poll::Ready(Some(Err(format!("upstream body stream: {e}"))))
+            }
+            Poll::Ready(None) => {
+                this.flush_capture();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Parse a `host:port` or `host` listen spec into a SocketAddr on loopback.
+/// Accepts a bare port (e.g. `8377`) or a full `127.0.0.1:8377`.
+pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
+    if let Ok(port) = spec.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    spec.parse::<SocketAddr>()
+        .map_err(|e| format!("invalid listen spec '{spec}': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_listen_accepts_bare_port() {
+        let addr = parse_listen_addr("8377").unwrap();
+        assert_eq!(addr.port(), 8377);
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn parse_listen_accepts_full_addr() {
+        let addr = parse_listen_addr("127.0.0.1:9001").unwrap();
+        assert_eq!(addr.port(), 9001);
+    }
+
+    #[test]
+    fn parse_listen_rejects_garbage() {
+        assert!(parse_listen_addr("not-an-addr").is_err());
+    }
+
+    #[test]
+    fn strip_headers_covers_host_and_content_length() {
+        assert!(STRIP_HEADERS.contains(&"host"));
+        assert!(STRIP_HEADERS.contains(&"content-length"));
+        assert!(STRIP_HEADERS.contains(&"transfer-encoding"));
+    }
+}

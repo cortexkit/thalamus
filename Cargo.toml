@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/aiproxy-core", "crates/aiproxy-module"]
+
+# ai-proxy — Magic Context for harnesses we do not own. A subc-supervised local
+# MITM proxy that intercepts a harness's provider requests (Claude Code first),
+# applies MC's compaction transform to the conversation prefix, and forwards the
+# rewritten request. See docs/charter.md.
+#
+# Two-crate split per the canonical module template (ai-provider-quota):
+#   aiproxy-core   = pure logic (proxy/capture/rewrite), unit-testable, no subc dep
+#   aiproxy-module = the subc wire binary (HELLO handshake + frame loop + listener)
+#
+# subc wire contract crates are PATH dependencies on the sibling subconscious
+# monorepo; subc-core is a dev-only dep for the real-daemon e2e test.
+[workspace.dependencies]
+subc-protocol = { path = "../subconscious/crates/subc-protocol" }
+subc-transport = { path = "../subconscious/crates/subc-transport" }
+subc-core = { path = "../subconscious/crates/subc-core" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
+
+# HTTP stack for the proxy listener + upstream forwarding. hyper (not a higher-
+# level framework): the proxy must be byte-honest — raw body bytes in, raw body
+# bytes out, streaming SSE passthrough without buffering — which wants the
+# low-level request/response surface, not a router's abstractions.
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+# Upstream TLS (api.anthropic.com): rustls, no native-tls, consistent with the
+# rest of the CortexKit workspace.
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "ring", "http1", "tls12"] }
+tokio-stream = "0.1"
