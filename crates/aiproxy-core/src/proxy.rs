@@ -47,10 +47,13 @@ use crate::{
     usage_store::UsageStore,
 };
 
-/// The Anthropic model context window used as the fill denominator for the
-/// transform's usage signal. A single value is adequate for CC (haiku/sonnet
-/// share a 200k window); a per-model table can refine this later.
-const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
+/// The default Anthropic model context window used as the fill denominator for
+/// the transform's usage signal (`current_total_input_tokens / context_limit`).
+/// A single value is adequate for CC (haiku/sonnet share a 200k window). It is
+/// overridable via `ProxyState.context_limit_tokens` so a bounded fold-demonstration
+/// drive can scale the DENOMINATOR down (the measured token COUNT stays real) to
+/// reach the transform's execute band in a few turns rather than 130k real tokens.
+pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1) plus the two
 /// we always recompute (`host`, `content-length`).
@@ -157,6 +160,10 @@ pub struct ProxyState {
     /// updated from each response's `message_start` usage. `None` when no transform
     /// is configured (usage is only meaningful for the fold decision).
     pub usage_store: Option<UsageStore>,
+    /// The context-window denominator for the usage fill signal. Defaults to
+    /// [`DEFAULT_CONTEXT_LIMIT_TOKENS`]; set lower for a bounded fold-demonstration
+    /// drive (scales the denominator, never the measured token count).
+    pub context_limit_tokens: u64,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -343,9 +350,13 @@ async fn forward(
     // Stream the response back through a tee that captures the verbatim bytes and
     // flushes the response capture (and records the session's usage) at end-of-stream.
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        forward_plan
-            .as_ref()
-            .map(|(session_id, _)| (store.clone(), session_id.clone()))
+        forward_plan.as_ref().map(|(session_id, _)| {
+            (
+                store.clone(),
+                session_id.clone(),
+                state.context_limit_tokens,
+            )
+        })
     });
     let tee = TeeBody::new(
         resp_body,
@@ -444,8 +455,9 @@ pub struct TeeBody {
     resp_headers: Vec<(String, String)>,
     flushed: bool,
     /// When set, the accumulated body's `message_start` usage is recorded for
-    /// `session_id` on end-of-stream (the transform's fold pressure signal).
-    usage_record: Option<(UsageStore, String)>,
+    /// `session_id` on end-of-stream (the transform's fold pressure signal), using
+    /// the third element as the context-limit denominator.
+    usage_record: Option<(UsageStore, String, u64)>,
 }
 
 impl TeeBody {
@@ -455,7 +467,7 @@ impl TeeBody {
         exchange_id: Option<u64>,
         status: u16,
         resp_headers: Vec<(String, String)>,
-        usage_record: Option<(UsageStore, String)>,
+        usage_record: Option<(UsageStore, String, u64)>,
     ) -> Self {
         Self {
             upstream,
@@ -496,13 +508,13 @@ impl TeeBody {
         // Record the turn's usage for the session so the NEXT turn's request carries
         // the transform's fold pressure signal. Only on a successful response.
         if self.status == 200 {
-            if let Some((store, session_id)) = &self.usage_record {
+            if let Some((store, session_id, context_limit)) = &self.usage_record {
                 let enc = self.content_encoding().map(|s| s.to_string());
                 store.record_from_response(
                     session_id,
                     &self.accumulated,
                     enc.as_deref(),
-                    DEFAULT_CONTEXT_LIMIT_TOKENS,
+                    *context_limit,
                 );
             }
         }

@@ -78,6 +78,11 @@ struct ModuleConfig {
     /// e.g. "magic-context"). When unset, no transform is installed and the proxy
     /// is a pure byte-honest pass-through.
     transform_target: Option<String>,
+    /// The context-window denominator for the transform's usage fill signal.
+    /// Defaults to the real 200k; overridable via AIPROXY_CONTEXT_LIMIT_TOKENS so a
+    /// bounded fold-demonstration drive can scale the denominator down (the measured
+    /// token count stays real) to reach the transform's execute band in a few turns.
+    context_limit_tokens: u64,
 }
 
 impl ModuleConfig {
@@ -111,6 +116,11 @@ impl ModuleConfig {
             Ok(v) => Some(v),
             Err(_) => Some(DEFAULT_TRANSFORM_TARGET.to_string()),
         };
+        let context_limit_tokens = std::env::var("AIPROXY_CONTEXT_LIMIT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(aiproxy_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS);
         Ok(Self {
             connection_file_path,
             module_id,
@@ -119,6 +129,7 @@ impl ModuleConfig {
             state_dir,
             upstream_override,
             transform_target,
+            context_limit_tokens,
         })
     }
 
@@ -166,6 +177,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         failure: Arc::clone(&failure),
         pipeline: Arc::clone(&pipeline_slot),
         usage_store: usage_store.clone(),
+        context_limit_tokens: config.context_limit_tokens,
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
