@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
-use crate::ck_map::{content_fingerprint_ck, is_synthetic, strip_cache_control, summary_message};
+use crate::ck_map::{
+    content_fingerprint_ck, is_synthetic, strip_transport_cache_directives, summary_message,
+};
 
 const HARNESS_CLAUDE_CODE: &str = "claude-code";
 const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
@@ -150,13 +152,14 @@ impl Transform for SubcTransform {
             .skip_while(|m| m.role == Role::System)
             .collect();
 
-        // 2b. Strip Claude Code's cache_control markers before submitting: the marker
-        //    moves between turns, and magic-context would read that as a same-id-changed-
-        //    bytes identity violation under our (deliberately marker-insensitive) ids.
-        //    The forwarded request is spliced from the original bytes (markers intact),
-        //    so only the copy magic-context sees is normalized. See strip_cache_control.
+        // 2b. Strip transport-layer cache directives before submitting: a directive
+        //    like Claude Code's cache_control moves between turns, and magic-context
+        //    would read that as a same-id-changed-bytes identity violation under our
+        //    (deliberately directive-insensitive) ids. The forwarded request is spliced
+        //    from the original bytes (directives intact), so only the copy magic-context
+        //    sees is normalized. See strip_transport_cache_directives.
         for msg in &mut conversation {
-            strip_cache_control(msg);
+            strip_transport_cache_directives(msg);
         }
 
         // 3. assign per-message mids from marker-insensitive CK fingerprints.

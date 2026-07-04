@@ -60,40 +60,49 @@ pub fn summary_message(msg: &CkMessage) -> Result<SummaryMessage, UnsupportedSum
     Ok(SummaryMessage { role, text_blocks })
 }
 
-/// Strip Anthropic `cache_control` markers from provider_extras before a CkMessage
-/// is sent to the magic-context compaction transform.
+/// Provider-extras entries that are transport-layer cache DIRECTIVES the harness may
+/// relocate or rewrite on ALREADY-SENT messages, keyed `(provider, key)`.
 ///
-/// Claude Code stamps a prompt-cache `cache_control` marker on the last message of
-/// every request, so it moves to a different message each turn; the request decoder
-/// preserves it in each block's `provider_extras["anthropic"]["cache_control"]`.
-/// magic-context assigns each message a stable id and fingerprints the ENTIRE block
-/// (extras included) as that id's identity, rejecting a later turn where the same id's
-/// bytes changed. This proxy's ids are deliberately insensitive to the marker (so a
-/// message keeps its id as the marker moves), which means the marker moving would make
-/// an unchanged message look like it changed bytes and be rejected. The marker is only
-/// a transport-layer cache directive, not content: magic-context never needs it, and
-/// the request this proxy actually forwards is spliced from the ORIGINAL bytes (marker
-/// intact), so normalizing it out of the SUBMITTED copy is invisible downstream.
-pub fn strip_cache_control(msg: &mut CkMessage) {
-    for block in &mut msg.content {
-        strip_cache_control_extras(&mut block.provider_extras);
-    }
-}
+/// A directive here is a caching hint, not conversation content, and the harness can
+/// move or update it on an old message between turns. That breaks a downstream
+/// consumer that pins a per-message identity over the whole block (see
+/// [`strip_transport_cache_directives`]). Anthropic's `cache_control` is the only one
+/// Claude Code currently relocates; if a future harness field is discovered to mutate
+/// retroactively the same way, add it here — the stripping rule then covers it with no
+/// other change.
+const TRANSPORT_CACHE_DIRECTIVES: &[(&str, &str)] = &[(ANTHROPIC_PROVIDER, "cache_control")];
 
-/// Remove the `cache_control` entry from a provider-extras bag, dropping an
-/// `anthropic` sub-map that becomes empty so the normalized bytes match a block that
-/// never carried a marker at all.
-fn strip_cache_control_extras(extras: &mut llmr_ck::ProviderExtras) {
-    if let Some(anthropic) = extras.get_mut(ANTHROPIC_PROVIDER) {
-        anthropic.remove("cache_control");
-        if anthropic.is_empty() {
-            extras.remove(ANTHROPIC_PROVIDER);
+/// Strip transport-layer cache directives from a CkMessage's provider_extras before it
+/// is submitted to the magic-context compaction transform.
+///
+/// The rule: a caching directive the harness relocates/rewrites on old messages must
+/// not reach the transform, because the transform assigns each message a stable id and
+/// fingerprints the ENTIRE block (extras included) as that id's identity, rejecting a
+/// later turn where the same id's bytes changed. This proxy's ids are deliberately
+/// insensitive to such directives (a message keeps its id as the directive moves), so
+/// leaving one in would make an unchanged message look like it changed bytes and be
+/// rejected as identity drift. The directives are not content: the transform never
+/// needs them, and the request this proxy actually forwards is spliced from the
+/// ORIGINAL bytes (directive intact), so normalizing them out of the SUBMITTED copy is
+/// invisible on the wire. Concretely, Claude Code stamps `cache_control` on the last
+/// message of every request, so it moves to a different message each turn.
+pub fn strip_transport_cache_directives(msg: &mut CkMessage) {
+    for block in &mut msg.content {
+        for (provider, key) in TRANSPORT_CACHE_DIRECTIVES {
+            if let Some(sub) = block.provider_extras.get_mut(*provider) {
+                sub.remove(*key);
+                // Drop a provider sub-map that only held the stripped directive, so the
+                // normalized bytes match a block that never carried it at all.
+                if sub.is_empty() {
+                    block.provider_extras.remove(*provider);
+                }
+            }
         }
     }
 }
 
-/// The provider-extras key under which the request decoder stores Anthropic
-/// `cache_control`.
+/// The provider-extras namespace under which the request decoder stores Anthropic
+/// directives (e.g. `cache_control`).
 const ANTHROPIC_PROVIDER: &str = "anthropic";
 
 /// A marker-insensitive content fingerprint of a CkMessage: hash the role + the
@@ -231,10 +240,9 @@ mod tests {
         msg
     }
 
-    // Invariant: after stripping, a message carrying a cache_control marker serializes
-    // to the same bytes as one that never carried it. This is what keeps
-    // magic-context's per-message block identity stable even as the marker moves
-    // between turns.
+    // Invariant: after stripping, a message carrying a cache directive serializes to
+    // the same bytes as one that never carried it. This is what keeps magic-context's
+    // per-message block identity stable even as the directive moves between turns.
     #[test]
     fn strip_makes_marked_and_unmarked_serialize_identically() {
         let plain = text_msg(Role::User, "hello", false);
@@ -244,7 +252,7 @@ mod tests {
             serde_json::to_string(&plain.content[0]).unwrap(),
             serde_json::to_string(&marked.content[0]).unwrap(),
         );
-        strip_cache_control(&mut marked);
+        strip_transport_cache_directives(&mut marked);
         // After stripping, byte-identical to the never-marked block — no drift for MC.
         assert_eq!(
             serde_json::to_string(&plain.content[0]).unwrap(),
@@ -252,7 +260,7 @@ mod tests {
         );
     }
 
-    // Stripping removes the whole `anthropic` sub-map when it only held cache_control,
+    // Stripping removes the whole `anthropic` sub-map when it only held the directive,
     // but preserves other provider extras.
     #[test]
     fn strip_preserves_other_extras() {
@@ -272,10 +280,31 @@ mod tests {
         });
         msg.content[0].provider_extras = extras;
 
-        strip_cache_control(&mut msg);
+        strip_transport_cache_directives(&mut msg);
         let a = &msg.content[0].provider_extras;
         assert!(!a["anthropic"].contains_key("cache_control"));
         assert_eq!(a["anthropic"]["other"], serde_json::json!(true));
         assert_eq!(a["openai"]["keep"], serde_json::json!(1));
+    }
+
+    // The verbatim-tail tripwire compares content_fingerprint_ck of magic-context's
+    // returned tail message against the original tail message. Because the transform
+    // sees the STRIPPED copy and echoes it back stripped, the tripwire compares an
+    // original that still carries the relocating directive against a returned copy that
+    // does not. This guards that the fingerprint's directive-insensitivity holds, so a
+    // faithfully-echoed tail is NOT falsely flagged as modified when the directive moved.
+    #[test]
+    fn tripwire_not_tripped_when_directive_relocates_off_original() {
+        // Original tail message as decoded from the wire: carries the cache directive.
+        let original = with_cache_control(text_msg(Role::User, "tail", false));
+        // What magic-context echoes back: the same message it received (stripped).
+        let mut returned = with_cache_control(text_msg(Role::User, "tail", false));
+        strip_transport_cache_directives(&mut returned);
+        // The tripwire uses content_fingerprint_ck; equal fingerprints => it does not trip.
+        assert_eq!(
+            content_fingerprint_ck(&original),
+            content_fingerprint_ck(&returned),
+            "tripwire must not flag a faithful tail whose directive was stripped at submit"
+        );
     }
 }
