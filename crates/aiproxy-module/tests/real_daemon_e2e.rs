@@ -103,8 +103,15 @@ fn build_subc_core() -> PathBuf {
 }
 
 /// A loopback mock upstream that records the request it received and streams back
-/// a two-event SSE response. Returns (bound port, record handle).
+/// a two-event SSE response. Returns (bound port, record handle). Plain SSE.
 async fn spawn_mock_upstream() -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
+    spawn_mock_upstream_encoded(false).await
+}
+
+/// Like [`spawn_mock_upstream`] but wraps the SSE body in gzip with a
+/// `content-encoding: gzip` header (the exact shape real Anthropic sends). The path
+/// that records usage from a response and reads it back on the next turn must decode it.
+async fn spawn_mock_upstream_encoded(gzip: bool) -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
     let record: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -119,7 +126,7 @@ async fn spawn_mock_upstream() -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
                 let io = TokioIo::new(stream);
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                     let rec = Arc::clone(&rec);
-                    async move { Ok::<_, Infallible>(mock_respond(req, rec).await) }
+                    async move { Ok::<_, Infallible>(mock_respond(req, rec, gzip).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(io, service)
@@ -130,32 +137,50 @@ async fn spawn_mock_upstream() -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
     (port, record)
 }
 
+/// The SSE the mock upstream streams: a realistic message_start carrying usage.
+/// input=100 + cache_read=35000 + cache_creation=120 → total_input 35220.
+const MOCK_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\nevent: message_stop\ndata: {}\n\n";
+
 async fn mock_respond(
     req: Request<Incoming>,
     rec: Arc<Mutex<Option<Vec<u8>>>>,
+    gzip: bool,
 ) -> Response<BoxBody<Bytes, Infallible>> {
     let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
     *rec.lock().unwrap() = Some(body);
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
     tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(
-                b"event: message_start\ndata: {\"ok\":true}\n\n",
-            ))))
-            .await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(
-                b"event: message_stop\ndata: {}\n\n",
-            ))))
-            .await;
+        if gzip {
+            // The whole SSE body gzipped as one blob (as Anthropic sends it).
+            use flate2::{write::GzEncoder, Compression};
+            use std::io::Write;
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(MOCK_SSE).unwrap();
+            let gz = enc.finish().unwrap();
+            let _ = tx.send(Ok(Frame::data(Bytes::from(gz)))).await;
+        } else {
+            // Plain SSE, split across two frames (the streaming shape).
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(
+                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\n",
+                ))))
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(
+                    b"event: message_stop\ndata: {}\n\n",
+                ))))
+                .await;
+        }
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    Response::builder()
+    let mut builder = Response::builder()
         .status(200)
-        .header("content-type", "text/event-stream")
-        .body(StreamBody::new(stream).boxed())
-        .unwrap()
+        .header("content-type", "text/event-stream");
+    if gzip {
+        builder = builder.header("content-encoding", "gzip");
+    }
+    builder.body(StreamBody::new(stream).boxed()).unwrap()
 }
 
 /// Launch a real subc-core daemon whose subc.jsonc supervises our freshly-built
@@ -418,6 +443,9 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 /// and return a TransformResponse. An `unavailable` flag flips it to an Error frame.
 struct MockTransform {
     unavailable: Arc<AtomicBool>,
+    /// Every request's `usage` field, in call order, so a test can assert the usage
+    /// values the proxy actually sends to the transform across turns.
+    usage_seen: UsageCapture,
 }
 
 #[async_trait]
@@ -438,6 +466,10 @@ impl ModuleHandler for MockTransform {
                 }
             }
         };
+        self.usage_seen
+            .lock()
+            .unwrap()
+            .push(req.get("usage").cloned());
         let echo = req.get("full_array_fingerprint").cloned();
         let msgs = req["messages"].as_array().cloned().unwrap_or_default();
         // Fewer than 2 messages → nothing to fold with a tail; report no coverage
@@ -547,15 +579,27 @@ fn mock_transform_manifest() -> ModuleManifest {
 /// Spawn the in-process mock transform: it self-connects to the daemon and
 /// HELLO-registers as `mock-transform`. Returns its shared unavailable flag.
 fn spawn_mock_transform(connection_file: &Path) -> Arc<AtomicBool> {
+    let (unavailable, _usage) = spawn_mock_transform_capturing(connection_file);
+    unavailable
+}
+
+/// The per-call `usage` capture: every request's `usage` field, in call order.
+type UsageCapture = Arc<Mutex<Vec<Option<serde_json::Value>>>>;
+
+/// Like [`spawn_mock_transform`] but also returns the per-call `usage` capture, so
+/// a test can assert the usage values the proxy sends across turns.
+fn spawn_mock_transform_capturing(connection_file: &Path) -> (Arc<AtomicBool>, UsageCapture) {
     let unavailable = Arc::new(AtomicBool::new(false));
+    let usage_seen = Arc::new(Mutex::new(Vec::new()));
     let handler = MockTransform {
         unavailable: Arc::clone(&unavailable),
+        usage_seen: Arc::clone(&usage_seen),
     };
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
         let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
     });
-    unavailable
+    (unavailable, usage_seen)
 }
 
 /// A CC-shaped request body: the transform-relevant fields, a system block with
@@ -724,6 +768,96 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     assert_eq!(
         status_deg["transform"]["unavailable"], 2,
         "both degrades counted as unavailable"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+/// The usage signal must reach the transform across turns: turn 1 carries no usage
+/// (no prior response has been observed yet), but turn 2+ must carry the usage
+/// recorded from the prior turn's `message_start`. The transform needs this value to
+/// decide when to compact. The mock upstream emits a real usage block, the mock
+/// transform records the `usage` field of every request it receives, and the test
+/// asserts that the recorded values progress from absent to present.
+#[tokio::test]
+#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+async fn usage_signal_reaches_transform_across_turns() {
+    usage_signal_across_turns(false).await;
+}
+
+/// The gzip variant: real Anthropic gzips the SSE body, and the path that records
+/// usage from a response must decode it before reading it back on the next turn. If
+/// it recorded the raw gzipped bytes instead, turn-2 usage would silently arrive
+/// absent.
+#[tokio::test]
+#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+async fn usage_signal_reaches_transform_across_turns_gzip() {
+    usage_signal_across_turns(true).await;
+}
+
+async fn usage_signal_across_turns(gzip: bool) {
+    let (upstream_port, _upstream_record) = spawn_mock_upstream_encoded(gzip).await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let (_unavailable, usage_seen) = spawn_mock_transform_capturing(&daemon.connection_file);
+
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+
+    let project_root = unique_temp_dir("aiproxy-usage-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let project_root_s = project_root.to_string_lossy().to_string();
+    let route_channel = route_open(&mut consumer, &project_root, "sess-usage", 1).await;
+    let status = proxy_status(&mut consumer, route_channel, 2).await;
+    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
+
+    // Drive four turns on one stable session, each a Claude-Code-shaped request the
+    // proxy will route to the transform. Between turns the prior response is fully
+    // streamed (drive_cc_request reads to end), so the proxy has flushed and recorded
+    // that turn's usage before the next request is read.
+    let session = "usage-sess-1";
+    for turn in 0..4 {
+        let body = cc_request_body(&project_root_s, &format!("turn-{turn}"));
+        // Retry the first turn until the transform is reached (its route binds lazily).
+        let mut reached = false;
+        for _ in 0..40 {
+            let before = usage_seen.lock().unwrap().len();
+            let _ = drive_cc_request(&bound_addr, session, &body).await;
+            if usage_seen.lock().unwrap().len() > before {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(reached, "turn {turn} must reach the transform");
+    }
+
+    let seen = usage_seen.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 4,
+        "expected at least 4 transform calls, saw {}",
+        seen.len()
+    );
+    // Turn 1 (first call): no prior response → usage absent, by design.
+    assert!(
+        seen[0].is_none(),
+        "turn 1 must carry NO usage (no prior response observed), got {:?}",
+        seen[0]
+    );
+    // Turn 2 onward: the prior turn's message_start usage must be present (total_input
+    // = 100 + 35000 + 120 = 35220). The value matches the recorded usage and the
+    // configured context limit (default 200000), proving usage is recorded from one
+    // response and read back on the next request — independent of any compaction.
+    let turn2 = seen[1]
+        .as_ref()
+        .expect("turn 2 MUST carry the usage recorded from turn 1's response");
+    assert_eq!(
+        turn2["current_total_input_tokens"], 35220,
+        "turn 2 usage must be the prior turn's observed input tokens"
+    );
+    assert!(
+        turn2["context_limit_tokens"].as_u64().unwrap() > 0,
+        "turn 2 usage must carry a positive context limit"
     );
 
     let _ = std::fs::remove_dir_all(&project_root);

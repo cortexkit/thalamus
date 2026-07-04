@@ -60,6 +60,42 @@ pub fn summary_message(msg: &CkMessage) -> Result<SummaryMessage, UnsupportedSum
     Ok(SummaryMessage { role, text_blocks })
 }
 
+/// Strip Anthropic `cache_control` markers from provider_extras before a CkMessage
+/// is sent to the magic-context compaction transform.
+///
+/// Claude Code stamps a prompt-cache `cache_control` marker on the last message of
+/// every request, so it moves to a different message each turn; the request decoder
+/// preserves it in each block's `provider_extras["anthropic"]["cache_control"]`.
+/// magic-context assigns each message a stable id and fingerprints the ENTIRE block
+/// (extras included) as that id's identity, rejecting a later turn where the same id's
+/// bytes changed. This proxy's ids are deliberately insensitive to the marker (so a
+/// message keeps its id as the marker moves), which means the marker moving would make
+/// an unchanged message look like it changed bytes and be rejected. The marker is only
+/// a transport-layer cache directive, not content: magic-context never needs it, and
+/// the request this proxy actually forwards is spliced from the ORIGINAL bytes (marker
+/// intact), so normalizing it out of the SUBMITTED copy is invisible downstream.
+pub fn strip_cache_control(msg: &mut CkMessage) {
+    for block in &mut msg.content {
+        strip_cache_control_extras(&mut block.provider_extras);
+    }
+}
+
+/// Remove the `cache_control` entry from a provider-extras bag, dropping an
+/// `anthropic` sub-map that becomes empty so the normalized bytes match a block that
+/// never carried a marker at all.
+fn strip_cache_control_extras(extras: &mut llmr_ck::ProviderExtras) {
+    if let Some(anthropic) = extras.get_mut(ANTHROPIC_PROVIDER) {
+        anthropic.remove("cache_control");
+        if anthropic.is_empty() {
+            extras.remove(ANTHROPIC_PROVIDER);
+        }
+    }
+}
+
+/// The provider-extras key under which the request decoder stores Anthropic
+/// `cache_control`.
+const ANTHROPIC_PROVIDER: &str = "anthropic";
+
 /// A marker-insensitive content fingerprint of a CkMessage: hash the role + the
 /// semantic content, EXCLUDING `provider_extras` (where decode puts `cache_control`)
 /// and `meta`. This mirrors the mid sidecar's marker-insensitive fingerprint so the
@@ -181,5 +217,65 @@ mod tests {
             text: "diff".into(),
         };
         assert_ne!(content_fingerprint_ck(&a), content_fingerprint_ck(&b));
+    }
+
+    fn with_cache_control(mut msg: CkMessage) -> CkMessage {
+        let mut anthropic = std::collections::BTreeMap::new();
+        anthropic.insert(
+            "cache_control".to_string(),
+            serde_json::json!({ "type": "ephemeral" }),
+        );
+        let mut extras = std::collections::BTreeMap::new();
+        extras.insert("anthropic".to_string(), anthropic);
+        msg.content[0].provider_extras = extras;
+        msg
+    }
+
+    // Invariant: after stripping, a message carrying a cache_control marker serializes
+    // to the same bytes as one that never carried it. This is what keeps
+    // magic-context's per-message block identity stable even as the marker moves
+    // between turns.
+    #[test]
+    fn strip_makes_marked_and_unmarked_serialize_identically() {
+        let plain = text_msg(Role::User, "hello", false);
+        let mut marked = with_cache_control(text_msg(Role::User, "hello", false));
+        // Before stripping, the marked block serializes differently (the drift source).
+        assert_ne!(
+            serde_json::to_string(&plain.content[0]).unwrap(),
+            serde_json::to_string(&marked.content[0]).unwrap(),
+        );
+        strip_cache_control(&mut marked);
+        // After stripping, byte-identical to the never-marked block — no drift for MC.
+        assert_eq!(
+            serde_json::to_string(&plain.content[0]).unwrap(),
+            serde_json::to_string(&marked.content[0]).unwrap(),
+        );
+    }
+
+    // Stripping removes the whole `anthropic` sub-map when it only held cache_control,
+    // but preserves other provider extras.
+    #[test]
+    fn strip_preserves_other_extras() {
+        let mut msg = text_msg(Role::User, "x", false);
+        let mut anthropic = std::collections::BTreeMap::new();
+        anthropic.insert(
+            "cache_control".to_string(),
+            serde_json::json!({ "type": "ephemeral" }),
+        );
+        anthropic.insert("other".to_string(), serde_json::json!(true));
+        let mut extras = std::collections::BTreeMap::new();
+        extras.insert("anthropic".to_string(), anthropic);
+        extras.insert("openai".to_string(), {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("keep".to_string(), serde_json::json!(1));
+            m
+        });
+        msg.content[0].provider_extras = extras;
+
+        strip_cache_control(&mut msg);
+        let a = &msg.content[0].provider_extras;
+        assert!(!a["anthropic"].contains_key("cache_control"));
+        assert_eq!(a["anthropic"]["other"], serde_json::json!(true));
+        assert_eq!(a["openai"]["keep"], serde_json::json!(1));
     }
 }

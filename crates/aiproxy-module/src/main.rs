@@ -284,6 +284,7 @@ impl StatusView {
                     "rewritten": rewritten,
                     "passthrough": passthrough,
                     "unavailable": unavailable,
+                    "last_unavailable_reason": s.last_unavailable_reason(),
                 })
             }),
         })

@@ -34,3 +34,4 @@ hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true }
 tokio-stream = { workspace = true }
+flate2 = { workspace = true }

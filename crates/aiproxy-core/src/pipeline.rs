@@ -17,7 +17,7 @@
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use crate::{
@@ -56,6 +56,12 @@ pub struct TransformStats {
     pub passthrough: AtomicU64,
     /// Transform unavailable → degrade (LKG replay or raw pass-through).
     pub unavailable: AtomicU64,
+    /// The reason string from the most recent `Unavailable` outcome. A degrade is
+    /// non-fatal (the proxy forwards raw), so the reason is otherwise easy to lose —
+    /// but "the transform is silently degrading, and here is why" is exactly what a
+    /// live operator needs. Kept as the latest reason (not a log) so `proxy.status`
+    /// stays a bounded snapshot. `None` until the first degrade.
+    last_unavailable_reason: Mutex<Option<String>>,
 }
 
 impl TransformStats {
@@ -63,7 +69,12 @@ impl TransformStats {
         let counter = match outcome {
             TransformOutcome::Rewritten(_) => &self.rewritten,
             TransformOutcome::Passthrough => &self.passthrough,
-            TransformOutcome::Unavailable(_) => &self.unavailable,
+            TransformOutcome::Unavailable(reason) => {
+                if let Ok(mut slot) = self.last_unavailable_reason.lock() {
+                    *slot = Some(reason.clone());
+                }
+                &self.unavailable
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -75,6 +86,15 @@ impl TransformStats {
             self.passthrough.load(Ordering::Relaxed),
             self.unavailable.load(Ordering::Relaxed),
         )
+    }
+
+    /// The most recent degrade reason, for `proxy.status`. `None` until a transform
+    /// has degraded at least once.
+    pub fn last_unavailable_reason(&self) -> Option<String> {
+        self.last_unavailable_reason
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 }
 
@@ -240,6 +260,25 @@ mod tests {
             .get("s1", &plan.identity_hash, 1001)
             .unwrap();
         assert_eq!(got.unwrap().transformed, raw);
+    }
+
+    #[tokio::test]
+    async fn degrade_reason_is_surfaced_for_observability() {
+        // A degrade is non-fatal, so its reason is easy to lose — but it is exactly
+        // what an operator needs. The pipeline must expose the latest reason.
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Unavailable(
+                "transform error: transform_failed — block identity drift".to_string(),
+            ))),
+            None,
+        );
+        assert_eq!(pipe.stats().last_unavailable_reason(), None);
+        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
+        assert!(plan.degraded);
+        assert_eq!(
+            pipe.stats().last_unavailable_reason().as_deref(),
+            Some("transform error: transform_failed — block identity drift")
+        );
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
-use crate::ck_map::{content_fingerprint_ck, is_synthetic, summary_message};
+use crate::ck_map::{content_fingerprint_ck, is_synthetic, strip_cache_control, summary_message};
 
 const HARNESS_CLAUDE_CODE: &str = "claude-code";
 const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
@@ -144,11 +144,20 @@ impl Transform for SubcTransform {
 
         // 2. strip the leading Role::System run decode prepends — submit
         //    conversation messages only (1:1 with the wire messages array).
-        let conversation: Vec<CkMessage> = decoded
+        let mut conversation: Vec<CkMessage> = decoded
             .messages
             .into_iter()
             .skip_while(|m| m.role == Role::System)
             .collect();
+
+        // 2b. Strip Claude Code's cache_control markers before submitting: the marker
+        //    moves between turns, and magic-context would read that as a same-id-changed-
+        //    bytes identity violation under our (deliberately marker-insensitive) ids.
+        //    The forwarded request is spliced from the original bytes (markers intact),
+        //    so only the copy magic-context sees is normalized. See strip_cache_control.
+        for msg in &mut conversation {
+            strip_cache_control(msg);
+        }
 
         // 3. assign per-message mids from marker-insensitive CK fingerprints.
         let fps: Vec<String> = conversation.iter().map(content_fingerprint_ck).collect();
