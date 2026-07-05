@@ -42,7 +42,7 @@ use subc_protocol::{
         Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
         ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
     },
-    session::{ModuleControlRequest, ModuleControlResponse},
+    session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
@@ -255,6 +255,28 @@ struct StatusView {
 }
 
 impl StatusView {
+    /// Health verdict for the daemon's `health.check` supervision poll.
+    ///
+    /// The proxy's contract is to never fail the harness: every request path
+    /// degrades safely to raw passthrough, and the LKG store is consulted only on
+    /// that degrade path. So a failed LKG boot reduces capability (no replay) but
+    /// the proxy still serves every request. It is therefore reported as `Degraded`
+    /// (whose default supervision action is Report), never `Failing` — a `Failing`
+    /// verdict can drive the `on_failing` policy to restart or disable the module,
+    /// which would take the listener down and cut the harness off from a proxy that
+    /// was still serving. The proxy never reports `Failing` while it can answer the
+    /// probe, because answering means it can still serve. Full detail rides the
+    /// `metrics` snapshot regardless of status.
+    fn health(&self) -> (HealthStatus, Option<String>) {
+        match self.lkg.lock().ok().and_then(|g| g.clone()) {
+            Some(report) if !report.ok => (
+                HealthStatus::Degraded,
+                Some(report.error.unwrap_or_else(|| "LKG store unhealthy".into())),
+            ),
+            _ => (HealthStatus::Ok, None),
+        }
+    }
+
     fn snapshot(&self) -> serde_json::Value {
         let failure = self
             .failure
@@ -549,7 +571,11 @@ async fn send_hello(
     let body = serde_json::to_vec(&ModuleHelloBody {
         manifest: manifest(&config.module_id),
         protocol_ver: PROTOCOL_VERSION,
-        control_ops: None,
+        // Advertise the health.check op so the daemon supervises this module's
+        // liveness; the handler reports LKG-store health (see StatusView::health).
+        control_ops: Some(vec![
+            subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.to_string()
+        ]),
         launch_nonce: std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV)
             .ok()
             .filter(|value| !value.is_empty()),
@@ -607,7 +633,7 @@ async fn handle_frame(
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
         FrameType::Goodbye => Ok(true), // route goodbye: no per-route state to tear down.
         FrameType::Request if frame.header.channel == 0 => {
-            handle_control_request(frame, writer).await?;
+            handle_control_request(frame, writer, status).await?;
             Ok(true)
         }
         FrameType::Request => {
@@ -625,26 +651,39 @@ async fn handle_frame(
 async fn handle_control_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
+    status: &Arc<StatusView>,
 ) -> Result<(), ModuleError> {
     let request =
         serde_json::from_slice::<ModuleControlRequest>(&frame.body).map_err(ModuleError::Json)?;
-    match request {
+    let body = match request {
         ModuleControlRequest::RouteBind { .. } => {
             // The proxy status surface is machine-global: accept every bind.
-            let body = serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
-                .map_err(ModuleError::Json)?;
-            let response = Frame::build_with_version(
-                frame.header.ver,
-                FrameType::Response,
-                control_flags(),
-                0,
-                frame.header.corr,
-                body,
-            )
-            .map_err(|e| ModuleError::Message(e.to_string()))?;
-            send(writer, response).await
+            serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
+                .map_err(ModuleError::Json)?
         }
-    }
+        ModuleControlRequest::HealthCheck {} => {
+            // The daemon polls this to supervise liveness. StatusView::health maps a
+            // dead LKG store to Degraded (never Failing, so supervision never takes
+            // the still-serving proxy down); the full snapshot rides `metrics`.
+            let (health, detail) = status.health();
+            serde_json::to_vec(&ModuleControlResponse::HealthCheck {
+                status: health,
+                detail,
+                metrics: Some(status.snapshot()),
+            })
+            .map_err(ModuleError::Json)?
+        }
+    };
+    let response = Frame::build_with_version(
+        frame.header.ver,
+        FrameType::Response,
+        control_flags(),
+        0,
+        frame.header.corr,
+        body,
+    )
+    .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, response).await
 }
 
 /// A `proxy.status` request body: `{ "method": "proxy.status" }`.
@@ -817,3 +856,56 @@ impl fmt::Display for ModuleError {
 }
 
 impl Error for ModuleError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_with_lkg(lkg: Option<LkgBootReport>) -> StatusView {
+        let dir = std::env::temp_dir().join(format!("aiproxy-health-{}", std::process::id()));
+        StatusView {
+            listen: "127.0.0.1:0".into(),
+            bound_addr: "127.0.0.1:0".into(),
+            capture_dir: None,
+            state_path: dir.join("failure.json").display().to_string(),
+            failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
+            lkg: Mutex::new(lkg),
+            transform_stats: Mutex::new(None),
+        }
+    }
+
+    fn boot(ok: bool, error: Option<&str>) -> LkgBootReport {
+        LkgBootReport {
+            ok,
+            store_path: "/tmp/lkg.db".into(),
+            descriptor_source: "test",
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn health_ok_when_lkg_healthy() {
+        let (status, detail) = status_with_lkg(Some(boot(true, None))).health();
+        assert_eq!(status, HealthStatus::Ok);
+        assert!(detail.is_none());
+    }
+
+    #[test]
+    fn health_ok_when_lkg_not_yet_booted() {
+        // Before HELLO_ACK the store boot has not run; the proxy still serves, so
+        // an unfilled LKG report is Ok, not Unknown/Failing.
+        let (status, _) = status_with_lkg(None).health();
+        assert_eq!(status, HealthStatus::Ok);
+    }
+
+    #[test]
+    fn health_degraded_never_failing_when_lkg_down() {
+        // The load-bearing invariant: a dead LKG store is Degraded (Report action),
+        // never Failing — a Failing verdict can drive the daemon's on_failing policy
+        // to restart or disable the module, cutting the harness off from a proxy that
+        // still serves every request via raw passthrough.
+        let (status, detail) = status_with_lkg(Some(boot(false, Some("lease contended")))).health();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(detail.as_deref(), Some("lease contended"));
+    }
+}

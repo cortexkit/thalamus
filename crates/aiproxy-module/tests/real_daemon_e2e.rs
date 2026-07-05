@@ -551,6 +551,7 @@ fn mock_transform_manifest() -> ModuleManifest {
         provides: vec![ProviderRole::ToolProvider {
             tools: vec![Tool {
                 name: "transform".to_string(),
+                description: None,
                 execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
                 schema: serde_json::json!({ "type": "object" }),
             }],

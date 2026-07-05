@@ -212,17 +212,19 @@ impl Transform for SubcTransform {
             .await
         {
             Ok(b) => b,
-            Err(CallError::NotSent(e)) => {
-                return TransformOutcome::Unavailable(format!("transform not sent: {e}"))
-            }
-            Err(CallError::OutcomeUnknown(e)) => {
-                return TransformOutcome::Unavailable(format!("transform outcome unknown: {e}"))
-            }
+            // Surface a module-handler rejection verbatim: it carries the actionable
+            // code+message (e.g. magic-context's `transform_failed: CK message block
+            // identity drift`). Every other CallError is a transport-tier failure that
+            // degrades the same way, so a catch-all maps them all to Unavailable — and
+            // keeps this compiling if the sibling CallError enum gains new variants.
             Err(CallError::Module(err)) => {
                 return TransformOutcome::Unavailable(format!(
                     "transform error: {} — {}",
                     err.code, err.message
                 ))
+            }
+            Err(other) => {
+                return TransformOutcome::Unavailable(format!("transform call failed: {other}"))
             }
         };
         let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
