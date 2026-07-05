@@ -81,18 +81,24 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Format check
         run: cargo fmt --all -- --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --all-targets
+      # Unit + binary tests stay on libtest; only the integration slice moves to
+      # nextest (process-per-test isolation for the daemon-spawning e2es).
+      - name: Unit + binary tests
+        run: cargo test --workspace --lib --bins
 
-      # The real-daemon e2e is #[ignore] by default: it builds the sibling subc-core
-      # binary and binds loopback ports. Run it explicitly so the P0 supervision +
-      # byte-honest-forward gate is exercised in CI (hermetic — a loopback mock stands
-      # in for api.anthropic.com, no network/TLS/real Claude Code).
-      - name: Real-daemon e2e (P0 exit gate)
-        run: cargo test -p aiproxy-module --test real_daemon_e2e -- --ignored --nocapture
+      # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
+      # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and
+      # the value-leg transform e2es are all exercised. Hermetic — a loopback mock
+      # stands in for api.anthropic.com, no network/TLS/real Claude Code. Each e2e
+      # builds the sibling subc-core binary and binds loopback ports.
+      - name: Integration + real-daemon e2e (nextest)
+        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all

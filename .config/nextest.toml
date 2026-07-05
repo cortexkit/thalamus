@@ -1,0 +1,16 @@
+# nextest drives only the integration-test slice of the gate. Unit and binary
+# tests stay on libtest (`cargo test --lib --bins`) so they do not fan out into
+# hundreds of short-lived processes for no gain.
+[profile.default]
+retries = 0
+fail-fast = true
+
+[test-groups]
+# The real-daemon e2es each build subc-core, spawn a supervised daemon, and bind
+# loopback ports. Cap the process-heavy family so it does not oversubscribe the
+# host or pile up on the shared cargo build lock when the suite fans out.
+e2e = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = 'binary(=real_daemon_e2e)'
+test-group = 'e2e'
