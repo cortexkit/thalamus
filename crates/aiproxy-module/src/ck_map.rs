@@ -14,7 +14,9 @@
 
 use aiproxy_core::byte_splice::{SummaryMessage, SummaryRole};
 use aiproxy_core::{ArcKind, ArcRef, ArcRole, SpliceElement};
-use llmr_ck::{CkMessage, ContentBlock, ContentKind, OpaqueArcKind, OpaqueArcRole, Role};
+use llmr_ck::{
+    CkMessage, ContentBlock, ContentKind, OpaqueArcKind, OpaqueArcRole, Role, ToolResultOutputKind,
+};
 use sha2::{Digest, Sha256};
 
 /// A summary message from MC was not the text-only shape the local renderer supports.
@@ -89,14 +91,37 @@ const TRANSPORT_CACHE_DIRECTIVES: &[(&str, &str)] = &[(ANTHROPIC_PROVIDER, "cach
 /// message of every request, so it moves to a different message each turn.
 pub fn strip_transport_cache_directives(msg: &mut CkMessage) {
     for block in &mut msg.content {
-        for (provider, key) in TRANSPORT_CACHE_DIRECTIVES {
-            if let Some(sub) = block.provider_extras.get_mut(*provider) {
-                sub.remove(*key);
-                // Drop a provider sub-map that only held the stripped directive, so the
-                // normalized bytes match a block that never carried it at all.
-                if sub.is_empty() {
-                    block.provider_extras.remove(*provider);
+        strip_extras(&mut block.provider_extras);
+        // The Anthropic decoder also lifts cache_control into the provider_extras of
+        // a tool result's OUTPUT and of each block nested inside a `Content` output
+        // (see anthropic_decode: decode_result_block / content_block). CC can stamp
+        // the marker at any of these standard levels, so the strip must reach them —
+        // an unstripped nested marker drifts magic-context's per-message identity
+        // exactly like a top-level one. It deliberately stops at Opaque: an Opaque
+        // block's `raw` is atomic verbatim bytes (CK#1), so a directive riding inside
+        // opaque raw is left in place — corrupting an opaque block's bytes is worse
+        // than accepting the identity consequence (which fails loud MC-side).
+        if let ContentKind::ToolResult { output, .. } = &mut block.kind {
+            strip_extras(&mut output.provider_extras);
+            if let ToolResultOutputKind::Content { blocks } = &mut output.kind {
+                for nested in blocks {
+                    strip_extras(&mut nested.provider_extras);
+                    // ResultBlockKind::Opaque is intentionally NOT descended into.
                 }
+            }
+        }
+    }
+}
+
+/// Remove every transport cache directive from one provider-extras bag, dropping a
+/// provider sub-map left empty so the normalized bytes match a block that never
+/// carried the directive at all.
+fn strip_extras(extras: &mut llmr_ck::ProviderExtras) {
+    for (provider, key) in TRANSPORT_CACHE_DIRECTIVES {
+        if let Some(sub) = extras.get_mut(*provider) {
+            sub.remove(*key);
+            if sub.is_empty() {
+                extras.remove(*provider);
             }
         }
     }
@@ -355,6 +380,102 @@ mod tests {
         assert!(!a["anthropic"].contains_key("cache_control"));
         assert_eq!(a["anthropic"]["other"], serde_json::json!(true));
         assert_eq!(a["openai"]["keep"], serde_json::json!(1));
+    }
+
+    fn cache_control_extras() -> llmr_ck::ProviderExtras {
+        let mut anthropic = std::collections::BTreeMap::new();
+        anthropic.insert(
+            "cache_control".to_string(),
+            serde_json::json!({ "type": "ephemeral" }),
+        );
+        let mut extras = std::collections::BTreeMap::new();
+        extras.insert("anthropic".to_string(), anthropic);
+        extras
+    }
+
+    // The Anthropic decoder can lift cache_control into a tool result's OUTPUT extras
+    // and into each block nested under a `Content` output. All standard nesting levels
+    // must be stripped, or an unstripped nested marker drifts MC's per-message identity.
+    #[test]
+    fn strip_reaches_nested_tool_result_blocks() {
+        use llmr_ck::{ResultBlock, ResultBlockKind, ToolResultOutput, ToolResultOutputKind};
+        let nested = ResultBlock {
+            kind: ResultBlockKind::Text { text: "r".into() },
+            provider_extras: cache_control_extras(),
+        };
+        let output = ToolResultOutput {
+            kind: ToolResultOutputKind::Content {
+                blocks: vec![nested],
+            },
+            provider_extras: cache_control_extras(),
+        };
+        let mut msg = CkMessage {
+            role: Role::Tool,
+            content: vec![ContentBlock {
+                kind: ContentKind::ToolResult {
+                    id: "tc".into(),
+                    tool_name: "read".into(),
+                    output,
+                    provider_executed: false,
+                },
+                provider_extras: cache_control_extras(),
+            }],
+            origin: None,
+            provider_extras: Default::default(),
+            meta: Default::default(),
+        };
+
+        strip_transport_cache_directives(&mut msg);
+
+        // Top-level block extras, output extras, and the nested block extras are all clear.
+        assert!(msg.content[0].provider_extras.is_empty());
+        if let ContentKind::ToolResult { output, .. } = &msg.content[0].kind {
+            assert!(output.provider_extras.is_empty(), "output extras stripped");
+            if let ToolResultOutputKind::Content { blocks } = &output.kind {
+                assert!(
+                    blocks[0].provider_extras.is_empty(),
+                    "nested block extras stripped"
+                );
+            } else {
+                panic!("expected Content output");
+            }
+        } else {
+            panic!("expected ToolResult");
+        }
+    }
+
+    // An Opaque block's raw bytes are atomic (CK#1): the strip must NOT descend into
+    // them, even if they carry a cache_control marker. The raw bytes are preserved
+    // verbatim; only the block-level provider_extras bag is normalized.
+    #[test]
+    fn strip_leaves_opaque_raw_untouched() {
+        use llmr_ck::{OpaqueBlock, OpaqueSource};
+        let raw = br#"{"type":"server_tool_use","cache_control":{"type":"ephemeral"}}"#.to_vec();
+        let mut msg = CkMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock {
+                kind: ContentKind::Opaque(OpaqueBlock {
+                    source: OpaqueSource::Wire("anthropic".into()),
+                    kind: "server_tool_use".into(),
+                    raw: raw.clone(),
+                    arc: None,
+                }),
+                provider_extras: cache_control_extras(),
+            }],
+            origin: None,
+            provider_extras: Default::default(),
+            meta: Default::default(),
+        };
+
+        strip_transport_cache_directives(&mut msg);
+
+        // Block-level extras normalized, but the opaque raw bytes are byte-identical.
+        assert!(msg.content[0].provider_extras.is_empty());
+        if let ContentKind::Opaque(op) = &msg.content[0].kind {
+            assert_eq!(op.raw, raw, "opaque raw must be preserved verbatim");
+        } else {
+            panic!("expected Opaque");
+        }
     }
 
     // The verbatim-tail tripwire compares content_fingerprint_ck of magic-context's

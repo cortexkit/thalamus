@@ -444,11 +444,26 @@ impl Body for ProxyBody {
     }
 }
 
+/// The cap on the in-RAM verbatim copy the tee retains (16 MiB). The tee streams
+/// every byte to the client untouched; this only bounds the side copy kept for the
+/// disk capture and the usage parse, so a pathological or hostile upstream (a
+/// gzip bomb, an endless body) cannot OOM the proxy. The `message_start` usage
+/// event is the FIRST SSE event, so a front-biased cap always retains the usage
+/// signal; only the diagnostic capture of an unusually large body is truncated
+/// (its true length is still recorded).
+const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
+
 /// A response body that passes upstream frames through to the client while
-/// accumulating a verbatim copy, flushing the response capture on end-of-stream.
+/// accumulating a bounded verbatim copy, flushing the response capture on
+/// end-of-stream.
 pub struct TeeBody {
     upstream: Incoming,
+    /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
+    /// only for the disk capture and usage parse — never for delivery.
     accumulated: Vec<u8>,
+    /// The TRUE total body length streamed to the client, counted even past the cap
+    /// so the capture metadata stays honest about the real size.
+    body_len: usize,
     capture: CaptureSink,
     exchange_id: Option<u64>,
     status: u16,
@@ -472,6 +487,7 @@ impl TeeBody {
         Self {
             upstream,
             accumulated: Vec::new(),
+            body_len: 0,
             capture,
             exchange_id,
             status,
@@ -479,6 +495,14 @@ impl TeeBody {
             flushed: false,
             usage_record,
         }
+    }
+
+    /// Append a streamed frame to the bounded side copy: always count the true
+    /// length, but stop growing the in-RAM buffer once it reaches the cap (the
+    /// front, which holds the `message_start` usage event, is what we keep).
+    fn accumulate(&mut self, data: &[u8]) {
+        self.body_len += data.len();
+        append_capped(&mut self.accumulated, data, TEE_ACCUMULATE_CAP);
     }
 
     fn content_encoding(&self) -> Option<&str> {
@@ -499,7 +523,7 @@ impl TeeBody {
                     exchange_id: id,
                     status: self.status,
                     headers: &self.resp_headers,
-                    body_len: self.accumulated.len(),
+                    body_len: self.body_len,
                     completed_at_ms: now_ms(),
                 },
                 &self.accumulated,
@@ -533,7 +557,7 @@ impl Body for TeeBody {
         match Pin::new(&mut this.upstream).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    this.accumulated.extend_from_slice(data);
+                    this.accumulate(data);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -548,6 +572,18 @@ impl Body for TeeBody {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+/// Append `data` to `buf` but never let `buf` grow past `cap` bytes: keep the
+/// FRONT of the stream (where SSE's first `message_start` usage event lives) and
+/// drop the overflow tail. Pure so the cap arithmetic is testable without a live
+/// upstream body.
+fn append_capped(buf: &mut Vec<u8>, data: &[u8], cap: usize) {
+    let remaining = cap.saturating_sub(buf.len());
+    if remaining > 0 {
+        let take = remaining.min(data.len());
+        buf.extend_from_slice(&data[..take]);
     }
 }
 
@@ -570,6 +606,21 @@ mod tests {
         let addr = parse_listen_addr("8377").unwrap();
         assert_eq!(addr.port(), 8377);
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn append_capped_keeps_front_and_stops_at_cap() {
+        let mut buf = Vec::new();
+        // Under the cap: appended whole.
+        append_capped(&mut buf, b"hello", 8);
+        assert_eq!(buf, b"hello");
+        // Crossing the cap: only the bytes that fit (the front) are kept.
+        append_capped(&mut buf, b"world", 8);
+        assert_eq!(buf, b"hellowor", "keeps the front up to the cap");
+        // Already at the cap: further data is dropped, no growth, no panic.
+        append_capped(&mut buf, b"XXXX", 8);
+        assert_eq!(buf.len(), 8);
+        assert_eq!(buf, b"hellowor");
     }
 
     #[test]
