@@ -13,7 +13,8 @@
 //!     the decoded original tail CK must fingerprint identically.
 
 use aiproxy_core::byte_splice::{SummaryMessage, SummaryRole};
-use llmr_ck::{CkMessage, ContentBlock, ContentKind, Role};
+use aiproxy_core::{ArcKind, ArcRef, ArcRole, SpliceElement};
+use llmr_ck::{CkMessage, ContentBlock, ContentKind, OpaqueArcKind, OpaqueArcRole, Role};
 use sha2::{Digest, Sha256};
 
 /// A summary message from MC was not the text-only shape the local renderer supports.
@@ -104,6 +105,75 @@ pub fn strip_transport_cache_directives(msg: &mut CkMessage) {
 /// The provider-extras namespace under which the request decoder stores Anthropic
 /// directives (e.g. `cache_control`).
 const ANTHROPIC_PROVIDER: &str = "anthropic";
+
+/// Map one submitted CK message to its splice-validity metadata (one message =
+/// one provider array element). This is what lets `aiproxy_core::check_splice`
+/// verify that magic-context's fold boundary does not cut a structure that spans
+/// it, BEFORE the byte-splice runs.
+///
+/// What is derived, and from where — nothing is inferred from raw bytes:
+///   - `id` = the message's assigned mid (the stable boundary descriptor).
+///   - arcs: a standard `ToolCall`/`ToolResult` block contributes a `Tool` arc
+///     keyed by its tool-call id; an `Opaque` block contributes whatever arc the
+///     CK codec already derived (`OpaqueArc{Tool|Approval}`), read straight
+///     through — never synthesized. On the Anthropic wire-decode leg the codec
+///     only ever produces `Tool` arcs, so the `Approval` arm is structurally
+///     present but unused here (approval flows originate from harness-model
+///     codecs, never the `/v1/messages` wire).
+///   - `assembly_group` = `None`: the Anthropic decoder exposes no cross-message
+///     render-assembly id, so `check_no_assembly_split` is vacuous on this leg.
+///     That is correct (Anthropic has no cross-message assembly unit), noted
+///     explicitly rather than left as a silent empty.
+///   - `has_signed_thinking`: true if the message carries a `Reasoning` block with
+///     a signature or a `RedactedReasoning` block — both are next-turn-validated by
+///     Anthropic, so summarizing either out of the last prefix element strands the
+///     signature the tail reaches for. Erring toward degrade.
+pub fn splice_element(mid: &str, msg: &CkMessage) -> SpliceElement {
+    let mut arcs: Vec<ArcRef> = Vec::new();
+    let mut has_signed_thinking = false;
+    for block in &msg.content {
+        match &block.kind {
+            ContentKind::ToolCall { id, .. } => arcs.push(ArcRef {
+                kind: ArcKind::Tool,
+                id: id.clone(),
+                role: ArcRole::Request,
+            }),
+            ContentKind::ToolResult { id, .. } => arcs.push(ArcRef {
+                kind: ArcKind::Tool,
+                id: id.clone(),
+                role: ArcRole::Response,
+            }),
+            ContentKind::Opaque(op) => {
+                if let Some(arc) = &op.arc {
+                    arcs.push(ArcRef {
+                        kind: match arc.kind {
+                            OpaqueArcKind::Tool => ArcKind::Tool,
+                            OpaqueArcKind::Approval => ArcKind::Approval,
+                        },
+                        id: arc.id.clone(),
+                        role: match arc.role {
+                            OpaqueArcRole::Request => ArcRole::Request,
+                            OpaqueArcRole::Response => ArcRole::Response,
+                        },
+                    });
+                }
+            }
+            ContentKind::Reasoning { signature, .. } => {
+                if signature.is_some() {
+                    has_signed_thinking = true;
+                }
+            }
+            ContentKind::RedactedReasoning { .. } => has_signed_thinking = true,
+            ContentKind::Text { .. } | ContentKind::Media(_) => {}
+        }
+    }
+    SpliceElement {
+        id: mid.to_string(),
+        arcs,
+        assembly_group: None,
+        has_signed_thinking,
+    }
+}
 
 /// A marker-insensitive content fingerprint of a CkMessage: hash the role + the
 /// semantic content, EXCLUDING `provider_extras` (where decode puts `cache_control`)
@@ -306,5 +376,84 @@ mod tests {
             content_fingerprint_ck(&returned),
             "tripwire must not flag a faithful tail whose directive was stripped at submit"
         );
+    }
+
+    fn msg_with(role: Role, kind: ContentKind) -> CkMessage {
+        CkMessage {
+            role,
+            content: vec![ContentBlock::bare(kind)],
+            origin: None,
+            provider_extras: Default::default(),
+            meta: Default::default(),
+        }
+    }
+
+    #[test]
+    fn splice_element_derives_tool_arc_from_toolcall_and_toolresult() {
+        let call = msg_with(
+            Role::Assistant,
+            ContentKind::ToolCall {
+                id: "tc-1".into(),
+                name: "read".into(),
+                input: serde_json::json!({}),
+                provider_executed: false,
+            },
+        );
+        let result = msg_with(
+            Role::Tool,
+            ContentKind::ToolResult {
+                id: "tc-1".into(),
+                tool_name: "read".into(),
+                output: llmr_ck::ToolResultOutput::bare(llmr_ck::ToolResultOutputKind::Text {
+                    text: "ok".into(),
+                }),
+                provider_executed: false,
+            },
+        );
+        let ec = splice_element("ccm-0", &call);
+        let er = splice_element("ccm-1", &result);
+        assert_eq!(ec.arcs.len(), 1);
+        assert_eq!(ec.arcs[0].kind, ArcKind::Tool);
+        assert_eq!(ec.arcs[0].id, "tc-1");
+        assert_eq!(ec.arcs[0].role, ArcRole::Request);
+        assert_eq!(er.arcs[0].role, ArcRole::Response);
+        // Cutting between the call (prefix) and result (tail) severs the arc.
+        assert!(aiproxy_core::check_splice(&[ec.clone(), er.clone()], 1).is_err());
+        // Cutting after both (whole arc in prefix) is safe.
+        assert!(aiproxy_core::check_splice(&[ec, er], 2).is_ok());
+    }
+
+    #[test]
+    fn splice_element_flags_signed_and_redacted_reasoning() {
+        let signed = msg_with(
+            Role::Assistant,
+            ContentKind::Reasoning {
+                text: "think".into(),
+                signature: Some("sig".into()),
+            },
+        );
+        let unsigned = msg_with(
+            Role::Assistant,
+            ContentKind::Reasoning {
+                text: "think".into(),
+                signature: None,
+            },
+        );
+        let redacted = msg_with(
+            Role::Assistant,
+            ContentKind::RedactedReasoning { data: "enc".into() },
+        );
+        assert!(splice_element("m", &signed).has_signed_thinking);
+        assert!(!splice_element("m", &unsigned).has_signed_thinking);
+        assert!(splice_element("m", &redacted).has_signed_thinking);
+    }
+
+    #[test]
+    fn splice_element_text_has_no_arcs_or_thinking() {
+        let el = splice_element("m", &text_msg(Role::User, "hi", false));
+        assert!(el.arcs.is_empty());
+        assert!(!el.has_signed_thinking);
+        assert_eq!(el.assembly_group, None);
+        assert_eq!(el.id, "m");
     }
 }

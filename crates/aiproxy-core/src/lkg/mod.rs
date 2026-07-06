@@ -42,8 +42,14 @@ pub enum ForwardDecision {
 ///   (the healthy transform's decision was "no change").
 /// - `Unavailable` → degrade: replay an exact LKG match if present, else forward
 ///   the raw request; NEVER eligible to record LKG.
+/// - `SpliceUnsafe` → forward the CURRENT RAW request WITHOUT consulting the store
+///   at all, and never record. The store is bypassed by construction: a stored
+///   entry for this identity could be a prior successful transform of the same
+///   body that is now stale relative to the transform's moved durable boundary, and
+///   replaying it would fork the transform's frozen view of the session. The only
+///   safe answer to a fence trip is the untransformed current bytes.
 ///
-/// `raw` is the original request body. `lkg` is looked up only when unavailable.
+/// `raw` is the original request body. `lkg` is looked up ONLY on `Unavailable`.
 pub fn decide_forward(
     outcome: TransformOutcome,
     raw: &[u8],
@@ -67,6 +73,10 @@ pub fn decide_forward(
                 bytes: raw.to_vec(),
                 record_lkg: false,
             },
+        },
+        TransformOutcome::SpliceUnsafe(_) => ForwardDecision::Forward {
+            bytes: raw.to_vec(),
+            record_lkg: false,
         },
     }
 }
@@ -131,6 +141,27 @@ mod tests {
         let d = decide_forward(TransformOutcome::Unavailable("down".into()), b"raw", || {
             None
         });
+        assert_eq!(
+            d,
+            ForwardDecision::Forward {
+                bytes: b"raw".to_vec(),
+                record_lkg: false
+            }
+        );
+    }
+
+    #[test]
+    fn splice_unsafe_forwards_raw_and_never_consults_the_store() {
+        // A fence trip must forward the CURRENT raw bytes without ever reading LKG:
+        // a stored entry could be a prior transform of the same body that is now
+        // stale relative to the transform's moved boundary, and replaying it would
+        // fork the transform's frozen session view. The lookup closure panics to
+        // prove it is never invoked.
+        let d = decide_forward(
+            TransformOutcome::SpliceUnsafe("boundary at mid=ccm-3 unsafe: ArcCut".into()),
+            b"raw",
+            || panic!("the store must NOT be consulted on a splice-unsafe trip"),
+        );
         assert_eq!(
             d,
             ForwardDecision::Forward {

@@ -301,12 +301,14 @@ impl StatusView {
                 "error": r.error,
             })),
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
-                let (rewritten, passthrough, unavailable) = s.snapshot();
+                let (rewritten, passthrough, unavailable, splice_unsafe) = s.snapshot();
                 json!({
                     "rewritten": rewritten,
                     "passthrough": passthrough,
                     "unavailable": unavailable,
+                    "splice_unsafe": splice_unsafe,
                     "last_unavailable_reason": s.last_unavailable_reason(),
+                    "last_splice_unsafe_reason": s.last_splice_unsafe_reason(),
                 })
             }),
         })
@@ -371,39 +373,49 @@ where
     if let Ok(mut slot) = status.lkg.lock() {
         *slot = Some(boot.clone());
     }
-    if !boot.ok {
-        return Err(ModuleError::Message(
-            boot.error.unwrap_or_else(|| "lkg store boot failed".into()),
-        ));
-    }
-    let lkg_store = lkg_store.expect("boot.ok implies a store handle");
 
-    // Install the transform pipeline into the running proxy: open a SECOND subc
-    // connection as a CONSUMER, build a SubcTransform routing to the configured
-    // transform target, and wire it with the (shared) leased store. When no
-    // transform target is configured, the proxy stays a pure pass-through. A
-    // consumer-connect failure is NOT fatal — the proxy degrades to pass-through
-    // (better an uncompacted turn than a dead proxy), recorded in the failure state.
-    if let Some(target) = config.transform_target.as_deref() {
-        match install_pipeline(config, target, Arc::clone(&lkg_store)).await {
-            Ok(pipeline) => {
-                if let Ok(mut slot) = status.transform_stats.lock() {
-                    *slot = Some(pipeline.stats());
-                }
-                if let Ok(mut slot) = pipeline_slot.write() {
-                    *slot = Some(Arc::new(pipeline));
+    // LKG boot failure is NOT fatal. The proxy's core function is forwarding, and
+    // raw passthrough still serves it; aborting here would cut the harness off from
+    // a proxy that can still forward every request (the never-fail-harness contract,
+    // and why StatusView::health reports Degraded — not Failing — for a dead store).
+    // The transform's mid sidecar shares this same store, so a dead store means no
+    // compaction either: on failure we keep the listener alive with NO transform
+    // pipeline installed (pure raw passthrough), already reported Degraded above.
+    //
+    // The opened store is HELD in `_lkg_store` for the whole serve loop: it owns the
+    // single-writer lease, which must stay held for the module's lifetime (a dropped
+    // store releases the lease and would let a second writer in). It is `None` when
+    // boot failed — there is no lease to hold in that case.
+    let _lkg_store = match lkg_store {
+        Some(store) => {
+            // Install the transform pipeline into the running proxy: open a SECOND
+            // subc connection as a CONSUMER, build a SubcTransform routing to the
+            // configured transform target, and wire it with the (shared) leased
+            // store. When no transform target is configured, the proxy stays a pure
+            // pass-through. A consumer-connect failure is NOT fatal — the proxy
+            // degrades to pass-through (better an uncompacted turn than a dead
+            // proxy), recorded in the failure state.
+            if let Some(target) = config.transform_target.as_deref() {
+                match install_pipeline(config, target, Arc::clone(&store)).await {
+                    Ok(pipeline) => {
+                        if let Ok(mut slot) = status.transform_stats.lock() {
+                            *slot = Some(pipeline.stats());
+                        }
+                        if let Ok(mut slot) = pipeline_slot.write() {
+                            *slot = Some(Arc::new(pipeline));
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut sink) = failure.lock() {
+                            sink.fail(format!("transform consumer connect: {e}"));
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                if let Ok(mut sink) = failure.lock() {
-                    sink.fail(format!("transform consumer connect: {e}"));
-                }
-            }
+            Some(store)
         }
-    }
-    // The store is held for the serve loop's lifetime via the pipeline (or here
-    // directly when no transform is installed) — it owns the single-writer lease.
-    let _lkg_store = lkg_store;
+        None => None,
+    };
 
     loop {
         let Some(frame) = read_frame(read_half)

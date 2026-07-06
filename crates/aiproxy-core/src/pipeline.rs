@@ -56,12 +56,23 @@ pub struct TransformStats {
     pub passthrough: AtomicU64,
     /// Transform unavailable → degrade (LKG replay or raw pass-through).
     pub unavailable: AtomicU64,
+    /// Transform folded but the returned boundary was NOT splice-safe → forward raw.
+    /// Counted SEPARATELY from `unavailable` on purpose: `unavailable` means
+    /// infrastructure is down and self-heals (expected, sometimes noisy), whereas
+    /// `splice_unsafe` means a correctness fence fired — the transform's boundary
+    /// fencing failed or this proxy's mapping is wrong. A nonzero value is a bug
+    /// signal that must be independently visible (greppable/alertable) even when
+    /// `unavailable` is noisy, never folded into the outage bucket.
+    pub splice_unsafe: AtomicU64,
     /// The reason string from the most recent `Unavailable` outcome. A degrade is
     /// non-fatal (the proxy forwards raw), so the reason is otherwise easy to lose —
     /// but "the transform is silently degrading, and here is why" is exactly what a
     /// live operator needs. Kept as the latest reason (not a log) so `proxy.status`
     /// stays a bounded snapshot. `None` until the first degrade.
     last_unavailable_reason: Mutex<Option<String>>,
+    /// The detail (failed check + offending message id) from the most recent
+    /// `SpliceUnsafe` outcome. `None` until the fence has tripped at least once.
+    last_splice_unsafe_reason: Mutex<Option<String>>,
 }
 
 impl TransformStats {
@@ -75,16 +86,24 @@ impl TransformStats {
                 }
                 &self.unavailable
             }
+            TransformOutcome::SpliceUnsafe(reason) => {
+                if let Ok(mut slot) = self.last_splice_unsafe_reason.lock() {
+                    *slot = Some(reason.clone());
+                }
+                &self.splice_unsafe
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A snapshot `(rewritten, passthrough, unavailable)` for `proxy.status`.
-    pub fn snapshot(&self) -> (u64, u64, u64) {
+    /// A snapshot `(rewritten, passthrough, unavailable, splice_unsafe)` for
+    /// `proxy.status`.
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
         (
             self.rewritten.load(Ordering::Relaxed),
             self.passthrough.load(Ordering::Relaxed),
             self.unavailable.load(Ordering::Relaxed),
+            self.splice_unsafe.load(Ordering::Relaxed),
         )
     }
 
@@ -92,6 +111,15 @@ impl TransformStats {
     /// has degraded at least once.
     pub fn last_unavailable_reason(&self) -> Option<String> {
         self.last_unavailable_reason
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// The most recent splice-unsafe fence detail, for `proxy.status`. `None` until
+    /// the fence has tripped at least once.
+    pub fn last_splice_unsafe_reason(&self) -> Option<String> {
+        self.last_splice_unsafe_reason
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
@@ -149,7 +177,12 @@ impl TransformPipeline {
             })
             .await;
         self.stats.record(&outcome);
-        let degraded = matches!(outcome, TransformOutcome::Unavailable(_));
+        // Both non-healthy outcomes forward something other than the transform's
+        // intended fold, so both are degrades for the durable failure state.
+        let degraded = matches!(
+            outcome,
+            TransformOutcome::Unavailable(_) | TransformOutcome::SpliceUnsafe(_)
+        );
 
         // On the degrade path, look up an exact LKG match for this identity.
         let lkg_lookup = || {
@@ -172,10 +205,16 @@ impl TransformPipeline {
     }
 
     /// Phase 2: after a successful upstream forward, record the plan's bytes as
-    /// the new last-known-good — but only when the plan is LKG-eligible and a
-    /// store is configured. A degrade-path forward is never recorded.
+    /// the new last-known-good — but only when the plan is LKG-eligible, the store
+    /// is configured, and the upstream ACCEPTED the request (2xx). A degrade-path
+    /// forward is never recorded, and a body the upstream rejected (4xx/5xx) must
+    /// never become last-known-good: replaying a known-bad body under transform-down
+    /// would turn a transient outage into a persistent failure for that identity.
     pub fn record(&self, plan: &ForwardPlan, session_id: &str, upstream_status: u16, now_ms: i64) {
         if !plan.record_lkg {
+            return;
+        }
+        if !(200..300).contains(&upstream_status) {
             return;
         }
         if let Some(store) = self.lkg.as_ref() {
@@ -260,6 +299,32 @@ mod tests {
             .get("s1", &plan.identity_hash, 1001)
             .unwrap();
         assert_eq!(got.unwrap().transformed, raw);
+    }
+
+    #[tokio::test]
+    async fn record_skips_non_2xx_upstream_status() {
+        // A body the upstream rejected must never become last-known-good: replaying
+        // a known-bad body under transform-down would make a transient outage a
+        // persistent failure for that identity.
+        let store = temp_store("non2xx");
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Passthrough)),
+            Some(store),
+        );
+        let raw = b"raw-bytes";
+        let plan = pipe.plan(raw, &identity(), &body(), None, 1000).await;
+        assert!(plan.record_lkg);
+
+        // 4xx/5xx forwards are LKG-eligible by plan but must not be stored.
+        pipe.record(&plan, "s1", 400, 1000);
+        pipe.record(&plan, "s1", 503, 1000);
+        let got = pipe
+            .lkg
+            .as_ref()
+            .unwrap()
+            .get("s1", &plan.identity_hash, 1001)
+            .unwrap();
+        assert!(got.is_none(), "a non-2xx response must not become LKG");
     }
 
     #[tokio::test]

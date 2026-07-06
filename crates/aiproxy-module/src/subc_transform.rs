@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use aiproxy_core::{
     byte_splice::{locate_messages, splice_messages_prefix, SummaryMessage},
-    MidStore, Transform, TransformInput, TransformOutcome,
+    check_splice, MidStore, SpliceElement, Transform, TransformInput, TransformOutcome,
 };
 use async_trait::async_trait;
 use llmr_ck::{CkMessage, Role};
@@ -31,7 +31,8 @@ use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::ck_map::{
-    content_fingerprint_ck, is_synthetic, strip_transport_cache_directives, summary_message,
+    content_fingerprint_ck, is_synthetic, splice_element, strip_transport_cache_directives,
+    summary_message,
 };
 
 const HARNESS_CLAUDE_CODE: &str = "claude-code";
@@ -307,6 +308,28 @@ fn plan_outcome(
         return TransformOutcome::Passthrough;
     }
 
+    // Splice-validity fence (defense-in-depth behind magic-context's own boundary
+    // fencing): confirm the cut at `wire_boundary` does not sever a tool/approval
+    // arc, split an assembly group, or strand signed thinking. A trip means the
+    // transform's fence failed or this proxy's mapping is wrong — a BUG, not an
+    // outage — so it returns SpliceUnsafe: forward the current raw request, never
+    // consult LKG, and surface a page-worthy counter. Crucially NOT a boundary
+    // back-off: the boundary is the transform's durable minted state (it froze the
+    // summary against exactly this cut), so splicing at a different one would fork
+    // the transform's frozen view of the session.
+    let elements: Vec<SpliceElement> = conversation
+        .iter()
+        .zip(assigned)
+        .map(|(ck, a)| splice_element(&a.mid, ck))
+        .collect();
+    if let Err(e) = check_splice(&elements, wire_boundary) {
+        let mid = elements
+            .get(wire_boundary.saturating_sub(1))
+            .map(|el| el.id.as_str())
+            .unwrap_or("?");
+        return TransformOutcome::SpliceUnsafe(format!("boundary at mid={mid} unsafe: {e:?}"));
+    }
+
     // Byte-splice the summary into the original request bytes.
     let located = match locate_messages(body) {
         Ok(l) => l,
@@ -440,6 +463,72 @@ mod tests {
                 assert_eq!(v["system"], "s", "top-level preserved");
             }
             other => panic!("expected Rewritten, got {other:?}"),
+        }
+    }
+
+    fn tool_call(role: Role, id: &str, request: bool) -> CkMessage {
+        let kind = if request {
+            ContentKind::ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                input: serde_json::json!({}),
+                provider_executed: false,
+            }
+        } else {
+            ContentKind::ToolResult {
+                id: id.into(),
+                tool_name: "read".into(),
+                output: llmr_ck::ToolResultOutput::bare(llmr_ck::ToolResultOutputKind::Text {
+                    text: "ok".into(),
+                }),
+                provider_executed: false,
+            }
+        };
+        CkMessage {
+            role,
+            content: vec![ContentBlock::bare(kind)],
+            origin: None,
+            provider_extras: Default::default(),
+            meta: HarnessMeta::default(),
+        }
+    }
+
+    #[test]
+    fn arc_cutting_boundary_is_splice_unsafe_not_rewritten() {
+        // magic-context's boundary fencing should never hand us a cut between a
+        // tool_call and its tool_result — but if it (or our mapping) is wrong, the
+        // splice-validity fence must catch it: forward raw, NOT a corrupting splice.
+        // Here [m0=tool_call(tc-1), m1=tool_result(tc-1), m2=text] with the fold
+        // covering only m0 (coverage_ordinal=0 → wire_boundary=1) severs the arc.
+        let conv = vec![
+            tool_call(Role::Assistant, "tc-1", true),
+            tool_call(Role::Tool, "tc-1", false),
+            text(Role::User, "m2", false),
+        ];
+        let ck_messages = vec![
+            text(Role::Assistant, "SUMMARY", true), // synthetic prefix (covers m0)
+            tool_call(Role::Tool, "tc-1", false),   // returned tail m1
+            text(Role::User, "m2", false),          // returned tail m2
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(0),
+            ck_messages: Some(ck_messages),
+        };
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &resp);
+        match out {
+            TransformOutcome::SpliceUnsafe(reason) => {
+                assert!(
+                    reason.contains("ccm-0"),
+                    "names the offending mid: {reason}"
+                );
+                assert!(
+                    reason.contains("ArcCut"),
+                    "names the failed check: {reason}"
+                );
+            }
+            other => panic!("expected SpliceUnsafe, got {other:?}"),
         }
     }
 

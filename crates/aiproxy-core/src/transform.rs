@@ -50,8 +50,19 @@ pub enum TransformOutcome {
     /// verbatim. (Under the identity transform this is always the outcome.)
     Passthrough,
     /// The transform is unavailable (route down / errored). Carries a readable
-    /// reason for the durable failure state. The proxy must degrade, never fail.
+    /// reason for the durable failure state. The proxy must degrade by replaying
+    /// last-known-good if present, else forwarding raw — never fail.
     Unavailable(String),
+    /// The transform folded, but the returned boundary is NOT splice-safe (it would
+    /// cut a tool/approval arc, split an assembly group, or strand signed thinking).
+    /// This is a CORRECTNESS-FENCE trip, not an outage: it means either the
+    /// transform's own boundary fencing failed or this proxy's CK→SpliceElement
+    /// mapping is wrong — a bug that must surface, not self-heal. The proxy forwards
+    /// the CURRENT RAW request and NEVER consults the last-known-good store (a stored
+    /// entry could be a prior transform of the same body, now stale relative to the
+    /// transform's moved durable boundary — replaying it would fork the transform's
+    /// frozen view of the session). Carries the failed check + offending message id.
+    SpliceUnsafe(String),
 }
 
 impl TransformOutcome {
