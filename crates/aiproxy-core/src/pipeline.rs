@@ -126,6 +126,37 @@ impl TransformStats {
     }
 }
 
+/// Last-known-good store counters for `proxy.status`. All four are consulted only
+/// on the degrade path (the transform being unavailable), so they double as a
+/// degrade-health monitor:
+///   - `hit` / `miss`: a degrade found (or did not find) a stored replay for the
+///     request identity. A run of degrades with `hit` near zero while retries are
+///     replay-eligible is the empirical signal that the request-identity key is not
+///     matching across retries as expected (e.g. a marker-stability assumption is
+///     wrong) — the free real-traffic tripwire that replaces a synthetic retry test.
+///   - `get_fail` / `put_fail`: the store errored on read / write. Non-fatal (the
+///     proxy forwards raw and continues), but a store silently erroring is exactly
+///     what an operator needs to see.
+#[derive(Debug, Default)]
+pub struct LkgStats {
+    pub hit: AtomicU64,
+    pub miss: AtomicU64,
+    pub get_fail: AtomicU64,
+    pub put_fail: AtomicU64,
+}
+
+impl LkgStats {
+    /// A snapshot `(hit, miss, get_fail, put_fail)` for `proxy.status`.
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.hit.load(Ordering::Relaxed),
+            self.miss.load(Ordering::Relaxed),
+            self.get_fail.load(Ordering::Relaxed),
+            self.put_fail.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// The transform pipeline. Holds the transform seam and the optional LKG store.
 ///
 /// The LKG store is shared (`Arc`) because the module's serve loop also holds it
@@ -135,6 +166,7 @@ pub struct TransformPipeline {
     transform: Box<dyn Transform>,
     lkg: Option<Arc<LkgStore>>,
     stats: Arc<TransformStats>,
+    lkg_stats: Arc<LkgStats>,
 }
 
 impl TransformPipeline {
@@ -144,12 +176,18 @@ impl TransformPipeline {
             transform,
             lkg,
             stats: Arc::new(TransformStats::default()),
+            lkg_stats: Arc::new(LkgStats::default()),
         }
     }
 
     /// The shared outcome counters (for `proxy.status` observability).
     pub fn stats(&self) -> Arc<TransformStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// The shared LKG store counters (for `proxy.status` observability).
+    pub fn lkg_stats(&self) -> Arc<LkgStats> {
+        Arc::clone(&self.lkg_stats)
     }
 
     /// Phase 1: run the transform and resolve the forward decision.
@@ -184,14 +222,26 @@ impl TransformPipeline {
             TransformOutcome::Unavailable(_) | TransformOutcome::SpliceUnsafe(_)
         );
 
-        // On the degrade path, look up an exact LKG match for this identity.
+        // On the degrade path, look up an exact LKG match for this identity, and
+        // record the outcome (hit / miss / read-error) for the degrade-health
+        // monitor. The closure runs only when the transform is unavailable, so these
+        // counters count degrade lookups, not every request.
         let lkg_lookup = || {
-            self.lkg.as_ref().and_then(|store| {
-                store
-                    .get(&identity.session_id, &hash, now_ms)
-                    .ok()
-                    .flatten()
-            })
+            let store = self.lkg.as_ref()?;
+            match store.get(&identity.session_id, &hash, now_ms) {
+                Ok(Some(entry)) => {
+                    self.lkg_stats.hit.fetch_add(1, Ordering::Relaxed);
+                    Some(entry)
+                }
+                Ok(None) => {
+                    self.lkg_stats.miss.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                Err(_) => {
+                    self.lkg_stats.get_fail.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            }
         };
         let decision = decide_forward(outcome, raw, lkg_lookup);
         let ForwardDecision::Forward { bytes, record_lkg } = decision;
@@ -218,13 +268,18 @@ impl TransformPipeline {
             return;
         }
         if let Some(store) = self.lkg.as_ref() {
-            let _ = store.put(
-                session_id,
-                &plan.identity_hash,
-                &plan.bytes,
-                upstream_status,
-                now_ms,
-            );
+            if store
+                .put(
+                    session_id,
+                    &plan.identity_hash,
+                    &plan.bytes,
+                    upstream_status,
+                    now_ms,
+                )
+                .is_err()
+            {
+                self.lkg_stats.put_fail.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -325,6 +380,44 @@ mod tests {
             .get("s1", &plan.identity_hash, 1001)
             .unwrap();
         assert!(got.is_none(), "a non-2xx response must not become LKG");
+    }
+
+    #[tokio::test]
+    async fn lkg_stats_count_degrade_hit_and_miss() {
+        // Seed one identity via a healthy record, then drive two degrades: one for
+        // the seeded identity (a hit) and one for a different body (a miss). The
+        // degrade-health monitor must reflect both.
+        let store = temp_store("lkgstats");
+        // First, a healthy pass to record LKG for `body()`.
+        let healthy = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Rewritten(
+                b"compacted".to_vec(),
+            ))),
+            Some(Arc::clone(&store)),
+        );
+        let plan = healthy.plan(b"raw", &identity(), &body(), None, 1000).await;
+        healthy.record(&plan, "s1", 200, 1000);
+
+        // Now a pipeline whose transform is down, sharing the same store.
+        let degrading = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
+            Some(store),
+        );
+        // Degrade on the SEEDED identity → hit.
+        let _ = degrading
+            .plan(b"raw", &identity(), &body(), None, 1001)
+            .await;
+        // Degrade on a DIFFERENT body → miss.
+        let other = json!({"model": "m", "messages": [{"role": "user", "content": "different"}]});
+        let _ = degrading
+            .plan(b"raw2", &identity(), &other, None, 1002)
+            .await;
+
+        let (hit, miss, get_fail, put_fail) = degrading.lkg_stats().snapshot();
+        assert_eq!(hit, 1, "the seeded identity is a hit");
+        assert_eq!(miss, 1, "the different body is a miss");
+        assert_eq!(get_fail, 0);
+        assert_eq!(put_fail, 0);
     }
 
     #[tokio::test]

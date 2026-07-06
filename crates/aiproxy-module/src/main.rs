@@ -27,8 +27,8 @@ use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mute
 
 use aiproxy_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
-    CaptureSink, FailureSink, LkgStore, MidStore, PipelineSlot, TransformPipeline, TransformStats,
-    Upstream, UsageStore,
+    CaptureSink, FailureSink, LkgStats, LkgStore, MidStore, PipelineSlot, TransformPipeline,
+    TransformStats, Upstream, UsageStore,
 };
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
@@ -194,6 +194,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         failure: Arc::clone(&failure),
         lkg: Mutex::new(None),
         transform_stats: Mutex::new(None),
+        lkg_stats: Mutex::new(None),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -252,6 +253,9 @@ struct StatusView {
     /// per-outcome counters (rewritten / passthrough / unavailable) that let a live
     /// drive prove the transform was reached. `None` when no transform is configured.
     transform_stats: Mutex<Option<Arc<TransformStats>>>,
+    /// Filled alongside `transform_stats`: the LKG store hit/miss/get-fail/put-fail
+    /// counters (the degrade-health monitor). `None` when no transform is configured.
+    lkg_stats: Mutex<Option<Arc<LkgStats>>>,
 }
 
 impl StatusView {
@@ -309,6 +313,15 @@ impl StatusView {
                     "splice_unsafe": splice_unsafe,
                     "last_unavailable_reason": s.last_unavailable_reason(),
                     "last_splice_unsafe_reason": s.last_splice_unsafe_reason(),
+                })
+            }),
+            "lkg_ops": self.lkg_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
+                let (hit, miss, get_fail, put_fail) = s.snapshot();
+                json!({
+                    "hit": hit,
+                    "miss": miss,
+                    "get_fail": get_fail,
+                    "put_fail": put_fail,
                 })
             }),
         })
@@ -400,6 +413,9 @@ where
                     Ok(pipeline) => {
                         if let Ok(mut slot) = status.transform_stats.lock() {
                             *slot = Some(pipeline.stats());
+                        }
+                        if let Ok(mut slot) = status.lkg_stats.lock() {
+                            *slot = Some(pipeline.lkg_stats());
                         }
                         if let Ok(mut slot) = pipeline_slot.write() {
                             *slot = Some(Arc::new(pipeline));
@@ -883,6 +899,7 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
             lkg: Mutex::new(lkg),
             transform_stats: Mutex::new(None),
+            lkg_stats: Mutex::new(None),
         }
     }
 

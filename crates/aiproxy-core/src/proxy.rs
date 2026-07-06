@@ -30,7 +30,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body, Frame, Incoming},
-    header::{HeaderName, HeaderValue, HOST},
+    header::{HeaderMap, HeaderName, HeaderValue, HOST},
     Request, Response, StatusCode,
 };
 use hyper_util::{
@@ -69,6 +69,26 @@ const STRIP_HEADERS: &[&str] = &[
     "host",
     "content-length",
 ];
+
+/// Collect the lowercased header names nominated by any `Connection` header. Per
+/// RFC 9110 §7.6.1 these are hop-by-hop for this connection and must be stripped
+/// before forwarding, in addition to the fixed [`STRIP_HEADERS`] set. Returns a set
+/// of owned lowercased names (`Connection: keep-alive, X-Foo` → {"keep-alive",
+/// "x-foo"}). The `connection` header itself is already in `STRIP_HEADERS`.
+fn connection_nominated_headers(headers: &HeaderMap) -> std::collections::HashSet<String> {
+    let mut nominated = std::collections::HashSet::new();
+    for value in headers.get_all(hyper::header::CONNECTION).iter() {
+        if let Ok(s) = value.to_str() {
+            for token in s.split(',') {
+                let token = token.trim();
+                if !token.is_empty() {
+                    nominated.insert(token.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    nominated
+}
 
 /// Upstream target for forwarding.
 #[derive(Debug, Clone)]
@@ -305,8 +325,11 @@ async fn forward(
         state.upstream.scheme, state.upstream.host, path
     );
     let mut builder = Request::builder().method(method).uri(uri);
+    // RFC 9110 §7.6.1: headers named in the `Connection` header are themselves
+    // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
+    let connection_nominated = connection_nominated_headers(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if STRIP_HEADERS.contains(&name.as_str()) {
+        if STRIP_HEADERS.contains(&name.as_str()) || connection_nominated.contains(name.as_str()) {
             continue;
         }
         builder = builder.header(name, value);
@@ -587,14 +610,28 @@ fn append_capped(buf: &mut Vec<u8>, data: &[u8], cap: usize) {
     }
 }
 
-/// Parse a `host:port` or `host` listen spec into a SocketAddr on loopback.
-/// Accepts a bare port (e.g. `8377`) or a full `127.0.0.1:8377`.
+/// Parse a `host:port` or bare-port listen spec into a loopback SocketAddr.
+///
+/// Accepts a bare port (e.g. `8377`, bound on `127.0.0.1`) or a full `host:port`.
+/// A full address MUST be a loopback host: the proxy forwards the harness's
+/// authenticated upstream traffic with no auth of its own, so binding a routable
+/// interface would expose it to every host that can reach that interface. A
+/// non-loopback spec is rejected rather than silently honored.
 pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
     if let Ok(port) = spec.parse::<u16>() {
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
-    spec.parse::<SocketAddr>()
-        .map_err(|e| format!("invalid listen spec '{spec}': {e}"))
+    let addr = spec
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("invalid listen spec '{spec}': {e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing to bind non-loopback address '{spec}': the proxy must listen on \
+             loopback only (it forwards the harness's authenticated traffic with no auth \
+             of its own)"
+        ));
+    }
+    Ok(addr)
 }
 
 #[cfg(test)]
@@ -635,9 +672,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_listen_rejects_non_loopback() {
+        // A routable bind would expose the unauthenticated proxy to the network.
+        assert!(parse_listen_addr("0.0.0.0:8377").is_err());
+        assert!(parse_listen_addr("192.168.1.10:8377").is_err());
+        // Loopback in either form is accepted.
+        assert!(parse_listen_addr("127.0.0.1:8377").is_ok());
+        assert!(parse_listen_addr("[::1]:8377").is_ok());
+    }
+
+    #[test]
     fn strip_headers_covers_host_and_content_length() {
         assert!(STRIP_HEADERS.contains(&"host"));
         assert!(STRIP_HEADERS.contains(&"content-length"));
         assert!(STRIP_HEADERS.contains(&"transfer-encoding"));
+    }
+
+    #[test]
+    fn connection_nominated_headers_are_collected_lowercased() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            hyper::header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Custom-Hop"),
+        );
+        let nominated = connection_nominated_headers(&headers);
+        assert!(nominated.contains("keep-alive"));
+        assert!(
+            nominated.contains("x-custom-hop"),
+            "a Connection-nominated header is stripped case-insensitively"
+        );
+        assert!(!nominated.contains("content-type"));
     }
 }

@@ -35,8 +35,20 @@ pub struct RequestIdentity {
     pub project_root: Option<String>,
 }
 
+/// The maximum accepted session-id length. Claude Code's id is a 36-char UUID; the
+/// bound is generous headroom while still rejecting an unbounded value that would be
+/// used verbatim as a store key.
+const MAX_SESSION_ID_LEN: usize = 128;
+
 /// Extract the session-id from request headers. Header names are matched
 /// case-insensitively (hyper lowercases, but callers may pass raw pairs).
+///
+/// The value becomes the LKG/mid store key, so it is VALIDATED, not trusted: a
+/// well-formed id is a bounded run of `[A-Za-z0-9._-]` (covers CC's UUID and any
+/// reasonable id). A value that is empty, over [`MAX_SESSION_ID_LEN`], or carries
+/// other characters is rejected (`None`) rather than used as a key — an unvalidated
+/// id from a crafted local request could otherwise poison another session's stored
+/// state or inject unexpected bytes into a store key.
 pub fn session_id_from_headers<'a, I>(headers: I) -> Option<String>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -44,12 +56,22 @@ where
     for (name, value) in headers {
         if name.eq_ignore_ascii_case(SESSION_ID_HEADER) {
             let trimmed = value.trim();
-            if !trimmed.is_empty() {
+            if is_valid_session_id(trimmed) {
                 return Some(trimmed.to_string());
             }
         }
     }
     None
+}
+
+/// A session-id is a non-empty, length-bounded run of unreserved id characters
+/// (`[A-Za-z0-9._-]`). This is what CC sends (a UUID) and it keeps a crafted value
+/// from injecting arbitrary bytes into a store key.
+fn is_valid_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_SESSION_ID_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Extract the project root from the decoded request body's system prompt.
@@ -133,6 +155,46 @@ mod tests {
     #[test]
     fn missing_session_id_is_none() {
         let headers = [("accept", "*/*")];
+        assert_eq!(session_id_from_headers(headers), None);
+    }
+
+    #[test]
+    fn real_cc_uuid_session_id_is_accepted() {
+        let headers = [(
+            "x-claude-code-session-id",
+            "1b38334b-be45-480d-8673-4fcf7f36a77b",
+        )];
+        assert_eq!(
+            session_id_from_headers(headers),
+            Some("1b38334b-be45-480d-8673-4fcf7f36a77b".to_string())
+        );
+    }
+
+    #[test]
+    fn malformed_session_id_is_rejected() {
+        // A store key must not carry path separators, spaces, or control bytes that a
+        // crafted local request could use to collide or poison another session.
+        for bad in [
+            "../other-session",
+            "a b c",
+            "sess/../../etc",
+            "sess\nid",
+            "sess\u{0}id",
+            "s;drop",
+        ] {
+            let headers = [("x-claude-code-session-id", bad)];
+            assert_eq!(
+                session_id_from_headers(headers),
+                None,
+                "malformed session id must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlong_session_id_is_rejected() {
+        let long = "a".repeat(MAX_SESSION_ID_LEN + 1);
+        let headers = [("x-claude-code-session-id", long.as_str())];
         assert_eq!(session_id_from_headers(headers), None);
     }
 
