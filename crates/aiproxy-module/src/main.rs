@@ -46,7 +46,7 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
-use subc_transform::SubcTransform;
+use subc_transform::{DeadlineStats, SubcTransform};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -195,6 +195,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         lkg: Mutex::new(None),
         transform_stats: Mutex::new(None),
         lkg_stats: Mutex::new(None),
+        deadline_stats: Mutex::new(None),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -256,6 +257,9 @@ struct StatusView {
     /// Filled alongside `transform_stats`: the LKG store hit/miss/get-fail/put-fail
     /// counters (the degrade-health monitor). `None` when no transform is configured.
     lkg_stats: Mutex<Option<Arc<LkgStats>>>,
+    /// Filled alongside `transform_stats`: the per-tier transform deadline-trip
+    /// counters. `None` when no transform is configured.
+    deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
 }
 
 impl StatusView {
@@ -322,6 +326,13 @@ impl StatusView {
                     "miss": miss,
                     "get_fail": get_fail,
                     "put_fail": put_fail,
+                })
+            }),
+            "deadline_trips": self.deadline_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
+                let (nonemergency, emergency) = s.snapshot();
+                json!({
+                    "nonemergency": nonemergency,
+                    "emergency": emergency,
                 })
             }),
         })
@@ -410,12 +421,15 @@ where
             // proxy), recorded in the failure state.
             if let Some(target) = config.transform_target.as_deref() {
                 match install_pipeline(config, target, Arc::clone(&store)).await {
-                    Ok(pipeline) => {
+                    Ok((pipeline, deadline_stats)) => {
                         if let Ok(mut slot) = status.transform_stats.lock() {
                             *slot = Some(pipeline.stats());
                         }
                         if let Ok(mut slot) = status.lkg_stats.lock() {
                             *slot = Some(pipeline.lkg_stats());
+                        }
+                        if let Ok(mut slot) = status.deadline_stats.lock() {
+                            *slot = Some(deadline_stats);
                         }
                         if let Ok(mut slot) = pipeline_slot.write() {
                             *slot = Some(Arc::new(pipeline));
@@ -556,14 +570,20 @@ async fn install_pipeline(
     config: &ModuleConfig,
     target: &str,
     lkg: Arc<LkgStore>,
-) -> Result<TransformPipeline, ModuleError> {
+) -> Result<(TransformPipeline, Arc<DeadlineStats>), ModuleError> {
     let consumer = SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
         .await
         .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?;
     let mids = MidStore::from_shared(lkg.shared_store())
         .map_err(|e| ModuleError::Message(format!("mid store open: {e:?}")))?;
     let transform = SubcTransform::new(Arc::new(consumer), target.to_string(), Arc::new(mids));
-    Ok(TransformPipeline::new(Box::new(transform), Some(lkg)))
+    // Capture the deadline-trip counters before boxing the transform behind
+    // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
+    let deadline_stats = transform.deadline_stats();
+    Ok((
+        TransformPipeline::new(Box::new(transform), Some(lkg)),
+        deadline_stats,
+    ))
 }
 
 async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>
@@ -900,6 +920,7 @@ mod tests {
             lkg: Mutex::new(lkg),
             transform_stats: Mutex::new(None),
             lkg_stats: Mutex::new(None),
+            deadline_stats: Mutex::new(None),
         }
     }
 

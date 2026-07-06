@@ -17,11 +17,14 @@
 //!   - coverage_ordinal None (MC did not fold this pass) → Passthrough (forward
 //!     the raw request verbatim; nothing was compacted).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aiproxy_core::{
     byte_splice::{locate_messages, splice_messages_prefix, SummaryMessage},
     check_splice, MidStore, SpliceElement, Transform, TransformInput, TransformOutcome,
+    TransformUsage,
 };
 use async_trait::async_trait;
 use llmr_ck::{CkMessage, Role};
@@ -83,6 +86,72 @@ struct TransformResponse {
     ck_messages: Option<Vec<CkMessage>>,
 }
 
+/// Fill-tiered request deadlines for the compaction transform, keyed on the
+/// request's context fill. These are CO-OWNED contract constants sourced from
+/// `magic-context`'s `mc-module::historian` and consumed VERBATIM (no consumer-side
+/// margin arithmetic) — a retune propagates by re-vendoring the value here, never a
+/// silent divergence. See the tier logic in [`request_budget`].
+///
+/// Below the emergency fill the transform NEVER blocks the request on model work
+/// (magic-context fires the summarizer async, between passes), so a multi-minute
+/// wait there is a wedge, not a working fold: this shorter budget turns a wedge
+/// stall from ~22 minutes into 2. It also covers unknown fill (first pass / no usage
+/// history), where the session is nearly always small.
+const MAX_NONEMERGENCY_REQUEST_BUDGET: Duration = Duration::from_secs(120);
+
+/// The request budget at emergency fill (`>= EMERGENCY_PERCENTAGE`). At emergency,
+/// magic-context runs inline compaction that legitimately takes minutes, AND
+/// forwarding the raw request would overflow the context — so waiting beats failing.
+/// Unchanged from the original single-timeout backstop.
+const MAX_EMERGENCY_REQUEST_BUDGET: Duration = Duration::from_secs(1500);
+
+/// The context-fill percentage at or above which magic-context enters emergency
+/// (inline) compaction — mirrors `magic-context`'s `scheduler::EMERGENCY_PERCENTAGE`.
+/// Computing fill from the same wire `usage` magic-context tiers on means this
+/// proxy's tier selection and magic-context's emergency determination agree by
+/// construction.
+const EMERGENCY_PERCENTAGE: f64 = 95.0;
+
+/// Per-tier deadline-trip counters for `proxy.status`. A trip in the NONEMERGENCY
+/// tier is a wedge caught (working as designed — a below-emergency request should
+/// never take minutes). A trip in the EMERGENCY tier is either a genuinely
+/// pathological fold or a wrong budget — the two must be distinguishable at a
+/// glance, so they are counted separately rather than as one "timeout" number.
+#[derive(Debug, Default)]
+pub struct DeadlineStats {
+    pub nonemergency_trips: AtomicU64,
+    pub emergency_trips: AtomicU64,
+}
+
+impl DeadlineStats {
+    /// A snapshot `(nonemergency_trips, emergency_trips)` for `proxy.status`.
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.nonemergency_trips.load(Ordering::Relaxed),
+            self.emergency_trips.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// The request budget for a fill signal: emergency fill gets the long inline budget,
+/// everything else (including UNKNOWN fill — no usage yet) gets the short
+/// non-emergency budget. Returns the budget and whether it is the emergency tier
+/// (for trip attribution).
+fn request_budget(usage: Option<TransformUsage>) -> (Duration, bool) {
+    let is_emergency = usage
+        .filter(|u| u.context_limit_tokens > 0)
+        .map(|u| {
+            100.0 * u.current_total_input_tokens as f64 / u.context_limit_tokens as f64
+                >= EMERGENCY_PERCENTAGE
+        })
+        .unwrap_or(false);
+    if is_emergency {
+        (MAX_EMERGENCY_REQUEST_BUDGET, true)
+    } else {
+        (MAX_NONEMERGENCY_REQUEST_BUDGET, false)
+    }
+}
+
 /// The transform backed by a subc consumer route to magic-context, plus the mid
 /// sidecar it assigns per-message identities with.
 pub struct SubcTransform {
@@ -90,6 +159,7 @@ pub struct SubcTransform {
     module_id: String,
     call_opts: CallOptions,
     mids: Arc<MidStore>,
+    deadline_stats: Arc<DeadlineStats>,
 }
 
 impl SubcTransform {
@@ -101,20 +171,18 @@ impl SubcTransform {
         Self {
             consumer,
             module_id: module_id.into(),
-            // The 1500s timeout is a bug-backstop, not a working deadline: the
-            // remote compaction transform's near-full (≥95% context) emergency
-            // path can legitimately take up to ~22 minutes, and the transform
-            // documents ~1500s as its worst-case request budget. This proxy
-            // forwards the RAW (uncompacted) request when the transform errors,
-            // which at ≥95% fill would itself likely be rejected for context
-            // overflow — so the deadline matters more here than for a consumer that
-            // fails the turn on error. A trip means the transform broke its own bound.
-            call_opts: CallOptions {
-                timeout: std::time::Duration::from_secs(1500),
-                ..CallOptions::default()
-            },
+            // The per-call timeout is set from the fill-tiered request budget at call
+            // time (see request_budget); the value here is a placeholder overwritten
+            // before every call, never used as-is.
+            call_opts: CallOptions::default(),
             mids,
+            deadline_stats: Arc::new(DeadlineStats::default()),
         }
+    }
+
+    /// The shared per-tier deadline-trip counters (for `proxy.status`).
+    pub fn deadline_stats(&self) -> Arc<DeadlineStats> {
+        Arc::clone(&self.deadline_stats)
     }
 
     fn target(&self) -> RouteTarget {
@@ -202,14 +270,19 @@ impl Transform for SubcTransform {
             Err(e) => return TransformOutcome::Unavailable(format!("encode request: {e}")),
         };
 
+        // Fill-tiered deadline: a wedged transform below emergency fill must fail
+        // open fast (raw passthrough is safe there), while the emergency inline fold
+        // keeps its long budget (raw would overflow). The budget is set as the SDK
+        // call timeout, and a trip is attributed to its tier for observability.
+        let (budget, is_emergency) = request_budget(input.usage);
+        let call_opts = CallOptions {
+            timeout: budget,
+            ..self.call_opts.clone()
+        };
+        let started = Instant::now();
         let resp_bytes = match self
             .consumer
-            .call(
-                self.target(),
-                self.identity(input),
-                body,
-                self.call_opts.clone(),
-            )
+            .call(self.target(), self.identity(input), body, call_opts)
             .await
         {
             Ok(b) => b,
@@ -225,7 +298,19 @@ impl Transform for SubcTransform {
                 ))
             }
             Err(other) => {
-                return TransformOutcome::Unavailable(format!("transform call failed: {other}"))
+                // Attribute a deadline trip to its tier: an error at/after the budget
+                // is the deadline firing (nonemergency trip = wedge caught; emergency
+                // trip = pathological fold or wrong budget). A faster error is an
+                // ordinary transport failure, not a trip.
+                if started.elapsed() >= budget {
+                    let counter = if is_emergency {
+                        &self.deadline_stats.emergency_trips
+                    } else {
+                        &self.deadline_stats.nonemergency_trips
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                return TransformOutcome::Unavailable(format!("transform call failed: {other}"));
             }
         };
         let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
@@ -431,6 +516,37 @@ mod tests {
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
             TransformOutcome::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn request_budget_tiers_on_emergency_fill() {
+        let usage = |cur: u64, lim: u64| {
+            Some(TransformUsage {
+                current_total_input_tokens: cur,
+                context_limit_tokens: lim,
+            })
+        };
+        // Below emergency (94%) → non-emergency budget.
+        let (b, emerg) = request_budget(usage(94_000, 100_000));
+        assert_eq!(b, MAX_NONEMERGENCY_REQUEST_BUDGET);
+        assert!(!emerg);
+        // Exactly at EMERGENCY_PERCENTAGE (95%) → emergency budget.
+        let (b, emerg) = request_budget(usage(95_000, 100_000));
+        assert_eq!(b, MAX_EMERGENCY_REQUEST_BUDGET);
+        assert!(emerg);
+        // Above → emergency.
+        let (b, emerg) = request_budget(usage(99_000, 100_000));
+        assert_eq!(b, MAX_EMERGENCY_REQUEST_BUDGET);
+        assert!(emerg);
+        // Unknown fill (no usage) → non-emergency (the wedge-kill floor).
+        let (b, emerg) = request_budget(None);
+        assert_eq!(b, MAX_NONEMERGENCY_REQUEST_BUDGET);
+        assert!(!emerg);
+        // Zero context limit (malformed) → treated as unknown → non-emergency, no
+        // divide-by-zero.
+        let (b, emerg) = request_budget(usage(50_000, 0));
+        assert_eq!(b, MAX_NONEMERGENCY_REQUEST_BUDGET);
+        assert!(!emerg);
     }
 
     #[test]
