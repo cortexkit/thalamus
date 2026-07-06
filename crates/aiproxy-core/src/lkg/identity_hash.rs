@@ -1,58 +1,70 @@
-//! The last-known-good identity hash — the FULL request identity key.
+//! The last-known-good identity key — a hash of the FULL request body minus a
+//! justified volatile-exclude list.
 //!
-//! The LKG store is keyed on a SHA-256 of the request's transform-relevant
-//! fields, canonicalized (sorted keys, compact) so the hash is stable across
-//! serde key-ordering. This is the key that makes replay safe: same input ⇒ same
-//! hash ⇒ the stored bytes are the correct forward for exactly this request.
+//! The LKG store replays the WHOLE previously-forwarded body when the transform is
+//! down. So the key must answer "is this the same provider request I already have a
+//! good forward for?" over the whole body, not a hand-picked subset. It is a
+//! SHA-256 over the canonicalized request body (sorted keys, compact — stable
+//! across serde key-ordering) with only the fields on [`VOLATILE_EXCLUDE_FIELDS`]
+//! removed.
 //!
-//! What goes into the hash: the fields that determine the transform's output —
-//! `model`, `messages`, `system`, `tools`, and the compaction-affecting params
-//! (`max_tokens`, `context_management`, `thinking`). What is EXCLUDED: everything
-//! volatile that does not change the array — the auth token, the retry-count
-//! header, timestamps. Two attempts of one turn differ only in those, so they
-//! share a hash, which is precisely the window LKG serves.
+//! Why a BLACKLIST, not a whitelist (ruled — failure asymmetry): a whitelist that
+//! MISSES a transform-output-affecting field collides two genuinely-different
+//! requests to one key and false-replays the WRONG stored bytes on degrade — silent
+//! conversation corruption, the worst failure class for a proxy in this position. A
+//! blacklist that misses a volatile field only causes a spurious cache MISS, and the
+//! miss path forwards the raw current request and records nothing — safe by design,
+//! costing a cache hit, never correctness. So the key includes every body field by
+//! default and excludes only fields PROVEN transform-output-invariant.
+//!
+//! STRICT-RAW on cache markers (ruled): `messages` is hashed verbatim, cache_control
+//! INCLUDED. Claude Code relocates its cache_control marker between turns, so the
+//! marker moving changes the key — a cache MISS (the cheap mistake), never a wrong
+//! replay. No submit-style normalization is applied here: the key must be computable
+//! from the raw bytes alone, because LKG has to serve when everything above raw bytes
+//! (the decoder, the transform) is broken.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::canonical::canonical_json_bytes;
 
-/// The request fields that determine the transform's output, in a fixed order.
-/// A field absent from the request is simply omitted (canonicalization is over
-/// the present subset).
-const TRANSFORM_RELEVANT_FIELDS: &[&str] = &[
-    "model",
-    "messages",
-    "system",
-    "tools",
-    "max_tokens",
-    "context_management",
-    "thinking",
+/// Body fields removed before hashing. EVERY entry must be transform-OUTPUT-invariant
+/// (it cannot change the compacted array the transform would produce), because
+/// excluding a field that DOES affect the output would let two different requests
+/// share a key. The bar for adding one is a one-line justification below; an
+/// unjustified entry is a review flag.
+const VOLATILE_EXCLUDE_FIELDS: &[&str] = &[
+    // Per-attempt caller identity/telemetry (device/account/session ids). Stable
+    // within a session and never part of the conversation the transform compacts;
+    // the session scope is already the LKG store's row key, not the hash.
+    "metadata",
+    // Response-transport flag (SSE vs unary). Selects how bytes come back, never
+    // what the transform produces.
+    "stream",
 ];
 
-/// Compute the LKG identity hash (hex SHA-256) for a decoded request body.
-///
-/// Only the transform-relevant fields are hashed, so volatile per-attempt data
-/// carried elsewhere (headers) never affects the key, and any extra body fields
-/// that don't influence the transform (e.g. `metadata`, `stream`) are excluded
-/// too — the key tracks the compaction-relevant content, nothing else.
+/// Compute the LKG identity hash (hex SHA-256) for a request body: canonicalize the
+/// whole body minus the volatile-exclude fields, then SHA-256. Two requests hash
+/// equal iff every non-excluded field is identical.
 pub fn identity_hash(body: &Value) -> String {
-    let projected = project_transform_relevant(body);
+    let projected = project_excluding_volatile(body);
     let bytes = canonical_json_bytes(&projected);
     let digest = Sha256::digest(&bytes);
     hex(&digest)
 }
 
-/// Project a request body down to just its transform-relevant fields, as a JSON
-/// object. Missing fields are omitted (not null-filled) so an added field never
-/// changes the hash of requests that lack it.
-fn project_transform_relevant(body: &Value) -> Value {
-    let mut obj = serde_json::Map::new();
-    if let Some(map) = body.as_object() {
-        for &field in TRANSFORM_RELEVANT_FIELDS {
-            if let Some(v) = map.get(field) {
-                obj.insert(field.to_string(), v.clone());
-            }
+/// The request body with the volatile-exclude fields removed. A non-object body
+/// (never a real Anthropic request) is hashed as-is — it cannot collide with a
+/// real request and there is nothing to exclude.
+fn project_excluding_volatile(body: &Value) -> Value {
+    let Some(map) = body.as_object() else {
+        return body.clone();
+    };
+    let mut obj = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if !VOLATILE_EXCLUDE_FIELDS.contains(&k.as_str()) {
+            obj.insert(k.clone(), v.clone());
         }
     }
     Value::Object(obj)
@@ -88,22 +100,64 @@ mod tests {
 
     #[test]
     fn volatile_fields_do_not_change_the_hash() {
-        // Two attempts of the same turn: identical transform-relevant content,
-        // different volatile fields (metadata carries session/timestamps, stream
-        // is not transform-relevant). Same hash.
+        // Two attempts of the same turn: identical everything except the volatile
+        // excludes (metadata carries device/account/session ids; stream is the
+        // response-transport flag). Same hash → LKG serves the retry window.
         let attempt1 = json!({
             "model": "m",
             "messages": [{"role": "user", "content": "x"}],
-            "metadata": {"retry": 0, "ts": 111},
+            "metadata": {"user_id": "a", "retry": 0},
             "stream": true
         });
         let attempt2 = json!({
             "model": "m",
             "messages": [{"role": "user", "content": "x"}],
-            "metadata": {"retry": 1, "ts": 222},
+            "metadata": {"user_id": "b", "retry": 1},
             "stream": false
         });
         assert_eq!(identity_hash(&attempt1), identity_hash(&attempt2));
+    }
+
+    #[test]
+    fn non_whitelisted_body_field_now_changes_the_hash() {
+        // The blacklist fix: a transform-output-affecting field that the old
+        // whitelist did NOT list (e.g. `output_config`, which carries a title-gen
+        // JSON schema, or `temperature`) must now change the key — otherwise two
+        // genuinely-different requests collide and degrade false-replays the wrong
+        // bytes. This is the whole point of full-body-minus-blacklist.
+        let base = json!({"model": "m", "messages": [{"role": "user", "content": "x"}]});
+        let with_output = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "x"}],
+            "output_config": {"format": {"type": "json_schema"}}
+        });
+        let with_temp = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "x"}],
+            "temperature": 0.5
+        });
+        assert_ne!(identity_hash(&base), identity_hash(&with_output));
+        assert_ne!(identity_hash(&base), identity_hash(&with_temp));
+    }
+
+    #[test]
+    fn cache_control_in_messages_changes_the_hash_strict_raw() {
+        // cache_control is hashed exactly as it appears in `messages`, with no
+        // normalization. Claude Code moves its cache_control marker to a different
+        // message each turn, so hashing it verbatim means the marker moving changes
+        // the key — a cache miss that forwards the raw request (cheap), never a
+        // replay of bytes that belonged to a different request.
+        let unmarked = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]
+        });
+        let marked = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}
+            ]}]
+        });
+        assert_ne!(identity_hash(&unmarked), identity_hash(&marked));
     }
 
     #[test]
@@ -128,11 +182,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_optional_field_matches_absent() {
-        // A request without `thinking` hashes the same whether the key is absent
-        // or the projection simply omits it (it's always omitted when absent).
+    fn unknown_field_is_included_by_default() {
+        // The safety property of a blacklist: any field NOT on the volatile-exclude
+        // list is included, so an unfamiliar (possibly output-affecting) field always
+        // changes the key rather than silently collapsing two requests together.
         let a = json!({"model": "m", "messages": []});
         let b = json!({"model": "m", "messages": [], "unrelated": 5});
+        assert_ne!(identity_hash(&a), identity_hash(&b));
+    }
+
+    #[test]
+    fn excluded_field_absent_vs_present_matches() {
+        // A volatile-excluded field hashes identically whether present or absent —
+        // that is what lets two attempts of one turn (differing only in metadata)
+        // share a key.
+        let a = json!({"model": "m", "messages": []});
+        let b = json!({"model": "m", "messages": [], "metadata": {"user_id": "z"}});
         assert_eq!(identity_hash(&a), identity_hash(&b));
+    }
+
+    #[test]
+    fn non_object_body_hashes_without_panic() {
+        // Defensive: a non-object body is never a real Anthropic request, but the
+        // hash must not panic and must be stable.
+        let a = json!("not-an-object");
+        assert_eq!(identity_hash(&a), identity_hash(&json!("not-an-object")));
+        assert_eq!(identity_hash(&a).len(), 64);
     }
 }

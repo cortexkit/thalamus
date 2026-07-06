@@ -12,9 +12,18 @@
 //!   never: fail the request; replay on a partial/weak-key match
 //! ```
 //!
-//! The replay is safe because the LKG key is the FULL request identity: same
-//! input ⇒ same hash ⇒ the stored bytes are the correct forward for exactly this
-//! request, never a stale array spliced onto a diverged input.
+//! The replay is safe because the LKG key is the full request body minus only
+//! proven-volatile fields (see `identity_hash`): same non-volatile body ⇒ same hash
+//! ⇒ the stored bytes are the correct forward for exactly this request. A missed
+//! volatile field only costs a spurious miss (forward-raw), never a wrong replay.
+//!
+//! The replayed bytes may be less compacted than what this turn would normally
+//! produce. LKG stores the last transformed bytes, and while the transform is down
+//! it cannot compute a freshly compacted version, so replaying the last good bytes
+//! is the best available answer (compaction is best-effort when the transform is
+//! down). Adding the compaction level to the key would only lower the cache-hit rate
+//! without improving the served bytes, since LKG could still only return what it
+//! stored.
 
 pub mod identity_hash;
 pub mod store;
