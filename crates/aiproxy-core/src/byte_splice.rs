@@ -510,6 +510,21 @@ mod tests {
     }
 
     #[test]
+    fn locate_treats_escaped_messages_key_as_absent_fail_safe() {
+        // A JSON-escaped key like {"mess\u0061ges":[...]} is valid JSON that serde
+        // would read as `messages`, but the byte scanner compares keys literally and
+        // will not match it. That is fail-SAFE, not corrupting: the key is treated as
+        // absent → NoMessages → the caller degrades to forwarding the raw request,
+        // never a mis-located splice. Real Claude Code never escapes this key; this
+        // pins the safe degrade rather than adding escape-decoding the wire never needs.
+        let escaped = br#"{"mess\u0061ges":[{"role":"user"}],"system":"s"}"#;
+        assert_eq!(
+            locate_messages(escaped).unwrap_err(),
+            SpliceError::NoMessages
+        );
+    }
+
+    #[test]
     fn locate_survives_brackets_and_quotes_inside_strings() {
         // A message whose text contains ], }, ", and escaped quotes must not fool
         // the scanner.

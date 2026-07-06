@@ -434,6 +434,53 @@ mod tests {
     }
 
     #[test]
+    fn block_identity_is_independent_of_request_model() {
+        // Pinned decoder obligation (MC source-verified): magic-context's per-mid
+        // drift guard fingerprints BLOCK-level bytes, so block-level identity must be
+        // a pure function of the source block — never carry a request-varying stamp.
+        // The decoder derives origin.model from the request model, but origin is
+        // MESSAGE-level; a /model switch mid-session must NOT change any block's
+        // fingerprint, or the same mid would look like changed bytes and MC would
+        // reject the fold permanently for that session. Decode the same conversation
+        // under two request models and assert identical per-message content
+        // fingerprints (the exact inputs to the mid identity).
+        let body_for = |model: &str| {
+            format!(
+                r#"{{"model":"{model}","messages":[
+                    {{"role":"user","content":[{{"type":"text","text":"hello"}}]}},
+                    {{"role":"assistant","content":[{{"type":"text","text":"hi there"}}]}}
+                ]}}"#
+            )
+            .into_bytes()
+        };
+        let decode_conv = |model: &str| -> Vec<CkMessage> {
+            anthropic_decode::decode(&body_for(model))
+                .unwrap()
+                .messages
+                .into_iter()
+                .skip_while(|m| m.role == Role::System)
+                .collect()
+        };
+        let haiku = decode_conv("claude-haiku-4-5");
+        let opus = decode_conv("claude-opus-4-8");
+        assert_eq!(haiku.len(), opus.len());
+        for (h, o) in haiku.iter().zip(&opus) {
+            assert_eq!(
+                content_fingerprint_ck(h),
+                content_fingerprint_ck(o),
+                "block identity must not depend on the request model"
+            );
+        }
+        // Sanity: the assistant message DID get a model-dependent origin (so the test
+        // is non-vacuous — it proves origin is excluded, not that origin is absent).
+        let assistant = haiku.iter().find(|m| m.role == Role::Assistant).unwrap();
+        assert!(
+            assistant.origin.is_some(),
+            "assistant origin is populated (and must stay out of the fingerprint)"
+        );
+    }
+
+    #[test]
     fn fold_splices_summary_and_keeps_tail() {
         // 3 conversation messages [m0,m1,m2]; MC folds [m0,m1] into one synthetic
         // summary, keeps m2 as the verbatim tail. coverage_ordinal=1 → wire_boundary=2.
