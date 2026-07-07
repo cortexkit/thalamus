@@ -60,7 +60,7 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 const DEFAULT_MODULE_ID: &str = "ai-proxy";
@@ -84,6 +84,7 @@ const INSTANCE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
 /// conversation. Exact-match, read-only.
 const SESSION_RESOLVE_OP: &str = "session.resolve";
 const HELLO_CORR: u64 = 1;
+const HELLO_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const EGRESS_BUFFER: usize = 64;
 
 #[tokio::main]
@@ -256,11 +257,18 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let stream = connect_to_subc(&config.connection_file_path).await?;
     let (mut read_half, write_half) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
-    let writer = tokio::spawn(drain_writer(write_half, rx));
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<Result<(), String>>();
+    let writer = tokio::spawn(async move {
+        let result = drain_writer(write_half, rx).await;
+        let signal = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+        let _ = writer_done_tx.send(signal);
+        result
+    });
 
     let loop_result = module_loop(
         &mut read_half,
         tx.clone(),
+        &mut writer_done_rx,
         &config,
         status,
         &failure,
@@ -435,6 +443,7 @@ async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, Mo
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
+    writer_done: &mut oneshot::Receiver<Result<(), String>>,
     config: &ModuleConfig,
     status: Arc<StatusView>,
     failure: &Arc<Mutex<FailureSink>>,
@@ -444,8 +453,12 @@ async fn module_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
-    send_hello(&writer, config).await?;
-    let ack = expect_hello_ack(read_half).await?;
+    send_hello(&writer, config)
+        .await
+        .map_err(|e| record_and_wrap(failure, format!("HELLO send: {e}")))?;
+    let ack = expect_hello_ack_bounded(read_half, writer_done, HELLO_ACK_TIMEOUT)
+        .await
+        .map_err(|e| record_and_wrap(failure, format!("HELLO_ACK handshake: {e}")))?;
 
     // The HELLO_ACK carries the resolved storage descriptor (when the daemon
     // configures managed storage). Open the LKG store under the single-writer
@@ -718,6 +731,34 @@ async fn send_hello(
     let frame = Frame::build(FrameType::Hello, control_flags(), 0, HELLO_CORR, body)
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
+}
+
+async fn expect_hello_ack_bounded<R>(
+    reader: &mut R,
+    writer_done: &mut oneshot::Receiver<Result<(), String>>,
+    timeout: std::time::Duration,
+) -> Result<ModuleHelloAckBody, ModuleError>
+where
+    R: AsyncRead + Unpin,
+{
+    tokio::select! {
+        result = tokio::time::timeout(timeout, expect_hello_ack(reader)) => match result {
+            Ok(ack) => ack,
+            Err(_) => Err(ModuleError::Message(format!(
+                "timed out waiting for HELLO_ACK after {}s",
+                timeout.as_secs()
+            ))),
+        },
+        writer_result = &mut *writer_done => match writer_result {
+            Ok(Ok(())) => Err(ModuleError::Message("writer stopped before HELLO_ACK".into())),
+            Ok(Err(err)) => Err(ModuleError::Message(format!(
+                "writer failed before HELLO_ACK: {err}"
+            ))),
+            Err(_) => Err(ModuleError::Message(
+                "writer completion signal closed before HELLO_ACK".into(),
+            )),
+        },
+    }
 }
 
 async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
@@ -1065,6 +1106,70 @@ mod tests {
             descriptor_source: "test",
             error: error.map(str::to_string),
         }
+    }
+
+    #[tokio::test]
+    async fn hello_ack_bounded_accepts_successful_ack() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (_writer_done_tx, mut writer_done_rx) = oneshot::channel::<Result<(), String>>();
+        tokio::spawn(async move {
+            let body = serde_json::to_vec(&ModuleHelloAckBody {
+                negotiated_ver: PROTOCOL_VERSION,
+                subc_ops: Vec::new(),
+                subc_capabilities: Vec::new(),
+                storage: None,
+            })
+            .unwrap();
+            let frame =
+                Frame::build(FrameType::HelloAck, control_flags(), 0, HELLO_CORR, body).unwrap();
+            write_frame(&mut server, &frame).await.unwrap();
+        });
+
+        let ack = expect_hello_ack_bounded(
+            &mut client,
+            &mut writer_done_rx,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack.negotiated_ver, PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn hello_ack_bounded_times_out_when_daemon_stalls() {
+        let (mut client, _server) = tokio::io::duplex(64);
+        let (_writer_done_tx, mut writer_done_rx) = oneshot::channel::<Result<(), String>>();
+        let err = expect_hello_ack_bounded(
+            &mut client,
+            &mut writer_done_rx,
+            std::time::Duration::from_millis(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out waiting for HELLO_ACK"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hello_ack_bounded_reports_writer_failure() {
+        let (mut client, _server) = tokio::io::duplex(64);
+        let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<Result<(), String>>();
+        writer_done_tx
+            .send(Err("write frame failed".to_string()))
+            .unwrap();
+        let err = expect_hello_ack_bounded(
+            &mut client,
+            &mut writer_done_rx,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("writer failed before HELLO_ACK"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
