@@ -20,14 +20,61 @@
 /// across resume; equals the transcript filename.
 pub const SESSION_ID_HEADER: &str = "x-claude-code-session-id";
 
+/// The header Claude Code stamps on a SUBAGENT's requests (Task-tool conversations
+/// that run inside the parent's process). It is ABSENT on the parent's own turns,
+/// PRESENT and stable per subagent, and DISTINCT across concurrent subagents —
+/// verified on CC 2.1.187 wire captures. Because a subagent shares the parent's
+/// `session_id` verbatim, this is the ONLY wire signal that separates a subagent's
+/// conversation from the parent's, so it is the second component of the compaction
+/// key (see `RequestIdentity::agent_id`).
+pub const AGENT_ID_HEADER: &str = "x-claude-code-agent-id";
+
 /// The harness label stamped into BindIdentity for CC traffic.
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
+
+/// Which conversation a request belongs to under one shared `session_id`. CC
+/// subagents (Task tool) run inside the parent's process and reuse the parent's
+/// `session_id`, so this is what keeps a subagent's compaction state from
+/// colliding with the parent's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentClass {
+    /// A parent (top-level) conversation turn — no subagent marker. Keys to the
+    /// parent lineage (the bare `session_id` component).
+    Parent,
+    /// A subagent conversation turn, keyed by its (validated hex) agent id.
+    Subagent(String),
+    /// A subagent-MARKED turn whose agent id is missing or malformed — the request
+    /// claims to be a subagent (`cc_is_subagent`) but we cannot trust its key. It
+    /// must NEVER key onto the parent, so compaction is DISABLED for it (forward
+    /// raw). This fail-safe holds the never-misattribute invariant even if a future
+    /// CC changes the header contract.
+    Untrusted,
+}
+
+impl AgentClass {
+    /// The agent-id key component, present only for a trusted subagent.
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            AgentClass::Subagent(id) => Some(id),
+            AgentClass::Parent | AgentClass::Untrusted => None,
+        }
+    }
+
+    /// Whether this class permits compaction. `Untrusted` fails safe to raw.
+    pub fn is_compactable(&self) -> bool {
+        !matches!(self, AgentClass::Untrusted)
+    }
+}
 
 /// The compaction identity extracted from an intercepted request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestIdentity {
-    /// The wire session-id — the compaction KEY threaded into BindIdentity.session.
+    /// The wire session-id — shared by a parent conversation and ALL its subagents,
+    /// so it is only the first component of the compaction key, never the key alone.
     pub session_id: String,
+    /// Which conversation (parent vs a specific subagent) this turn belongs to. The
+    /// second component of the compaction key; see [`AgentClass`].
+    pub agent: AgentClass,
     /// The project root (working directory) — the SCOPE component. `None` when the
     /// system prompt did not carry a "Primary working directory" line (e.g. a
     /// title-generation sub-request), in which case the request is not a
@@ -74,6 +121,41 @@ fn is_valid_session_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Extract the subagent id from request headers, validated as lowercase hex.
+///
+/// A subagent id becomes part of the compaction store key, so it is validated
+/// exactly like the session-id (bounded, safe charset) — and specifically as HEX,
+/// which is what CC sends (verified: 17-char lowercase hex on CC 2.1.187). The hex
+/// constraint also guarantees the id cannot contain the key delimiter (`U+241F`),
+/// closing delimiter-injection into the composite key. A present-but-malformed id
+/// returns `None`, which the caller treats as an anomaly (a `cc_is_subagent` request
+/// whose id we cannot trust): it must NOT mint onto the parent's key, so the caller
+/// fails that request's compaction safe rather than mis-attributing it.
+fn agent_id_from_headers<'a, I>(headers: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case(AGENT_ID_HEADER) {
+            let trimmed = value.trim();
+            if is_valid_agent_id(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            // Present but malformed → return None; the header was there (this IS a
+            // subagent turn) but its id is untrustworthy. The caller must not key it
+            // onto the parent.
+            return None;
+        }
+    }
+    None
+}
+
+/// An agent-id is a non-empty, length-bounded run of lowercase hex. Hex both
+/// validates CC's format and structurally excludes the composite-key delimiter.
+fn is_valid_agent_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_SESSION_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Extract the project root from the decoded request body's system prompt.
 ///
 /// Claude Code's system prompt carries a line `- Primary working directory: <path>`.
@@ -116,18 +198,67 @@ fn scan_working_directory(text: &str) -> Option<String> {
     None
 }
 
+/// Whether the request's system prompt marks it as a subagent turn. CC stamps
+/// `cc_is_subagent=true` into the `system[0]` billing-header block on a subagent's
+/// requests. This is the corroborating signal for the agent-id header: the two must
+/// agree (present agent-id ⟺ subagent-marked), and a disagreement is treated as
+/// untrusted (see [`classify_agent`]).
+fn is_subagent_marked(body: &serde_json::Value) -> bool {
+    let Some(system) = body.get("system") else {
+        return false;
+    };
+    let first_text = match system {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Array(blocks) => blocks
+            .first()
+            .and_then(|b| b.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or(""),
+        _ => "",
+    };
+    first_text.contains("cc_is_subagent=true")
+}
+
+/// Classify a request as parent / subagent / untrusted from the agent-id header and
+/// the `cc_is_subagent` body marker. The two signals must AGREE:
+///   - neither present → `Parent` (a top-level conversation turn).
+///   - both present (valid hex id + marker) → `Subagent(id)`.
+///   - marker present but id missing/malformed → `Untrusted` (robustness pin: a
+///     marked subagent we cannot key must never mint onto the parent).
+///   - id present but marker absent, or any other disagreement → `Untrusted` (the
+///     invariant `agent_id ⟺ cc_is_subagent` is broken; fail safe, do not guess).
+///
+/// Only `Parent` and `Subagent` are compactable; `Untrusted` forwards raw.
+fn classify_agent(agent_id: Option<String>, subagent_marked: bool) -> AgentClass {
+    match (agent_id, subagent_marked) {
+        (None, false) => AgentClass::Parent,
+        (Some(id), true) => AgentClass::Subagent(id),
+        // Marked subagent with no trustworthy id, OR an id without the marker, OR a
+        // malformed id (agent_id_from_headers already returned None for that) with
+        // the marker — every disagreement is untrusted.
+        _ => AgentClass::Untrusted,
+    }
+}
+
 /// Extract the full compaction identity from an intercepted request's headers and
 /// decoded body. Returns `None` when there is no session-id (not a CC request we
 /// can key), otherwise a [`RequestIdentity`] whose `project_root` may still be
 /// `None` for non-compactable sub-requests.
+///
+/// Headers are consumed once, so they are collected to classify the agent
+/// (session-id + agent-id) before the body-derived signals are read.
 pub fn extract_identity<'a, I>(headers: I, body: &serde_json::Value) -> Option<RequestIdentity>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let session_id = session_id_from_headers(headers)?;
+    let header_pairs: Vec<(&str, &str)> = headers.into_iter().collect();
+    let session_id = session_id_from_headers(header_pairs.iter().copied())?;
+    let agent_id = agent_id_from_headers(header_pairs.iter().copied());
+    let agent = classify_agent(agent_id, is_subagent_marked(body));
     let project_root = project_root_from_system(body);
     Some(RequestIdentity {
         session_id,
+        agent,
         project_root,
     })
 }
@@ -252,5 +383,79 @@ mod tests {
         let id = extract_identity(headers, &body).unwrap();
         assert_eq!(id.session_id, "sess-title");
         assert_eq!(id.project_root, None);
+    }
+
+    // The agent classification is modeled on real CC 2.1.187 wire captures: a parent
+    // turn has no agent-id header and no cc_is_subagent marker; a subagent turn has
+    // both (a hex agent-id + the marker in system[0]).
+    fn parent_body() -> serde_json::Value {
+        json!({ "system": [
+            { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.b93; cc_entrypoint=sdk-cli;" },
+            { "type": "text", "text": "- Primary working directory: /w/p" }
+        ]})
+    }
+    fn subagent_body() -> serde_json::Value {
+        json!({ "system": [
+            { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.94f; cc_entrypoint=sdk-cli; cc_is_subagent=true;" },
+            { "type": "text", "text": "- Primary working directory: /w/p" }
+        ]})
+    }
+
+    #[test]
+    fn parent_turn_classifies_as_parent() {
+        let id = extract_identity([("x-claude-code-session-id", "sid")], &parent_body()).unwrap();
+        assert_eq!(id.agent, AgentClass::Parent);
+        assert!(id.agent.is_compactable());
+        assert_eq!(id.agent.agent_id(), None);
+    }
+
+    #[test]
+    fn subagent_turn_classifies_with_its_hex_id() {
+        let headers = [
+            ("x-claude-code-session-id", "sid"),
+            ("x-claude-code-agent-id", "a4668d5e43e7bd62d"),
+        ];
+        let id = extract_identity(headers, &subagent_body()).unwrap();
+        assert_eq!(
+            id.agent,
+            AgentClass::Subagent("a4668d5e43e7bd62d".to_string())
+        );
+        assert!(id.agent.is_compactable());
+        assert_eq!(id.agent.agent_id(), Some("a4668d5e43e7bd62d"));
+    }
+
+    #[test]
+    fn subagent_marked_without_agent_id_is_untrusted_not_parent() {
+        // Robustness pin: a request that CLAIMS to be a subagent (marker present) but
+        // carries no agent-id must NOT key onto the parent. It fails safe → Untrusted
+        // → not compactable, never mis-attributed to the parent lineage.
+        let id = extract_identity([("x-claude-code-session-id", "sid")], &subagent_body()).unwrap();
+        assert_eq!(id.agent, AgentClass::Untrusted);
+        assert!(!id.agent.is_compactable());
+    }
+
+    #[test]
+    fn malformed_agent_id_with_marker_is_untrusted() {
+        // A non-hex (or delimiter-injecting) agent-id is rejected at extraction, and
+        // with the subagent marker present that disagreement is Untrusted.
+        let headers = [
+            ("x-claude-code-session-id", "sid"),
+            ("x-claude-code-agent-id", "not/hex\u{241f}inject"),
+        ];
+        let id = extract_identity(headers, &subagent_body()).unwrap();
+        assert_eq!(id.agent, AgentClass::Untrusted);
+        assert!(!id.agent.is_compactable());
+    }
+
+    #[test]
+    fn agent_id_without_marker_is_untrusted() {
+        // The consistency invariant agent_id ⟺ cc_is_subagent broken the other way
+        // (id present, marker absent) is also untrusted — never guessed as a subagent.
+        let headers = [
+            ("x-claude-code-session-id", "sid"),
+            ("x-claude-code-agent-id", "a4668d5e43e7bd62d"),
+        ];
+        let id = extract_identity(headers, &parent_body()).unwrap();
+        assert_eq!(id.agent, AgentClass::Untrusted);
     }
 }

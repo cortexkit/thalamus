@@ -324,6 +324,39 @@ mod tests {
         assert_ne!(content_fingerprint_ck(&a), content_fingerprint_ck(&b));
     }
 
+    // Mirror canary for the two-layer shared-fingerprint coupling (the ai-proxy half;
+    // magic-context carries the other half). The lineage-switch discriminator is
+    // `match_len`, computed over `content_fingerprint_ck`, so ANY per-turn-churning
+    // field must be absent from that basis — otherwise a field that churns each turn
+    // would perturb `match_len` and false-trigger an epoch switch (and, on MC's side,
+    // a spurious pending). content_fingerprint_ck hashes role + block.kind ONLY, so a
+    // SYNTHETIC provider_extras field (not just the known cache_control) leaves the
+    // fingerprint byte-identical. If a future change ever folds provider_extras into
+    // the fingerprint, this canary fails in CI rather than surfacing as a live
+    // spurious-switch — the same guard MC added on their side.
+    #[test]
+    fn synthetic_provider_extras_churn_does_not_move_fingerprint() {
+        let base = text_msg(Role::User, "stable content", false);
+        let mut churned = text_msg(Role::User, "stable content", false);
+        // An arbitrary, non-cache_control provider field that could appear/change per
+        // turn in some future wire — it must not enter the identity basis.
+        let mut synthetic = std::collections::BTreeMap::new();
+        synthetic.insert(
+            "some_future_directive".to_string(),
+            serde_json::json!({ "turn_nonce": 12345 }),
+        );
+        let mut extras = std::collections::BTreeMap::new();
+        extras.insert("anthropic".to_string(), synthetic);
+        churned.content[0].provider_extras = extras;
+
+        assert_eq!(
+            content_fingerprint_ck(&base),
+            content_fingerprint_ck(&churned),
+            "a synthetic provider_extras field must not move the fingerprint (or it \
+             would perturb match_len and false-trigger an epoch switch)"
+        );
+    }
+
     fn with_cache_control(mut msg: CkMessage) -> CkMessage {
         let mut anthropic = std::collections::BTreeMap::new();
         anthropic.insert(

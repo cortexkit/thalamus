@@ -55,6 +55,19 @@ pub struct MidAssignment {
     pub assigned: Vec<AssignedMid>,
     pub pinned: Vec<PinnedMid>,
     pub next_ordinal: u64,
+    /// The longest-common-prefix length between the prior pinned state and the
+    /// current pass (how many leading messages kept their pinned identity). This is
+    /// the lineage-switch discriminator: `match_len < prior.len() && match_len <
+    /// current.len()` means the array was rewritten to something that is neither an
+    /// extension of nor a prefix of the prior state (a `/clear` or native compaction)
+    /// — a lineage switch. `match_len == prior.len()` is a normal append;
+    /// `match_len == current.len() < prior.len()` is a prefix-preserving revert.
+    /// Exposed here (not recomputed elsewhere) so switch-detection and mid assignment
+    /// share one fingerprint basis by construction.
+    pub match_len: usize,
+    /// The prior pinned state's length, so a caller can classify the switch case
+    /// without re-loading pins.
+    pub prior_len: usize,
 }
 
 /// Derive the `mid` string from an ordinal. `ccm` = claude-code message.
@@ -138,6 +151,8 @@ pub fn assign_mids(
         assigned,
         pinned,
         next_ordinal: ordinal,
+        match_len,
+        prior_len: prior.len(),
     }
 }
 

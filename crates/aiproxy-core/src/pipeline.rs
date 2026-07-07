@@ -23,7 +23,7 @@ use std::sync::{
 use crate::{
     identity::RequestIdentity,
     lkg::{decide_forward, identity_hash, ForwardDecision, LkgStore},
-    transform::{Transform, TransformInput, TransformOutcome, TransformUsage},
+    transform::{Transform, TransformInput, TransformOutcome, TransformResult},
 };
 
 /// The forwarding plan produced before the upstream call.
@@ -31,9 +31,15 @@ use crate::{
 pub struct ForwardPlan {
     /// The exact bytes to forward upstream.
     pub bytes: Vec<u8>,
-    /// The identity hash for this request (LKG key), computed once and reused for
-    /// the post-forward record.
+    /// The identity hash for this request (the per-request LKG row key within a
+    /// scope), computed once and reused for the post-forward record.
     pub identity_hash: String,
+    /// The conversation scope key the transform resolved this request under (the
+    /// composite `(session_id, agent_id?, epoch)`, or the bare session-id when no
+    /// lineage was resolved). Every per-conversation store keys on it, and it is
+    /// carried on the plan so the post-forward LKG record and the response usage
+    /// recording land under the SAME key the lookup used.
+    pub scope_key: String,
     /// True when a successful forward of `bytes` should be recorded as LKG (the
     /// bytes came from a healthy transform decision).
     pub record_lkg: bool,
@@ -201,17 +207,19 @@ impl TransformPipeline {
         raw: &[u8],
         identity: &RequestIdentity,
         body_json: &serde_json::Value,
-        usage: Option<TransformUsage>,
         now_ms: i64,
     ) -> ForwardPlan {
         let hash = identity_hash(body_json);
-        let outcome = self
+        let TransformResult {
+            outcome,
+            conversation_key,
+        } = self
             .transform
             .apply(&TransformInput {
                 body: raw.to_vec(),
                 session_id: identity.session_id.clone(),
+                agent_id: identity.agent.agent_id().map(str::to_string),
                 project_root: identity.project_root.clone(),
-                usage,
             })
             .await;
         self.stats.record(&outcome);
@@ -222,13 +230,19 @@ impl TransformPipeline {
             TransformOutcome::Unavailable(_) | TransformOutcome::SpliceUnsafe(_)
         );
 
-        // On the degrade path, look up an exact LKG match for this identity, and
+        // The LKG/record scope key is the lineage key the transform resolved (so a
+        // subagent and a post-`/clear` lineage key on their own state), falling back
+        // to the bare session-id when the transform resolves no lineage (identity
+        // transform / no store) — byte-identical to the pre-composite scheme.
+        let scope_key = conversation_key.unwrap_or_else(|| identity.session_id.clone());
+
+        // On the degrade path, look up an exact LKG match for this scope key, and
         // record the outcome (hit / miss / read-error) for the degrade-health
         // monitor. The closure runs only when the transform is unavailable, so these
         // counters count degrade lookups, not every request.
         let lkg_lookup = || {
             let store = self.lkg.as_ref()?;
-            match store.get(&identity.session_id, &hash, now_ms) {
+            match store.get(&scope_key, &hash, now_ms) {
                 Ok(Some(entry)) => {
                     self.lkg_stats.hit.fetch_add(1, Ordering::Relaxed);
                     Some(entry)
@@ -249,6 +263,7 @@ impl TransformPipeline {
         ForwardPlan {
             bytes,
             identity_hash: hash,
+            scope_key,
             record_lkg,
             degraded,
         }
@@ -260,7 +275,9 @@ impl TransformPipeline {
     /// forward is never recorded, and a body the upstream rejected (4xx/5xx) must
     /// never become last-known-good: replaying a known-bad body under transform-down
     /// would turn a transient outage into a persistent failure for that identity.
-    pub fn record(&self, plan: &ForwardPlan, session_id: &str, upstream_status: u16, now_ms: i64) {
+    /// Keys on the plan's own `scope_key` (the resolved lineage), so a record can
+    /// never land under a different key than the lookup used.
+    pub fn record(&self, plan: &ForwardPlan, upstream_status: u16, now_ms: i64) {
         if !plan.record_lkg {
             return;
         }
@@ -270,7 +287,7 @@ impl TransformPipeline {
         if let Some(store) = self.lkg.as_ref() {
             if store
                 .put(
-                    session_id,
+                    &plan.scope_key,
                     &plan.identity_hash,
                     &plan.bytes,
                     upstream_status,
@@ -296,14 +313,20 @@ mod tests {
 
     #[async_trait]
     impl Transform for FixedTransform {
-        async fn apply(&self, _input: &TransformInput) -> TransformOutcome {
-            self.0.clone()
+        async fn apply(&self, _input: &TransformInput) -> TransformResult {
+            // Resolves no lineage → the pipeline falls back to the bare session-id
+            // key, so these tests key on "s1" (a parent at epoch 0).
+            TransformResult {
+                outcome: self.0.clone(),
+                conversation_key: None,
+            }
         }
     }
 
     fn identity() -> RequestIdentity {
         RequestIdentity {
             session_id: "s1".to_string(),
+            agent: crate::identity::AgentClass::Parent,
             project_root: Some("/w/p".to_string()),
         }
     }
@@ -340,13 +363,15 @@ mod tests {
             Some(store),
         );
         let raw = b"raw-bytes";
-        let plan = pipe.plan(raw, &identity(), &body(), None, 1000).await;
+        let plan = pipe.plan(raw, &identity(), &body(), 1000).await;
         assert_eq!(plan.bytes, raw);
         assert!(plan.record_lkg);
         assert!(!plan.degraded);
+        // A parent at epoch 0 keys on the bare session-id (backward-compat).
+        assert_eq!(plan.scope_key, "s1");
 
         // After a successful forward, the bytes are recorded as LKG.
-        pipe.record(&plan, "s1", 200, 1000);
+        pipe.record(&plan, 200, 1000);
         let got = pipe
             .lkg
             .as_ref()
@@ -367,12 +392,12 @@ mod tests {
             Some(store),
         );
         let raw = b"raw-bytes";
-        let plan = pipe.plan(raw, &identity(), &body(), None, 1000).await;
+        let plan = pipe.plan(raw, &identity(), &body(), 1000).await;
         assert!(plan.record_lkg);
 
         // 4xx/5xx forwards are LKG-eligible by plan but must not be stored.
-        pipe.record(&plan, "s1", 400, 1000);
-        pipe.record(&plan, "s1", 503, 1000);
+        pipe.record(&plan, 400, 1000);
+        pipe.record(&plan, 503, 1000);
         let got = pipe
             .lkg
             .as_ref()
@@ -395,8 +420,8 @@ mod tests {
             ))),
             Some(Arc::clone(&store)),
         );
-        let plan = healthy.plan(b"raw", &identity(), &body(), None, 1000).await;
-        healthy.record(&plan, "s1", 200, 1000);
+        let plan = healthy.plan(b"raw", &identity(), &body(), 1000).await;
+        healthy.record(&plan, 200, 1000);
 
         // Now a pipeline whose transform is down, sharing the same store.
         let degrading = TransformPipeline::new(
@@ -404,14 +429,10 @@ mod tests {
             Some(store),
         );
         // Degrade on the SEEDED identity → hit.
-        let _ = degrading
-            .plan(b"raw", &identity(), &body(), None, 1001)
-            .await;
+        let _ = degrading.plan(b"raw", &identity(), &body(), 1001).await;
         // Degrade on a DIFFERENT body → miss.
         let other = json!({"model": "m", "messages": [{"role": "user", "content": "different"}]});
-        let _ = degrading
-            .plan(b"raw2", &identity(), &other, None, 1002)
-            .await;
+        let _ = degrading.plan(b"raw2", &identity(), &other, 1002).await;
 
         let (hit, miss, get_fail, put_fail) = degrading.lkg_stats().snapshot();
         assert_eq!(hit, 1, "the seeded identity is a hit");
@@ -431,7 +452,7 @@ mod tests {
             None,
         );
         assert_eq!(pipe.stats().last_unavailable_reason(), None);
-        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
         assert!(plan.degraded);
         assert_eq!(
             pipe.stats().last_unavailable_reason().as_deref(),
@@ -448,10 +469,10 @@ mod tests {
             ))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
         assert_eq!(plan.bytes, b"compacted");
         assert!(plan.record_lkg);
-        pipe.record(&plan, "s1", 200, 1000);
+        pipe.record(&plan, 200, 1000);
         let got = pipe
             .lkg
             .as_ref()
@@ -473,7 +494,7 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
         assert_eq!(plan.bytes, b"last-good-compacted", "should replay LKG");
         assert!(!plan.record_lkg, "degrade path must not record");
         assert!(plan.degraded);
@@ -486,14 +507,12 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe
-            .plan(b"raw-fallback", &identity(), &body(), None, 1000)
-            .await;
+        let plan = pipe.plan(b"raw-fallback", &identity(), &body(), 1000).await;
         assert_eq!(plan.bytes, b"raw-fallback", "should pass through raw");
         assert!(!plan.record_lkg);
         assert!(plan.degraded);
         // record() is a no-op for a degrade plan even if called.
-        pipe.record(&plan, "s1", 200, 1000);
+        pipe.record(&plan, 200, 1000);
         assert!(pipe
             .lkg
             .as_ref()
@@ -510,9 +529,9 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Passthrough)),
             None,
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), None, 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
         assert_eq!(plan.bytes, b"raw");
         assert!(plan.record_lkg);
-        pipe.record(&plan, "s1", 200, 1000); // no panic, no store
+        pipe.record(&plan, 200, 1000); // no panic, no store
     }
 }

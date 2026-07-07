@@ -622,6 +622,25 @@ fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// A Claude-Code-shaped request whose message array GROWS with `turn` — turn N
+/// contains turns `0..=N` as user messages, so each turn is a prefix-extension of the
+/// prior (the append semantics real CC uses). This keeps the lineage stable across
+/// turns (no epoch switch), isolating usage-threading from lineage-switch behavior.
+fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
+    let messages: Vec<serde_json::Value> = (0..=turn)
+        .map(|t| serde_json::json!({ "role": "user", "content": format!("message-{t}") }))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "system": [
+            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
+        ],
+        "messages": messages,
+        "stream": true
+    }))
+    .unwrap()
+}
+
 /// Drive a CC request through the proxy carrying the given session-id header.
 async fn drive_cc_request(proxy_addr: &str, session_id: &str, body: &[u8]) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -813,13 +832,19 @@ async fn usage_signal_across_turns(gzip: bool) {
     let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
 
     // Drive four turns on one stable session, each a Claude-Code-shaped request the
-    // proxy will route to the transform. Between turns the prior response is fully
-    // streamed (drive_cc_request reads to end), so the proxy has flushed and recorded
-    // that turn's usage before the next request is read.
+    // proxy will route to the transform. The turns APPEND (turn N+1's message array
+    // contains turn N's as a prefix), exactly like real Claude Code — so the lineage
+    // never switches and usage threads across turns. (A full-rewrite body every turn
+    // would be read as a `/clear` lineage switch, which correctly starts a fresh
+    // lineage with no carried usage; that is a different behavior, tested elsewhere.)
+    // Between turns the prior response is fully streamed (drive_cc_request reads to
+    // end), so the proxy has flushed and recorded that turn's usage before the next.
     let session = "usage-sess-1";
     for turn in 0..4 {
-        let body = cc_request_body(&project_root_s, &format!("turn-{turn}"));
+        let body = cc_append_request_body(&project_root_s, turn);
         // Retry the first turn until the transform is reached (its route binds lazily).
+        // A retry re-sends the IDENTICAL body, which is not a lineage switch (the array
+        // is unchanged), so retries never perturb the epoch.
         let mut reached = false;
         for _ in 0..40 {
             let before = usage_seen.lock().unwrap().len();

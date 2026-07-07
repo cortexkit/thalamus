@@ -296,22 +296,20 @@ async fn forward(
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             if let Some(identity) = extract_identity(header_refs, &body_json) {
-                // A request with a session-id but no project_root is a
-                // non-compactable sub-request (e.g. title-gen); forward it raw.
-                if identity.project_root.is_some() {
-                    // The token-pressure signal for the transform's fold decision.
-                    // Threaded from the prior turn's observed usage (the usage
-                    // store), so turn 1 is None (no fold, correct) and later turns
-                    // carry the freshest fill.
-                    let usage = state
-                        .usage_store
-                        .as_ref()
-                        .and_then(|u| u.latest(&identity.session_id));
+                // Forward raw (no compaction) when the request is not a compaction
+                // candidate: a sub-request without a project_root (e.g. title-gen), or
+                // an `Untrusted` agent classification (a subagent-marked turn whose id
+                // we cannot trust — it must never key onto the parent lineage).
+                if identity.project_root.is_some() && identity.agent.is_compactable() {
+                    // The transform resolves the conversation lineage and reads the
+                    // token-pressure signal under that key itself (a subagent and a
+                    // post-`/clear` lineage each read their OWN fill), so usage is no
+                    // longer looked up here.
                     let plan = pipeline
-                        .plan(&body_bytes, &identity, &body_json, usage, now_ms() as i64)
+                        .plan(&body_bytes, &identity, &body_json, now_ms() as i64)
                         .await;
                     forward_bytes = Bytes::from(plan.bytes.clone());
-                    forward_plan = Some((identity.session_id.clone(), plan));
+                    forward_plan = Some(plan);
                 }
             }
         }
@@ -360,23 +358,23 @@ async fn forward(
     }
 
     // Record last-known-good: a healthy transform decision the upstream accepted
-    // becomes the LKG for this identity. A degrade-path forward records nothing.
-    if let (Some(pipeline), Some((session_id, plan))) = (pipeline.as_ref(), forward_plan.as_ref()) {
-        pipeline.record(
-            plan,
-            session_id,
-            resp_parts.status.as_u16(),
-            now_ms() as i64,
-        );
+    // becomes the LKG for this identity. A degrade-path forward records nothing. The
+    // plan carries its own resolved scope key, so the record lands under exactly the
+    // lineage the lookup used.
+    if let (Some(pipeline), Some(plan)) = (pipeline.as_ref(), forward_plan.as_ref()) {
+        pipeline.record(plan, resp_parts.status.as_u16(), now_ms() as i64);
     }
 
     // Stream the response back through a tee that captures the verbatim bytes and
     // flushes the response capture (and records the session's usage) at end-of-stream.
+    // Usage is recorded under the plan's resolved scope key (the same lineage the
+    // request bound to), so a subagent's / a post-`/clear` lineage's fill is tracked
+    // separately, never folded into the parent's.
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        forward_plan.as_ref().map(|(session_id, _)| {
+        forward_plan.as_ref().map(|plan| {
             (
                 store.clone(),
-                session_id.clone(),
+                plan.scope_key.clone(),
                 state.context_limit_tokens,
             )
         })
@@ -492,9 +490,11 @@ pub struct TeeBody {
     status: u16,
     resp_headers: Vec<(String, String)>,
     flushed: bool,
-    /// When set, the accumulated body's `message_start` usage is recorded for
-    /// `session_id` on end-of-stream (the transform's fold pressure signal), using
-    /// the third element as the context-limit denominator.
+    /// When set, the accumulated body's `message_start` usage is recorded under the
+    /// conversation SCOPE KEY on end-of-stream (the transform's fold pressure signal),
+    /// using the third element as the context-limit denominator. Keying on the scope
+    /// key (not the bare session-id) is what keeps a subagent's / a post-`/clear`
+    /// lineage's fill separate from the parent's.
     usage_record: Option<(UsageStore, String, u64)>,
 }
 
@@ -555,10 +555,10 @@ impl TeeBody {
         // Record the turn's usage for the session so the NEXT turn's request carries
         // the transform's fold pressure signal. Only on a successful response.
         if self.status == 200 {
-            if let Some((store, session_id, context_limit)) = &self.usage_record {
+            if let Some((store, scope_key, context_limit)) = &self.usage_record {
                 let enc = self.content_encoding().map(|s| s.to_string());
                 store.record_from_response(
-                    session_id,
+                    scope_key,
                     &self.accumulated,
                     enc.as_deref(),
                     *context_limit,

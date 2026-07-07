@@ -24,6 +24,7 @@ pub mod byte_splice;
 pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
+pub mod conversation_key;
 pub mod failure;
 pub mod identity;
 pub mod lkg;
@@ -43,8 +44,9 @@ pub use cache_probe::{
 };
 pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
+pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use failure::{FailureSink, FailureState};
-pub use identity::{extract_identity, RequestIdentity, HARNESS_CLAUDE_CODE};
+pub use identity::{extract_identity, AgentClass, RequestIdentity, HARNESS_CLAUDE_CODE};
 pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore};
 pub use mid::{assign_mids, content_fingerprint, AssignedMid, MidStore, PinnedMid};
 pub use pipeline::{ForwardPlan, LkgStats, TransformPipeline, TransformStats};
@@ -54,6 +56,6 @@ pub use proxy::{
 };
 pub use splice::{check_splice, ArcKind, ArcRef, ArcRole, SpliceElement, SpliceError};
 pub use transform::{
-    IdentityTransform, Transform, TransformInput, TransformOutcome, TransformUsage,
+    IdentityTransform, Transform, TransformInput, TransformOutcome, TransformResult, TransformUsage,
 };
 pub use usage_store::UsageStore;

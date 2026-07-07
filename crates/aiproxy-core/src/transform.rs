@@ -30,15 +30,28 @@ pub struct TransformUsage {
 pub struct TransformInput {
     /// The raw request body bytes (the self-contained Anthropic request).
     pub body: Vec<u8>,
-    /// The compaction session key (the wire session-id).
+    /// The compaction session key (the wire session-id) — the FIRST component of the
+    /// conversation key, shared by a parent and all its subagents.
     pub session_id: String,
+    /// The subagent id for a subagent turn, `None` for a parent — the SECOND
+    /// component of the conversation key (the epoch is the third, resolved inside the
+    /// transform against the durable lineage state). An `Untrusted` request is
+    /// guarded out before the transform runs, so only parent/subagent reach here.
+    pub agent_id: Option<String>,
     /// The project root scope (the working directory), when present.
     pub project_root: Option<String>,
-    /// The token-pressure signal for the transform's fold/emergency decisions
-    /// (the freshest usage observed for this session — turn N carries turn N-1's).
-    /// `None` on the first turn / when no usage has been observed yet; the
-    /// transform reads 0% fill and does not fold, which is correct for turn 1.
-    pub usage: Option<TransformUsage>,
+}
+
+/// The transform's result: its forwarding decision plus the conversation key it
+/// resolved the request under. The key flows back to the pipeline so LKG, usage, and
+/// the post-forward record all key on the SAME lineage the transform bound to MC.
+/// `conversation_key` is `None` for a transform that resolves no lineage (the
+/// identity transform / no store), in which case the pipeline falls back to the bare
+/// session-id (backward-compatible).
+#[derive(Debug, Clone)]
+pub struct TransformResult {
+    pub outcome: TransformOutcome,
+    pub conversation_key: Option<String>,
 }
 
 /// The transform's decision for one request.
@@ -78,7 +91,7 @@ impl TransformOutcome {
 /// forward it (or report unavailable).
 #[async_trait]
 pub trait Transform: Send + Sync {
-    async fn apply(&self, input: &TransformInput) -> TransformOutcome;
+    async fn apply(&self, input: &TransformInput) -> TransformResult;
 }
 
 /// The identity transform: healthy, always declines to rewrite. This is the P1
@@ -89,8 +102,13 @@ pub struct IdentityTransform;
 
 #[async_trait]
 impl Transform for IdentityTransform {
-    async fn apply(&self, _input: &TransformInput) -> TransformOutcome {
-        TransformOutcome::Passthrough
+    async fn apply(&self, _input: &TransformInput) -> TransformResult {
+        // The identity transform resolves no lineage: the pipeline falls back to the
+        // bare session-id key (backward-compatible).
+        TransformResult {
+            outcome: TransformOutcome::Passthrough,
+            conversation_key: None,
+        }
     }
 }
 
@@ -101,16 +119,19 @@ mod tests {
     #[tokio::test]
     async fn identity_always_passes_through() {
         let t = IdentityTransform;
-        let out = t
+        let result = t
             .apply(&TransformInput {
                 body: b"{}".to_vec(),
                 session_id: "s1".to_string(),
+                agent_id: None,
                 project_root: Some("/w/p".to_string()),
-                usage: None,
             })
             .await;
-        assert_eq!(out, TransformOutcome::Passthrough);
-        assert!(out.is_healthy());
+        assert_eq!(result.outcome, TransformOutcome::Passthrough);
+        assert!(result.outcome.is_healthy());
+        // The identity transform resolves no lineage → the pipeline falls back to the
+        // bare session-id key.
+        assert_eq!(result.conversation_key, None);
     }
 
     #[test]

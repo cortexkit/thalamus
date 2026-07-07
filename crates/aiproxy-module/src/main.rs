@@ -210,6 +210,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         status,
         &failure,
         &pipeline_slot,
+        usage_store.clone(),
     )
     .await;
     drop(tx);
@@ -363,6 +364,7 @@ async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, Mo
     Ok(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
@@ -370,6 +372,7 @@ async fn module_loop<R>(
     status: Arc<StatusView>,
     failure: &Arc<Mutex<FailureSink>>,
     pipeline_slot: &PipelineSlot,
+    usage_store: Option<UsageStore>,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
@@ -420,7 +423,13 @@ where
             // degrades to pass-through (better an uncompacted turn than a dead
             // proxy), recorded in the failure state.
             if let Some(target) = config.transform_target.as_deref() {
-                match install_pipeline(config, target, Arc::clone(&store)).await {
+                // usage_store is Some whenever a transform target is configured (both
+                // are gated on transform_target), so the transform and the proxy share
+                // the one instance.
+                let usage_for_transform = usage_store.as_ref().cloned().unwrap_or_default();
+                match install_pipeline(config, target, Arc::clone(&store), usage_for_transform)
+                    .await
+                {
                     Ok((pipeline, deadline_stats)) => {
                         if let Ok(mut slot) = status.transform_stats.lock() {
                             *slot = Some(pipeline.stats());
@@ -570,13 +579,23 @@ async fn install_pipeline(
     config: &ModuleConfig,
     target: &str,
     lkg: Arc<LkgStore>,
+    usage_store: UsageStore,
 ) -> Result<(TransformPipeline, Arc<DeadlineStats>), ModuleError> {
     let consumer = SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
         .await
         .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?;
     let mids = MidStore::from_shared(lkg.shared_store())
         .map_err(|e| ModuleError::Message(format!("mid store open: {e:?}")))?;
-    let transform = SubcTransform::new(Arc::new(consumer), target.to_string(), Arc::new(mids));
+    // The transform reads token-pressure under the RESOLVED conversation key, so it
+    // shares the SAME usage store the proxy records responses into (the proxy records
+    // by the plan's scope key, the transform reads by the resolved key — one store,
+    // one keying).
+    let transform = SubcTransform::new(
+        Arc::new(consumer),
+        target.to_string(),
+        Arc::new(mids),
+        usage_store,
+    );
     // Capture the deadline-trip counters before boxing the transform behind
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
     let deadline_stats = transform.deadline_stats();

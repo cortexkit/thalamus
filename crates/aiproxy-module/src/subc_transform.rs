@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use aiproxy_core::{
     byte_splice::{locate_messages, splice_messages_prefix, SummaryMessage},
     check_splice, MidStore, SpliceElement, Transform, TransformInput, TransformOutcome,
-    TransformUsage,
+    TransformResult, TransformUsage, UsageStore,
 };
 use async_trait::async_trait;
 use llmr_ck::{CkMessage, Role};
@@ -159,6 +159,12 @@ pub struct SubcTransform {
     module_id: String,
     call_opts: CallOptions,
     mids: Arc<MidStore>,
+    /// The per-conversation token-pressure store, read by the RESOLVED conversation
+    /// key (not the bare session-id) so a subagent and a post-`/clear` lineage read
+    /// their own fill, never the parent's. The stored `TransformUsage` already
+    /// carries its context-limit denominator (baked in at record time), so no
+    /// separate limit is needed here.
+    usage_store: UsageStore,
     deadline_stats: Arc<DeadlineStats>,
 }
 
@@ -167,6 +173,7 @@ impl SubcTransform {
         consumer: Arc<SubcConsumer>,
         module_id: impl Into<String>,
         mids: Arc<MidStore>,
+        usage_store: UsageStore,
     ) -> Self {
         Self {
             consumer,
@@ -176,6 +183,7 @@ impl SubcTransform {
             // before every call, never used as-is.
             call_opts: CallOptions::default(),
             mids,
+            usage_store,
             deadline_stats: Arc::new(DeadlineStats::default()),
         }
     }
@@ -191,7 +199,13 @@ impl SubcTransform {
         }
     }
 
-    fn identity(&self, input: &TransformInput) -> BindIdentity {
+    /// Build the magic-context bind identity on the RESOLVED conversation key — the
+    /// composite `(session_id, agent_id?, epoch)`, not the bare session-id. This is
+    /// the load-bearing propagation: magic-context scopes its per-conversation
+    /// boundary/frozen-set on `session`, so binding on the composite is what keeps a
+    /// parent, its subagents, and a post-`/clear` lineage as SEPARATE conversations
+    /// to magic-context — the piece that closes the silent-truncation path.
+    fn bind_identity(&self, key: &str, input: &TransformInput) -> BindIdentity {
         BindIdentity {
             project_root: input
                 .project_root
@@ -199,18 +213,33 @@ impl SubcTransform {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default(),
             harness: HARNESS_CLAUDE_CODE.to_string(),
-            session: input.session_id.clone(),
+            session: key.to_string(),
         }
     }
 }
 
 #[async_trait]
 impl Transform for SubcTransform {
-    async fn apply(&self, input: &TransformInput) -> TransformOutcome {
+    async fn apply(&self, input: &TransformInput) -> TransformResult {
+        let agent_id = input.agent_id.as_deref();
+
+        // A degrade before the lineage is resolved still needs a scope key for the
+        // LKG lookup: use the CURRENT lineage key (a read-only epoch lookup, no switch
+        // detection — a pre-decode failure is never a lineage switch). `None` only if
+        // even that store read fails, in which case the pipeline falls back to the
+        // bare session-id.
+        let degrade = |outcome: TransformOutcome| TransformResult {
+            conversation_key: self
+                .mids
+                .current_conversation_key(&input.session_id, agent_id)
+                .ok(),
+            outcome,
+        };
+
         // 1. decode the intercepted request into CK. Structural garbage → degrade.
         let decoded = match anthropic_decode::decode(&input.body) {
             Ok(d) => d,
-            Err(e) => return TransformOutcome::Unavailable(format!("decode: {e}")),
+            Err(e) => return degrade(TransformOutcome::Unavailable(format!("decode: {e}"))),
         };
 
         // 2. strip the leading Role::System run decode prepends — submit
@@ -231,17 +260,25 @@ impl Transform for SubcTransform {
             strip_transport_cache_directives(msg);
         }
 
-        // 3. assign per-message mids from marker-insensitive CK fingerprints.
+        // 3. Resolve the conversation lineage AND assign mids in one atomic step. For
+        //    a parent this runs switch-detection (a `/clear` bumps the epoch and forks
+        //    the key BEFORE the bind below); a subagent reads the parent's epoch. The
+        //    resolved key is THE scope key for the MC bind, usage, and LKG.
         let fps: Vec<String> = conversation.iter().map(content_fingerprint_ck).collect();
-        let assigned = match self
-            .mids
-            .assign_and_persist_fps(&input.session_id, &fps, now_ms())
-        {
-            Ok(a) => a,
-            Err(e) => return TransformOutcome::Unavailable(format!("mid assign: {e:?}")),
-        };
+        let resolved =
+            match self
+                .mids
+                .resolve_and_assign_fps(&input.session_id, agent_id, &fps, now_ms())
+            {
+                Ok(r) => r,
+                Err(e) => return degrade(TransformOutcome::Unavailable(format!("lineage: {e:?}"))),
+            };
+        let key = resolved.conversation_key;
+        let assigned = resolved.assigned;
 
-        // 4. build + send the v2 request.
+        // 4. Read the token-pressure signal under the RESOLVED key (a fresh lineage
+        //    reads no stale fill), and build + send the v2 request keyed on it.
+        let usage = self.usage_store.latest(&key);
         let messages: Vec<WireMessage> = conversation
             .iter()
             .zip(&assigned)
@@ -256,25 +293,30 @@ impl Transform for SubcTransform {
             kind: "transform",
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
-            session_id: &input.session_id,
+            session_id: &key,
             render_config: format!("{SERIALIZER_PROFILE}\u{241f}claude-code"),
             full_array_fingerprint: Some(fingerprint.clone()),
             messages,
-            usage: input.usage.map(|u| WireUsage {
+            usage: usage.map(|u| WireUsage {
                 current_total_input_tokens: u.current_total_input_tokens,
                 context_limit_tokens: u.context_limit_tokens,
             }),
         };
         let body = match serde_json::to_vec(&request) {
             Ok(b) => b,
-            Err(e) => return TransformOutcome::Unavailable(format!("encode request: {e}")),
+            Err(e) => {
+                return TransformResult {
+                    outcome: TransformOutcome::Unavailable(format!("encode request: {e}")),
+                    conversation_key: Some(key),
+                }
+            }
         };
 
         // Fill-tiered deadline: a wedged transform below emergency fill must fail
         // open fast (raw passthrough is safe there), while the emergency inline fold
         // keeps its long budget (raw would overflow). The budget is set as the SDK
         // call timeout, and a trip is attributed to its tier for observability.
-        let (budget, is_emergency) = request_budget(input.usage);
+        let (budget, is_emergency) = request_budget(usage);
         let call_opts = CallOptions {
             timeout: budget,
             ..self.call_opts.clone()
@@ -282,7 +324,12 @@ impl Transform for SubcTransform {
         let started = Instant::now();
         let resp_bytes = match self
             .consumer
-            .call(self.target(), self.identity(input), body, call_opts)
+            .call(
+                self.target(),
+                self.bind_identity(&key, input),
+                body,
+                call_opts,
+            )
             .await
         {
             Ok(b) => b,
@@ -292,10 +339,13 @@ impl Transform for SubcTransform {
             // degrades the same way, so a catch-all maps them all to Unavailable — and
             // keeps this compiling if the sibling CallError enum gains new variants.
             Err(CallError::Module(err)) => {
-                return TransformOutcome::Unavailable(format!(
-                    "transform error: {} — {}",
-                    err.code, err.message
-                ))
+                return TransformResult {
+                    outcome: TransformOutcome::Unavailable(format!(
+                        "transform error: {} — {}",
+                        err.code, err.message
+                    )),
+                    conversation_key: Some(key),
+                }
             }
             Err(other) => {
                 // Attribute a deadline trip to its tier: an error at/after the budget
@@ -310,16 +360,30 @@ impl Transform for SubcTransform {
                     };
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                return TransformOutcome::Unavailable(format!("transform call failed: {other}"));
+                return TransformResult {
+                    outcome: TransformOutcome::Unavailable(format!(
+                        "transform call failed: {other}"
+                    )),
+                    conversation_key: Some(key),
+                };
             }
         };
         let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
             Ok(r) => r,
-            Err(e) => return TransformOutcome::Unavailable(format!("decode response: {e}")),
+            Err(e) => {
+                return TransformResult {
+                    outcome: TransformOutcome::Unavailable(format!("decode response: {e}")),
+                    conversation_key: Some(key),
+                }
+            }
         };
 
         // 5. plan the byte-splice from the response (pure).
-        plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp)
+        let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp);
+        TransformResult {
+            outcome,
+            conversation_key: Some(key),
+        }
     }
 }
 

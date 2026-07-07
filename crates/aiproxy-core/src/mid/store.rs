@@ -17,13 +17,27 @@ use cortexkit_store::{Migration, SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::mid::assign::{assign_mids, content_fingerprint, AssignedMid, PinnedMid};
+use crate::conversation_key::conversation_key;
+use crate::mid::assign::{assign_mids, content_fingerprint, AssignedMid, MidAssignment, PinnedMid};
+
+/// The outcome of resolving a request's lineage: the composite conversation key to
+/// use for EVERY per-conversation store (LKG, mids, usage) and the MC bind, the
+/// assigned mids for this pass, the resolved epoch, and whether this request was a
+/// lineage switch (a `/clear` / native-compaction that minted a new epoch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLineage {
+    pub conversation_key: String,
+    pub assigned: Vec<AssignedMid>,
+    pub epoch: u64,
+    pub switched: bool,
+}
 
 const MID_NAMESPACE: &str = "mid";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "
         CREATE TABLE mid_sidecar (
             session_id    TEXT PRIMARY KEY,
             next_ordinal  INTEGER NOT NULL,
@@ -31,7 +45,26 @@ const MIGRATIONS: &[Migration] = &[Migration {
             updated_at_ms INTEGER NOT NULL
         );
     ",
-}];
+    },
+    Migration {
+        version: 2,
+        // The parent-lineage epoch: one row per CC `session_id`, holding the current
+        // lineage generation. Bumped only by a parent `/clear` / native-compaction
+        // (a non-prefix array rewrite); read by BOTH parent and subagent key
+        // derivation so a parent `/clear` advances future subagent keys too. Keyed by
+        // `session_id` alone (NOT the composite) precisely because it is the shared
+        // per-session generation counter. The `mid_sidecar.session_id` column now
+        // holds the full conversation_key (a bare parent at epoch 0 == the raw
+        // session_id, so existing rows remain valid — the backward-compat no-op).
+        statements: "
+        CREATE TABLE lineage_epoch (
+            session_id    TEXT PRIMARY KEY,
+            current_epoch INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+    ",
+    },
+];
 
 /// A serializable pinned entry (the on-disk form of [`PinnedMid`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,35 +105,102 @@ impl MidStore {
     }
 
     /// Assign mids from the current messages' pre-computed content fingerprints
-    /// (in array order), persisting the advanced pin state for `session_id`. This
-    /// is the primary interface: the caller computes fingerprints on whatever
-    /// representation it holds, so mid assignment can share one fingerprint basis
-    /// with the caller's other content checks. Atomic (load + compute + store under
-    /// the store mutex).
+    /// (in array order), persisting the advanced pin state under `key` (the
+    /// conversation key). This is the primary interface: the caller computes
+    /// fingerprints on whatever representation it holds, so mid assignment can share
+    /// one fingerprint basis with the caller's other content checks. Atomic (load +
+    /// compute + store under the store mutex).
     pub fn assign_and_persist_fps(
         &self,
-        session_id: &str,
+        key: &str,
         current_fps: &[String],
         now_ms: i64,
     ) -> Result<Vec<AssignedMid>, StoreError> {
         self.store.with_conn(|conn| {
-            let prior = load_pins(conn, session_id)?;
-            let next_ordinal = load_next_ordinal(conn, session_id)?;
+            let prior = load_pins(conn, key)?;
+            let next_ordinal = load_next_ordinal(conn, key)?;
+            let result = assign_mids(&prior, current_fps, next_ordinal);
+            persist_pins(conn, key, &result, now_ms)?;
+            Ok(result.assigned)
+        })
+    }
+
+    /// Resolve the conversation lineage AND assign mids in ONE atomic transaction —
+    /// the composite-key entry point that replaces bare-session keying.
+    ///
+    /// `agent_id` is `None` for a PARENT turn (switch-detection runs), `Some(hex)`
+    /// for a SUBAGENT (reads the parent's current epoch, never bumps — a subagent
+    /// cannot `/clear`). An `Untrusted` request is caller-guarded and never reaches
+    /// here.
+    ///
+    /// The whole read→decide→write runs under one store-mutex-held connection, so a
+    /// switch's epoch bump and the fresh-lineage pin write commit together — no
+    /// interleaving request can observe a half-applied switch.
+    ///
+    /// PARENT sequence: read the session's current epoch `E`, load pins under the
+    /// current key, run `assign_mids` to get `match_len`. If `match_len < prior.len()
+    /// && match_len < current.len()` (a non-prefix rewrite = `/clear` /
+    /// native-compaction), BUMP: `E' = max(now_ms, E+1)`, persist the epoch, then
+    /// assign the fresh lineage against an EMPTY prior and write pins under the NEW
+    /// key — nothing is written under the old key. Otherwise (append or
+    /// prefix-preserving revert) keep `E` and persist pins under the current key.
+    pub fn resolve_and_assign_fps(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        current_fps: &[String],
+        now_ms: i64,
+    ) -> Result<ResolvedLineage, StoreError> {
+        self.store.with_conn(|conn| {
+            let epoch = load_epoch(conn, session_id)?;
+
+            // A subagent reads the parent's current epoch and never runs
+            // switch-detection (it cannot start a new lineage).
+            if let Some(agent_id) = agent_id {
+                let key = conversation_key(session_id, Some(agent_id), epoch);
+                let prior = load_pins(conn, &key)?;
+                let next_ordinal = load_next_ordinal(conn, &key)?;
+                let result = assign_mids(&prior, current_fps, next_ordinal);
+                persist_pins(conn, &key, &result, now_ms)?;
+                return Ok(ResolvedLineage {
+                    conversation_key: key,
+                    assigned: result.assigned,
+                    epoch,
+                    switched: false,
+                });
+            }
+
+            // Parent: run switch-detection against the current-epoch key.
+            let key_current = conversation_key(session_id, None, epoch);
+            let prior = load_pins(conn, &key_current)?;
+            let next_ordinal = load_next_ordinal(conn, &key_current)?;
             let result = assign_mids(&prior, current_fps, next_ordinal);
 
-            let rows: Vec<PinRow> = result.pinned.iter().map(PinRow::from).collect();
-            let pins_json = serde_json::to_string(&rows)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            conn.execute(
-                "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(session_id) DO UPDATE SET \
-                   next_ordinal = excluded.next_ordinal, \
-                   pins_json = excluded.pins_json, \
-                   updated_at_ms = excluded.updated_at_ms",
-                (session_id, result.next_ordinal, &pins_json, now_ms),
-            )?;
-            Ok(result.assigned)
+            let is_switch =
+                result.match_len < result.prior_len && result.match_len < current_fps.len();
+            if !is_switch {
+                persist_pins(conn, &key_current, &result, now_ms)?;
+                return Ok(ResolvedLineage {
+                    conversation_key: key_current,
+                    assigned: result.assigned,
+                    epoch,
+                    switched: false,
+                });
+            }
+
+            // Lineage switch: bump the epoch (persisted BEFORE the key is used for
+            // any downstream bind), then start a fresh lineage under the new key.
+            let new_epoch = std::cmp::max(now_ms as u64, epoch + 1);
+            persist_epoch(conn, session_id, new_epoch, now_ms)?;
+            let key_new = conversation_key(session_id, None, new_epoch);
+            let fresh = assign_mids(&[], current_fps, 0);
+            persist_pins(conn, &key_new, &fresh, now_ms)?;
+            Ok(ResolvedLineage {
+                conversation_key: key_new,
+                assigned: fresh.assigned,
+                epoch: new_epoch,
+                switched: true,
+            })
         })
     }
 
@@ -117,9 +217,29 @@ impl MidStore {
         self.assign_and_persist_fps(session_id, &fps, now_ms)
     }
 
-    /// The pinned entries for a session (for tests / observability).
-    pub fn pins(&self, session_id: &str) -> Result<Vec<PinnedMid>, StoreError> {
-        self.store.with_conn(|conn| load_pins(conn, session_id))
+    /// The current conversation key WITHOUT switch-detection — a read-only lookup of
+    /// the session's current epoch composed into the key.
+    ///
+    /// Used on the degrade path where the body could NOT be decoded (so there are no
+    /// fingerprints to run `match_len` against, and thus no switch to detect): the
+    /// request still needs a stable key to look up its last-known-good under, and the
+    /// CURRENT lineage's key is exactly right — a decode failure is a same-turn retry
+    /// or a malformed body, never a lineage switch (a switch requires a valid array to
+    /// compare). Never mutates the epoch.
+    pub fn current_conversation_key(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<String, StoreError> {
+        self.store.with_conn(|conn| {
+            let epoch = load_epoch(conn, session_id)?;
+            Ok(conversation_key(session_id, agent_id, epoch))
+        })
+    }
+
+    /// The pinned entries for a conversation key (for tests / observability).
+    pub fn pins(&self, key: &str) -> Result<Vec<PinnedMid>, StoreError> {
+        self.store.with_conn(|conn| load_pins(conn, key))
     }
 }
 
@@ -138,15 +258,67 @@ fn load_pins(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<
     Ok(rows.into_iter().map(PinnedMid::from).collect())
 }
 
-fn load_next_ordinal(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<u64> {
+fn load_next_ordinal(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<u64> {
     let n: Option<i64> = conn
         .query_row(
             "SELECT next_ordinal FROM mid_sidecar WHERE session_id = ?1",
+            (key,),
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(n.unwrap_or(0) as u64)
+}
+
+/// Persist the advanced pin state for a conversation key.
+fn persist_pins(
+    conn: &rusqlite::Connection,
+    key: &str,
+    result: &MidAssignment,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let rows: Vec<PinRow> = result.pinned.iter().map(PinRow::from).collect();
+    let pins_json = serde_json::to_string(&rows)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    conn.execute(
+        "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+           next_ordinal = excluded.next_ordinal, \
+           pins_json = excluded.pins_json, \
+           updated_at_ms = excluded.updated_at_ms",
+        (key, result.next_ordinal, &pins_json, now_ms),
+    )?;
+    Ok(())
+}
+
+/// Load the current parent-lineage epoch for a session (0 = never switched).
+fn load_epoch(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<u64> {
+    let n: Option<i64> = conn
+        .query_row(
+            "SELECT current_epoch FROM lineage_epoch WHERE session_id = ?1",
             (session_id,),
             |r| r.get(0),
         )
         .ok();
     Ok(n.unwrap_or(0) as u64)
+}
+
+/// Persist the parent-lineage epoch for a session.
+fn persist_epoch(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    epoch: u64,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+           current_epoch = excluded.current_epoch, \
+           updated_at_ms = excluded.updated_at_ms",
+        (session_id, epoch, now_ms),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -176,6 +348,147 @@ mod tests {
 
     fn msg(text: &str) -> Value {
         json!({"role": "user", "content": text})
+    }
+
+    /// Content fingerprints for a list of message texts (the caller's basis).
+    fn fps(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|t| content_fingerprint(&msg(t))).collect()
+    }
+
+    #[test]
+    fn parent_append_does_not_switch_epoch() {
+        let store = MidStore::from_shared(temp_store("append")).unwrap();
+        let r1 = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        assert!(!r1.switched);
+        assert_eq!(r1.epoch, 0);
+        // Bare session_id at epoch 0 (backward-compat).
+        assert_eq!(r1.conversation_key, "sid");
+
+        // Append: prior is a prefix of current → no switch, key unchanged.
+        let r2 = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1001)
+            .unwrap();
+        assert!(!r2.switched);
+        assert_eq!(r2.conversation_key, "sid");
+        assert_eq!(
+            r2.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn prefix_preserving_revert_does_not_switch() {
+        let store = MidStore::from_shared(temp_store("revert")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1000)
+            .unwrap();
+        // Revert: current [a,b] IS a prefix of prior [a,b,c] → NOT a switch (MC's
+        // surviving-prefix arm handles it).
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1001)
+            .unwrap();
+        assert!(!r.switched, "a prefix-preserving revert must not switch");
+        assert_eq!(r.epoch, 0);
+        assert_eq!(r.conversation_key, "sid");
+    }
+
+    #[test]
+    fn non_prefix_rewrite_switches_epoch_and_forks_key() {
+        let store = MidStore::from_shared(temp_store("clear")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1000)
+            .unwrap();
+        // /clear: new array [x] shares NO prefix with [a,b,c] → switch. Epoch bumps
+        // to max(now_ms, 1) = now_ms, and the key forks to the new epoch.
+        let now = 1_783_420_000_000_i64;
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x"]), now)
+            .unwrap();
+        assert!(r.switched, "a non-prefix rewrite must switch");
+        assert_eq!(r.epoch, now as u64);
+        assert_eq!(r.conversation_key, format!("sid\u{241f}{now}"));
+        // The fresh lineage starts at ordinal 0 (nothing carried from the old one).
+        assert_eq!(
+            r.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        // The old-key pins are untouched: re-resolving the OLD key (epoch 0, i.e.
+        // bare "sid") would still see [a,b,c]'s state, proving nothing was written
+        // under it during the switch. The new epoch is now durable.
+        let epoch_after = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x", "y"]), now + 1)
+            .unwrap();
+        assert!(
+            !epoch_after.switched,
+            "extending the new lineage is an append"
+        );
+        assert_eq!(
+            epoch_after.epoch, now as u64,
+            "epoch persisted across passes"
+        );
+        assert_eq!(epoch_after.conversation_key, format!("sid\u{241f}{now}"));
+    }
+
+    #[test]
+    fn subagent_reads_parent_epoch_and_never_switches() {
+        let store = MidStore::from_shared(temp_store("subagent")).unwrap();
+        // Parent /clear first → parent epoch is now `now`.
+        let now = 1_783_420_000_000_i64;
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        let sw = store
+            .resolve_and_assign_fps("sid", None, &fps(&["z"]), now)
+            .unwrap();
+        assert!(sw.switched);
+
+        // A subagent keyed under the SAME session reads the parent's current epoch,
+        // and even a non-prefix subagent array does NOT bump (subagents can't /clear).
+        let sub = store
+            .resolve_and_assign_fps("sid", Some("a4668d5e"), &fps(&["sub1"]), now + 1)
+            .unwrap();
+        assert!(!sub.switched, "a subagent never switches the lineage epoch");
+        assert_eq!(sub.epoch, now as u64, "subagent reads the parent's epoch");
+        assert_eq!(
+            sub.conversation_key,
+            format!("sid\u{241f}a4668d5e\u{241f}{now}"),
+            "subagent key carries the parent's current epoch"
+        );
+
+        // A second, distinct subagent gets a distinct key at the same epoch.
+        let sub2 = store
+            .resolve_and_assign_fps("sid", Some("ab31d7e1"), &fps(&["sub2"]), now + 2)
+            .unwrap();
+        assert_ne!(sub.conversation_key, sub2.conversation_key);
+    }
+
+    #[test]
+    fn epoch_persists_across_store_reopen() {
+        // The epoch must survive a proxy restart (it's the durable generation the MC
+        // bind depends on). Reopen the same on-disk store and confirm the epoch and
+        // key are recovered, not reset.
+        let shared = temp_store("reopen");
+        let now = 1_783_420_000_000_i64;
+        {
+            let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+            store
+                .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+                .unwrap();
+            let sw = store
+                .resolve_and_assign_fps("sid", None, &fps(&["q"]), now)
+                .unwrap();
+            assert!(sw.switched);
+        }
+        // Re-attach (same Arc'd store handle stands in for a reopen of the same db).
+        let store2 = MidStore::from_shared(shared).unwrap();
+        let r = store2
+            .resolve_and_assign_fps("sid", None, &fps(&["q", "r"]), now + 5)
+            .unwrap();
+        assert_eq!(r.epoch, now as u64, "epoch recovered, not reset to 0");
+        assert_eq!(r.conversation_key, format!("sid\u{241f}{now}"));
     }
 
     #[test]
