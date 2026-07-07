@@ -22,7 +22,10 @@ use std::{
     convert::Infallible,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
 };
 
@@ -193,6 +196,16 @@ pub struct ProxyState {
     /// [`DEFAULT_CONTEXT_LIMIT_TOKENS`]; set lower for a bounded fold-demonstration
     /// drive (scales the denominator, never the measured token count).
     pub context_limit_tokens: u64,
+    /// Counts SUBAGENT-marked requests that yielded NO `project_root` — i.e. we
+    /// recognized the turn as a subagent (via `cc_is_subagent`) but could not parse
+    /// its working directory, so it fell through to raw pass-through instead of being
+    /// compacted. A subagent always runs inside the project directory, so a miss here
+    /// is definitionally a prompt-format drift (exactly the class that made subagents
+    /// silently non-compactable once). Surfaced on `proxy.status` so the next CC
+    /// format change shows up as a metric, not as silently-raw subagents. Parents are
+    /// deliberately NOT counted: a parent's first small-prompt turn legitimately
+    /// carries no working-directory line, which would false-positive the tripwire.
+    pub subagent_parse_miss: Arc<AtomicU64>,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -309,6 +322,14 @@ async fn forward(
                 // candidate: a sub-request without a project_root (e.g. title-gen), or
                 // an `Untrusted` agent classification (a subagent-marked turn whose id
                 // we cannot trust — it must never key onto the parent lineage).
+                // Drift tripwire: a subagent we recognized but whose working directory
+                // we could not parse falls through to raw here. Count it (never a
+                // parent — see `subagent_parse_miss`) so the miss is observable.
+                if identity.project_root.is_none()
+                    && matches!(identity.agent, AgentClass::Subagent(_))
+                {
+                    state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
+                }
                 if identity.project_root.is_some() && identity.agent.is_compactable() {
                     // The transform resolves the conversation lineage and reads the
                     // token-pressure signal under that key itself (a subagent and a

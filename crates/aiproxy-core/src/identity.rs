@@ -213,15 +213,28 @@ pub fn project_root_from_system(body: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// Find `Primary working directory: <path>` in a block of text, returning the
-/// trimmed path.
+/// Find the working-directory line and return the trimmed path. Claude Code carries
+/// it in two shapes depending on the prompt: a PARENT turn uses
+/// `- Primary working directory: <path>`, while a SUBAGENT turn uses the shorter
+/// `Working directory: <path>`. Accept BOTH.
+///
+/// Anchoring on the line START (after stripping a leading list marker), not a
+/// substring `find`, is deliberate: the prompt contains prose like "the current
+/// working directory" elsewhere, and a substring match on "working directory" would
+/// misfire on it. Requiring the label to begin the line — with `:` immediately after
+/// — restricts the match to the two real directives.
 fn scan_working_directory(text: &str) -> Option<String> {
-    const MARKER: &str = "Primary working directory:";
     for line in text.lines() {
-        if let Some(idx) = line.find(MARKER) {
-            let after = line[idx + MARKER.len()..].trim();
-            if !after.is_empty() {
-                return Some(after.to_string());
+        // Strip a leading list marker / indentation so the parent's "- " and the
+        // subagent's bare line normalize to the same starting point.
+        let labeled = line.trim_start_matches(['-', ' ', '\t']);
+        let path = labeled
+            .strip_prefix("Primary working directory:")
+            .or_else(|| labeled.strip_prefix("Working directory:"));
+        if let Some(path) = path {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
             }
         }
     }
@@ -475,6 +488,72 @@ mod tests {
         let id = extract_identity(headers, &subagent_body()).unwrap();
         assert_eq!(id.agent, AgentClass::Untrusted);
         assert!(!id.agent.is_compactable());
+    }
+
+    #[test]
+    fn real_subagent_now_reaches_compaction_with_parsed_root() {
+        // The joint-drive regression: a real subagent (marker + "Working directory:")
+        // must now classify as a compactable Subagent WITH a parsed project_root, so it
+        // reaches the transform under a composite key instead of forwarding raw.
+        let headers = [
+            ("x-claude-code-session-id", "sid"),
+            ("x-claude-code-agent-id", "a4668d5e43e7bd62d"),
+        ];
+        let body = json!({ "system": [
+            { "type": "text", "text": "x-anthropic-billing-header: cc_is_subagent=true;" },
+            { "type": "text", "text": "You are an agent.\nWorking directory: /w/p\nDo the task." }
+        ]});
+        let id = extract_identity(headers, &body).unwrap();
+        assert!(matches!(id.agent, AgentClass::Subagent(_)));
+        assert!(id.agent.is_compactable());
+        assert_eq!(id.project_root.as_deref(), Some("/w/p"));
+    }
+
+    #[test]
+    fn subagent_without_parseable_dir_is_the_parse_miss_condition() {
+        // The counter's trigger: subagent-marked + trusted id, but no working-directory
+        // line at all → classified Subagent yet project_root None. The serve loop counts
+        // exactly this (subagent + project_root.is_none()) as a format-drift tripwire.
+        let headers = [
+            ("x-claude-code-session-id", "sid"),
+            ("x-claude-code-agent-id", "a4668d5e43e7bd62d"),
+        ];
+        let body = json!({ "system": [
+            { "type": "text", "text": "cc_is_subagent=true;" },
+            { "type": "text", "text": "You are an agent with no directory directive." }
+        ]});
+        let id = extract_identity(headers, &body).unwrap();
+        assert!(matches!(id.agent, AgentClass::Subagent(_)));
+        assert_eq!(id.project_root, None);
+    }
+
+    #[test]
+    fn parses_parent_primary_working_directory_format() {
+        // The parent prompt shape: "- Primary working directory: <path>".
+        let body = json!({ "system": [
+            { "type": "text", "text": "preamble\n - Primary working directory: /w/p\nmore" }
+        ]});
+        assert_eq!(project_root_from_system(&body).as_deref(), Some("/w/p"));
+    }
+
+    #[test]
+    fn parses_subagent_working_directory_format() {
+        // The subagent prompt shape: "Working directory: <path>" (no "Primary", no
+        // leading list marker). This is the format the joint drive found unparsed.
+        let body = json!({ "system": [
+            { "type": "text", "text": "You are an agent.\nWorking directory: /w/p\nGiven the task" }
+        ]});
+        assert_eq!(project_root_from_system(&body).as_deref(), Some("/w/p"));
+    }
+
+    #[test]
+    fn working_directory_prose_without_label_does_not_match() {
+        // Anchor-on-line-start guard: prose mentioning "the current working directory"
+        // must NOT be mistaken for the directive (it has no leading label + colon).
+        let body = json!({ "system": [
+            { "type": "text", "text": "consider it in the context of the current working directory. For example" }
+        ]});
+        assert_eq!(project_root_from_system(&body), None);
     }
 
     #[test]

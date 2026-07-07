@@ -23,7 +23,16 @@
 //! path instead writes a readable reason into the durable failure state
 //! (aiproxy-core::failure).
 
-use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mutex};
+use std::{
+    error::Error,
+    ffi::OsString,
+    fmt,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use aiproxy_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
@@ -189,6 +198,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // parent requests) and the management handler (which resolves), so it is cloned.
     let usage_store = config.transform_target.as_ref().map(|_| UsageStore::new());
     let instance_map = config.transform_target.as_ref().map(|_| InstanceMap::new());
+    // Shared with StatusView so `proxy.status` can surface the subagent parse-miss
+    // drift counter (incremented on the serve loop, read by the status handler).
+    let subagent_parse_miss = Arc::new(AtomicU64::new(0));
     let proxy_state = ProxyState {
         upstream,
         client: build_upstream_client(),
@@ -198,6 +210,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         usage_store: usage_store.clone(),
         instance_map: instance_map.clone(),
         context_limit_tokens: config.context_limit_tokens,
+        subagent_parse_miss: Arc::clone(&subagent_parse_miss),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -237,6 +250,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         lkg_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
         instance_map: instance_map.clone(),
+        subagent_parse_miss: Arc::clone(&subagent_parse_miss),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -306,6 +320,10 @@ struct StatusView {
     /// The instance-token → conversation-key map (shared with the serve loop), read
     /// by the `session.resolve` management op. `None` when no transform is configured.
     instance_map: Option<InstanceMap>,
+    /// Shared with the serve loop: the count of subagent-marked requests whose working
+    /// directory could not be parsed (a prompt-format drift tripwire). Surfaced on
+    /// `proxy.status`.
+    subagent_parse_miss: Arc<AtomicU64>,
 }
 
 impl StatusView {
@@ -381,6 +399,7 @@ impl StatusView {
                     "emergency": emergency,
                 })
             }),
+            "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
         })
     }
 }
@@ -1032,6 +1051,7 @@ mod tests {
             lkg_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
             instance_map: None,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
         }
     }
 

@@ -47,6 +47,14 @@ esac
 export CK_INSTANCE_TOKEN="$instance_token"
 export ANTHROPIC_BASE_URL="http://${base_host}"
 
+# Disable Claude Code's native auto-compaction. The proxy holds the compaction
+# boundary (magic-context rewrites the request in flight); if Claude Code also
+# compacts on its own it fights that virtual boundary and rewrites the array
+# in place under the same session id — a non-prefix change the proxy would have
+# to absorb as a lineage switch. DISABLE_AUTO_COMPACT is the gate the 2.1.187
+# binary reads in its auto-compaction enable check (leaves manual /compact alone).
+export DISABLE_AUTO_COMPACT=1
+
 # Merge our header into any existing ANTHROPIC_CUSTOM_HEADERS (newline-separated).
 instance_header="x-ck-instance: ${instance_token}"
 if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
