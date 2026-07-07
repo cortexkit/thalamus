@@ -558,7 +558,20 @@ fn boot_lkg_store(
     ack: &ModuleHelloAckBody,
     config: &ModuleConfig,
 ) -> (LkgBootReport, Option<Arc<LkgStore>>) {
-    let (descriptor, source) = resolve_descriptor(ack, config);
+    let (descriptor, source) = match resolve_descriptor(ack, config) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            return (
+                LkgBootReport {
+                    ok: false,
+                    store_path: "<invalid daemon descriptor>".into(),
+                    descriptor_source: "daemon",
+                    error: Some(e),
+                },
+                None,
+            );
+        }
+    };
     // The proxy's LKG store is sqlite (the module opens a bundled-sqlite store);
     // a non-sqlite descriptor is reported as such and LkgStore::open rejects it.
     let store_path = match &descriptor.backend {
@@ -615,19 +628,20 @@ fn boot_lkg_store(
     }
 }
 
-/// Resolve the LKG store descriptor: prefer the daemon-delivered `ack.storage`,
-/// else a local dev descriptor under the state dir (standalone / no managed
-/// storage configured).
+/// Resolve the LKG store descriptor. A genuinely absent daemon descriptor uses the
+/// local dev fallback, but a present descriptor must deserialize successfully; an
+/// invalid managed descriptor is a boot failure, not permission to open a different
+/// storage namespace.
 fn resolve_descriptor(
     ack: &ModuleHelloAckBody,
     config: &ModuleConfig,
-) -> (StorageDescriptor, &'static str) {
-    if let Some(value) = ack.storage.as_ref() {
-        if let Ok(descriptor) = serde_json::from_value::<StorageDescriptor>(value.clone()) {
-            return (descriptor, "daemon");
-        }
+) -> Result<(StorageDescriptor, &'static str), String> {
+    match ack.storage.as_ref() {
+        Some(value) => serde_json::from_value::<StorageDescriptor>(value.clone())
+            .map(|descriptor| (descriptor, "daemon"))
+            .map_err(|e| format!("daemon storage descriptor invalid: {e}")),
+        None => Ok((dev_descriptor(config), "dev-fallback")),
     }
-    (dev_descriptor(config), "dev-fallback")
 }
 
 /// A local dev descriptor placing the store under the state dir. Used standalone
@@ -1099,6 +1113,32 @@ mod tests {
         }
     }
 
+    fn test_config(label: &str) -> ModuleConfig {
+        let state_dir = std::env::temp_dir().join(format!(
+            "aiproxy-module-test-{label}-{}",
+            std::process::id()
+        ));
+        ModuleConfig {
+            connection_file_path: PathBuf::from("/tmp/subc.json"),
+            module_id: "ai-proxy".into(),
+            listen: "127.0.0.1:0".into(),
+            capture_dir: None,
+            state_dir,
+            upstream_override: None,
+            transform_target: None,
+            context_limit_tokens: aiproxy_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+        }
+    }
+
+    fn ack_with_storage(storage: Option<serde_json::Value>) -> ModuleHelloAckBody {
+        ModuleHelloAckBody {
+            negotiated_ver: PROTOCOL_VERSION,
+            subc_ops: Vec::new(),
+            subc_capabilities: Vec::new(),
+            storage,
+        }
+    }
+
     fn boot(ok: bool, error: Option<&str>) -> LkgBootReport {
         LkgBootReport {
             ok,
@@ -1106,6 +1146,42 @@ mod tests {
             descriptor_source: "test",
             error: error.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn absent_storage_descriptor_uses_dev_fallback() {
+        let config = test_config("dev-fallback");
+        let ack = ack_with_storage(None);
+        let (descriptor, source) = resolve_descriptor(&ack, &config).expect("absent uses dev");
+        assert_eq!(source, "dev-fallback");
+        match descriptor.backend {
+            StorageBackend::Sqlite { path } => {
+                assert!(path.ends_with("store.db"), "unexpected dev path: {path}");
+            }
+            other => panic!("dev fallback must be sqlite, got {}", other.label()),
+        }
+    }
+
+    #[test]
+    fn malformed_storage_descriptor_does_not_fallback_to_dev() {
+        let config = test_config("malformed-storage");
+        let ack = ack_with_storage(Some(json!({
+            "module_id": "ai-proxy",
+            "storage_namespace": "aiproxy",
+            "isolation": "module",
+            "backend": {"kind": "not-a-real-backend"}
+        })));
+        let err = match resolve_descriptor(&ack, &config) {
+            Ok((descriptor, source)) => panic!(
+                "malformed daemon descriptor resolved to {source} at {:?}",
+                descriptor.backend
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("daemon storage descriptor invalid"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
