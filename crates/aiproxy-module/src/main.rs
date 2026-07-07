@@ -27,8 +27,8 @@ use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc, sync::Mute
 
 use aiproxy_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
-    CaptureSink, FailureSink, LkgStats, LkgStore, MidStore, PipelineSlot, TransformPipeline,
-    TransformStats, Upstream, UsageStore,
+    CaptureSink, FailureSink, InstanceMap, LkgStats, LkgStore, MidStore, PipelineSlot,
+    TransformPipeline, TransformStats, Upstream, UsageStore,
 };
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
@@ -58,6 +58,22 @@ const DEFAULT_MODULE_ID: &str = "ai-proxy";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8377";
 const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
+
+/// How often the in-memory maps (usage + instance) are swept for idle entries.
+const MAP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Evict a usage entry after this long with no new response recorded under its key.
+const USAGE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
+/// Evict an instance entry after this long with no parent traffic. A ctx_* tool call
+/// is always downstream of a same-turn request that refreshes the entry, so idle
+/// eviction only reaps dead launches, never a live one.
+const INSTANCE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
+
+/// The `session.resolve` management op: `{ instance_token } → { session_id,
+/// last_traffic_ms } | { session_id: null }`. Resolves a per-launch instance token
+/// (carried on CC traffic as `x-ck-instance`) to the human's active PARENT
+/// conversation key, so magic-context's `ctx_*` tool handlers can scope to the live
+/// conversation. Exact-match, read-only.
+const SESSION_RESOLVE_OP: &str = "session.resolve";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
 
@@ -167,9 +183,12 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // the consumer connection). The listener starts now with an empty slot, so an
     // early request forwards raw until the transform is installed.
     let pipeline_slot = empty_pipeline_slot();
-    // The usage tracker feeds the transform's fold pressure signal; only relevant
-    // when a transform is configured.
+    // The usage tracker feeds the transform's fold pressure signal, and the instance
+    // map backs `session.resolve`; both are only relevant when a transform is
+    // configured. The instance map is shared between the serve loop (which upserts on
+    // parent requests) and the management handler (which resolves), so it is cloned.
     let usage_store = config.transform_target.as_ref().map(|_| UsageStore::new());
+    let instance_map = config.transform_target.as_ref().map(|_| InstanceMap::new());
     let proxy_state = ProxyState {
         upstream,
         client: build_upstream_client(),
@@ -177,12 +196,33 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         failure: Arc::clone(&failure),
         pipeline: Arc::clone(&pipeline_slot),
         usage_store: usage_store.clone(),
+        instance_map: instance_map.clone(),
         context_limit_tokens: config.context_limit_tokens,
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
             // The accept loop only returns on a fatal listener error.
             eprintln!("ai-proxy listener stopped: {e}");
+        }
+    });
+
+    // Periodic idle sweep of the two in-memory maps. They SHARE this one loop but
+    // evict on INDEPENDENT clocks (usage on last-record, instance on last-traffic), so
+    // a future change to one TTL/policy cannot silently move the other.
+    let sweep_usage = usage_store.clone();
+    let sweep_instances = instance_map.clone();
+    let sweep_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(MAP_SWEEP_INTERVAL);
+        ticker.tick().await; // the first tick fires immediately; skip it
+        loop {
+            ticker.tick().await;
+            let now = now_ms_i64();
+            if let Some(u) = sweep_usage.as_ref() {
+                u.sweep_idle(now, USAGE_IDLE_TTL_MS);
+            }
+            if let Some(m) = sweep_instances.as_ref() {
+                m.sweep_idle(now, INSTANCE_IDLE_TTL_MS);
+            }
         }
     });
 
@@ -196,6 +236,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         transform_stats: Mutex::new(None),
         lkg_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
+        instance_map: instance_map.clone(),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -215,6 +256,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     .await;
     drop(tx);
     proxy_task.abort();
+    sweep_task.abort();
 
     let writer_result = writer
         .await
@@ -261,6 +303,9 @@ struct StatusView {
     /// Filled alongside `transform_stats`: the per-tier transform deadline-trip
     /// counters. `None` when no transform is configured.
     deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
+    /// The instance-token → conversation-key map (shared with the serve loop), read
+    /// by the `session.resolve` management op. `None` when no transform is configured.
+    instance_map: Option<InstanceMap>,
 }
 
 impl StatusView {
@@ -753,10 +798,13 @@ async fn handle_control_request(
     send(writer, response).await
 }
 
-/// A `proxy.status` request body: `{ "method": "proxy.status" }`.
+/// A management request body: `{ "method": "<op>", "params"?: { ... } }`. Covers both
+/// `proxy.status` (no params) and `session.resolve` (`{ instance_token }`).
 #[derive(Debug, Deserialize)]
 struct StatusRequest {
     method: String,
+    #[serde(default)]
+    params: serde_json::Value,
 }
 
 async fn handle_status_request(
@@ -783,23 +831,30 @@ async fn handle_status_request(
         }
     };
 
-    if request.method != PROXY_STATUS_OP {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            corr,
-            "unknown_method",
-            &format!(
-                "unknown method '{}', expected '{PROXY_STATUS_OP}'",
-                request.method
-            ),
-        )
-        .await;
-    }
+    let result = match request.method.as_str() {
+        PROXY_STATUS_OP => status.snapshot(),
+        SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
+            Ok(v) => v,
+            Err(msg) => {
+                return send_route_error(writer, ver, channel, corr, "invalid_request", &msg).await;
+            }
+        },
+        other => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                corr,
+                "unknown_method",
+                &format!(
+                    "unknown method '{other}', expected '{PROXY_STATUS_OP}' or '{SESSION_RESOLVE_OP}'"
+                ),
+            )
+            .await;
+        }
+    };
 
-    let body =
-        serde_json::to_vec(&json!({ "result": status.snapshot() })).map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
     let response = Frame::build_with_version(
         ver,
         FrameType::Response,
@@ -810,6 +865,36 @@ async fn handle_status_request(
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, response).await
+}
+
+/// Handle `session.resolve { instance_token } → { session_id, last_traffic_ms } |
+/// { session_id: null }`. Exact-match, read-only: returns the parent conversation key
+/// the instance token's traffic binds under (the value magic-context scopes `ctx_*`
+/// on), or a null session for an unknown token (magic-context then surfaces "launch
+/// via the ck wrapper"). `session_id` is the field name magic-context expects; its
+/// value is the full composite conversation key.
+fn resolve_session(
+    status: &StatusView,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let token = params
+        .get("instance_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "session.resolve requires a string 'instance_token' param".to_string())?;
+
+    let resolved = status
+        .instance_map
+        .as_ref()
+        .and_then(|map| map.resolve(token));
+
+    Ok(match resolved {
+        Some(entry) => json!({
+            "session_id": entry.conversation_key,
+            "last_traffic_ms": entry.last_traffic_ms,
+        }),
+        // Unknown token (or no instance map at all) → explicit null, never a guess.
+        None => json!({ "session_id": null }),
+    })
 }
 
 async fn send_route_error(
@@ -861,10 +946,16 @@ fn manifest(module_id: &str) -> ModuleManifest {
         protocol_ver: PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
         provides: vec![ProviderRole::ManagementSurface {
-            operations: vec![ManagementOperation {
-                name: PROXY_STATUS_OP.to_string(),
-                kind: ManagementOperationKind::Query,
-            }],
+            operations: vec![
+                ManagementOperation {
+                    name: PROXY_STATUS_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: SESSION_RESOLVE_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+            ],
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
@@ -940,6 +1031,7 @@ mod tests {
             transform_stats: Mutex::new(None),
             lkg_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
+            instance_map: None,
         }
     }
 
@@ -976,5 +1068,45 @@ mod tests {
         let (status, detail) = status_with_lkg(Some(boot(false, Some("lease contended")))).health();
         assert_eq!(status, HealthStatus::Degraded);
         assert_eq!(detail.as_deref(), Some("lease contended"));
+    }
+
+    fn status_with_instances(map: Option<InstanceMap>) -> StatusView {
+        let mut s = status_with_lkg(None);
+        s.instance_map = map;
+        s
+    }
+
+    #[test]
+    fn session_resolve_returns_parent_key_for_known_token() {
+        let map = InstanceMap::new();
+        // A parent request under instance "tok-1" resolved to conversation key "sid".
+        map.upsert_parent("tok-1", "sid\u{241f}1783420000000", 4242);
+        let status = status_with_instances(Some(map));
+
+        let out = resolve_session(&status, &json!({ "instance_token": "tok-1" })).unwrap();
+        assert_eq!(out["session_id"], "sid\u{241f}1783420000000");
+        assert_eq!(out["last_traffic_ms"], 4242);
+    }
+
+    #[test]
+    fn session_resolve_returns_null_for_unknown_token() {
+        let status = status_with_instances(Some(InstanceMap::new()));
+        let out = resolve_session(&status, &json!({ "instance_token": "nope" })).unwrap();
+        assert!(out["session_id"].is_null());
+    }
+
+    #[test]
+    fn session_resolve_rejects_missing_token_param() {
+        let status = status_with_instances(Some(InstanceMap::new()));
+        assert!(resolve_session(&status, &json!({})).is_err());
+    }
+
+    #[test]
+    fn session_resolve_null_when_no_instance_map() {
+        // No transform configured → no map → an unknown token, resolved to null (not
+        // an error): the op is advertised but simply resolves nothing.
+        let status = status_with_instances(None);
+        let out = resolve_session(&status, &json!({ "instance_token": "tok" })).unwrap();
+        assert!(out["session_id"].is_null());
     }
 }

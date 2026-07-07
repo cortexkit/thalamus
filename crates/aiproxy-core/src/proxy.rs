@@ -42,7 +42,8 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
     failure::FailureSink,
-    identity::extract_identity,
+    identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
+    instance_map::InstanceMap,
     pipeline::TransformPipeline,
     usage_store::UsageStore,
 };
@@ -55,8 +56,10 @@ use crate::{
 /// reach the transform's execute band in a few turns rather than 130k real tokens.
 pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
 
-/// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1) plus the two
-/// we always recompute (`host`, `content-length`).
+/// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1), the two we
+/// always recompute (`host`, `content-length`), and the proxy-internal instance
+/// token (`x-ck-instance`) which is read for session tracking and must never reach
+/// the provider.
 const STRIP_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
@@ -68,6 +71,7 @@ const STRIP_HEADERS: &[&str] = &[
     "upgrade",
     "host",
     "content-length",
+    INSTANCE_TOKEN_HEADER,
 ];
 
 /// Collect the lowercased header names nominated by any `Connection` header. Per
@@ -180,6 +184,11 @@ pub struct ProxyState {
     /// updated from each response's `message_start` usage. `None` when no transform
     /// is configured (usage is only meaningful for the fold decision).
     pub usage_store: Option<UsageStore>,
+    /// The instance-token → conversation-key map backing `session.resolve`. Upserted
+    /// on each PARENT request carrying a valid `x-ck-instance`, so a magic-context
+    /// `ctx_*` tool call can resolve the human's active conversation. `None` when no
+    /// transform is configured (the facade is only meaningful with compaction).
+    pub instance_map: Option<InstanceMap>,
     /// The context-window denominator for the usage fill signal. Defaults to
     /// [`DEFAULT_CONTEXT_LIMIT_TOKENS`]; set lower for a bounded fold-demonstration
     /// drive (scales the denominator, never the measured token count).
@@ -308,6 +317,26 @@ async fn forward(
                     let plan = pipeline
                         .plan(&body_bytes, &identity, &body_json, now_ms() as i64)
                         .await;
+
+                    // Instance-token upsert for `session.resolve`: a PARENT request
+                    // that carries a valid `x-ck-instance` maps that token to the
+                    // resolved conversation key (which is what the parent's traffic
+                    // binds under). ONLY parent requests upsert, so a subagent's turn
+                    // (same token) never overwrites the parent — `session.resolve`
+                    // structurally returns the human's top-level conversation. A
+                    // `/clear` bumps the epoch, so this refreshes the map to the new
+                    // lineage on the same turn.
+                    if matches!(identity.agent, AgentClass::Parent) {
+                        if let Some(map) = state.instance_map.as_ref() {
+                            let token = instance_token_from_headers(
+                                req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                            );
+                            if let Some(token) = token {
+                                map.upsert_parent(&token, &plan.scope_key, now_ms() as i64);
+                            }
+                        }
+                    }
+
                     forward_bytes = Bytes::from(plan.bytes.clone());
                     forward_plan = Some(plan);
                 }
@@ -562,6 +591,7 @@ impl TeeBody {
                     &self.accumulated,
                     enc.as_deref(),
                     *context_limit,
+                    now_ms() as i64,
                 );
             }
         }

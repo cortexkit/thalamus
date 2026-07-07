@@ -29,6 +29,14 @@ pub const SESSION_ID_HEADER: &str = "x-claude-code-session-id";
 /// key (see `RequestIdentity::agent_id`).
 pub const AGENT_ID_HEADER: &str = "x-claude-code-agent-id";
 
+/// The per-launch instance-token header. The CC launch wrapper mints a UUID and
+/// attaches it to every request via `ANTHROPIC_CUSTOM_HEADERS`; the proxy reads it to
+/// key the instance→conversation map that backs `session.resolve`, and STRIPS it
+/// before forwarding upstream (it is proxy-internal transport metadata, never sent to
+/// the provider). The value is treated as OPAQUE — validated only for store-key
+/// safety, never parsed as a UUID (so the wrapper's minting scheme can change freely).
+pub const INSTANCE_TOKEN_HEADER: &str = "x-ck-instance";
+
 /// The harness label stamped into BindIdentity for CC traffic.
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
 
@@ -154,6 +162,28 @@ where
 /// validates CC's format and structurally excludes the composite-key delimiter.
 fn is_valid_agent_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_SESSION_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract the per-launch instance token from request headers, validated as an
+/// OPAQUE key: non-empty, length-bounded, and the same safe charset as a session-id
+/// (`[A-Za-z0-9._-]`). It is NOT parsed as a UUID — the value is a map key only, so
+/// the wrapper's minting scheme is decoupled from this validator. A malformed value
+/// returns `None` (the request is simply not instance-tracked).
+pub fn instance_token_from_headers<'a, I>(headers: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case(INSTANCE_TOKEN_HEADER) {
+            let trimmed = value.trim();
+            // Reuse the session-id validation: non-empty, bounded, safe charset.
+            if is_valid_session_id(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// Extract the project root from the decoded request body's system prompt.

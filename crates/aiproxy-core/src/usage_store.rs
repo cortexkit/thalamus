@@ -22,10 +22,18 @@ use crate::{
     transform::TransformUsage,
 };
 
-/// A cloneable handle to the per-session usage map.
+/// A usage entry: the observed usage plus when it was recorded (the eviction clock).
+#[derive(Debug, Clone, Copy)]
+struct UsageEntry {
+    usage: TransformUsage,
+    last_record_ms: i64,
+}
+
+/// A cloneable handle to the per-conversation usage map, keyed on the conversation
+/// key (so a subagent / a post-`/clear` lineage tracks its own fill).
 #[derive(Clone, Default)]
 pub struct UsageStore {
-    inner: Arc<Mutex<HashMap<String, TransformUsage>>>,
+    inner: Arc<Mutex<HashMap<String, UsageEntry>>>,
 }
 
 impl UsageStore {
@@ -33,35 +41,66 @@ impl UsageStore {
         Self::default()
     }
 
-    /// The freshest usage observed for a session, if any.
-    pub fn latest(&self, session_id: &str) -> Option<TransformUsage> {
+    /// The freshest usage observed for a conversation key, if any.
+    pub fn latest(&self, key: &str) -> Option<TransformUsage> {
         self.inner
             .lock()
             .ok()
-            .and_then(|m| m.get(session_id).copied())
+            .and_then(|m| m.get(key).map(|e| e.usage))
     }
 
-    /// Record the usage observed on a session's response.
-    pub fn record(&self, session_id: &str, usage: TransformUsage) {
+    /// Record the usage observed on a conversation's response, stamping the record
+    /// time for the idle sweep.
+    pub fn record(&self, key: &str, usage: TransformUsage, now_ms: i64) {
         if let Ok(mut m) = self.inner.lock() {
-            m.insert(session_id.to_string(), usage);
+            m.insert(
+                key.to_string(),
+                UsageEntry {
+                    usage,
+                    last_record_ms: now_ms,
+                },
+            );
         }
     }
 
-    /// Parse a captured response body's `message_start` usage and record it for the
-    /// session, using `context_limit` as the fill denominator. A body with no
+    /// Parse a captured response body's `message_start` usage and record it under the
+    /// conversation key, using `context_limit` as the fill denominator. A body with no
     /// parseable usage (an error turn, a non-streaming sub-request) is ignored.
     /// `content_encoding` decodes the body (gzip for CC).
     pub fn record_from_response(
         &self,
-        session_id: &str,
+        key: &str,
         body: &[u8],
         content_encoding: Option<&str>,
         context_limit_tokens: u64,
+        now_ms: i64,
     ) {
         if let Ok(Some(usage)) = usage_from_capture(body, content_encoding) {
-            self.record(session_id, to_transform_usage(usage, context_limit_tokens));
+            self.record(key, to_transform_usage(usage, context_limit_tokens), now_ms);
         }
+    }
+
+    /// Evict entries not recorded within `idle_ttl_ms` before `now_ms`. This is the
+    /// usage store's OWN eviction clock (`last_record`), deliberately independent of
+    /// the instance map's (`last_traffic`) even though they share one sweep loop — so
+    /// a change to one policy can never silently move the other. Returns evicted count.
+    pub fn sweep_idle(&self, now_ms: i64, idle_ttl_ms: i64) -> usize {
+        let Ok(mut m) = self.inner.lock() else {
+            return 0;
+        };
+        let before = m.len();
+        m.retain(|_, e| now_ms - e.last_record_ms < idle_ttl_ms);
+        before - m.len()
+    }
+
+    /// The number of tracked conversations (for tests / observability).
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Whether the store is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -94,9 +133,25 @@ mod tests {
                 current_total_input_tokens: 100,
                 context_limit_tokens: 200_000,
             },
+            1000,
         );
         assert_eq!(s.latest("s1").unwrap().current_total_input_tokens, 100);
         assert_eq!(s.latest("s2"), None);
+    }
+
+    #[test]
+    fn idle_sweep_evicts_on_last_record_clock() {
+        let s = UsageStore::new();
+        let u = TransformUsage {
+            current_total_input_tokens: 1,
+            context_limit_tokens: 200_000,
+        };
+        s.record("live", u, 10_000);
+        s.record("dead", u, 1_000);
+        // TTL 5s at t=10_000: "dead" (age 9000) evicts, "live" survives.
+        assert_eq!(s.sweep_idle(10_000, 5_000), 1);
+        assert!(s.latest("live").is_some());
+        assert!(s.latest("dead").is_none());
     }
 
     #[test]
@@ -110,7 +165,7 @@ mod tests {
         let gz = enc.finish().unwrap();
 
         let s = UsageStore::new();
-        s.record_from_response("s1", &gz, Some("gzip"), 200_000);
+        s.record_from_response("s1", &gz, Some("gzip"), 200_000, 1000);
         let u = s.latest("s1").unwrap();
         // total_input = 10 + 35000 + 120
         assert_eq!(u.current_total_input_tokens, 35_130);
@@ -120,7 +175,7 @@ mod tests {
     #[test]
     fn response_without_usage_is_ignored() {
         let s = UsageStore::new();
-        s.record_from_response("s1", b"event: ping\ndata: {}\n\n", None, 200_000);
+        s.record_from_response("s1", b"event: ping\ndata: {}\n\n", None, 200_000, 1000);
         assert_eq!(s.latest("s1"), None);
     }
 }

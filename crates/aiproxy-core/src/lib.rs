@@ -27,6 +27,7 @@ pub mod capture;
 pub mod conversation_key;
 pub mod failure;
 pub mod identity;
+pub mod instance_map;
 pub mod lkg;
 pub mod mid;
 pub mod pipeline;
@@ -46,7 +47,11 @@ pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
 pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use failure::{FailureSink, FailureState};
-pub use identity::{extract_identity, AgentClass, RequestIdentity, HARNESS_CLAUDE_CODE};
+pub use identity::{
+    extract_identity, instance_token_from_headers, AgentClass, RequestIdentity,
+    HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
+};
+pub use instance_map::{InstanceEntry, InstanceMap};
 pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore};
 pub use mid::{assign_mids, content_fingerprint, AssignedMid, MidStore, PinnedMid};
 pub use pipeline::{ForwardPlan, LkgStats, TransformPipeline, TransformStats};
