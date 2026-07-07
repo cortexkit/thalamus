@@ -152,7 +152,7 @@ impl MidStore {
         current_fps: &[String],
         now_ms: i64,
     ) -> Result<ResolvedLineage, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_conn_fenced(|conn| {
             let epoch = load_epoch(conn, session_id)?;
 
             // A subagent reads the parent's current epoch and never runs
@@ -481,6 +481,46 @@ mod tests {
             "epoch persisted across passes"
         );
         assert_eq!(epoch_after.conversation_key, format!("sid\u{241f}{now}"));
+    }
+
+    #[test]
+    fn switch_rolls_back_epoch_when_the_new_pin_write_fails() {
+        let shared = temp_store("switch-atomic");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+
+        let now = 1_783_420_000_000_i64;
+        let switched_key = format!("sid\u{241f}{now}");
+        shared
+            .with_conn(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER fail_switch_pin_write \
+                     BEFORE INSERT ON mid_sidecar \
+                     WHEN NEW.session_id = '{switched_key}' \
+                     BEGIN \
+                         SELECT RAISE(FAIL, 'block new lineage pin write'); \
+                     END;"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = store
+            .resolve_and_assign_fps("sid", None, &fps(&["z"]), now)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("block new lineage pin write"),
+            "the forced pin-write failure must reach the caller"
+        );
+        assert_eq!(
+            store.current_conversation_key("sid", None).unwrap(),
+            "sid",
+            "the epoch bump must roll back when the fresh pin write fails"
+        );
+        assert_eq!(store.pins("sid").unwrap().len(), 2);
+        assert!(store.pins(&switched_key).unwrap().is_empty());
     }
 
     #[test]
