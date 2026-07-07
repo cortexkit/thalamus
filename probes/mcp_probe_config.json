@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ckprobe": {
+      "command": "python3",
+      "args": ["probes/mcp_identity_probe.py"]
+    }
+  }
+}

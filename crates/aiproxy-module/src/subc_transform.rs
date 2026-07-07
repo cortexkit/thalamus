@@ -489,6 +489,97 @@ mod tests {
     }
 
     #[test]
+    fn server_tool_use_opaque_round_trips_through_submit_serialization() {
+        // The decoder maps server-executed tool blocks (server_tool_use /
+        // web_search_tool_result) to Opaque CK blocks, whereas ordinary text and
+        // client tool_use/tool_result map to typed CK kinds. Before submitting to the
+        // compaction service the whole message array is reserialized to JSON, so any
+        // Opaque block a request contains must serialize and parse back cleanly. This
+        // test pins that round-trip for an Opaque block (it would have failed on an
+        // earlier, unserializable form of the Opaque source field).
+        let wire = br#"{
+            "model": "claude-sonnet-4-5",
+            "system": "s",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "search please"}]},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "srvtu_1",
+                     "name": "web_search", "input": {"query": "rust 1.83"}}
+                ]}
+            ]
+        }"#;
+        let decoded = anthropic_decode::decode(wire).expect("decode server_tool_use");
+        let conversation: Vec<CkMessage> = decoded
+            .messages
+            .into_iter()
+            .skip_while(|m| m.role == Role::System)
+            .collect();
+
+        // The server_tool_use block must have decoded to Opaque (not a typed kind).
+        let assistant = conversation
+            .iter()
+            .find(|m| m.role == Role::Assistant)
+            .expect("assistant message");
+        assert!(
+            assistant
+                .content
+                .iter()
+                .any(|b| matches!(b.kind, ContentKind::Opaque(_))),
+            "server_tool_use must decode to Opaque"
+        );
+
+        // Serialize through the EXACT submit path (WireMessage -> TransformRequest)
+        // and parse the Opaque block back — this is the round-trip that would have
+        // crashed on the old (unserializable) OpaqueSource newtype.
+        let assigned = assign_seq(&conversation);
+        let messages: Vec<WireMessage> = conversation
+            .iter()
+            .zip(&assigned)
+            .map(|(ck, a)| WireMessage {
+                mid: a.mid.clone(),
+                ordinal: a.ordinal,
+                ck,
+            })
+            .collect();
+        let request = TransformRequest {
+            kind: "transform",
+            v: 2,
+            serializer_profile: SERIALIZER_PROFILE,
+            session_id: "s1",
+            render_config: "p\u{241f}claude-code".into(),
+            full_array_fingerprint: None,
+            messages,
+            usage: None,
+        };
+        let bytes = serde_json::to_vec(&request).expect("submit serialization must not fail");
+
+        // Round-trips back to an equal CK array (Opaque block byte-identical).
+        #[derive(serde::Deserialize)]
+        struct EchoReq {
+            messages: Vec<EchoMsg>,
+        }
+        #[derive(serde::Deserialize)]
+        struct EchoMsg {
+            ck: CkMessage,
+        }
+        let echoed: EchoReq = serde_json::from_slice(&bytes).expect("submit bytes must parse back");
+        let echoed_conv: Vec<CkMessage> = echoed.messages.into_iter().map(|m| m.ck).collect();
+        assert_eq!(
+            echoed_conv, conversation,
+            "the Opaque block must survive the submit round-trip byte-identically"
+        );
+    }
+
+    fn assign_seq(conv: &[CkMessage]) -> Vec<AssignedMid> {
+        (0..conv.len() as u64)
+            .map(|o| AssignedMid {
+                mid: format!("ccm-{o}"),
+                ordinal: o,
+            })
+            .collect()
+    }
+
+    #[test]
     fn coverage_none_is_passthrough() {
         let conv = vec![text(Role::User, "a", false)];
         let resp = TransformResponse {
