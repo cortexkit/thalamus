@@ -18,6 +18,7 @@
 //!   - coverage_ordinal None (MC did not fold this pass) → Passthrough (forward
 //!     the raw request verbatim; nothing was compacted).
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -150,6 +151,58 @@ fn request_budget(usage: Option<TransformUsage>) -> (Duration, bool) {
         (MAX_EMERGENCY_REQUEST_BUDGET, true)
     } else {
         (MAX_NONEMERGENCY_REQUEST_BUDGET, false)
+    }
+}
+
+fn record_deadline_trip(stats: &DeadlineStats, is_emergency: bool) {
+    let counter = if is_emergency {
+        &stats.emergency_trips
+    } else {
+        &stats.nonemergency_trips
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+async fn call_with_budget<F>(
+    call: F,
+    budget: Duration,
+    is_emergency: bool,
+    deadline_stats: &DeadlineStats,
+) -> Result<Vec<u8>, TransformOutcome>
+where
+    F: Future<Output = Result<Vec<u8>, CallError>>,
+{
+    let started = Instant::now();
+    match tokio::time::timeout(budget, call).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        // Surface a module-handler rejection verbatim: it carries the actionable
+        // code+message (e.g. magic-context's `transform_failed: CK message block
+        // identity drift`). Every other CallError is a transport-tier failure that
+        // degrades the same way, so a catch-all maps them all to Unavailable — and
+        // keeps this compiling if the sibling CallError enum gains new variants.
+        Ok(Err(CallError::Module(err))) => Err(TransformOutcome::Unavailable(format!(
+            "transform error: {} — {}",
+            err.code, err.message
+        ))),
+        Ok(Err(other)) => {
+            // Attribute a deadline trip to its tier: an error at/after the budget is
+            // the deadline firing (nonemergency trip = wedge caught; emergency trip =
+            // pathological fold or wrong budget). A faster error is an ordinary
+            // transport failure, not a trip.
+            if started.elapsed() >= budget {
+                record_deadline_trip(deadline_stats, is_emergency);
+            }
+            Err(TransformOutcome::Unavailable(format!(
+                "transform call failed: {other}"
+            )))
+        }
+        Err(_) => {
+            record_deadline_trip(deadline_stats, is_emergency);
+            Err(TransformOutcome::Unavailable(format!(
+                "transform call deadline exceeded after {}ms",
+                budget.as_millis()
+            )))
+        }
     }
 }
 
@@ -315,60 +368,30 @@ impl Transform for SubcTransform {
 
         // Fill-tiered deadline: a wedged transform below emergency fill must fail
         // open fast (raw passthrough is safe there), while the emergency inline fold
-        // keeps its long budget (raw would overflow). The budget is set as the SDK
-        // call timeout, and a trip is attributed to its tier for observability.
+        // keeps its long budget (raw would overflow). The budget is both the SDK call
+        // timeout and an outer timeout around the entire call future, so queueing or
+        // flow-control waits outside the SDK's own timer cannot wedge this request.
         let (budget, is_emergency) = request_budget(usage);
         let call_opts = CallOptions {
             timeout: budget,
             ..self.call_opts.clone()
         };
-        let started = Instant::now();
-        let resp_bytes = match self
-            .consumer
-            .call(
-                self.target(),
-                self.bind_identity(&key, input),
-                body,
-                call_opts,
-            )
-            .await
-        {
-            Ok(b) => b,
-            // Surface a module-handler rejection verbatim: it carries the actionable
-            // code+message (e.g. magic-context's `transform_failed: CK message block
-            // identity drift`). Every other CallError is a transport-tier failure that
-            // degrades the same way, so a catch-all maps them all to Unavailable — and
-            // keeps this compiling if the sibling CallError enum gains new variants.
-            Err(CallError::Module(err)) => {
-                return TransformResult {
-                    outcome: TransformOutcome::Unavailable(format!(
-                        "transform error: {} — {}",
-                        err.code, err.message
-                    )),
-                    conversation_key: Some(key),
+        let call = self.consumer.call(
+            self.target(),
+            self.bind_identity(&key, input),
+            body,
+            call_opts,
+        );
+        let resp_bytes =
+            match call_with_budget(call, budget, is_emergency, &self.deadline_stats).await {
+                Ok(bytes) => bytes,
+                Err(outcome) => {
+                    return TransformResult {
+                        outcome,
+                        conversation_key: Some(key),
+                    }
                 }
-            }
-            Err(other) => {
-                // Attribute a deadline trip to its tier: an error at/after the budget
-                // is the deadline firing (nonemergency trip = wedge caught; emergency
-                // trip = pathological fold or wrong budget). A faster error is an
-                // ordinary transport failure, not a trip.
-                if started.elapsed() >= budget {
-                    let counter = if is_emergency {
-                        &self.deadline_stats.emergency_trips
-                    } else {
-                        &self.deadline_stats.nonemergency_trips
-                    };
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
-                return TransformResult {
-                    outcome: TransformOutcome::Unavailable(format!(
-                        "transform call failed: {other}"
-                    )),
-                    conversation_key: Some(key),
-                };
-            }
-        };
+            };
         let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
             Ok(r) => r,
             Err(e) => {
@@ -672,6 +695,29 @@ mod tests {
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
             TransformOutcome::Unavailable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn outer_deadline_trips_counter_and_returns_unavailable() {
+        let stats = DeadlineStats::default();
+        let outcome = call_with_budget(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<Vec<u8>, CallError>(b"late".to_vec())
+            },
+            Duration::from_millis(5),
+            false,
+            &stats,
+        )
+        .await
+        .expect_err("over-budget call must fail open");
+        assert!(matches!(
+            outcome,
+            TransformOutcome::Unavailable(reason) if reason.contains("deadline exceeded")
+        ));
+        let (nonemergency, emergency) = stats.snapshot();
+        assert_eq!(nonemergency, 1);
+        assert_eq!(emergency, 0);
     }
 
     #[test]
