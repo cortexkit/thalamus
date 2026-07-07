@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use cortexkit_store::{Migration, SqliteStore, StoreError};
+use rusqlite::{types::Type, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -250,11 +251,12 @@ fn load_pins(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<
             (session_id,),
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     let Some(json) = json else {
         return Ok(Vec::new());
     };
-    let rows: Vec<PinRow> = serde_json::from_str(&json).unwrap_or_default();
+    let rows: Vec<PinRow> = serde_json::from_str(&json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))?;
     Ok(rows.into_iter().map(PinnedMid::from).collect())
 }
 
@@ -265,7 +267,7 @@ fn load_next_ordinal(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result
             (key,),
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     Ok(n.unwrap_or(0) as u64)
 }
 
@@ -299,7 +301,7 @@ fn load_epoch(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result
             (session_id,),
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     Ok(n.unwrap_or(0) as u64)
 }
 
@@ -353,6 +355,55 @@ mod tests {
     /// Content fingerprints for a list of message texts (the caller's basis).
     fn fps(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|t| content_fingerprint(&msg(t))).collect()
+    }
+
+    #[test]
+    fn loaders_return_defaults_only_for_missing_rows() {
+        let shared = temp_store("loader-defaults");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        shared
+            .with_conn(|conn| {
+                assert!(load_pins(conn, "sid")?.is_empty());
+                assert_eq!(load_next_ordinal(conn, "sid")?, 0);
+                assert_eq!(load_epoch(conn, "sid")?, 0);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+    }
+
+    #[test]
+    fn loaders_propagate_missing_table_errors() {
+        let shared = temp_store("loader-errors");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        shared
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE mid_sidecar; DROP TABLE lineage_epoch;")?;
+                assert!(load_pins(conn, "sid").is_err());
+                assert!(load_next_ordinal(conn, "sid").is_err());
+                assert!(load_epoch(conn, "sid").is_err());
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+    }
+
+    #[test]
+    fn corrupt_pins_json_is_an_error_not_an_empty_state() {
+        let shared = temp_store("pins-json");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        shared
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    ("sid", 1_i64, "{not valid json", 1000_i64),
+                )?;
+                assert!(load_pins(conn, "sid").is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.pins("sid").is_err());
     }
 
     #[test]
