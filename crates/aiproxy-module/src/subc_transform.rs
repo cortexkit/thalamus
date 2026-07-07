@@ -12,8 +12,9 @@
 //! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
 //!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
 //!   - CallError NotSent/OutcomeUnknown/Module → Unavailable.
-//!   - a tripwire mismatch / unsupported summary shape / need_full_sync →
-//!     Unavailable (degrade loud; never splice a mismatch).
+//!   - need_full_sync → Unavailable (the transform could not answer).
+//!   - a tripwire mismatch / unsupported summary shape / malformed response →
+//!     RawOnlyFence (forward only the current raw request; never replay LKG).
 //!   - coverage_ordinal None (MC did not fold this pass) → Passthrough (forward
 //!     the raw request verbatim; nothing was compacted).
 
@@ -372,7 +373,7 @@ impl Transform for SubcTransform {
             Ok(r) => r,
             Err(e) => {
                 return TransformResult {
-                    outcome: TransformOutcome::Unavailable(format!("decode response: {e}")),
+                    outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
                     conversation_key: Some(key),
                 }
             }
@@ -406,7 +407,7 @@ fn plan_outcome(
     // The echoed fingerprint is a cross-check, never the key.
     if let Some(echo) = &resp.full_array_fingerprint {
         if echo != sent_fingerprint {
-            return TransformOutcome::Unavailable("fingerprint echo mismatch".into());
+            return TransformOutcome::RawOnlyFence("fingerprint echo mismatch".into());
         }
     }
     // coverage_ordinal absent → MC did not fold this pass → forward raw verbatim.
@@ -414,7 +415,7 @@ fn plan_outcome(
         return TransformOutcome::Passthrough;
     };
     let Some(ck_messages) = resp.ck_messages.as_deref() else {
-        return TransformOutcome::Unavailable("ok response missing ck_messages".into());
+        return TransformOutcome::RawOnlyFence("ok response missing ck_messages".into());
     };
 
     // wire_boundary = count of submitted messages with ordinal <= coverage (the
@@ -429,9 +430,9 @@ fn plan_outcome(
     let original_tail = &conversation[wire_boundary..];
 
     // Verbatim-tail tripwire: MC must return my tail unchanged (v1). A mismatch is
-    // an MC gate violation → degrade loud, never splice.
+    // an MC gate violation, so the only safe forward is the current raw request.
     if returned_tail.len() != original_tail.len() {
-        return TransformOutcome::Unavailable(format!(
+        return TransformOutcome::RawOnlyFence(format!(
             "tail length mismatch: returned {} vs original {}",
             returned_tail.len(),
             original_tail.len()
@@ -439,7 +440,7 @@ fn plan_outcome(
     }
     for (r, o) in returned_tail.iter().zip(original_tail) {
         if content_fingerprint_ck(r) != content_fingerprint_ck(o) {
-            return TransformOutcome::Unavailable("verbatim-tail tripwire: tail modified".into());
+            return TransformOutcome::RawOnlyFence("verbatim-tail tripwire: tail modified".into());
         }
     }
 
@@ -448,7 +449,7 @@ fn plan_outcome(
     for m in &ck_messages[..synthetic_count] {
         match summary_message(m) {
             Ok(s) => summary.push(s),
-            Err(e) => return TransformOutcome::Unavailable(format!("summary shape: {}", e.0)),
+            Err(e) => return TransformOutcome::RawOnlyFence(format!("summary shape: {}", e.0)),
         }
     }
 
@@ -482,11 +483,11 @@ fn plan_outcome(
     // Byte-splice the summary into the original request bytes.
     let located = match locate_messages(body) {
         Ok(l) => l,
-        Err(e) => return TransformOutcome::Unavailable(format!("locate messages: {e:?}")),
+        Err(e) => return TransformOutcome::RawOnlyFence(format!("locate messages: {e:?}")),
     };
     match splice_messages_prefix(body, &located, wire_boundary, &summary) {
         Ok(bytes) => TransformOutcome::Rewritten(bytes),
-        Err(e) => TransformOutcome::Unavailable(format!("splice: {e:?}")),
+        Err(e) => TransformOutcome::RawOnlyFence(format!("splice: {e:?}")),
     }
 }
 
@@ -851,6 +852,21 @@ mod tests {
     }
 
     #[test]
+    fn ok_response_missing_ck_messages_is_raw_only_fence() {
+        let conv = vec![text(Role::User, "m0", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(0),
+            ck_messages: None,
+        };
+        assert!(matches!(
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
+            TransformOutcome::RawOnlyFence(reason) if reason.contains("missing ck_messages")
+        ));
+    }
+
+    #[test]
     fn tail_mutation_fires_tripwire() {
         // MC returns a MODIFIED tail (m2 → m2_CHANGED) — the tripwire must fire.
         let conv = vec![text(Role::User, "m0", false), text(Role::User, "m2", false)];
@@ -866,12 +882,12 @@ mod tests {
         };
         assert!(matches!(
             plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", &resp),
-            TransformOutcome::Unavailable(_)
+            TransformOutcome::RawOnlyFence(_)
         ));
     }
 
     #[test]
-    fn fingerprint_echo_mismatch_degrades() {
+    fn fingerprint_echo_mismatch_is_raw_only_fence() {
         let conv = vec![text(Role::User, "a", false)];
         let resp = TransformResponse {
             status: "ok".into(),
@@ -881,12 +897,12 @@ mod tests {
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", &resp),
-            TransformOutcome::Unavailable(_)
+            TransformOutcome::RawOnlyFence(_)
         ));
     }
 
     #[test]
-    fn non_text_summary_degrades() {
+    fn non_text_summary_is_raw_only_fence() {
         let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
         let mut bad_summary = text(Role::User, "x", true);
         bad_summary.content[0].kind = ContentKind::ToolCall {
@@ -903,7 +919,7 @@ mod tests {
         };
         assert!(matches!(
             plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", &resp),
-            TransformOutcome::Unavailable(_)
+            TransformOutcome::RawOnlyFence(_)
         ));
     }
 }

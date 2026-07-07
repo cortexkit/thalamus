@@ -66,6 +66,12 @@ pub enum TransformOutcome {
     /// reason for the durable failure state. The proxy must degrade by replaying
     /// last-known-good if present, else forwarding raw — never fail.
     Unavailable(String),
+    /// The transform service answered, but its response failed a structural or
+    /// response-integrity fence before the proxy could safely splice it. This is not
+    /// a route outage: the only safe answer is to forward the CURRENT RAW request and
+    /// bypass last-known-good entirely, because a stored transform for the same
+    /// request identity may be stale relative to the service's durable boundary.
+    RawOnlyFence(String),
     /// The transform folded, but the returned boundary is NOT splice-safe (it would
     /// cut a tool/approval arc, split an assembly group, or strand signed thinking).
     /// This is a CORRECTNESS-FENCE trip, not an outage: it means either the

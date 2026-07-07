@@ -10,6 +10,8 @@
 //!   exact LKG match for (session_id, identity_hash) → replay stored bytes
 //!   no match                                        → forward the RAW request
 //!   never: fail the request; replay on a partial/weak-key match
+//! transform RawOnlyFence / SpliceUnsafe:
+//!   forward the RAW request and do not consult LKG
 //! ```
 //!
 //! The replay is safe because the LKG key is the full request body minus only
@@ -51,12 +53,15 @@ pub enum ForwardDecision {
 ///   (the healthy transform's decision was "no change").
 /// - `Unavailable` → degrade: replay an exact LKG match if present, else forward
 ///   the raw request; NEVER eligible to record LKG.
-/// - `SpliceUnsafe` → forward the CURRENT RAW request WITHOUT consulting the store
+/// - `RawOnlyFence` → forward the CURRENT RAW request WITHOUT consulting the store
 ///   at all, and never record. The store is bypassed by construction: a stored
 ///   entry for this identity could be a prior successful transform of the same
 ///   body that is now stale relative to the transform's moved durable boundary, and
 ///   replaying it would fork the transform's frozen view of the session. The only
-///   safe answer to a fence trip is the untransformed current bytes.
+///   safe answer to a response-integrity fence trip is the untransformed current
+///   bytes.
+/// - `SpliceUnsafe` → same raw-only, no-store path for a failed splice-boundary
+///   fence.
 ///
 /// `raw` is the original request body. `lkg` is looked up ONLY on `Unavailable`.
 pub fn decide_forward(
@@ -83,10 +88,12 @@ pub fn decide_forward(
                 record_lkg: false,
             },
         },
-        TransformOutcome::SpliceUnsafe(_) => ForwardDecision::Forward {
-            bytes: raw.to_vec(),
-            record_lkg: false,
-        },
+        TransformOutcome::RawOnlyFence(_) | TransformOutcome::SpliceUnsafe(_) => {
+            ForwardDecision::Forward {
+                bytes: raw.to_vec(),
+                record_lkg: false,
+            }
+        }
     }
 }
 
@@ -150,6 +157,27 @@ mod tests {
         let d = decide_forward(TransformOutcome::Unavailable("down".into()), b"raw", || {
             None
         });
+        assert_eq!(
+            d,
+            ForwardDecision::Forward {
+                bytes: b"raw".to_vec(),
+                record_lkg: false
+            }
+        );
+    }
+
+    #[test]
+    fn raw_only_fence_forwards_raw_and_never_consults_the_store() {
+        // A response-integrity fence must forward the CURRENT raw bytes without ever
+        // reading LKG: a stored entry could be a prior transform of the same body
+        // that is now stale relative to the transform's moved boundary, and replaying
+        // it would fork the transform's frozen session view. The lookup closure
+        // panics to prove it is never invoked.
+        let d = decide_forward(
+            TransformOutcome::RawOnlyFence("verbatim-tail tripwire: tail modified".into()),
+            b"raw",
+            || panic!("the store must NOT be consulted on a response-integrity fence"),
+        );
         assert_eq!(
             d,
             ForwardDecision::Forward {

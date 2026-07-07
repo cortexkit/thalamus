@@ -62,6 +62,9 @@ pub struct TransformStats {
     pub passthrough: AtomicU64,
     /// Transform unavailable → degrade (LKG replay or raw pass-through).
     pub unavailable: AtomicU64,
+    /// Transform response failed a structural or response-integrity fence → forward
+    /// raw without consulting LKG.
+    pub raw_only_fence: AtomicU64,
     /// Transform folded but the returned boundary was NOT splice-safe → forward raw.
     /// Counted SEPARATELY from `unavailable` on purpose: `unavailable` means
     /// infrastructure is down and self-heals (expected, sometimes noisy), whereas
@@ -70,6 +73,9 @@ pub struct TransformStats {
     /// signal that must be independently visible (greppable/alertable) even when
     /// `unavailable` is noisy, never folded into the outage bucket.
     pub splice_unsafe: AtomicU64,
+    /// The reason string from the most recent `RawOnlyFence` outcome. Kept separate
+    /// from outages so a malformed transform response cannot hide in transport noise.
+    last_raw_only_fence_reason: Mutex<Option<String>>,
     /// The reason string from the most recent `Unavailable` outcome. A degrade is
     /// non-fatal (the proxy forwards raw), so the reason is otherwise easy to lose —
     /// but "the transform is silently degrading, and here is why" is exactly what a
@@ -92,6 +98,12 @@ impl TransformStats {
                 }
                 &self.unavailable
             }
+            TransformOutcome::RawOnlyFence(reason) => {
+                if let Ok(mut slot) = self.last_raw_only_fence_reason.lock() {
+                    *slot = Some(reason.clone());
+                }
+                &self.raw_only_fence
+            }
             TransformOutcome::SpliceUnsafe(reason) => {
                 if let Ok(mut slot) = self.last_splice_unsafe_reason.lock() {
                     *slot = Some(reason.clone());
@@ -102,13 +114,14 @@ impl TransformStats {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A snapshot `(rewritten, passthrough, unavailable, splice_unsafe)` for
-    /// `proxy.status`.
-    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+    /// A snapshot `(rewritten, passthrough, unavailable, raw_only_fence,
+    /// splice_unsafe)` for `proxy.status`.
+    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
             self.rewritten.load(Ordering::Relaxed),
             self.passthrough.load(Ordering::Relaxed),
             self.unavailable.load(Ordering::Relaxed),
+            self.raw_only_fence.load(Ordering::Relaxed),
             self.splice_unsafe.load(Ordering::Relaxed),
         )
     }
@@ -117,6 +130,15 @@ impl TransformStats {
     /// has degraded at least once.
     pub fn last_unavailable_reason(&self) -> Option<String> {
         self.last_unavailable_reason
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// The most recent raw-only response-integrity fence detail, for `proxy.status`.
+    /// `None` until the fence has tripped at least once.
+    pub fn last_raw_only_fence_reason(&self) -> Option<String> {
+        self.last_raw_only_fence_reason
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
@@ -227,7 +249,9 @@ impl TransformPipeline {
         // intended fold, so both are degrades for the durable failure state.
         let degraded = matches!(
             outcome,
-            TransformOutcome::Unavailable(_) | TransformOutcome::SpliceUnsafe(_)
+            TransformOutcome::Unavailable(_)
+                | TransformOutcome::RawOnlyFence(_)
+                | TransformOutcome::SpliceUnsafe(_)
         );
 
         // The LKG/record scope key is the lineage key the transform resolved (so a
@@ -457,6 +481,29 @@ mod tests {
         assert_eq!(
             pipe.stats().last_unavailable_reason().as_deref(),
             Some("transform error: transform_failed — block identity drift")
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_only_fence_is_degraded_and_tracks_its_reason() {
+        let pipe = TransformPipeline::new(
+            Box::new(FixedTransform(TransformOutcome::RawOnlyFence(
+                "fingerprint echo mismatch".to_string(),
+            ))),
+            None,
+        );
+        assert_eq!(pipe.stats().last_raw_only_fence_reason(), None);
+        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        assert_eq!(plan.bytes, b"raw");
+        assert!(!plan.record_lkg);
+        assert!(plan.degraded);
+        let (_, _, unavailable, raw_only_fence, splice_unsafe) = pipe.stats().snapshot();
+        assert_eq!(unavailable, 0);
+        assert_eq!(raw_only_fence, 1);
+        assert_eq!(splice_unsafe, 0);
+        assert_eq!(
+            pipe.stats().last_raw_only_fence_reason().as_deref(),
+            Some("fingerprint echo mismatch")
         );
     }
 

@@ -308,8 +308,9 @@ struct StatusView {
     /// Filled after HELLO_ACK when the LKG store boot completes.
     lkg: Mutex<Option<LkgBootReport>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
-    /// per-outcome counters (rewritten / passthrough / unavailable) that let a live
-    /// drive prove the transform was reached. `None` when no transform is configured.
+    /// per-outcome counters (rewritten / passthrough / unavailable / raw-only fence)
+    /// that let a live drive prove the transform was reached. `None` when no
+    /// transform is configured.
     transform_stats: Mutex<Option<Arc<TransformStats>>>,
     /// Filled alongside `transform_stats`: the LKG store hit/miss/get-fail/put-fail
     /// counters (the degrade-health monitor). `None` when no transform is configured.
@@ -373,13 +374,15 @@ impl StatusView {
                 "error": r.error,
             })),
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
-                let (rewritten, passthrough, unavailable, splice_unsafe) = s.snapshot();
+                let (rewritten, passthrough, unavailable, raw_only_fence, splice_unsafe) = s.snapshot();
                 json!({
                     "rewritten": rewritten,
                     "passthrough": passthrough,
                     "unavailable": unavailable,
+                    "raw_only_fence": raw_only_fence,
                     "splice_unsafe": splice_unsafe,
                     "last_unavailable_reason": s.last_unavailable_reason(),
+                    "last_raw_only_fence_reason": s.last_raw_only_fence_reason(),
                     "last_splice_unsafe_reason": s.last_splice_unsafe_reason(),
                 })
             }),
