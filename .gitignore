@@ -20,8 +20,10 @@ _bmad-output
 *.swp
 
 # Probe + proxy capture output and durable state (evidence dumps / runtime state,
-# regenerated on demand — never source)
+# regenerated on demand — never source). Captures carry real provider auth tokens,
+# so ignore every capture/archive variant, not just the default dir.
 /probes/captures
+/probes/captures_*
 /dump
 /state
 

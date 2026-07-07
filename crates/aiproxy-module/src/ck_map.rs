@@ -174,6 +174,7 @@ pub fn splice_element(mid: &str, msg: &CkMessage) -> SpliceElement {
                         kind: match arc.kind {
                             OpaqueArcKind::Tool => ArcKind::Tool,
                             OpaqueArcKind::Approval => ArcKind::Approval,
+                            OpaqueArcKind::Reasoning => ArcKind::Reasoning,
                         },
                         id: arc.id.clone(),
                         role: match arc.role {
@@ -455,7 +456,9 @@ mod tests {
             role: Role::Assistant,
             content: vec![ContentBlock {
                 kind: ContentKind::Opaque(OpaqueBlock {
-                    source: OpaqueSource::Wire("anthropic".into()),
+                    source: OpaqueSource::Wire {
+                        wire: "anthropic".into(),
+                    },
                     kind: "server_tool_use".into(),
                     raw: raw.clone(),
                     arc: None,

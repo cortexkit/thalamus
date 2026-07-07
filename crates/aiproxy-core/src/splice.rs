@@ -43,6 +43,12 @@ pub enum ArcKind {
     Tool,
     /// A HITL approval request ↔ response pair.
     Approval,
+    /// An OpenAI-Responses encrypted `reasoning` item ↔ the following `function_call`
+    /// in the same assistant turn. The reasoning bytes must be echoed back verbatim
+    /// and stay paired with their call, so cutting between them is unsafe exactly like
+    /// a tool arc — a distinct family so reclaim never groups a reasoning pair with a
+    /// tool pair.
+    Reasoning,
 }
 
 /// Which half of a correlated arc an element carries.
