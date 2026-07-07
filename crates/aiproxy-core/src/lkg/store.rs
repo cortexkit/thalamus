@@ -29,9 +29,10 @@ pub const SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// The migration namespace for the LKG domain within the module's store.
 const LKG_NAMESPACE: &str = "lkg";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "
         CREATE TABLE lkg (
             session_id      TEXT NOT NULL,
             identity_hash   TEXT NOT NULL,
@@ -43,7 +44,17 @@ const MIGRATIONS: &[Migration] = &[Migration {
         );
         CREATE INDEX lkg_session_recency ON lkg (session_id, last_seen_ms);
     ",
-}];
+    },
+    Migration {
+        version: 2,
+        statements: "
+        ALTER TABLE lkg ADD COLUMN recency_seq INTEGER NOT NULL DEFAULT 0;
+        UPDATE lkg SET recency_seq = rowid WHERE recency_seq = 0;
+        CREATE INDEX lkg_session_recency_seq
+            ON lkg (session_id, last_seen_ms DESC, recency_seq DESC);
+    ",
+    },
+];
 
 /// A stored last-known-good entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,21 +138,24 @@ impl LkgStore {
         upstream_status: u16,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_conn_fenced(|conn| {
+            let recency_seq = next_recency_seq(conn)?;
             conn.execute(
                 "INSERT INTO lkg \
-                   (session_id, identity_hash, transformed, upstream_status, created_at_ms, last_seen_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+                   (session_id, identity_hash, transformed, upstream_status, created_at_ms, last_seen_ms, recency_seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) \
                  ON CONFLICT(session_id, identity_hash) DO UPDATE SET \
                    transformed = excluded.transformed, \
                    upstream_status = excluded.upstream_status, \
-                   last_seen_ms = excluded.last_seen_ms",
+                   last_seen_ms = excluded.last_seen_ms, \
+                   recency_seq = excluded.recency_seq",
                 (
                     session_id,
                     identity_hash,
                     transformed,
                     upstream_status as i64,
                     now_ms,
+                    recency_seq,
                 ),
             )?;
 
@@ -157,7 +171,7 @@ impl LkgStore {
                 "DELETE FROM lkg \
                  WHERE session_id = ?1 AND identity_hash NOT IN ( \
                      SELECT identity_hash FROM lkg WHERE session_id = ?1 \
-                     ORDER BY last_seen_ms DESC LIMIT ?2 \
+                     ORDER BY last_seen_ms DESC, recency_seq DESC LIMIT ?2 \
                  )",
                 (session_id, PER_SESSION_CAP as i64),
             )?;
@@ -176,6 +190,19 @@ impl LkgStore {
             Ok(n as usize)
         })
     }
+}
+
+fn next_recency_seq(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    let current_max: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(recency_seq), 0) FROM lkg",
+        [],
+        |r| r.get(0),
+    )?;
+    current_max.checked_add(1).ok_or_else(|| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+            "lkg recency sequence overflowed",
+        )))
+    })
 }
 
 #[cfg(test)]
@@ -269,6 +296,43 @@ mod tests {
     }
 
     #[test]
+    fn put_rolls_back_when_retention_fails() {
+        let (dir, store) = open("put-atomic");
+        store.put("old-session", "h", b"v", 200, 1000).unwrap();
+
+        let shared = store.shared_store();
+        shared
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_ttl_sweep \
+                     BEFORE DELETE ON lkg \
+                     WHEN OLD.session_id = 'old-session' \
+                     BEGIN \
+                         SELECT RAISE(FAIL, 'block ttl sweep'); \
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let far_future = 1000 + SESSION_TTL_MS + 1;
+        let err = store
+            .put("new-session", "fresh", b"fresh", 200, far_future)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("block ttl sweep"),
+            "the retention failure must reach the caller"
+        );
+        assert_eq!(
+            store.session_row_count("new-session").unwrap(),
+            0,
+            "the new row must roll back with the failed retention sweep"
+        );
+        assert_eq!(store.session_row_count("old-session").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn get_bumps_recency_protecting_from_eviction() {
         let (dir, store) = open("recency");
         // Fill to cap.
@@ -283,6 +347,28 @@ mod tests {
         store.put("s1", "hash-new", b"v", 200, 6000).unwrap();
         assert!(store.get("s1", "hash-0", 7000).unwrap().is_some());
         assert!(store.get("s1", "hash-1", 7000).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equal_timestamp_puts_keep_the_newest_row() {
+        let (dir, store) = open("recency-tie");
+        let now = 1000_i64;
+        for i in 0..PER_SESSION_CAP {
+            store.put("s1", &format!("hash-{i}"), b"v", 200, now).unwrap();
+        }
+
+        store.put("s1", "hash-new", b"v", 200, now).unwrap();
+
+        assert_eq!(store.session_row_count("s1").unwrap(), PER_SESSION_CAP);
+        assert!(
+            store.get("s1", "hash-0", now + 1).unwrap().is_none(),
+            "the oldest equal-timestamp row should be the eviction victim"
+        );
+        assert!(
+            store.get("s1", "hash-new", now + 1).unwrap().is_some(),
+            "the newest equal-timestamp row should survive the cap sweep"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
