@@ -30,3 +30,4 @@ _bmad-output
 # Cross-repo doc-gen artifacts (regenerated, not source)
 /ARCHITECTURE.md
 /STRUCTURE.md
+/probes/captures-codex
