@@ -17,21 +17,40 @@ members = ["crates/aiproxy-core", "crates/aiproxy-module"]
 # cortexkit-credentials: cortexkit-store (lease-guarded, migrated sqlite),
 # cortexkit-store-types (the StorageDescriptor wire shape), cortexkit-lease.
 [workspace.dependencies]
-subc-protocol = { path = "../subconscious/crates/subc-protocol" }
-subc-transport = { path = "../subconscious/crates/subc-transport" }
-subc-core = { path = "../subconscious/crates/subc-core" }
-subc-client-rs = { path = "../subconscious/crates/subc-client-rs" }
+# Sibling contract crates are git-rev dependencies pinned to a specific pushed
+# commit, not local relative paths. Relative `../sibling` paths only resolve when
+# the siblings sit adjacent to this repo (dev checkout, CI-with-checkout), and they
+# break in an isolated worktree (a delegated worker's tree is not adjacent to the
+# CortexKit projects dir), which made worktree-based work non-building. A git-rev
+# fetches the whole sibling workspace and resolves its internal path deps inside the
+# fetched tree, so it is reproducible from any location.
+#
+# Whole subc group pinned to ONE subconscious rev so every subc crate resolves to a
+# single git source and unifies: subc-client-rs's internal `subc-protocol` is a path
+# dep within the subconscious tree, so pinning subc-protocol from a different source
+# (e.g. a registry version) would compile two incompatible subc-protocol copies. The
+# registry end-state waits until subc-client-rs itself publishes to crates.io.
+subc-protocol = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
+subc-transport = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
+subc-core = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
+subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
 
 # The Anthropic /v1/messages codec (the value leg's decode side) lives in
 # llm-runner: llmr-ck carries the CK message types (a golden-pinned wire contract
 # shared with magic-context's transform), llmr-provider carries the feature-free
 # anthropic decode(). Default features only — the `live` feature (reqwest/SSE) is
-# OFF, so the decode path drags no transport into ai-proxy's build.
-llmr-ck = { path = "../llm-runner/crates/llmr-ck" }
-llmr-provider = { path = "../llm-runner/crates/llmr-provider" }
-cortexkit-store = { path = "../commons/crates/cortexkit-store" }
-cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
-cortexkit-lease = { path = "../commons/crates/cortexkit-lease" }
+# OFF, so the decode path drags no transport into ai-proxy's build. Both pinned to
+# one llm-runner rev; they are not yet publishable (unversioned internal path deps).
+llmr-ck = { git = "https://github.com/cortexkit/llm-runner.git", rev = "94c0b9f85e15ee5516dce4f3755996f8528c39a4" }
+llmr-provider = { git = "https://github.com/cortexkit/llm-runner.git", rev = "94c0b9f85e15ee5516dce4f3755996f8528c39a4" }
+
+# Managed storage crates from commons, pinned to one commons rev (the whole group
+# together — cortexkit-store's internal deps on -types/-lease are path deps within
+# the commons tree, so the group must share one source). commons is still moving, so
+# a rev pin tracks exactly the tested tree rather than a possibly-lagging registry 0.1.
+cortexkit-store = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
+cortexkit-store-types = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
+cortexkit-lease = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
 
 # The LKG identity hash (SHA-256 over canonical request bytes) and the sqlite
 # backend cortexkit-store uses (bundled, version-aligned with commons).
