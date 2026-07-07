@@ -14,11 +14,12 @@
 
 use std::{
     collections::HashMap,
+    io::Read,
     sync::{Arc, Mutex},
 };
 
 use crate::{
-    cache_probe::{usage_from_capture, Usage},
+    cache_probe::{parse_message_start_usage, usage_from_capture, Usage},
     transform::TransformUsage,
 };
 
@@ -66,7 +67,9 @@ impl UsageStore {
     /// Parse a captured response body's `message_start` usage and record it under the
     /// conversation key, using `context_limit` as the fill denominator. A body with no
     /// parseable usage (an error turn, a non-streaming sub-request) is ignored.
-    /// `content_encoding` decodes the body (gzip for CC).
+    /// `content_encoding` decodes the body (gzip for CC). For gzip, the scan stops as
+    /// soon as the `message_start` event is found, so a capped side-copy still records
+    /// usage even when the gzip stream is truncated after that first event.
     pub fn record_from_response(
         &self,
         key: &str,
@@ -75,7 +78,7 @@ impl UsageStore {
         context_limit_tokens: u64,
         now_ms: i64,
     ) {
-        if let Ok(Some(usage)) = usage_from_capture(body, content_encoding) {
+        if let Ok(Some(usage)) = usage_from_response_prefix(body, content_encoding) {
             self.record(key, to_transform_usage(usage, context_limit_tokens), now_ms);
         }
     }
@@ -101,6 +104,49 @@ impl UsageStore {
     /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Extract `message_start` usage from a captured response body. Plain bodies keep
+/// the existing full decode path; gzip bodies are scanned incrementally so a
+/// truncated side-copy can still yield usage once the first SSE event is decoded.
+fn usage_from_response_prefix(
+    body: &[u8],
+    content_encoding: Option<&str>,
+) -> Result<Option<Usage>, String> {
+    match content_encoding
+        .map(|encoding| encoding.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("gzip") => usage_from_gzip_prefix(body),
+        _ => usage_from_capture(body, content_encoding),
+    }
+}
+
+fn usage_from_gzip_prefix(body: &[u8]) -> Result<Option<Usage>, String> {
+    let mut decoder = flate2::read::GzDecoder::new(body);
+    let mut decoded = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => {
+                return Ok(parse_message_start_usage(&String::from_utf8_lossy(
+                    &decoded,
+                )))
+            }
+            Ok(n) => {
+                decoded.extend_from_slice(&chunk[..n]);
+                if let Some(usage) = parse_message_start_usage(&String::from_utf8_lossy(&decoded)) {
+                    return Ok(Some(usage));
+                }
+            }
+            Err(e) => {
+                if let Some(usage) = parse_message_start_usage(&String::from_utf8_lossy(&decoded)) {
+                    return Ok(Some(usage));
+                }
+                return Err(format!("gzip decode: {e}"));
+            }
+        }
     }
 }
 
@@ -177,5 +223,26 @@ mod tests {
         let s = UsageStore::new();
         s.record_from_response("s1", b"event: ping\ndata: {}\n\n", None, 200_000, 1000);
         assert_eq!(s.latest("s1"), None);
+    }
+
+    #[test]
+    fn truncated_gzip_after_message_start_still_records_usage() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let sse = "event: message_start\n\
+            data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":22000,\"cache_creation_input_tokens\":9}}}\n\n\
+            event: content_block_delta\n\
+            data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"tail\"}}\n\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(sse.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let truncated = &gz[..gz.len() - 8];
+
+        let s = UsageStore::new();
+        s.record_from_response("s1", truncated, Some("gzip"), 200_000, 1000);
+        let usage = s.latest("s1").unwrap();
+        assert_eq!(usage.current_total_input_tokens, 22_020);
+        assert_eq!(usage.context_limit_tokens, 200_000);
     }
 }

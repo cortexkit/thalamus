@@ -100,6 +100,8 @@ impl CaptureSink {
         let Some(inner) = &self.inner else { return };
         let stem = format!("{:03}", meta.exchange_id);
         write_json(&inner.dir.join(format!("{stem}-req-meta.json")), meta);
+        // Capture is opt-in debug plumbing, so a simple synchronous write is acceptable
+        // here even though a slow disk can briefly stall the async runtime.
         let _ = std::fs::write(inner.dir.join(format!("{stem}-req-body")), body);
     }
 
@@ -108,6 +110,8 @@ impl CaptureSink {
         let Some(inner) = &self.inner else { return };
         let stem = format!("{:03}", meta.exchange_id);
         write_json(&inner.dir.join(format!("{stem}-resp-meta.json")), meta);
+        // Capture is opt-in debug plumbing, so a simple synchronous write is acceptable
+        // here even though a slow disk can briefly stall the async runtime.
         let _ = std::fs::write(inner.dir.join(format!("{stem}-resp-body")), body);
     }
 

@@ -27,6 +27,7 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -58,6 +59,17 @@ use crate::{
 /// drive can scale the DENOMINATOR down (the measured token COUNT stays real) to
 /// reach the transform's execute band in a few turns rather than 130k real tokens.
 pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
+
+/// Default cap for one buffered local request body (64 MiB). Claude Code's real
+/// `/v1/messages` payloads are far smaller; this only trips on a malformed or
+/// hostile loopback client. Set `AIPROXY_MAX_REQUEST_BODY_BYTES` to raise or
+/// lower the ceiling without recompiling.
+const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const REQUEST_BODY_BYTES_ENV: &str = "AIPROXY_MAX_REQUEST_BODY_BYTES";
+
+/// Bound the TOTAL time spent reading one local request body so a never-ending
+/// chunked upload cannot pin the proxy forever.
+const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1), the two we
 /// always recompute (`host`, `content-length`), and the proxy-internal instance
@@ -250,13 +262,14 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 
 /// Handle one intercepted request end-to-end: capture, forward, stream back.
 ///
-/// Never returns `Err` — a failure is turned into a 502 response AND recorded in
-/// the durable failure state, because a panic/Err here would take down the
-/// connection with an invisible reason.
+/// Never returns `Err`: upstream/proxy failures become a recorded 502, while a
+/// malformed local request body is rejected with a local 4xx response. A panic or
+/// propagated `Err` here would tear down the connection with no visible reason.
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
     match forward(req, &state).await {
         Ok(resp) => resp,
-        Err(reason) => {
+        Err(ForwardError::Local(resp)) => resp,
+        Err(ForwardError::Upstream(reason)) => {
             if let Ok(mut sink) = state.failure.lock() {
                 sink.fail(reason.clone());
             }
@@ -265,10 +278,21 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
     }
 }
 
+enum ForwardError {
+    Local(Response<ProxyBody>),
+    Upstream(String),
+}
+
+enum RequestBodyError {
+    TooLarge { limit_bytes: usize },
+    Timeout { timeout: Duration },
+    Read(String),
+}
+
 async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
-) -> Result<Response<ProxyBody>, String> {
+) -> Result<Response<ProxyBody>, ForwardError> {
     let exchange_id = state.capture.next_exchange();
 
     let (parts, body) = req.into_parts();
@@ -279,12 +303,16 @@ async fn forward(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| parts.uri.path().to_string());
 
-    // Buffer the request body verbatim (self-contained Anthropic request).
-    let body_bytes = body
-        .collect()
-        .await
-        .map_err(|e| format!("read request body: {e}"))?
-        .to_bytes();
+    // Buffer the request body verbatim (self-contained Anthropic request), but
+    // bound the local upload by size and total read time so a loopback client
+    // cannot OOM or stall the proxy.
+    let body_bytes = collect_request_body_with_limits(
+        body,
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await
+    .map_err(|err| ForwardError::Local(rejected_request(err)))?;
 
     // Capture the inbound request (headers in wire order).
     let req_headers = header_pairs(&parts.headers);
@@ -377,7 +405,7 @@ async fn forward(
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if STRIP_HEADERS.contains(&name.as_str()) || connection_nominated.contains(name.as_str()) {
+        if should_strip_request_header(name.as_str(), &connection_nominated) {
             continue;
         }
         builder = builder.header(name, value);
@@ -385,18 +413,16 @@ async fn forward(
     builder = builder.header(
         HOST,
         HeaderValue::from_str(state.upstream.host_header())
-            .map_err(|e| format!("build host header: {e}"))?,
+            .map_err(|e| ForwardError::Upstream(format!("build host header: {e}")))?,
     );
     let upstream_req = builder
         .body(Full::new(forward_bytes))
-        .map_err(|e| format!("build upstream request: {e}"))?;
+        .map_err(|e| ForwardError::Upstream(format!("build upstream request: {e}")))?;
 
     // Forward and get the streaming response.
-    let upstream_resp = state
-        .client
-        .request(upstream_req)
-        .await
-        .map_err(|e| format!("upstream request to {}: {e}", state.upstream.host))?;
+    let upstream_resp = state.client.request(upstream_req).await.map_err(|e| {
+        ForwardError::Upstream(format!("upstream request to {}: {e}", state.upstream.host))
+    })?;
 
     let (resp_parts, resp_body) = upstream_resp.into_parts();
     let resp_headers = header_pairs(&resp_parts.headers);
@@ -439,18 +465,105 @@ async fn forward(
     );
 
     let mut response = Response::builder().status(resp_parts.status);
+    let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
     for (name, value) in resp_parts.headers.iter() {
-        // Preserve upstream headers verbatim EXCEPT hop-by-hop framing, which the
-        // client's own connection dictates; hyper recomputes content-length /
-        // transfer-encoding from the body we hand it.
-        if is_hop_by_hop(name.as_str()) {
+        // Preserve upstream headers verbatim except hop-by-hop framing, because
+        // the client's own connection dictates framing and hyper recomputes
+        // content-length / transfer-encoding from the body we hand it. Also drop
+        // any headers named by the response's `Connection` header, since they are
+        // hop-by-hop too.
+        if should_strip_response_header(name.as_str(), &response_connection_nominated) {
             continue;
         }
         response = response.header(name, value);
     }
     response
         .body(ProxyBody::Tee(tee))
-        .map_err(|e| format!("build client response: {e}"))
+        .map_err(|e| ForwardError::Upstream(format!("build client response: {e}")))
+}
+
+fn request_body_limit_bytes() -> usize {
+    std::env::var(REQUEST_BODY_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_REQUEST_BODY_BYTES)
+}
+
+async fn collect_request_body_with_limits<B>(
+    mut body: B,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<Bytes, RequestBodyError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    tokio::time::timeout(read_timeout, async move {
+        let mut collected = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| RequestBodyError::Read(format!("{e}")))?;
+            if let Some(data) = frame.data_ref() {
+                let next_len =
+                    collected
+                        .len()
+                        .checked_add(data.len())
+                        .ok_or(RequestBodyError::TooLarge {
+                            limit_bytes: max_bytes,
+                        })?;
+                if next_len > max_bytes {
+                    return Err(RequestBodyError::TooLarge {
+                        limit_bytes: max_bytes,
+                    });
+                }
+                collected.extend_from_slice(data);
+            }
+        }
+        Ok(Bytes::from(collected))
+    })
+    .await
+    .map_err(|_| RequestBodyError::Timeout {
+        timeout: read_timeout,
+    })?
+}
+
+fn rejected_request(err: RequestBodyError) -> Response<ProxyBody> {
+    let (status, reason) = match err {
+        RequestBodyError::TooLarge { limit_bytes } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("ai-proxy rejected request body larger than {limit_bytes} bytes"),
+        ),
+        RequestBodyError::Timeout { timeout } => (
+            StatusCode::REQUEST_TIMEOUT,
+            format!(
+                "ai-proxy timed out reading the request body after {}s",
+                timeout.as_secs()
+            ),
+        ),
+        RequestBodyError::Read(reason) => (
+            StatusCode::BAD_REQUEST,
+            format!("ai-proxy could not read the request body: {reason}"),
+        ),
+    };
+    Response::builder()
+        .status(status)
+        .header(HeaderName::from_static("content-type"), "text/plain")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(reason))))
+        .expect("static request-rejection response is always valid")
+}
+
+fn should_strip_request_header(
+    name: &str,
+    connection_nominated: &std::collections::HashSet<String>,
+) -> bool {
+    STRIP_HEADERS.contains(&name) || connection_nominated.contains(name)
+}
+
+fn should_strip_response_header(
+    name: &str,
+    connection_nominated: &std::collections::HashSet<String>,
+) -> bool {
+    is_hop_by_hop(name) || connection_nominated.contains(name)
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -492,7 +605,7 @@ fn bad_gateway(reason: &str) -> Response<ProxyBody> {
 /// The response body type the proxy returns: either a streaming tee of the
 /// upstream body, or a fixed error body.
 pub enum ProxyBody {
-    Tee(TeeBody),
+    Tee(TeeBody<Incoming>),
     Fixed(Full<Bytes>),
 }
 
@@ -527,8 +640,8 @@ const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
 /// A response body that passes upstream frames through to the client while
 /// accumulating a bounded verbatim copy, flushing the response capture on
 /// end-of-stream.
-pub struct TeeBody {
-    upstream: Incoming,
+pub struct TeeBody<B = Incoming> {
+    upstream: B,
     /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
     /// only for the disk capture and usage parse — never for delivery.
     accumulated: Vec<u8>,
@@ -548,9 +661,14 @@ pub struct TeeBody {
     usage_record: Option<(UsageStore, String, u64)>,
 }
 
-impl TeeBody {
+enum StreamOutcome {
+    CleanEof,
+    UpstreamError,
+}
+
+impl<B> TeeBody<B> {
     fn new(
-        upstream: Incoming,
+        upstream: B,
         capture: CaptureSink,
         exchange_id: Option<u64>,
         status: u16,
@@ -585,7 +703,7 @@ impl TeeBody {
             .map(|(_, v)| v.as_str())
     }
 
-    fn flush_capture(&mut self) {
+    fn flush_capture(&mut self, outcome: StreamOutcome) {
         if self.flushed {
             return;
         }
@@ -602,9 +720,11 @@ impl TeeBody {
                 &self.accumulated,
             );
         }
-        // Record the turn's usage for the session so the NEXT turn's request carries
-        // the transform's fold pressure signal. Only on a successful response.
-        if self.status == 200 {
+        // Record the turn's usage only after a fully streamed 200 response, so
+        // the next request can use fresh usage data when deciding how much
+        // history to include. Ignore partial or error-flushed 200s because those
+        // are only diagnostic captures.
+        if self.status == 200 && matches!(outcome, StreamOutcome::CleanEof) {
             if let Some((store, scope_key, context_limit)) = &self.usage_record {
                 let enc = self.content_encoding().map(|s| s.to_string());
                 store.record_from_response(
@@ -619,7 +739,11 @@ impl TeeBody {
     }
 }
 
-impl Body for TeeBody {
+impl<B> Body for TeeBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
     type Data = Bytes;
     type Error = String;
 
@@ -637,11 +761,11 @@ impl Body for TeeBody {
             }
             Poll::Ready(Some(Err(e))) => {
                 // Upstream stream error: flush what we captured, surface the error.
-                this.flush_capture();
+                this.flush_capture(StreamOutcome::UpstreamError);
                 Poll::Ready(Some(Err(format!("upstream body stream: {e}"))))
             }
             Poll::Ready(None) => {
-                this.flush_capture();
+                this.flush_capture(StreamOutcome::CleanEof);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -688,6 +812,20 @@ pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::StreamBody;
+    use std::{fs, io};
+    use tokio_stream::iter;
+
+    fn temp_capture_dir(label: &str) -> std::path::PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "aiproxy-proxy-tests-{label}-{}-{now}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn parse_listen_accepts_bare_port() {
@@ -753,5 +891,90 @@ mod tests {
             "a Connection-nominated header is stripped case-insensitively"
         );
         assert!(!nominated.contains("content-type"));
+    }
+
+    #[tokio::test]
+    async fn request_body_over_cap_is_rejected() {
+        let err = collect_request_body_with_limits(
+            Full::new(Bytes::from(vec![b'x'; 9])),
+            8,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            RequestBodyError::TooLarge { limit_bytes } => assert_eq!(limit_bytes, 8),
+            RequestBodyError::Timeout { .. } | RequestBodyError::Read(_) => {
+                panic!("expected an over-cap rejection")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_200_stream_flushes_capture_without_recording_usage() {
+        let dir = temp_capture_dir("partial-200");
+        let capture = CaptureSink::to_dir(&dir);
+        let scope_key = "scope-key";
+        let usage_store = UsageStore::new();
+        let data = Bytes::from_static(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+        );
+        let upstream = StreamBody::new(iter(vec![
+            Ok(Frame::data(data.clone())),
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated")),
+        ]));
+        let mut tee = TeeBody::new(
+            upstream,
+            capture.clone(),
+            Some(capture.next_exchange().unwrap()),
+            200,
+            vec![("content-type".to_string(), "text/event-stream".to_string())],
+            Some((
+                usage_store.clone(),
+                scope_key.to_string(),
+                DEFAULT_CONTEXT_LIMIT_TOKENS,
+            )),
+        );
+
+        let first = tee.frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), data);
+        let second = tee.frame().await.unwrap();
+        assert!(
+            second.is_err(),
+            "the client still sees the upstream body error"
+        );
+
+        assert_eq!(usage_store.latest(scope_key), None);
+        let captured = fs::read(dir.join("000-resp-body")).unwrap();
+        assert_eq!(captured, data.as_ref());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn response_connection_nominated_headers_are_not_forwarded() {
+        let mut headers = HeaderMap::new();
+        headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("X-Foo"));
+        headers.insert(
+            HeaderName::from_static("x-foo"),
+            HeaderValue::from_static("remove-me"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("text/event-stream"),
+        );
+
+        let nominated = connection_nominated_headers(&headers);
+        let forwarded: Vec<&str> = headers
+            .iter()
+            .filter_map(|(name, _)| {
+                (!should_strip_response_header(name.as_str(), &nominated)).then_some(name.as_str())
+            })
+            .collect();
+
+        assert!(
+            !forwarded.contains(&"x-foo"),
+            "a response header named by Connection must be stripped"
+        );
+        assert!(forwarded.contains(&"content-type"));
     }
 }

@@ -158,8 +158,10 @@ where
     None
 }
 
-/// An agent-id is a non-empty, length-bounded run of lowercase hex. Hex both
-/// validates CC's format and structurally excludes the composite-key delimiter.
+/// An agent-id is a non-empty, length-bounded run of ASCII hex. Validation is
+/// case-insensitive because the value flows into keys verbatim, so this check must
+/// not silently rewrite the caller's bytes. Hex still structurally excludes the
+/// composite-key delimiter.
 fn is_valid_agent_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_SESSION_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
