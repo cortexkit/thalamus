@@ -228,10 +228,10 @@ impl TransformPipeline {
         &self,
         raw: &[u8],
         identity: &RequestIdentity,
-        body_json: &serde_json::Value,
+        _body_json: &serde_json::Value,
         now_ms: i64,
     ) -> ForwardPlan {
-        let hash = identity_hash(body_json);
+        let hash = identity_hash(raw);
         let TransformResult {
             outcome,
             conversation_key,
@@ -359,6 +359,10 @@ mod tests {
         json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
     }
 
+    fn body_bytes() -> Vec<u8> {
+        serde_json::to_vec(&body()).unwrap()
+    }
+
     fn temp_store(label: &str) -> Arc<LkgStore> {
         use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
         let n = std::time::SystemTime::now()
@@ -437,14 +441,15 @@ mod tests {
         // the seeded identity (a hit) and one for a different body (a miss). The
         // degrade-health monitor must reflect both.
         let store = temp_store("lkgstats");
-        // First, a healthy pass to record LKG for `body()`.
+        // First, a healthy pass to record LKG for this raw request body.
         let healthy = TransformPipeline::new(
             Box::new(FixedTransform(TransformOutcome::Rewritten(
                 b"compacted".to_vec(),
             ))),
             Some(Arc::clone(&store)),
         );
-        let plan = healthy.plan(b"raw", &identity(), &body(), 1000).await;
+        let raw = body_bytes();
+        let plan = healthy.plan(&raw, &identity(), &body(), 1000).await;
         healthy.record(&plan, 200, 1000);
 
         // Now a pipeline whose transform is down, sharing the same store.
@@ -453,10 +458,11 @@ mod tests {
             Some(store),
         );
         // Degrade on the SEEDED identity → hit.
-        let _ = degrading.plan(b"raw", &identity(), &body(), 1001).await;
+        let _ = degrading.plan(&raw, &identity(), &body(), 1001).await;
         // Degrade on a DIFFERENT body → miss.
         let other = json!({"model": "m", "messages": [{"role": "user", "content": "different"}]});
-        let _ = degrading.plan(b"raw2", &identity(), &other, 1002).await;
+        let other_raw = serde_json::to_vec(&other).unwrap();
+        let _ = degrading.plan(&other_raw, &identity(), &other, 1002).await;
 
         let (hit, miss, get_fail, put_fail) = degrading.lkg_stats().snapshot();
         assert_eq!(hit, 1, "the seeded identity is a hit");
@@ -533,7 +539,8 @@ mod tests {
     async fn unavailable_with_lkg_match_replays_and_does_not_record() {
         let store = temp_store("replay");
         // Pre-seed a last-known-good for this identity.
-        let hash = identity_hash(&body());
+        let raw = body_bytes();
+        let hash = identity_hash(&raw);
         store
             .put("s1", &hash, b"last-good-compacted", 200, 500)
             .unwrap();
@@ -541,7 +548,7 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(&raw, &identity(), &body(), 1000).await;
         assert_eq!(plan.bytes, b"last-good-compacted", "should replay LKG");
         assert!(!plan.record_lkg, "degrade path must not record");
         assert!(plan.degraded);

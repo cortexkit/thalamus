@@ -4,9 +4,10 @@
 //! The LKG store replays the WHOLE previously-forwarded body when the transform is
 //! down. So the key must answer "is this the same provider request I already have a
 //! good forward for?" over the whole body, not a hand-picked subset. It is a
-//! SHA-256 over the canonicalized request body (sorted keys, compact — stable
-//! across serde key-ordering) with only the fields on [`VOLATILE_EXCLUDE_FIELDS`]
-//! removed.
+//! SHA-256 over the raw request body projected to a top-level, key-sorted JSON
+//! object with only the fields on [`VOLATILE_EXCLUDE_FIELDS`] removed. Each retained
+//! value is serialized from `serde_json::value::RawValue`, so numeric tokens and
+//! nested JSON bytes stay exactly as they appeared on the wire.
 //!
 //! Why a BLACKLIST, not a whitelist (ruled — failure asymmetry): a whitelist that
 //! MISSES a transform-output-affecting field collides two genuinely-different
@@ -24,10 +25,10 @@
 //! from the raw bytes alone, because LKG has to serve when everything above raw bytes
 //! (the decoder, the transform) is broken.
 
-use serde_json::Value;
-use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
-use crate::canonical::canonical_json_bytes;
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
 /// Body fields removed before hashing. EVERY entry must be transform-OUTPUT-invariant
 /// (it cannot change the compacted array the transform would produce), because
@@ -44,30 +45,26 @@ const VOLATILE_EXCLUDE_FIELDS: &[&str] = &[
     "stream",
 ];
 
-/// Compute the LKG identity hash (hex SHA-256) for a request body: canonicalize the
-/// whole body minus the volatile-exclude fields, then SHA-256. Two requests hash
-/// equal iff every non-excluded field is identical.
-pub fn identity_hash(body: &Value) -> String {
-    let projected = project_excluding_volatile(body);
-    let bytes = canonical_json_bytes(&projected);
+/// Compute the LKG identity hash (hex SHA-256) for a raw request body: sort only the
+/// top-level object keys, remove the volatile-exclude fields, preserve each retained
+/// value's raw JSON token bytes, then SHA-256. A non-object body is hashed as raw
+/// bytes so defensive callers still get a stable, non-panicking key.
+pub fn identity_hash(raw_body: &[u8]) -> String {
+    let bytes = project_excluding_volatile(raw_body).unwrap_or_else(|| raw_body.to_vec());
     let digest = Sha256::digest(&bytes);
     hex(&digest)
 }
 
-/// The request body with the volatile-exclude fields removed. A non-object body
-/// (never a real Anthropic request) is hashed as-is — it cannot collide with a
-/// real request and there is nothing to exclude.
-fn project_excluding_volatile(body: &Value) -> Value {
-    let Some(map) = body.as_object() else {
-        return body.clone();
-    };
-    let mut obj = serde_json::Map::with_capacity(map.len());
-    for (k, v) in map {
-        if !VOLATILE_EXCLUDE_FIELDS.contains(&k.as_str()) {
-            obj.insert(k.clone(), v.clone());
-        }
+/// The request body with the volatile-exclude fields removed. Parsing into
+/// `RawValue` keeps every retained top-level value byte-for-byte as it arrived,
+/// including high-precision numeric tokens that `serde_json::Value` would otherwise
+/// round through its default number representation.
+fn project_excluding_volatile(raw_body: &[u8]) -> Option<Vec<u8>> {
+    let mut body: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(raw_body).ok()?;
+    for field in VOLATILE_EXCLUDE_FIELDS {
+        body.remove(*field);
     }
-    Value::Object(obj)
+    serde_json::to_vec(&body).ok()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -81,21 +78,21 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    fn bytes(value: Value) -> Vec<u8> {
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    fn hash_json(value: Value) -> String {
+        identity_hash(&bytes(value))
+    }
 
     #[test]
-    fn hash_is_stable_across_key_order() {
-        let a = json!({
-            "model": "claude-haiku-4-5",
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 100
-        });
-        let b = json!({
-            "max_tokens": 100,
-            "messages": [{"role": "user", "content": "hi"}],
-            "model": "claude-haiku-4-5"
-        });
-        assert_eq!(identity_hash(&a), identity_hash(&b));
+    fn hash_is_stable_across_top_level_key_order() {
+        let a = br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"max_tokens":100}"#;
+        let b = br#"{"max_tokens":100,"messages":[{"role":"user","content":"hi"}],"model":"claude-haiku-4-5"}"#;
+        assert_eq!(identity_hash(a), identity_hash(b));
     }
 
     #[test]
@@ -103,18 +100,18 @@ mod tests {
         // Two attempts of the same turn: identical everything except the volatile
         // excludes (metadata carries device/account/session ids; stream is the
         // response-transport flag). Same hash → LKG serves the retry window.
-        let attempt1 = json!({
+        let attempt1 = bytes(json!({
             "model": "m",
             "messages": [{"role": "user", "content": "x"}],
             "metadata": {"user_id": "a", "retry": 0},
             "stream": true
-        });
-        let attempt2 = json!({
+        }));
+        let attempt2 = bytes(json!({
             "model": "m",
             "messages": [{"role": "user", "content": "x"}],
             "metadata": {"user_id": "b", "retry": 1},
             "stream": false
-        });
+        }));
         assert_eq!(identity_hash(&attempt1), identity_hash(&attempt2));
     }
 
@@ -136,8 +133,8 @@ mod tests {
             "messages": [{"role": "user", "content": "x"}],
             "temperature": 0.5
         });
-        assert_ne!(identity_hash(&base), identity_hash(&with_output));
-        assert_ne!(identity_hash(&base), identity_hash(&with_temp));
+        assert_ne!(hash_json(base.clone()), hash_json(with_output));
+        assert_ne!(hash_json(base), hash_json(with_temp));
     }
 
     #[test]
@@ -157,26 +154,26 @@ mod tests {
                 {"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}
             ]}]
         });
-        assert_ne!(identity_hash(&unmarked), identity_hash(&marked));
+        assert_ne!(hash_json(unmarked), hash_json(marked));
     }
 
     #[test]
     fn different_messages_change_the_hash() {
         let a = json!({"model": "m", "messages": [{"role": "user", "content": "a"}]});
         let b = json!({"model": "m", "messages": [{"role": "user", "content": "b"}]});
-        assert_ne!(identity_hash(&a), identity_hash(&b));
+        assert_ne!(hash_json(a), hash_json(b));
     }
 
     #[test]
     fn different_tools_change_the_hash() {
         let a = json!({"model": "m", "messages": [], "tools": [{"name": "read"}]});
         let b = json!({"model": "m", "messages": [], "tools": [{"name": "write"}]});
-        assert_ne!(identity_hash(&a), identity_hash(&b));
+        assert_ne!(hash_json(a), hash_json(b));
     }
 
     #[test]
     fn hash_is_hex_sha256_length() {
-        let h = identity_hash(&json!({"model": "m", "messages": []}));
+        let h = hash_json(json!({"model": "m", "messages": []}));
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
     }
@@ -188,7 +185,7 @@ mod tests {
         // changes the key rather than silently collapsing two requests together.
         let a = json!({"model": "m", "messages": []});
         let b = json!({"model": "m", "messages": [], "unrelated": 5});
-        assert_ne!(identity_hash(&a), identity_hash(&b));
+        assert_ne!(hash_json(a), hash_json(b));
     }
 
     #[test]
@@ -198,15 +195,22 @@ mod tests {
         // share a key.
         let a = json!({"model": "m", "messages": []});
         let b = json!({"model": "m", "messages": [], "metadata": {"user_id": "z"}});
-        assert_eq!(identity_hash(&a), identity_hash(&b));
+        assert_eq!(hash_json(a), hash_json(b));
+    }
+
+    #[test]
+    fn numerically_distinct_f64_equal_tokens_hash_differently() {
+        let a = br#"{"model":"m","messages":[],"temperature":9007199254740992.0}"#;
+        let b = br#"{"model":"m","messages":[],"temperature":9007199254740993.0}"#;
+        assert_ne!(identity_hash(a), identity_hash(b));
     }
 
     #[test]
     fn non_object_body_hashes_without_panic() {
         // Defensive: a non-object body is never a real Anthropic request, but the
         // hash must not panic and must be stable.
-        let a = json!("not-an-object");
-        assert_eq!(identity_hash(&a), identity_hash(&json!("not-an-object")));
-        assert_eq!(identity_hash(&a).len(), 64);
+        let a = br#""not-an-object""#;
+        assert_eq!(identity_hash(a), identity_hash(br#""not-an-object""#));
+        assert_eq!(identity_hash(a).len(), 64);
     }
 }

@@ -7,7 +7,7 @@ description = "Byte-honest MITM proxy spine (capture + forward + SSE tee) plus p
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
