@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::conversation_key::conversation_key;
-use crate::mid::assign::{assign_mids, content_fingerprint, AssignedMid, MidAssignment, PinnedMid};
+use crate::mid::assign::{assign_mids, content_fingerprint, AssignedMid, AssignError, MidAssignment, PinnedMid};
 
 /// The outcome of resolving a request's lineage: the composite conversation key to
 /// use for EVERY per-conversation store (LKG, mids, usage) and the MC bind, the
@@ -120,7 +120,8 @@ impl MidStore {
         self.store.with_conn(|conn| {
             let prior = load_pins(conn, key)?;
             let next_ordinal = load_next_ordinal(conn, key)?;
-            let result = assign_mids(&prior, current_fps, next_ordinal);
+            let result = assign_mids(&prior, current_fps, next_ordinal)
+                .map_err(assign_error_to_sqlite)?;
             persist_pins(conn, key, &result, now_ms)?;
             Ok(result.assigned)
         })
@@ -161,7 +162,8 @@ impl MidStore {
                 let key = conversation_key(session_id, Some(agent_id), epoch);
                 let prior = load_pins(conn, &key)?;
                 let next_ordinal = load_next_ordinal(conn, &key)?;
-                let result = assign_mids(&prior, current_fps, next_ordinal);
+                let result = assign_mids(&prior, current_fps, next_ordinal)
+                    .map_err(assign_error_to_sqlite)?;
                 persist_pins(conn, &key, &result, now_ms)?;
                 return Ok(ResolvedLineage {
                     conversation_key: key,
@@ -175,7 +177,8 @@ impl MidStore {
             let key_current = conversation_key(session_id, None, epoch);
             let prior = load_pins(conn, &key_current)?;
             let next_ordinal = load_next_ordinal(conn, &key_current)?;
-            let result = assign_mids(&prior, current_fps, next_ordinal);
+            let result = assign_mids(&prior, current_fps, next_ordinal)
+                .map_err(assign_error_to_sqlite)?;
 
             let is_switch =
                 result.match_len < result.prior_len && result.match_len < current_fps.len();
@@ -191,10 +194,10 @@ impl MidStore {
 
             // Lineage switch: bump the epoch (persisted BEFORE the key is used for
             // any downstream bind), then start a fresh lineage under the new key.
-            let new_epoch = std::cmp::max(now_ms as u64, epoch + 1);
+            let new_epoch = next_lineage_epoch(epoch, now_ms)?;
             persist_epoch(conn, session_id, new_epoch, now_ms)?;
             let key_new = conversation_key(session_id, None, new_epoch);
-            let fresh = assign_mids(&[], current_fps, 0);
+            let fresh = assign_mids(&[], current_fps, 0).map_err(assign_error_to_sqlite)?;
             persist_pins(conn, &key_new, &fresh, now_ms)?;
             Ok(ResolvedLineage {
                 conversation_key: key_new,
@@ -321,6 +324,19 @@ fn persist_epoch(
         (session_id, epoch, now_ms),
     )?;
     Ok(())
+}
+
+fn assign_error_to_sqlite(err: AssignError) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(err))
+}
+
+fn next_lineage_epoch(epoch: u64, now_ms: i64) -> rusqlite::Result<u64> {
+    let next_epoch = epoch.checked_add(1).ok_or_else(|| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+            "lineage epoch overflowed",
+        )))
+    })?;
+    Ok(std::cmp::max(now_ms as u64, next_epoch))
 }
 
 #[cfg(test)]
@@ -521,6 +537,43 @@ mod tests {
         );
         assert_eq!(store.pins("sid").unwrap().len(), 2);
         assert!(store.pins(&switched_key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn switch_fails_closed_when_the_epoch_is_already_exhausted() {
+        let shared = temp_store("epoch-overflow");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let corrupt_epoch = u64::MAX;
+        let corrupt_key = conversation_key("sid", None, corrupt_epoch);
+        let pins_json = serde_json::to_string(&vec![PinRow {
+            ordinal: 0,
+            content_fp: fps(&["a"])[0].clone(),
+        }])
+        .unwrap();
+
+        shared
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
+                     VALUES (?1, ?2, ?3)",
+                    ("sid", -1_i64, 1000_i64),
+                )?;
+                conn.execute(
+                    "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    (&corrupt_key, 1_i64, &pins_json, 1000_i64),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = store
+            .resolve_and_assign_fps("sid", None, &fps(&["z"]), 2000)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("lineage epoch overflowed"),
+            "an exhausted epoch should fail closed instead of wrapping"
+        );
     }
 
     #[test]

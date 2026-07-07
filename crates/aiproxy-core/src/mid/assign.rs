@@ -70,6 +70,23 @@ pub struct MidAssignment {
     pub prior_len: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignError {
+    OrdinalOverflow,
+}
+
+impl std::fmt::Display for AssignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AssignError::OrdinalOverflow => {
+                write!(f, "mid assignment exhausted the ordinal space")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AssignError {}
+
 /// Derive the `mid` string from an ordinal. `ccm` = claude-code message.
 pub fn mid_for_ordinal(ordinal: u64) -> String {
     format!("ccm-{ordinal}")
@@ -111,7 +128,7 @@ pub fn assign_mids(
     prior: &[PinnedMid],
     current_fps: &[String],
     next_ordinal: u64,
-) -> MidAssignment {
+) -> Result<MidAssignment, AssignError> {
     // Longest common prefix where prior[i].content_fp == current_fps[i].
     let mut match_len = 0;
     while match_len < prior.len()
@@ -144,16 +161,18 @@ pub fn assign_mids(
             ordinal,
             content_fp: fp.clone(),
         });
-        ordinal += 1;
+        ordinal = ordinal
+            .checked_add(1)
+            .ok_or(AssignError::OrdinalOverflow)?;
     }
 
-    MidAssignment {
+    Ok(MidAssignment {
         assigned,
         pinned,
         next_ordinal: ordinal,
         match_len,
         prior_len: prior.len(),
-    }
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -195,7 +214,7 @@ mod tests {
 
     #[test]
     fn first_pass_mints_from_zero() {
-        let r = assign_mids(&[], &fps(&["a", "b", "c"]), 0);
+        let r = assign_mids(&[], &fps(&["a", "b", "c"]), 0).unwrap();
         assert_eq!(
             r.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
             vec![0, 1, 2]
@@ -206,9 +225,9 @@ mod tests {
 
     #[test]
     fn append_keeps_prefix_mids_and_mints_the_tail() {
-        let first = assign_mids(&[], &fps(&["a", "b"]), 0);
+        let first = assign_mids(&[], &fps(&["a", "b"]), 0).unwrap();
         // Next turn appends "c"; a/b persist.
-        let second = assign_mids(&first.pinned, &fps(&["a", "b", "c"]), first.next_ordinal);
+        let second = assign_mids(&first.pinned, &fps(&["a", "b", "c"]), first.next_ordinal).unwrap();
         assert_eq!(
             second
                 .assigned
@@ -226,9 +245,9 @@ mod tests {
         // Turn 1: [user, toolresult(marked)]. Turn 2 appends and the marker moves
         // to the new last message — but fingerprints are marker-insensitive, so the
         // prior last message keeps its mid.
-        let t1 = assign_mids(&[], &fps(&["u0", "t1"]), 0);
+        let t1 = assign_mids(&[], &fps(&["u0", "t1"]), 0).unwrap();
         // "t1" fingerprint is identical whether or not it now carries the marker.
-        let t2 = assign_mids(&t1.pinned, &fps(&["u0", "t1", "u2"]), t1.next_ordinal);
+        let t2 = assign_mids(&t1.pinned, &fps(&["u0", "t1", "u2"]), t1.next_ordinal).unwrap();
         assert_eq!(
             t2.assigned[1].ordinal, 1,
             "prior last message keeps its mid"
@@ -238,9 +257,9 @@ mod tests {
 
     #[test]
     fn revert_truncate_diverge_remints_the_suffix_never_reuses() {
-        let t1 = assign_mids(&[], &fps(&["a", "b", "c", "d"]), 0);
+        let t1 = assign_mids(&[], &fps(&["a", "b", "c", "d"]), 0).unwrap();
         // Revert to length 2, then continue with new content "x".
-        let t2 = assign_mids(&t1.pinned, &fps(&["a", "b", "x"]), t1.next_ordinal);
+        let t2 = assign_mids(&t1.pinned, &fps(&["a", "b", "x"]), t1.next_ordinal).unwrap();
         assert_eq!(t2.assigned[0].ordinal, 0);
         assert_eq!(t2.assigned[1].ordinal, 1);
         // "x" gets a FRESH ordinal (4), never reusing c(2)/d(3).
@@ -252,7 +271,7 @@ mod tests {
     fn duplicate_content_at_different_positions_gets_distinct_mids() {
         // Two identical messages in one array are distinct messages → distinct mids
         // (disambiguated by position in the pinned prefix).
-        let r = assign_mids(&[], &fps(&["a", "a"]), 0);
+        let r = assign_mids(&[], &fps(&["a", "a"]), 0).unwrap();
         assert_ne!(r.assigned[0].ordinal, r.assigned[1].ordinal);
         assert_eq!(r.assigned[0].ordinal, 0);
         assert_eq!(r.assigned[1].ordinal, 1);
@@ -260,14 +279,20 @@ mod tests {
 
     #[test]
     fn mid_change_in_middle_remints_from_that_point() {
-        let t1 = assign_mids(&[], &fps(&["a", "b", "c"]), 0);
+        let t1 = assign_mids(&[], &fps(&["a", "b", "c"]), 0).unwrap();
         // b changes to b'; b' and everything after re-mint.
-        let t2 = assign_mids(&t1.pinned, &fps(&["a", "b2", "c"]), t1.next_ordinal);
+        let t2 = assign_mids(&t1.pinned, &fps(&["a", "b2", "c"]), t1.next_ordinal).unwrap();
         assert_eq!(t2.assigned[0].ordinal, 0, "a persists");
         assert_eq!(t2.assigned[1].ordinal, 3, "b' fresh");
         assert_eq!(
             t2.assigned[2].ordinal, 4,
             "c re-minted after the divergence"
         );
+    }
+
+    #[test]
+    fn ordinal_overflow_returns_an_error() {
+        let err = assign_mids(&[], &fps(&["a", "b"]), u64::MAX).unwrap_err();
+        assert_eq!(err, AssignError::OrdinalOverflow);
     }
 }

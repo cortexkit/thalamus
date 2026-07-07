@@ -162,7 +162,7 @@ impl LkgStore {
             // TTL sweep: drop any session's rows older than the TTL.
             conn.execute(
                 "DELETE FROM lkg WHERE last_seen_ms < ?1",
-                (now_ms - SESSION_TTL_MS,),
+                (now_ms.saturating_sub(SESSION_TTL_MS),),
             )?;
 
             // Per-session LRU cap: keep the most-recently-seen PER_SESSION_CAP rows
@@ -369,6 +369,14 @@ mod tests {
             store.get("s1", "hash-new", now + 1).unwrap().is_some(),
             "the newest equal-timestamp row should survive the cap sweep"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttl_cutoff_saturates_at_the_numeric_floor() {
+        let (dir, store) = open("ttl-floor");
+        store.put("s1", "h", b"v", 200, i64::MIN).unwrap();
+        assert_eq!(store.session_row_count("s1").unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
