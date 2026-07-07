@@ -52,8 +52,8 @@ use tokio::{
 };
 
 use common::{
-    connect_consumer, proxy_status, route_open, unique_temp_dir, wait_for_catalog, MODULE_ID,
-    SETUP_TIMEOUT,
+    connect_consumer, proxy_status, route_open, session_resolve, unique_temp_dir, wait_for_catalog,
+    MODULE_ID, SETUP_TIMEOUT,
 };
 
 /// The module id the mock transform registers under (the proxy is pointed here
@@ -643,19 +643,40 @@ fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
 
 /// Drive a CC request through the proxy carrying the given session-id header.
 async fn drive_cc_request(proxy_addr: &str, session_id: &str, body: &[u8]) -> Vec<u8> {
+    drive_cc_request_hdrs(proxy_addr, session_id, None, None, body).await
+}
+
+/// Drive a CC request carrying optional `x-ck-instance` (the per-launch instance
+/// token) and `x-claude-code-agent-id` (present ⇒ a subagent turn) headers, on top
+/// of the standard session-id. Used to exercise the session.resolve facade + the
+/// parent/subagent lineage keying end-to-end.
+async fn drive_cc_request_hdrs(
+    proxy_addr: &str,
+    session_id: &str,
+    instance_token: Option<&str>,
+    agent_id: Option<&str>,
+    body: &[u8],
+) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
-    let request = format!(
+    let mut headers = format!(
         "POST /v1/messages?beta=true HTTP/1.1\r\n\
          Host: api.anthropic.com\r\n\
          Authorization: Bearer sk-ant-oat01-E2ETOKEN\r\n\
          Content-Type: application/json\r\n\
-         X-Claude-Code-Session-Id: {session_id}\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         X-Claude-Code-Session-Id: {session_id}\r\n",
     );
-    stream.write_all(request.as_bytes()).await.unwrap();
+    if let Some(tok) = instance_token {
+        headers.push_str(&format!("x-ck-instance: {tok}\r\n"));
+    }
+    if let Some(aid) = agent_id {
+        headers.push_str(&format!("x-claude-code-agent-id: {aid}\r\n"));
+    }
+    headers.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(headers.as_bytes()).await.unwrap();
     stream.write_all(body).await.unwrap();
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
@@ -884,6 +905,147 @@ async fn usage_signal_across_turns(gzip: bool) {
     assert!(
         turn2["context_limit_tokens"].as_u64().unwrap() > 0,
         "turn 2 usage must carry a positive context limit"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+/// A subagent-shaped CC request: like [`cc_append_request_body`] but with the
+/// `cc_is_subagent=true` billing marker in `system[0]`, so the proxy classifies it as
+/// a subagent turn (which, combined with the `x-claude-code-agent-id` header, keys it
+/// as a distinct conversation and — crucially — does NOT upsert the instance map).
+fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
+    let messages: Vec<serde_json::Value> = (0..=turn)
+        .map(|t| serde_json::json!({ "role": "user", "content": format!("sub-message-{t}") }))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "system": [
+            { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.94f; cc_entrypoint=sdk-cli; cc_is_subagent=true;" },
+            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
+        ],
+        "messages": messages,
+        "stream": true
+    }))
+    .unwrap()
+}
+
+/// session.resolve returns the human's PARENT conversation for an instance token —
+/// never a subagent's — and follows a `/clear` to the new epoch. Exercised end to end
+/// through the real module: the serve loop upserts the map on parent requests, and the
+/// management op reads it. This is the facade contract the magic-context module (the
+/// compaction transform that consumes this proxy) integrates against for its ctx_*
+/// tools.
+#[tokio::test]
+#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
+    let (upstream_port, _rec) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let _unavailable = spawn_mock_transform(&daemon.connection_file);
+
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+
+    let project_root = unique_temp_dir("aiproxy-resolve-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let project_root_s = project_root.to_string_lossy().to_string();
+    let route_channel = route_open(&mut consumer, &project_root, "sess-resolve", 1).await;
+    let status = proxy_status(&mut consumer, route_channel, 2).await;
+    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
+
+    let session = "resolve-sess-1";
+    let token = "inst-token-abc";
+    let mut corr = 3u64;
+
+    // (a) Drive a PARENT turn under the instance token; retry until the upsert lands
+    // (the route binds lazily). session.resolve then returns the parent key, which at
+    // epoch 0 is the BARE session_id (backward-compatible, no delimiter).
+    let mut resolved = serde_json::Value::Null;
+    for turn in 0..40 {
+        let body = cc_append_request_body(&project_root_s, 0);
+        let _ = drive_cc_request_hdrs(&bound_addr, session, Some(token), None, &body).await;
+        let r = session_resolve(&mut consumer, route_channel, corr, token).await;
+        corr += 1;
+        if !r["session_id"].is_null() {
+            resolved = r;
+            break;
+        }
+        // A later turn appends so the lineage never switches during warm-up.
+        let _ = turn;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let parent_key = resolved["session_id"]
+        .as_str()
+        .expect("session.resolve must resolve the parent after a parent request")
+        .to_string();
+    assert_eq!(
+        parent_key, session,
+        "parent at epoch 0 resolves to the bare session_id"
+    );
+    assert!(
+        !parent_key.contains('\u{241f}'),
+        "the parent key carries no delimiter at epoch 0"
+    );
+
+    // (a cont.) A SUBAGENT turn under the SAME instance token must NOT change the
+    // resolution — a subagent shares the token but never becomes the resolve target.
+    let sub_body = cc_subagent_request_body(&project_root_s, 0);
+    let _ = drive_cc_request_hdrs(
+        &bound_addr,
+        session,
+        Some(token),
+        Some("a4668d5e43e7bd62d"),
+        &sub_body,
+    )
+    .await;
+    let after_sub = session_resolve(&mut consumer, route_channel, corr, token).await;
+    corr += 1;
+    assert_eq!(
+        after_sub["session_id"].as_str(),
+        Some(parent_key.as_str()),
+        "a subagent turn must not change session.resolve (still the parent key)"
+    );
+
+    // (c) A parent `/clear` (a non-prefix body) bumps the epoch; the next parent
+    // request upserts the NEW key, and session.resolve follows to it.
+    let cleared_body = serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "system": [
+            { "type": "text", "text": format!("- Primary working directory: {project_root_s}") }
+        ],
+        "messages": [ { "role": "user", "content": "fresh conversation after clear" } ],
+        "stream": true
+    }))
+    .unwrap();
+    let mut cleared_key = parent_key.clone();
+    for _ in 0..40 {
+        let _ = drive_cc_request_hdrs(&bound_addr, session, Some(token), None, &cleared_body).await;
+        let r = session_resolve(&mut consumer, route_channel, corr, token).await;
+        corr += 1;
+        if let Some(k) = r["session_id"].as_str() {
+            if k != parent_key {
+                cleared_key = k.to_string();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(
+        cleared_key, parent_key,
+        "a /clear must move session.resolve to a new epoch key"
+    );
+    assert!(
+        cleared_key.starts_with(session) && cleared_key.contains('\u{241f}'),
+        "the post-/clear key is the session_id plus an epoch suffix: {cleared_key}"
+    );
+
+    // (e) An unknown token resolves to null (magic-context then surfaces "launch via
+    // the wrapper"), never a guess.
+    let unknown = session_resolve(&mut consumer, route_channel, corr, "no-such-token").await;
+    assert!(
+        unknown["session_id"].is_null(),
+        "an unknown instance token must resolve to null"
     );
 
     let _ = std::fs::remove_dir_all(&project_root);

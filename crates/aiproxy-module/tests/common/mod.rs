@@ -158,6 +158,27 @@ pub async fn proxy_status(stream: &mut TcpStream, route_channel: u16, corr: u64)
     body["result"].clone()
 }
 
+/// Send a `session.resolve` request for `instance_token` and return the `result`
+/// (`{ session_id, last_traffic_ms }` or `{ session_id: null }`).
+pub async fn session_resolve(
+    stream: &mut TcpStream,
+    route_channel: u16,
+    corr: u64,
+    instance_token: &str,
+) -> Value {
+    let body = raw_route_request(
+        stream,
+        route_channel,
+        corr,
+        serde_json::json!({
+            "method": "session.resolve",
+            "params": { "instance_token": instance_token }
+        }),
+    )
+    .await;
+    body["result"].clone()
+}
+
 /// Send a raw data-plane request on the route channel; returns the decoded body of
 /// the terminal Response (panics on Error).
 pub async fn raw_route_request(
