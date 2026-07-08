@@ -25,6 +25,7 @@ pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
 pub mod conversation_key;
+pub mod decision_log;
 pub mod failure;
 pub mod identity;
 pub mod instance_map;
@@ -46,6 +47,7 @@ pub use cache_probe::{
 pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
 pub use conversation_key::{conversation_key, KEY_DELIM};
+pub use decision_log::{DecisionLog, DecisionRow};
 pub use failure::{FailureSink, FailureState};
 pub use identity::{
     extract_identity, instance_token_from_headers, AgentClass, RequestIdentity,

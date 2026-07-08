@@ -69,15 +69,23 @@ impl CaptureSink {
 
     /// Enable capture into `dir`, creating it if needed. On a create failure the
     /// sink degrades to disabled (capture must never crash the proxy).
+    ///
+    /// The exchange counter is SEEDED past the highest existing `NNN-req-meta.json`
+    /// in the directory, so a module restart continues numbering instead of resetting
+    /// to `000` and overwriting an earlier run's captures in the same directory. This
+    /// keeps the dump a flat, append-only sequence (no per-launch subdir) that a
+    /// restart cannot clobber — captures are the primary post-hoc diagnostic, so a
+    /// restart mid-incident must not erase the evidence.
     pub fn to_dir(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         if std::fs::create_dir_all(&dir).is_err() {
             return Self::disabled();
         }
+        let start = next_id_after_existing(&dir);
         Self {
             inner: Some(Arc::new(CaptureInner {
                 dir,
-                counter: AtomicU64::new(0),
+                counter: AtomicU64::new(start),
             })),
         }
     }
@@ -121,6 +129,27 @@ impl CaptureSink {
     }
 }
 
+/// The next exchange id to use in `dir`: one past the highest `NNN-req-meta.json`
+/// stem already present, or 0 for an empty/new directory. Bounds a restart's
+/// numbering so it never overwrites prior captures.
+fn next_id_after_existing(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_seen: Option<u64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Match the `NNN-req-meta.json` sidecar (one per exchange); parse its stem.
+        if let Some(stem) = name.strip_suffix("-req-meta.json") {
+            if let Ok(id) = stem.parse::<u64>() {
+                max_seen = Some(max_seen.map_or(id, |m| m.max(id)));
+            }
+        }
+    }
+    max_seen.map(|m| m + 1).unwrap_or(0)
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) {
     if let Ok(bytes) = serde_json::to_vec_pretty(value) {
         let _ = std::fs::write(path, bytes);
@@ -148,6 +177,30 @@ mod tests {
             "aiproxy-capture-{label}-{}-{n}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn counter_seeds_past_existing_captures_across_restart() {
+        let dir = tmp_dir("restart-seed");
+        std::fs::create_dir_all(&dir).unwrap();
+        // First launch writes exchanges 0 and 1.
+        let s1 = CaptureSink::to_dir(&dir);
+        let id0 = s1.next_exchange().unwrap();
+        s1.write_request(
+            &RequestMeta { exchange_id: id0, method: "POST", path: "/", headers: &[], body_len: 0, received_at_ms: 0 },
+            b"",
+        );
+        let id1 = s1.next_exchange().unwrap();
+        s1.write_request(
+            &RequestMeta { exchange_id: id1, method: "POST", path: "/", headers: &[], body_len: 0, received_at_ms: 0 },
+            b"",
+        );
+        assert_eq!((id0, id1), (0, 1));
+        // A restart opens the SAME dir: the next id must continue at 2, not reset to 0
+        // (which would overwrite 000-req-meta.json).
+        let s2 = CaptureSink::to_dir(&dir);
+        assert_eq!(s2.next_exchange(), Some(2), "restart must not overwrite prior captures");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

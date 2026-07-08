@@ -1,0 +1,280 @@
+//! Durable per-turn transform-decision log.
+//!
+//! One JSONL row per compaction-candidate turn, written to a per-launch file that
+//! survives a module restart — the diagnostic trail that turns "reconstruct what the
+//! proxy decided from LKG + MC state across 30 tool calls" into a single `grep`.
+//!
+//! Design constraints (reviewed): the write must never add request latency, and a
+//! long-lived module on a chatty session must not grow the log unbounded.
+//! - Rows are handed to a dedicated writer thread over a bounded channel via
+//!   `try_send`; when the channel is full the row is DROPPED and a counter bumps, so
+//!   a slow disk costs log rows, never request time.
+//! - The writer rotates the file at a size cap (keeping one prior segment), so the
+//!   on-disk footprint is bounded regardless of session length.
+//! - A per-conversation consecutive-degrade counter is tracked (reset on a healthy
+//!   outcome) so a persistent-degrade alarm can read it — with `DISABLE_COMPACT` the
+//!   value leg is the only compaction net, and a silent degrade streak rides to the
+//!   provider's context cliff.
+
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, TrySendError},
+        Arc, Mutex,
+    },
+    thread,
+};
+
+use serde::Serialize;
+
+/// A single decision row. Field names are stable — external forensics reads them.
+#[derive(Debug, Clone, Serialize)]
+pub struct DecisionRow {
+    pub ts_ms: u64,
+    pub exchange_id: u64,
+    pub session_id: String,
+    /// The composite lineage key the transform resolved (subagent / post-`/clear`
+    /// lineages key on their own state), or the bare session-id when none.
+    pub resolved_key: String,
+    /// "parent" | "subagent" | "untrusted".
+    pub agent_class: &'static str,
+    pub nmsgs: usize,
+    /// Count of `role: "system"` messages in the wire array — the escalating-mid-array
+    /// -system shape is visible at a glance without re-reading the body.
+    pub role_system_count: usize,
+    /// The token-pressure fill the decision ran against (`None` before the first
+    /// response records usage for this key).
+    pub fill_total: Option<u64>,
+    pub fill_limit: Option<u64>,
+    pub fill_pct: Option<f64>,
+    /// "rewritten" | "passthrough" | "unavailable" | "raw_only_fence" |
+    /// "splice_unsafe" | "not_compactable".
+    pub outcome: &'static str,
+    /// The degrade reason (encodes the step reached: `decode:` / `lineage:` /
+    /// `deadline exceeded` / `summary shape:` …). `None` on a healthy outcome.
+    pub reason: Option<String>,
+    /// Wall time of the transform+plan call.
+    pub wall_ms: u64,
+    /// Consecutive degrades for this `resolved_key` INCLUDING this row (0 on a healthy
+    /// outcome). The substrate for a persistent-degrade alarm.
+    pub consecutive_degrades: u32,
+    /// Rows dropped so far because the writer channel was full (a wedged/slow writer
+    /// costs rows, never latency). Surfaced so a silent drop is itself visible.
+    pub dropped_rows: u64,
+}
+
+/// A cloneable handle to the decision log. Disabled by default (a cheap no-op) so
+/// callers need no branch; enable with a directory.
+#[derive(Clone)]
+pub struct DecisionLog {
+    inner: Option<Arc<DecisionInner>>,
+}
+
+struct DecisionInner {
+    tx: mpsc::SyncSender<DecisionRow>,
+    dropped: AtomicU64,
+    /// Per-key consecutive-degrade counters. Bounded: a healthy outcome REMOVES the
+    /// key, so only actively-degrading conversations retain an entry; a hard cap
+    /// guards a pathological many-sessions-degrading burst.
+    streaks: Mutex<HashMap<String, u32>>,
+    _writer: thread::JoinHandle<()>,
+}
+
+/// Channel depth: generous enough that a brief disk hiccup does not drop rows, small
+/// enough to bound memory. Beyond this, rows drop (by design).
+const CHANNEL_CAP: usize = 1024;
+/// Rotate the active file once it exceeds this many bytes, keeping one prior segment.
+const ROTATE_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard cap on tracked degrade-streak keys (diagnostic; healthy turns self-evict).
+const MAX_STREAK_KEYS: usize = 4096;
+
+impl DecisionLog {
+    /// A disabled log: `record` is a no-op, `dropped` is 0.
+    pub fn disabled() -> Self {
+        Self { inner: None }
+    }
+
+    /// Enable logging into `dir` under a per-launch file `decisions-<launch_id>.jsonl`
+    /// (the caller passes a launch id so a restart never appends to — or truncates —
+    /// a prior launch's file). On any setup failure the log degrades to disabled
+    /// (diagnostics must never crash the proxy).
+    pub fn to_dir(dir: impl Into<PathBuf>, launch_id: &str) -> Self {
+        let dir = dir.into();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Self::disabled();
+        }
+        let path = dir.join(format!("decisions-{launch_id}.jsonl"));
+        let (tx, rx) = mpsc::sync_channel::<DecisionRow>(CHANNEL_CAP);
+        let writer = thread::Builder::new()
+            .name("aiproxy-decision-log".into())
+            .spawn(move || writer_loop(path, rx));
+        let Ok(writer) = writer else {
+            return Self::disabled();
+        };
+        Self {
+            inner: Some(Arc::new(DecisionInner {
+                tx,
+                dropped: AtomicU64::new(0),
+                streaks: Mutex::new(HashMap::new()),
+                _writer: writer,
+            })),
+        }
+    }
+
+    /// True when logging is active.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Rows dropped so far due to a full channel.
+    pub fn dropped_rows(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map(|i| i.dropped.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Update the per-key degrade streak for `resolved_key` and return the value to
+    /// stamp on the row: 0 for a healthy outcome (and the key is forgotten), or the
+    /// incremented streak for a degrade. Pure bookkeeping, no I/O.
+    pub fn bump_streak(&self, resolved_key: &str, degraded: bool) -> u32 {
+        let Some(inner) = &self.inner else { return 0 };
+        let Ok(mut map) = inner.streaks.lock() else {
+            return 0;
+        };
+        if !degraded {
+            map.remove(resolved_key);
+            return 0;
+        }
+        if !map.contains_key(resolved_key) && map.len() >= MAX_STREAK_KEYS {
+            // Pathological burst: don't grow unbounded. Drop tracking for this key
+            // (the row still logs streak=1); the alarm tolerates a rare reset.
+            return 1;
+        }
+        let e = map.entry(resolved_key.to_string()).or_insert(0);
+        *e = e.saturating_add(1);
+        *e
+    }
+
+    /// Queue a row for the writer thread. Non-blocking: a full channel DROPS the row
+    /// and bumps the dropped counter (never blocks the request).
+    pub fn record(&self, row: DecisionRow) {
+        let Some(inner) = &self.inner else { return };
+        match inner.tx.try_send(row) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                inner.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Drain rows to the append file, rotating at the size cap (one prior segment kept).
+fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>) {
+    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut written = file.metadata().map(|m| m.len()).unwrap_or(0);
+    for row in rx {
+        let Ok(mut line) = serde_json::to_vec(&row) else {
+            continue;
+        };
+        line.push(b'\n');
+        if written + line.len() as u64 > ROTATE_BYTES {
+            // Rotate: current -> .1 (overwriting an older .1), then reopen fresh.
+            let rotated = path.with_extension("jsonl.1");
+            let _ = std::fs::rename(&path, &rotated);
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(f) => {
+                    file = f;
+                    written = 0;
+                }
+                Err(_) => return,
+            }
+        }
+        if file.write_all(&line).is_ok() {
+            written += line.len() as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(label: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("aiproxy-declog-{label}-{}-{n}", std::process::id()))
+    }
+
+    fn row(key: &str, outcome: &'static str, degrades: u32) -> DecisionRow {
+        DecisionRow {
+            ts_ms: 1,
+            exchange_id: 1,
+            session_id: "s".into(),
+            resolved_key: key.into(),
+            agent_class: "parent",
+            nmsgs: 2,
+            role_system_count: 1,
+            fill_total: Some(100),
+            fill_limit: Some(200),
+            fill_pct: Some(50.0),
+            outcome,
+            reason: None,
+            wall_ms: 3,
+            consecutive_degrades: degrades,
+            dropped_rows: 0,
+        }
+    }
+
+    #[test]
+    fn disabled_is_noop() {
+        let log = DecisionLog::disabled();
+        assert!(!log.is_enabled());
+        log.record(row("k", "rewritten", 0));
+        assert_eq!(log.dropped_rows(), 0);
+        assert_eq!(log.bump_streak("k", true), 0);
+    }
+
+    #[test]
+    fn streak_increments_on_degrade_and_resets_on_healthy() {
+        let log = DecisionLog::to_dir(tmp_dir("streak"), "launch1");
+        assert_eq!(log.bump_streak("k", true), 1);
+        assert_eq!(log.bump_streak("k", true), 2);
+        assert_eq!(log.bump_streak("k", true), 3);
+        // A healthy outcome resets (forgets) the key.
+        assert_eq!(log.bump_streak("k", false), 0);
+        assert_eq!(log.bump_streak("k", true), 1);
+        // Distinct keys track independently.
+        assert_eq!(log.bump_streak("other", true), 1);
+    }
+
+    #[test]
+    fn rows_are_written_as_jsonl() {
+        let dir = tmp_dir("write");
+        let log = DecisionLog::to_dir(&dir, "launchX");
+        for i in 0..5 {
+            let mut r = row("k", "unavailable", i + 1);
+            r.exchange_id = i as u64;
+            log.record(r);
+        }
+        // Drop the log so the writer thread's channel closes and it flushes/exits.
+        drop(log);
+        // Give the writer a moment (it exits when the sender is dropped).
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let path = dir.join("decisions-launchX.jsonl");
+        let content = std::fs::read_to_string(&path).expect("log file exists");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 5, "one JSONL row per record");
+        for line in lines {
+            let v: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
+            assert!(v.get("outcome").is_some());
+            assert!(v.get("consecutive_degrades").is_some());
+        }
+    }
+}

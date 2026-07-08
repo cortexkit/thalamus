@@ -144,6 +144,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         instance_map: None,
         context_limit_tokens: aiproxy_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
         subagent_parse_miss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        decision_log: aiproxy_core::DecisionLog::disabled(),
     };
     tokio::spawn(async move {
         let _ = run_listener(listener, state).await;

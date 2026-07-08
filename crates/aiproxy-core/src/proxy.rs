@@ -45,6 +45,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
+    decision_log::{DecisionLog, DecisionRow},
     failure::FailureSink,
     identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
     instance_map::InstanceMap,
@@ -88,6 +89,29 @@ const STRIP_HEADERS: &[&str] = &[
     "content-length",
     INSTANCE_TOKEN_HEADER,
 ];
+
+/// The decision-log label for an agent class.
+fn agent_class_label(agent: &AgentClass) -> &'static str {
+    match agent {
+        AgentClass::Parent => "parent",
+        AgentClass::Subagent(_) => "subagent",
+        AgentClass::Untrusted => "untrusted",
+    }
+}
+
+/// Count the wire `messages` array length and how many carry `role: "system"` — the
+/// escalating mid-array-system shape, visible in the decision log without re-reading
+/// the body. A malformed/absent array reports `(0, 0)`.
+fn message_shape(body_json: &serde_json::Value) -> (usize, usize) {
+    let Some(msgs) = body_json.get("messages").and_then(|m| m.as_array()) else {
+        return (0, 0);
+    };
+    let sys = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .count();
+    (msgs.len(), sys)
+}
 
 /// Collect the lowercased header names nominated by any `Connection` header. Per
 /// RFC 9110 §7.6.1 these are hop-by-hop for this connection and must be stripped
@@ -218,6 +242,10 @@ pub struct ProxyState {
     /// deliberately NOT counted: a parent's first small-prompt turn legitimately
     /// carries no working-directory line, which would false-positive the tripwire.
     pub subagent_parse_miss: Arc<AtomicU64>,
+    /// The durable per-turn decision log: one JSONL row per compaction-candidate
+    /// turn, written off the hot path to a restart-surviving per-launch file. Disabled
+    /// (a no-op) when no log directory is configured.
+    pub decision_log: DecisionLog,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -363,9 +391,53 @@ async fn forward(
                     // token-pressure signal under that key itself (a subagent and a
                     // post-`/clear` lineage each read their OWN fill), so usage is no
                     // longer looked up here.
+                    let plan_start = std::time::Instant::now();
                     let plan = pipeline
                         .plan(&body_bytes, &identity, &body_json, now_ms() as i64)
                         .await;
+                    let wall_ms = plan_start.elapsed().as_millis() as u64;
+
+                    // Durable per-turn decision row (off the hot path via a bounded
+                    // channel; a full channel drops the row, never blocks the request).
+                    // The step reached is encoded in the reason string; the fill is read
+                    // under the SAME resolved key the transform decided against.
+                    if state.decision_log.is_enabled() {
+                        let (nmsgs, role_system_count) = message_shape(&body_json);
+                        let fill = state
+                            .usage_store
+                            .as_ref()
+                            .and_then(|s| s.latest(&plan.scope_key));
+                        let (fill_total, fill_limit, fill_pct) = match fill {
+                            Some(u) => (
+                                Some(u.current_total_input_tokens),
+                                Some(u.context_limit_tokens),
+                                (u.context_limit_tokens > 0).then(|| {
+                                    100.0 * u.current_total_input_tokens as f64
+                                        / u.context_limit_tokens as f64
+                                }),
+                            ),
+                            None => (None, None, None),
+                        };
+                        let consecutive_degrades =
+                            state.decision_log.bump_streak(&plan.scope_key, plan.degraded);
+                        state.decision_log.record(DecisionRow {
+                            ts_ms: now_ms(),
+                            exchange_id: exchange_id.unwrap_or(0),
+                            session_id: identity.session_id.clone(),
+                            resolved_key: plan.scope_key.clone(),
+                            agent_class: agent_class_label(&identity.agent),
+                            nmsgs,
+                            role_system_count,
+                            fill_total,
+                            fill_limit,
+                            fill_pct,
+                            outcome: plan.outcome_label,
+                            reason: plan.outcome_reason.clone(),
+                            wall_ms,
+                            consecutive_degrades,
+                            dropped_rows: state.decision_log.dropped_rows(),
+                        });
+                    }
 
                     // Instance-token upsert for `session.resolve`: a PARENT request
                     // that carries a valid `x-ck-instance` maps that token to the

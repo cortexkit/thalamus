@@ -34,6 +34,7 @@ use std::{
     },
 };
 
+use aiproxy_core::{DecisionLog};
 use aiproxy_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
     CaptureSink, FailureSink, InstanceMap, LkgStats, LkgStore, MidStore, PipelineSlot,
@@ -172,6 +173,12 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         Some(dir) => CaptureSink::to_dir(dir),
         None => CaptureSink::disabled(),
     };
+    // The durable per-turn decision log lives under the always-present state_dir (not
+    // the opt-in capture_dir) so the diagnostic trail is on by default. A per-launch
+    // file id keeps a restart from truncating a prior launch's rows.
+    let launch_id = now_ms_i64().to_string();
+    let decision_log =
+        DecisionLog::to_dir(config.state_dir.join("decisions"), &launch_id);
     let failure = Arc::new(Mutex::new(FailureSink::open(config.failure_state_path())));
     let listen_addr = parse_listen_addr(&config.listen)
         .map_err(|e| record_and_wrap(&failure, format!("parse listen addr: {e}")))?;
@@ -212,6 +219,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         instance_map: instance_map.clone(),
         context_limit_tokens: config.context_limit_tokens,
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
+        decision_log: decision_log.clone(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {

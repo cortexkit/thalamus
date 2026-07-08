@@ -46,6 +46,12 @@ pub struct ForwardPlan {
     /// True when the transform reported unavailable (for the durable failure
     /// state / observability). The plan still forwards (degrade), never fails.
     pub degraded: bool,
+    /// The outcome's stable label (`rewritten` / `passthrough` / `unavailable` /
+    /// `raw_only_fence` / `splice_unsafe`) for the durable decision log.
+    pub outcome_label: &'static str,
+    /// The degrade reason (the step reached is encoded in it), for the decision log.
+    /// `None` on a healthy outcome.
+    pub outcome_reason: Option<String>,
 }
 
 /// Per-outcome counters for observability — so a live drive can PROVE the
@@ -253,6 +259,8 @@ impl TransformPipeline {
                 | TransformOutcome::RawOnlyFence(_)
                 | TransformOutcome::SpliceUnsafe(_)
         );
+        let outcome_label = outcome.label();
+        let outcome_reason = outcome.reason().map(str::to_string);
 
         // The LKG/record scope key is the lineage key the transform resolved (so a
         // subagent and a post-`/clear` lineage key on their own state), falling back
@@ -290,6 +298,8 @@ impl TransformPipeline {
             scope_key,
             record_lkg,
             degraded,
+            outcome_label,
+            outcome_reason,
         }
     }
 

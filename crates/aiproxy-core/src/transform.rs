@@ -91,6 +91,27 @@ impl TransformOutcome {
     pub fn is_healthy(&self) -> bool {
         matches!(self, Self::Rewritten(_) | Self::Passthrough)
     }
+
+    /// A stable one-word label for the decision log / metrics.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Rewritten(_) => "rewritten",
+            Self::Passthrough => "passthrough",
+            Self::Unavailable(_) => "unavailable",
+            Self::RawOnlyFence(_) => "raw_only_fence",
+            Self::SpliceUnsafe(_) => "splice_unsafe",
+        }
+    }
+
+    /// The degrade reason string, when the outcome carries one (the step reached is
+    /// encoded in the reason, e.g. `decode:` / `lineage:` / `deadline exceeded`).
+    /// `None` for a healthy outcome.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Rewritten(_) | Self::Passthrough => None,
+            Self::Unavailable(r) | Self::RawOnlyFence(r) | Self::SpliceUnsafe(r) => Some(r),
+        }
+    }
 }
 
 /// The transform seam. A single async method: given a request, decide how to
