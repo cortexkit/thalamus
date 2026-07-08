@@ -645,12 +645,19 @@ fn plan_outcome(
     }
 }
 
-/// The post-splice validity gate (pure): the rewritten body must be valid JSON, must
-/// carry a NON-EMPTY `messages` array that does not begin with a `system` role
-/// (Anthropic rejects both an empty array and a leading system message), and must stay
-/// within Anthropic's 4 `cache_control` marker cap. This proxy injects NO markers, so
-/// the cap check is a defensive invariant assert. Fails CLOSED: an absent, non-array, or
-/// empty `messages` is rejected, not passed.
+/// The final outbound-request validity gate (pure): the request we are about to
+/// forward must be a provider-valid Anthropic Messages request, or we fail-open to
+/// CC's raw original bytes rather than forward a shape that would 400 a live turn.
+/// This is the last line before the wire, so it fences every provider-invalidity a
+/// rewrite could introduce:
+///   - valid JSON with a NON-EMPTY `messages` array (absent / non-array / empty → reject),
+///   - `messages[0].role != "system"` (a leading system message is rejected by the API),
+///   - no two ADJACENT `system` messages (consecutive system messages 400 under the
+///     mid-conversation-system beta; real Claude Code never emits them adjacent),
+///   - within Anthropic's 4 `cache_control` marker cap.
+/// Fails CLOSED. Under the current path the proxy emits none of these invalid shapes,
+/// so the gate is belt-and-suspenders; it turns any future positioning/marker bug into
+/// a safe raw-forward instead of a user-facing 400.
 fn validate_rewritten(bytes: &[u8]) -> Result<(), String> {
     let v: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("rewritten body is not valid JSON: {e}"))?;
@@ -663,6 +670,20 @@ fn validate_rewritten(bytes: &[u8]) -> Result<(), String> {
         .ok_or("rewritten body has an empty messages array")?;
     if first.get("role").and_then(|r| r.as_str()) == Some("system") {
         return Err("messages[0].role == system".into());
+    }
+    // Consecutive system messages are a provider error under the mid-conversation-system
+    // beta. Scan adjacent pairs for two systems in a row.
+    let role_at = |m: &serde_json::Value| {
+        m.get("role")
+            .and_then(|r| r.as_str())
+            .map(str::to_string)
+    };
+    for pair in messages.windows(2) {
+        if role_at(&pair[0]).as_deref() == Some("system")
+            && role_at(&pair[1]).as_deref() == Some("system")
+        {
+            return Err("adjacent system messages (consecutive system is a provider error)".into());
+        }
     }
     let markers = count_cache_control(&v);
     if markers > 4 {
@@ -1437,6 +1458,27 @@ mod tests {
         assert!(
             validate_rewritten(br#"{"messages":[{"role":"user"}]}"#).is_ok(),
             "valid"
+        );
+    }
+
+    #[test]
+    fn validate_rewritten_rejects_adjacent_system_messages() {
+        // A request with two adjacent system messages ([user, system, system, user])
+        // must be rejected (Anthropic 400s consecutive system messages); a single
+        // in-array system between user turns ([user, system, user]) is valid.
+        assert!(
+            validate_rewritten(
+                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"system"},{"role":"user"}]}"#
+            )
+            .is_err(),
+            "adjacent systems must be rejected"
+        );
+        assert!(
+            validate_rewritten(
+                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"user"}]}"#
+            )
+            .is_ok(),
+            "single non-leading system is valid"
         );
     }
 
