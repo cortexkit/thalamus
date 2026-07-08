@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aiproxy_core::{
-    byte_splice::{locate_messages, splice_messages_prefix_parts, PrefixPart, SummaryMessage},
+    byte_splice::{
+        locate_messages, splice_messages_prefix_parts, PrefixPart, SummaryMessage, SummaryRole,
+    },
     check_splice, MidStore, SpliceElement, Transform, TransformInput, TransformOutcome,
     TransformResult, TransformUsage, UsageStore,
 };
@@ -531,12 +533,39 @@ fn plan_outcome(
         return TransformOutcome::Passthrough;
     }
 
-    // A preserved system with no m0 to precede it would land at messages[0] (invalid:
-    // a system message cannot be first). Fence rather than emit it. (Also backstopped
-    // by the post-splice validity gate below.)
-    if !preserved.is_empty() && summary.is_empty() {
+    // A fold that covered a prefix (wire_boundary > 0) but returned NO synthetic summary
+    // would splice an empty `parts` list, deleting the compacted region with nothing in
+    // its place — dropping conversation context, or emitting an empty messages array when
+    // the whole array was covered. Neither is safe; fence. (Subsumes the narrower
+    // "covered system with no m0" case: a covered system needs an m0 before it or it
+    // lands at messages[0].)
+    if summary.is_empty() {
         return TransformOutcome::RawOnlyFence(
-            "covered system with no preceding summary (would be messages[0])".into(),
+            "fold covered a prefix but returned no synthetic summary".into(),
+        );
+    }
+
+    // The interleaved placement puts covered systems contiguously ([m0, s0, s1, m1]). Two
+    // adjacent system messages are a provider error (consecutive system messages are
+    // rejected), and a correct N>1 layout would need a user turn between each — machinery
+    // for a shape Claude Code does not currently send (it emits exactly one
+    // <system-reminder> per turn). Fence on more than one rather than emit an invalid
+    // request.
+    if covered_system_indices.len() > 1 {
+        return TransformOutcome::RawOnlyFence(format!(
+            "{} covered systems: interleaved multi-system placement not supported",
+            covered_system_indices.len()
+        ));
+    }
+
+    // The covered system slots immediately after m0, so m0 must be a USER turn for the
+    // system to follow a user (an Anthropic placement rule). magic-context emits m0/m1 as
+    // synthetic user text, so this holds — assert it rather than trust it.
+    if !covered_system_indices.is_empty()
+        && summary.first().map(|m| m.role) != Some(SummaryRole::User)
+    {
+        return TransformOutcome::RawOnlyFence(
+            "covered system's preceding summary (m0) is not a user turn".into(),
         );
     }
 
@@ -572,6 +601,24 @@ fn plan_outcome(
         Ok(l) => l,
         Err(e) => return TransformOutcome::RawOnlyFence(format!("locate messages: {e:?}")),
     };
+    // INDEX-ALIGNMENT FENCE (load-bearing): covered_system_indices and the Verbatim
+    // splice below index `conversation`, but the splice copies bytes from
+    // `located.elements` — correct ONLY if conversation[i] == located.elements[i] for the
+    // compacted region. That holds because `conversation` is the wire messages array with
+    // the leading Role::System run (decoded from the top-level `system` field) stripped,
+    // and Claude Code always sends a user message at wire index 0 (so the strip is a
+    // no-op). If a wire body ever led with a system message, the strip would shift
+    // `conversation` left of `located.elements` and Verbatim(idx) would copy the WRONG
+    // element while the fingerprint tripwire (which compares in conversation space) still
+    // passed. Equal lengths prove no wire-leading message was stripped, so the mapping is
+    // 1:1. Fence loud rather than splice a shifted index.
+    if located.elements.len() != conversation.len() {
+        return TransformOutcome::RawOnlyFence(format!(
+            "message index misalignment: {} wire elements vs {} conversation messages",
+            located.elements.len(),
+            conversation.len()
+        ));
+    }
     let mut parts: Vec<PrefixPart> =
         Vec::with_capacity(summary.len() + covered_system_indices.len());
     if let Some((m0, rest)) = summary.split_first() {
@@ -599,20 +646,23 @@ fn plan_outcome(
 }
 
 /// The post-splice validity gate (pure): the rewritten body must be valid JSON, must
-/// not begin the `messages` array with a `system` role (Anthropic rejects a leading
-/// system message), and must stay within Anthropic's 4 `cache_control` marker cap.
-/// This proxy injects NO markers, so the cap check is a defensive invariant assert.
+/// carry a NON-EMPTY `messages` array that does not begin with a `system` role
+/// (Anthropic rejects both an empty array and a leading system message), and must stay
+/// within Anthropic's 4 `cache_control` marker cap. This proxy injects NO markers, so
+/// the cap check is a defensive invariant assert. Fails CLOSED: an absent, non-array, or
+/// empty `messages` is rejected, not passed.
 fn validate_rewritten(bytes: &[u8]) -> Result<(), String> {
     let v: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("rewritten body is not valid JSON: {e}"))?;
-    if let Some(first) = v
+    let messages = v
         .get("messages")
         .and_then(|m| m.as_array())
-        .and_then(|a| a.first())
-    {
-        if first.get("role").and_then(|r| r.as_str()) == Some("system") {
-            return Err("messages[0].role == system".into());
-        }
+        .ok_or("rewritten body has no messages array")?;
+    let first = messages
+        .first()
+        .ok_or("rewritten body has an empty messages array")?;
+    if first.get("role").and_then(|r| r.as_str()) == Some("system") {
+        return Err("messages[0].role == system".into());
     }
     let markers = count_cache_control(&v);
     if markers > 4 {
@@ -1111,6 +1161,108 @@ mod tests {
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("expected system")),
             "expected non-system-head fence, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn fold_with_coverage_but_no_synthetic_summary_fences() {
+        // A fold that covers a prefix (coverage_ordinal set) but returns NO synthetic
+        // summary must fence: splicing empty parts would delete the compacted region with
+        // nothing in its place (context loss / empty messages array), never Rewritten.
+        // Isolated case: MC returns the covered system but forgot m0/m1 — the head-tripwire
+        // passes (the system matches), then the summary-empty fence catches it.
+        let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"system","content":"sys"}],"system":"s"}"#;
+        let conv = vec![text(Role::User, "u0", false), text(Role::System, "sys", false)];
+        let ck_messages = vec![text(Role::System, "sys", false)]; // covered system, NO m0/m1
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(1),
+            ck_messages: Some(ck_messages),
+        };
+        let out = plan_outcome(body, &conv, &assigned(&[0, 1]), "fp", &resp);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("no synthetic summary")),
+            "expected no-summary fence, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn multiple_covered_systems_fence() {
+        // Two covered systems would be placed contiguously ([m0, s0, s1, m1]) = two
+        // adjacent system messages = a provider error. Fence until N>1 is supported.
+        let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"system","content":"s0"},{"role":"system","content":"s1"},{"role":"user","content":"u1"}],"system":"s"}"#;
+        let conv = vec![
+            text(Role::User, "u0", false),
+            text(Role::System, "s0", false),
+            text(Role::System, "s1", false),
+            text(Role::User, "u1", false),
+        ];
+        let ck_messages = vec![
+            text(Role::System, "s0", false),
+            text(Role::System, "s1", false),
+            text(Role::User, "SUMMARY", true),
+            text(Role::User, "u1", false),
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(2),
+            ck_messages: Some(ck_messages),
+        };
+        let out = plan_outcome(body, &conv, &assigned(&[0, 1, 2, 3]), "fp", &resp);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("multi-system")),
+            "expected multi-system fence, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn index_misalignment_fences() {
+        // If the submitted `conversation` is SHORTER than the wire messages array (a
+        // wire-leading system message was stripped), the covered_system_indices no longer
+        // index the right wire elements → fence rather than splice a shifted index. Here
+        // the wire body has 4 messages but conversation has 3, simulating a stripped
+        // wire-leading system.
+        let body = br#"{"messages":[{"role":"system","content":"wire-lead"},{"role":"user","content":"u0"},{"role":"system","content":"sys"},{"role":"user","content":"u1"}],"system":"s"}"#;
+        let conv = vec![
+            text(Role::User, "u0", false),
+            text(Role::System, "sys", false),
+            text(Role::User, "u1", false),
+        ];
+        let ck_messages = vec![
+            text(Role::System, "sys", false),
+            text(Role::User, "SUMMARY", true),
+            text(Role::User, "u1", false),
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(1),
+            ck_messages: Some(ck_messages),
+        };
+        let out = plan_outcome(body, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("misalignment")),
+            "expected index-misalignment fence, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rewritten_fails_closed_on_empty_messages() {
+        assert!(validate_rewritten(br#"{"messages":[]}"#).is_err(), "empty array");
+        assert!(validate_rewritten(br#"{"model":"m"}"#).is_err(), "no messages key");
+        assert!(
+            validate_rewritten(br#"{"messages":"nope"}"#).is_err(),
+            "non-array"
+        );
+        assert!(
+            validate_rewritten(br#"{"messages":[{"role":"system"}]}"#).is_err(),
+            "leading system"
+        );
+        assert!(
+            validate_rewritten(br#"{"messages":[{"role":"user"}]}"#).is_ok(),
+            "valid"
         );
     }
 
