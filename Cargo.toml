@@ -41,8 +41,8 @@ subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = 
 # anthropic decode(). Default features only — the `live` feature (reqwest/SSE) is
 # OFF, so the decode path drags no transport into ai-proxy's build. Both pinned to
 # one llm-runner rev; they are not yet publishable (unversioned internal path deps).
-llmr-ck = { git = "https://github.com/cortexkit/llm-runner.git", rev = "94c0b9f85e15ee5516dce4f3755996f8528c39a4" }
-llmr-provider = { git = "https://github.com/cortexkit/llm-runner.git", rev = "94c0b9f85e15ee5516dce4f3755996f8528c39a4" }
+llmr-ck = { git = "https://github.com/cortexkit/llm-runner.git", rev = "afb0d575733afeec3070999113bf8570176e590d" }
+llmr-provider = { git = "https://github.com/cortexkit/llm-runner.git", rev = "afb0d575733afeec3070999113bf8570176e590d" }
 
 # Managed storage crates from commons, pinned to one commons rev (the whole group
 # together — cortexkit-store's internal deps on -types/-lease are path deps within
