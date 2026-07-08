@@ -837,6 +837,180 @@ mod tests {
             .collect()
     }
 
+    /// Replay real captured Claude Code request bodies through the REAL
+    /// decode → strip → fingerprint → mid-assign pipeline against a fresh store,
+    /// evolving the sidecar state turn-by-turn exactly as prod did. Emits the
+    /// module-bound TransformRequest per capture as `NNN-module-req.json` (for
+    /// magic-context to replay through the real transform), and independently reports
+    /// drift on MC's identity basis (role + block.kind + block-level provider_extras,
+    /// which content_fingerprint_ck excludes) so a marker/extras drift invisible to the
+    /// proxy's own fingerprint is surfaced here.
+    ///
+    /// Ignored by default (reads a real capture dir). Run against the prod dump:
+    ///   AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/ai-proxy/aiproxy-dump \
+    ///   cargo test -p aiproxy-module replay_real_captures -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_real_captures_emit_module_reqs_and_report_drift() {
+        use aiproxy_core::{extract_identity, MidStore};
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(
+            std::env::var("AIPROXY_REPLAY_DIR")
+                .expect("set AIPROXY_REPLAY_DIR to the capture dump directory"),
+        );
+        // Fresh store from empty — the transform is a pure function of durable state +
+        // input sequence, so replaying the session from ordinal 0 reproduces the exact
+        // lineage including any first-drift.
+        let store_dir = std::env::temp_dir().join(format!("aiproxy-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let descriptor = cortexkit_store::StorageDescriptor {
+            module_id: "ai-proxy".to_string(),
+            storage_namespace: "aiproxy".to_string(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: store_dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let shared = std::sync::Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
+        let mids = MidStore::from_shared(shared).unwrap();
+
+        // MC-basis fingerprint of a post-strip CkMessage: role + kind + block-level
+        // provider_extras (what flatten_block hashes) — the basis content_fingerprint_ck
+        // EXCLUDES. A recurring mid whose MC-basis bytes change turn-to-turn is the
+        // IdentityDrift trigger.
+        let mc_basis = |m: &CkMessage| -> String {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(serde_json::to_vec(m).unwrap());
+            format!("{:x}", h.finalize())
+        };
+
+        let mut seen_mid_basis: std::collections::HashMap<String, (String, u32)> =
+            std::collections::HashMap::new();
+        let mut drift_hits: Vec<String> = Vec::new();
+        let mut now = 1_000_000i64;
+        let mut emitted = 0;
+
+        for i in 0..=300u32 {
+            let body_path = dir.join(format!("{i:03}-req-body"));
+            let meta_path = dir.join(format!("{i:03}-req-meta.json"));
+            if !body_path.exists() {
+                continue;
+            }
+            let body = std::fs::read(&body_path).unwrap();
+            let meta: serde_json::Value = std::fs::read(&meta_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(serde_json::Value::Null);
+            // Reconstruct the header pairs the proxy saw, for identity extraction.
+            let headers: Vec<(String, String)> = meta
+                .get("headers")
+                .and_then(|h| h.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| {
+                            let arr = p.as_array()?;
+                            Some((arr.first()?.as_str()?.to_string(), arr.get(1)?.as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                continue;
+            };
+            let header_refs: Vec<(&str, &str)> =
+                headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let Some(identity) = extract_identity(header_refs, &body_json) else {
+                continue;
+            };
+            // Exact compactable gate the proxy applies.
+            if identity.project_root.is_none() || !identity.agent.is_compactable() {
+                println!("cap {i:03}: SKIP (non-compactable: project_root or agent gate)");
+                continue;
+            }
+
+            let Ok(decoded) = anthropic_decode::decode(&body) else {
+                println!("cap {i:03}: DECODE FAILED");
+                continue;
+            };
+            let mut conversation: Vec<CkMessage> = decoded
+                .messages
+                .into_iter()
+                .skip_while(|m| m.role == Role::System)
+                .collect();
+            for msg in &mut conversation {
+                strip_transport_cache_directives(msg);
+            }
+            let fps: Vec<String> = conversation.iter().map(content_fingerprint_ck).collect();
+            now += 1;
+            let resolved = mids
+                .resolve_and_assign_fps(&identity.session_id, identity.agent.agent_id(), &fps, now)
+                .expect("resolve_and_assign_fps");
+            let assigned = resolved.assigned;
+
+            // Drift check on MC's basis: for each (mid, post-strip block), has this mid
+            // been seen with DIFFERENT MC-basis bytes before?
+            let sys_count = conversation.iter().filter(|m| m.role == Role::System).count();
+            for (ck, a) in conversation.iter().zip(&assigned) {
+                let basis = mc_basis(ck);
+                if let Some((prev, first_cap)) = seen_mid_basis.get(&a.mid) {
+                    if prev != &basis {
+                        drift_hits.push(format!(
+                            "cap {i:03}: mid {} (ordinal {}) DRIFT vs first-seen cap {:03} — MC-basis bytes changed (role={:?})",
+                            a.mid, a.ordinal, first_cap, ck.role
+                        ));
+                    }
+                } else {
+                    seen_mid_basis.insert(a.mid.clone(), (basis, i));
+                }
+            }
+
+            // Emit the real module-bound request for MC's replay.
+            let messages: Vec<WireMessage> = conversation
+                .iter()
+                .zip(&assigned)
+                .map(|(ck, a)| WireMessage {
+                    mid: a.mid.clone(),
+                    ordinal: a.ordinal,
+                    ck,
+                })
+                .collect();
+            let fingerprint = array_fingerprint(&conversation);
+            let request = TransformRequest {
+                kind: "transform",
+                v: 2,
+                serializer_profile: SERIALIZER_PROFILE,
+                session_id: &resolved.conversation_key,
+                render_config: format!("{SERIALIZER_PROFILE}\u{241f}claude-code"),
+                full_array_fingerprint: Some(fingerprint),
+                messages,
+                usage: None,
+            };
+            let out = dir.join(format!("{i:03}-module-req.json"));
+            std::fs::write(&out, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
+            emitted += 1;
+            println!(
+                "cap {i:03}: EMIT ({} msgs, {} systems, match_len via switched={}, key={})",
+                conversation.len(),
+                sys_count,
+                resolved.switched,
+                resolved.conversation_key
+            );
+        }
+
+        println!("\n=== emitted {emitted} module-req.json files to {} ===", dir.display());
+        if drift_hits.is_empty() {
+            println!("NO MC-basis drift: every recurring mid kept identical role+kind+block-extras bytes across all turns.");
+        } else {
+            println!("MC-BASIS DRIFT DETECTED ({} hits):", drift_hits.len());
+            for h in &drift_hits {
+                println!("  {h}");
+            }
+        }
+    }
+
     #[test]
     fn coverage_none_is_passthrough() {
         let conv = vec![text(Role::User, "a", false)];
