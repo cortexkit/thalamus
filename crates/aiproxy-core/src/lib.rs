@@ -37,8 +37,8 @@ pub mod transform;
 pub mod usage_store;
 
 pub use byte_splice::{
-    locate_messages, render_summary, splice_messages_prefix, tail_is_verbatim, LocatedMessages,
-    SummaryMessage, SummaryRole,
+    locate_messages, render_summary, splice_messages_prefix_parts, tail_is_verbatim,
+    LocatedMessages, PrefixPart, SummaryMessage, SummaryRole,
 };
 pub use cache_probe::{
     decode_body, parse_message_start_usage, usage_from_capture, CacheReport, TurnRow, Usage,

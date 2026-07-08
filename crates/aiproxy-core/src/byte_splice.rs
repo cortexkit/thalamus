@@ -11,10 +11,11 @@
 //!   - [`locate_messages`]: a JSON byte scanner (string/escape aware) that finds
 //!     the top-level `messages` array span and each element's byte offsets. It
 //!     REJECTS a duplicate top-level `messages` key (an ambiguous splice target).
-//!   - [`splice_messages_prefix`]: the structural join — replace elements
-//!     `[0, boundary)` with the rendered summary bytes, keeping the tail elements'
-//!     bytes AND their separators verbatim, and every byte outside the array
-//!     verbatim.
+//!   - [`splice_messages_prefix_parts`]: the structural join — replace elements
+//!     `[0, boundary)` with an interleaved prefix (rendered summaries plus verbatim
+//!     copies of covered elements, e.g. a relocated mid-array system message),
+//!     keeping the tail elements' bytes AND their separators verbatim, and every byte
+//!     outside the array verbatim.
 //!
 //! The summary is rendered by [`render_summary`] — a minimal deterministic
 //! renderer for the text-only summary shape (same CK summary → same bytes every
@@ -115,14 +116,38 @@ pub fn render_summary(msg: &SummaryMessage) -> Vec<u8> {
     out
 }
 
-/// Render several summary messages joined by commas (the compacted-prefix body).
-fn render_summary_list(summary: &[SummaryMessage]) -> Vec<u8> {
+/// One element of the rewritten compacted prefix. The prefix is no longer a flat
+/// list of rendered summaries: when a fold covers a mid-array system message,
+/// magic-context preserves it (its bytes are CC's, not ours), so the prefix
+/// interleaves locally-rendered synthetic summaries with the covered system's
+/// VERBATIM original bytes — e.g. `[Rendered(m0), Verbatim(system), Rendered(m1)]`.
+#[derive(Debug, Clone, Copy)]
+pub enum PrefixPart<'a> {
+    /// A locally-rendered synthetic summary message (m0 / m1).
+    Rendered(&'a SummaryMessage),
+    /// A verbatim copy of an original element's bytes, referenced by its index into
+    /// `LocatedMessages::elements`. Used for a covered system message relocated into
+    /// the prefix: its bytes stay byte-identical to CC's original (we do not own or
+    /// re-render them). The index MUST be within the compacted region `[0, boundary)`.
+    Verbatim(usize),
+}
+
+/// Render the prefix parts joined by commas. `Rendered` parts render deterministically
+/// via [`render_summary`]; `Verbatim(i)` copies `located.elements[i]`'s bytes from
+/// `body` byte-for-byte.
+fn render_prefix_parts(body: &[u8], located: &LocatedMessages, parts: &[PrefixPart]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (i, m) in summary.iter().enumerate() {
+    for (i, p) in parts.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(&render_summary(m));
+        match p {
+            PrefixPart::Rendered(m) => out.extend_from_slice(&render_summary(m)),
+            PrefixPart::Verbatim(idx) => {
+                let span = located.elements[*idx];
+                out.extend_from_slice(&body[span.start..span.end]);
+            }
+        }
     }
     out
 }
@@ -233,53 +258,79 @@ pub fn locate_messages(body: &[u8]) -> Result<LocatedMessages, SpliceError> {
 ///   slicing from the last compacted element's end to the close bracket.
 /// - `0 < boundary < len`, empty summary: drop the prefix, keep the tail with no
 ///   leading comma.
-pub fn splice_messages_prefix(
+/// Splice an interleaved prefix (rendered summaries + verbatim relocated elements)
+/// into the messages array's compacted region.
+///
+/// Generalizes [`splice_messages_prefix`]: instead of a flat summary list, `parts`
+/// may interleave [`PrefixPart::Rendered`] synthetics with [`PrefixPart::Verbatim`]
+/// copies of covered elements (a covered mid-array system relocated into the
+/// prefix). `boundary` is the number of leading wire messages COMPACTED (elements
+/// `[0, boundary)` are replaced by `parts`; `[boundary, len)` pass through verbatim).
+/// The structural cases avoid unconditional commas exactly as before:
+/// - `boundary == 0`: nothing compacted; `parts` MUST be empty; body unchanged.
+/// - `boundary == len`: whole array compacted; no tail.
+/// - `0 < boundary < len`, non-empty `parts`: keep the tail's leading separator by
+///   slicing from the last compacted element's end to the close bracket.
+/// - `0 < boundary < len`, empty `parts`: drop the prefix, keep the tail with no
+///   leading comma.
+///
+/// Every `Verbatim(idx)` MUST reference a COMPACTED element (`idx < boundary`) — a
+/// verbatim reference into the tail would duplicate a passed-through element.
+pub fn splice_messages_prefix_parts(
     body: &[u8],
     located: &LocatedMessages,
     boundary: usize,
-    summary: &[SummaryMessage],
+    parts: &[PrefixPart],
 ) -> Result<Vec<u8>, SpliceError> {
     let len = located.elements.len();
     if boundary > len {
         return Err(SpliceError::BoundaryOutOfRange { boundary, len });
     }
 
-    // Validate the summary shape up front (text-only is enforced by construction of
-    // SummaryMessage, but an empty text_blocks list would render an empty content
-    // array — reject it as malformed rather than emit a message with no content).
-    for m in summary {
-        if m.text_blocks.is_empty() {
-            return Err(SpliceError::UnsupportedSummaryShape(
-                "summary message has no text blocks".into(),
-            ));
+    // Validate each part up front: a Rendered summary needs >=1 text block (an empty
+    // content array is malformed), and a Verbatim ref must point INTO the compacted
+    // region (a tail ref would duplicate a passed-through element).
+    for p in parts {
+        match p {
+            PrefixPart::Rendered(m) if m.text_blocks.is_empty() => {
+                return Err(SpliceError::UnsupportedSummaryShape(
+                    "summary message has no text blocks".into(),
+                ));
+            }
+            PrefixPart::Verbatim(idx) if *idx >= boundary => {
+                return Err(SpliceError::Malformed(format!(
+                    "verbatim prefix part index {idx} is not in the compacted region [0,{boundary})"
+                )));
+            }
+            _ => {}
         }
     }
 
     if boundary == 0 {
-        if !summary.is_empty() {
+        if !parts.is_empty() {
             return Err(SpliceError::NonEmptySummaryAtZeroBoundary);
         }
         return Ok(body.to_vec());
     }
 
-    let summary_bytes = render_summary_list(summary);
+    let prefix_bytes = render_prefix_parts(body, located, parts);
     let open = located.open;
     let close = located.close;
-    let mut out = Vec::with_capacity(body.len() + summary_bytes.len());
+    let mut out = Vec::with_capacity(body.len() + prefix_bytes.len());
 
     // Everything up to and including the opening `[`.
     out.extend_from_slice(&body[..=open]);
 
     if boundary == len {
-        // Whole array compacted: [ summary ]
-        out.extend_from_slice(&summary_bytes);
-    } else if summary.is_empty() {
+        // Whole array compacted: [ prefix ]
+        out.extend_from_slice(&prefix_bytes);
+    } else if parts.is_empty() {
         // Drop the prefix, keep the tail verbatim (no leading comma).
         let tail_start = located.elements[boundary].start;
         out.extend_from_slice(&body[tail_start..close]);
     } else {
-        // [ summary <original-separator><tail...> ]
-        out.extend_from_slice(&summary_bytes);
+        // [ prefix <original-separator><tail...> ]
+        out.extend_from_slice(&prefix_bytes);
         let prefix_end = located.elements[boundary - 1].end;
         // body[prefix_end..close] begins with the original `,` before the tail.
         out.extend_from_slice(&body[prefix_end..close]);
@@ -464,6 +515,19 @@ mod tests {
         locate_messages(body.as_bytes()).unwrap()
     }
 
+    /// Test helper: splice a flat rendered-summary prefix (the common case). Production
+    /// builds `PrefixPart` lists directly via `splice_messages_prefix_parts`; this keeps
+    /// the summary-only tests readable.
+    fn splice_messages_prefix(
+        body: &[u8],
+        located: &LocatedMessages,
+        boundary: usize,
+        summary: &[SummaryMessage],
+    ) -> Result<Vec<u8>, SpliceError> {
+        let parts: Vec<PrefixPart> = summary.iter().map(PrefixPart::Rendered).collect();
+        splice_messages_prefix_parts(body, located, boundary, &parts)
+    }
+
     #[test]
     fn renders_summary_deterministically() {
         let m = user("hello");
@@ -628,6 +692,75 @@ mod tests {
                 len: 1
             }
         );
+    }
+
+    #[test]
+    fn splice_interleaves_verbatim_between_rendered() {
+        // [m0, Verbatim(elem 1), m1] spliced over a 3-element compacted region; the
+        // verbatim element's bytes are copied EXACTLY, commas are correct, and the tail
+        // (element 3) passes through with its original separator.
+        let body = r#"{"messages":[{"i":0},{"sys":"keep","k":[1,2]},{"i":2},{"i":3}],"system":"s"}"#;
+        let l = locate(body);
+        let parts = [
+            PrefixPart::Rendered(&user("m0")),
+            PrefixPart::Verbatim(1),
+            PrefixPart::Rendered(&user("m1")),
+        ];
+        let out = splice_messages_prefix_parts(body.as_bytes(), &l, 3, &parts).unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&out_s).expect("valid JSON");
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "m0, verbatim, m1, tail(i:3)");
+        assert_eq!(msgs[0]["content"][0]["text"], "m0");
+        assert_eq!(msgs[1]["sys"], "keep");
+        assert_eq!(msgs[1]["k"], serde_json::json!([1, 2]), "verbatim bytes preserved");
+        assert_eq!(msgs[2]["content"][0]["text"], "m1");
+        assert_eq!(msgs[3]["i"], 3, "tail verbatim");
+        assert_eq!(v["system"], "s");
+    }
+
+    #[test]
+    fn splice_verbatim_only_prefix_whole_array_compacted() {
+        // Verbatim-only prefix (no rendered parts) over the WHOLE array: no tail, no
+        // trailing/leading comma.
+        let body = r#"{"messages":[{"a":1},{"b":2}]}"#;
+        let l = locate(body);
+        let parts = [PrefixPart::Verbatim(0)];
+        let out = splice_messages_prefix_parts(body.as_bytes(), &l, 2, &parts).unwrap();
+        let v: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v["messages"][0]["a"], 1);
+    }
+
+    #[test]
+    fn splice_multiple_verbatim_systems_contiguous() {
+        // Two covered systems preserved in order between m0 and m1.
+        let body = r#"{"messages":[{"u":0},{"s":"A"},{"s":"B"},{"t":3}]}"#;
+        let l = locate(body);
+        let parts = [
+            PrefixPart::Rendered(&user("m0")),
+            PrefixPart::Verbatim(1),
+            PrefixPart::Verbatim(2),
+            PrefixPart::Rendered(&user("m1")),
+        ];
+        let out = splice_messages_prefix_parts(body.as_bytes(), &l, 3, &parts).unwrap();
+        let v: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "m0, sA, sB, m1, tail");
+        assert_eq!(msgs[1]["s"], "A");
+        assert_eq!(msgs[2]["s"], "B");
+        assert_eq!(msgs[4]["t"], 3);
+    }
+
+    #[test]
+    fn splice_verbatim_into_tail_is_rejected() {
+        // A Verbatim ref pointing at a TAIL element (>= boundary) would duplicate a
+        // passed-through message — must be rejected, not silently emitted.
+        let body = r#"{"messages":[{"i":0},{"i":1},{"i":2}]}"#;
+        let l = locate(body);
+        let parts = [PrefixPart::Rendered(&user("m0")), PrefixPart::Verbatim(2)];
+        let err = splice_messages_prefix_parts(body.as_bytes(), &l, 1, &parts).unwrap_err();
+        assert!(matches!(err, SpliceError::Malformed(_)), "got {err:?}");
     }
 
     #[test]
