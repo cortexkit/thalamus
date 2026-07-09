@@ -209,6 +209,10 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // Shared with StatusView so `proxy.status` can surface the subagent parse-miss
     // drift counter (incremented on the serve loop, read by the status handler).
     let subagent_parse_miss = Arc::new(AtomicU64::new(0));
+    // Shared with StatusView so `proxy.status` surfaces when a 1M-window session appears
+    // (its fill denominator uses the conservative nominal window until its true ceiling
+    // is empirically derived).
+    let context_1m_seen = Arc::new(AtomicU64::new(0));
     let proxy_state = ProxyState {
         upstream,
         client: build_upstream_client(),
@@ -220,6 +224,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         context_limit_tokens: config.context_limit_tokens,
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         decision_log: decision_log.clone(),
+        context_1m_seen: Arc::clone(&context_1m_seen),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -260,6 +265,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         deadline_stats: Mutex::new(None),
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
+        context_1m_seen: Arc::clone(&context_1m_seen),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -341,6 +347,10 @@ struct StatusView {
     /// directory could not be parsed (a prompt-format drift tripwire). Surfaced on
     /// `proxy.status`.
     subagent_parse_miss: Arc<AtomicU64>,
+    /// Shared with the serve loop: the count of requests carrying the `context-1m` beta.
+    /// Non-zero means a 1M-window session appeared and is running on the conservative
+    /// nominal-window denominator (the cue to derive its true ceiling from live data).
+    context_1m_seen: Arc<AtomicU64>,
 }
 
 impl StatusView {
@@ -419,6 +429,7 @@ impl StatusView {
                 })
             }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
+            "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
         })
     }
 }
@@ -1118,6 +1129,7 @@ mod tests {
             deadline_stats: Mutex::new(None),
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
         }
     }
 

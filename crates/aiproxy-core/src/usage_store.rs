@@ -52,8 +52,20 @@ impl UsageStore {
 
     /// Record the usage observed on a conversation's response, stamping the record
     /// time for the idle sweep.
+    ///
+    /// The `context_limit_tokens` denominator is LATCHED per key by a monotonic max: a
+    /// lineage that ever saw a larger window (a `context-1m` request → 1M nominal) keeps
+    /// the larger denominator for its lifetime, so a hypothetical later request that
+    /// dropped the beta cannot briefly shrink the denominator and false-trigger an
+    /// emergency fold on a 1M session. Shrinking is the harm direction (over-trigger →
+    /// premature fold); growing is safe. The token COUNT always takes the fresh value.
     pub fn record(&self, key: &str, usage: TransformUsage, now_ms: i64) {
         if let Ok(mut m) = self.inner.lock() {
+            let mut usage = usage;
+            if let Some(prev) = m.get(key) {
+                usage.context_limit_tokens =
+                    usage.context_limit_tokens.max(prev.usage.context_limit_tokens);
+            }
             m.insert(
                 key.to_string(),
                 UsageEntry {
@@ -183,6 +195,35 @@ mod tests {
         );
         assert_eq!(s.latest("s1").unwrap().current_total_input_tokens, 100);
         assert_eq!(s.latest("s2"), None);
+    }
+
+    #[test]
+    fn context_limit_latches_to_the_max_never_shrinks() {
+        // A lineage that saw the 1M window keeps it even if a later request presents a
+        // smaller denominator (a hypothetical mid-session beta drop) — shrinking would
+        // false-trigger an emergency fold on a 1M session, the harm direction.
+        let s = UsageStore::new();
+        s.record(
+            "k",
+            TransformUsage { current_total_input_tokens: 300_000, context_limit_tokens: 1_000_000 },
+            1,
+        );
+        // A later request with the small (167k) denominator must NOT shrink the latch.
+        s.record(
+            "k",
+            TransformUsage { current_total_input_tokens: 310_000, context_limit_tokens: 167_000 },
+            2,
+        );
+        let u = s.latest("k").unwrap();
+        assert_eq!(u.context_limit_tokens, 1_000_000, "denominator latched to the max");
+        assert_eq!(u.current_total_input_tokens, 310_000, "token count takes the fresh value");
+        // Growing the denominator IS allowed (safe, under-trigger direction).
+        s.record(
+            "k",
+            TransformUsage { current_total_input_tokens: 320_000, context_limit_tokens: 1_000_000 },
+            3,
+        );
+        assert_eq!(s.latest("k").unwrap().context_limit_tokens, 1_000_000);
     }
 
     #[test]

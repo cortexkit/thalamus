@@ -53,13 +53,70 @@ use crate::{
     usage_store::UsageStore,
 };
 
-/// The default Anthropic model context window used as the fill denominator for
-/// the transform's usage signal (`current_total_input_tokens / context_limit`).
-/// A single value is adequate for CC (haiku/sonnet share a 200k window). It is
-/// overridable via `ProxyState.context_limit_tokens` so a bounded fold-demonstration
-/// drive can scale the DENOMINATOR down (the measured token COUNT stays real) to
-/// reach the transform's execute band in a few turns rather than 130k real tokens.
-pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 200_000;
+/// The default fill denominator for the transform's usage signal
+/// (`current_total_input_tokens / context_limit`) on a 200k-window model.
+///
+/// This is NOT the raw 200k window: Claude Code (with `DISABLE_COMPACT` set, as the
+/// ck-claude wrapper does) HARD-BLOCKS the conversation with "Context limit reached"
+/// at ~83.5% of the model window — it reserves a ~33k buffer it would otherwise spend
+/// on native compaction. So the effective input ceiling for a 200k model is
+/// `round(0.835 * 200_000) = 167_000`, verified from a live drive (last successful
+/// request 163,654 tokens, CC blocked before the next turn crossed ~167k). Using the
+/// raw 200k here made magic-context's emergency-fold trigger (>=95% = 190k) structurally
+/// UNREACHABLE — past CC's 167k death — so a low-substance file-read session hard-stopped
+/// with no fold. At 167k the normal ~80% trigger lands at ~133k, real headroom.
+///
+/// Overridable via `ProxyState.context_limit_tokens` (env `AIPROXY_CONTEXT_LIMIT_TOKENS`)
+/// so a bounded fold-demonstration drive can scale the DENOMINATOR down (the measured
+/// token COUNT stays real) to reach the execute band in a few turns.
+///
+/// 1M-window models are handled separately: the 0.835 fraction is verified for 200k
+/// ONLY (CC's buffer fraction differs for large-output models and is not derivable
+/// without decompiling), so a `context-1m` request uses its nominal window with NO
+/// haircut — see [`context_limit_for_request`]. That biases to UNDER-trigger (safe:
+/// fail-open to raw), never over-trigger (harm: premature fold).
+pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 167_000;
+
+/// The nominal denominator for a `context-1m` request: the raw 1M window with NO
+/// 0.835 haircut. The haircut is verified for 200k only; CC's reserved buffer for
+/// large-output models is a different fraction we cannot derive without decompiling,
+/// so we deliberately use the FULL window here. Consequence: a 1M session reads a
+/// conservatively-LOW fill% (e.g. 300k reads 30%, not ~36%), biasing to under-trigger.
+/// That is the safe direction — under-trigger fails open to raw; over-trigger would
+/// fold a barely-full session and destroy real context. When a real 1M session
+/// appears its true ceiling is derived empirically from the decision log's
+/// last-success fill (the same method that pinned 167k), then promoted to a constant.
+pub const CONTEXT_WINDOW_1M_NOMINAL: u64 = 1_000_000;
+
+/// The `anthropic-beta` capability token Claude Code negotiates for a 1,000,000-token
+/// context window. Its PRESENCE (not its exact value beyond the family) switches the
+/// fill denominator onto the 1M-nominal path.
+const CONTEXT_1M_BETA: &str = "context-1m";
+
+/// Resolve the fill denominator for a single request from the configured limit and
+/// the request headers. Returns `(denominator, is_1m)`.
+///
+/// A request carrying a `context-1m` `anthropic-beta` token uses
+/// [`CONTEXT_WINDOW_1M_NOMINAL`] (no haircut, under-trigger-biased). Otherwise it uses
+/// `configured` (the 167k default, or the `AIPROXY_CONTEXT_LIMIT_TOKENS` override for a
+/// bounded fold-demonstration). The override and the 1M path do not co-occur in
+/// practice (a demo drives a 200k model; a real 1M session runs unoverridden prod), and
+/// if they ever did the 1M-nominal wins — the safe (under-trigger) direction.
+///
+/// Pure. The DURABLE latch (a lineage that ever saw 1M keeps the larger denominator for
+/// life, so a hypothetical mid-session beta drop cannot briefly shrink the denominator
+/// and false-trigger) is enforced in `UsageStore::record` via a monotonic max, not here.
+pub fn context_limit_for_request(configured: u64, headers: &[(String, String)]) -> (u64, bool) {
+    let is_1m = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("anthropic-beta")
+            && v.split(',').any(|tok| tok.trim().starts_with(CONTEXT_1M_BETA))
+    });
+    if is_1m {
+        (CONTEXT_WINDOW_1M_NOMINAL, true)
+    } else {
+        (configured, false)
+    }
+}
 
 /// Default cap for one buffered local request body (64 MiB). Claude Code's real
 /// `/v1/messages` payloads are far smaller; this only trips on a malformed or
@@ -246,6 +303,11 @@ pub struct ProxyState {
     /// turn, written off the hot path to a restart-surviving per-launch file. Disabled
     /// (a no-op) when no log directory is configured.
     pub decision_log: DecisionLog,
+    /// Count of requests seen carrying the `context-1m` beta (a 1M-window session). The
+    /// 1M fill denominator is nominal-window-with-no-haircut (its true ceiling is not yet
+    /// empirically derived), so this counter makes a 1M session observable the instant it
+    /// appears — the signal to derive and promote its real ceiling from live data.
+    pub context_1m_seen: Arc<AtomicU64>,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -518,14 +580,19 @@ async fn forward(
     // Usage is recorded under the plan's resolved scope key (the same lineage the
     // request bound to), so a subagent's / a post-`/clear` lineage's fill is tracked
     // separately, never folded into the parent's.
+    // Resolve the fill denominator for THIS request: the configured 167k default (or
+    // the AIPROXY_CONTEXT_LIMIT_TOKENS override), except a `context-1m` request uses the
+    // 1M nominal window (no haircut, under-trigger-biased). The per-key monotonic latch
+    // in UsageStore::record keeps a lineage that ever saw 1M on the larger denominator.
+    let (request_context_limit, is_1m) =
+        context_limit_for_request(state.context_limit_tokens, &req_headers);
+    if is_1m {
+        state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
+    }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        forward_plan.as_ref().map(|plan| {
-            (
-                store.clone(),
-                plan.scope_key.clone(),
-                state.context_limit_tokens,
-            )
-        })
+        forward_plan
+            .as_ref()
+            .map(|plan| (store.clone(), plan.scope_key.clone(), request_context_limit))
     });
     let tee = TeeBody::new(
         resp_body,
@@ -887,6 +954,39 @@ mod tests {
     use http_body_util::StreamBody;
     use std::{fs, io};
     use tokio_stream::iter;
+
+    fn hdr(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn context_limit_uses_configured_default_without_1m_beta() {
+        // A normal 200k session: the configured (167k) denominator, not 1M.
+        let betas = "claude-code-20250219,oauth-2025-04-20,mid-conversation-system-2026-04-07";
+        let (limit, is_1m) =
+            context_limit_for_request(167_000, &hdr(&[("anthropic-beta", betas)]));
+        assert_eq!(limit, 167_000);
+        assert!(!is_1m);
+        // No anthropic-beta header at all → still the configured default.
+        let (limit, is_1m) = context_limit_for_request(167_000, &hdr(&[("x-other", "v")]));
+        assert_eq!(limit, 167_000);
+        assert!(!is_1m);
+    }
+
+    #[test]
+    fn context_1m_beta_switches_to_nominal_window() {
+        // A context-1m session uses the full 1M window (no 0.835 haircut) → under-trigger.
+        let betas = "oauth-2025-04-20,context-1m-2025-08-07,effort-2025-11-24";
+        let (limit, is_1m) =
+            context_limit_for_request(167_000, &hdr(&[("anthropic-beta", betas)]));
+        assert_eq!(limit, CONTEXT_WINDOW_1M_NOMINAL);
+        assert!(is_1m);
+        // Header name match is case-insensitive; token detected among many.
+        let (limit, is_1m) =
+            context_limit_for_request(167_000, &hdr(&[("Anthropic-Beta", "context-1m-2025-08-07")]));
+        assert_eq!(limit, CONTEXT_WINDOW_1M_NOMINAL);
+        assert!(is_1m);
+    }
 
     fn temp_capture_dir(label: &str) -> std::path::PathBuf {
         let now = std::time::SystemTime::now()
