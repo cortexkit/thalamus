@@ -600,6 +600,67 @@ mod tests {
     }
 
     #[test]
+    fn append_then_trailing_swap_both_stay_on_lineage() {
+        // The real cap129→130→131 sequencing: a real turn, then a SPINNER that APPENDS
+        // (match_len == prior_len, an extend the base condition already excludes from
+        // switch), then a real turn that TRAILING-SWAPS the spinner's last message.
+        // Neither the append nor the swap may fork the lineage.
+        let store = MidStore::from_shared(temp_store("append-then-swap")).unwrap();
+        let r1 = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        assert!(!r1.switched);
+        // Spinner APPENDS 2 messages (a,b,c,d preserved + e + SPIN): match_len==prior_len=4.
+        let r2 = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e", "SPIN"]), 1001)
+            .unwrap();
+        assert!(!r2.switched, "an append (even a spinner's) is an extend, not a switch");
+        assert_eq!(r2.conversation_key, "sid");
+        // Real turn TRAILING-SWAPS the spinner's last (a,b,c,d,e preserved, SPIN→REAL).
+        let r3 = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e", "REAL"]), 1002)
+            .unwrap();
+        assert!(!r3.switched, "the trailing swap after the append must not fork");
+        assert_eq!(r3.conversation_key, "sid");
+    }
+
+    #[test]
+    fn spinner_swap_mints_fresh_ordinal_never_reuses_spinner_ordinal() {
+        // Self-heal at the ORDINAL level: after a spinner mints an ordinal for its
+        // ephemeral last message, the real turn that swaps it must mint a FRESH ordinal,
+        // never reuse the spinner's — so the spinner's ephemeral mid is dropped, not
+        // resurrected onto real content (the consumer-audit concern).
+        let store = MidStore::from_shared(temp_store("swap-ordinal")).unwrap();
+        // Real [a,b,c] → ordinals 0,1,2; next_ordinal = 3.
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1000)
+            .unwrap();
+        // Spinner [a,b,SPIN] → reuse 0,1 for a,b; mint ordinal 3 for SPIN.
+        let spin = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "SPIN"]), 1001)
+            .unwrap();
+        assert!(!spin.switched);
+        let spin_last_ord = spin.assigned.last().unwrap().ordinal;
+        // Real swap [a,b,REAL] → reuse 0,1; mint a FRESH ordinal (4) for REAL.
+        let real = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "REAL"]), 1002)
+            .unwrap();
+        assert!(!real.switched);
+        let real_last_ord = real.assigned.last().unwrap().ordinal;
+        assert_ne!(
+            real_last_ord, spin_last_ord,
+            "the real turn must mint a fresh ordinal, never reuse the spinner's ephemeral ordinal"
+        );
+        assert!(
+            real_last_ord > spin_last_ord,
+            "ordinals are monotonic; the real turn's mid is strictly newer than the spinner's"
+        );
+        // The reused prefix [a,b] keeps ordinals 0,1 on both passes.
+        assert_eq!(real.assigned[0].ordinal, 0);
+        assert_eq!(real.assigned[1].ordinal, 1);
+    }
+
+    #[test]
     fn switch_rolls_back_epoch_when_the_new_pin_write_fails() {
         let shared = temp_store("switch-atomic");
         let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
