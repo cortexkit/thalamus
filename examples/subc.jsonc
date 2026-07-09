@@ -15,7 +15,7 @@
 // lease. Without it, the module falls back to a dev store under AIPROXY_STATE_DIR.
 //
 // Then point Claude Code at the proxy:
-//   ANTHROPIC_BASE_URL=http://127.0.0.1:8377 claude
+//   ANTHROPIC_BASE_URL=http://127.0.0.1:8378 claude
 {
   "version": 1,
   "storage": { "backend": "sqlite", "data_home": "~/.local/share" },
@@ -25,7 +25,7 @@
       "args": [],
       "env": {
         // Loopback listener Claude Code points at via ANTHROPIC_BASE_URL.
-        "AIPROXY_LISTEN": "127.0.0.1:8377",
+        "AIPROXY_LISTEN": "127.0.0.1:8378",
         // Byte-level request/response dump dir (the LLMR_DUMP_REQUEST_DIR
         // equivalent). Omit to disable capture.
         "AIPROXY_CAPTURE_DIR": "/abs/path/to/ai-proxy/dump",

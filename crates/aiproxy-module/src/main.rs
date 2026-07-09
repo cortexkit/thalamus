@@ -14,7 +14,7 @@
 //!      route-channel `proxy.status` → the live proxy health snapshot.
 //!
 //! Configuration is env-driven (a config-file layer lands later):
-//!   AIPROXY_LISTEN       listen spec (bare port or host:port), default 127.0.0.1:8377
+//!   AIPROXY_LISTEN       listen spec (bare port or host:port), default 127.0.0.1:8378
 //!   AIPROXY_CAPTURE_DIR  request/response dump dir; capture disabled when unset
 //!   AIPROXY_STATE_DIR    dir for the durable failure-state file; default a temp
 //!                        subdir keyed by module id
@@ -65,7 +65,7 @@ use tokio::{
 };
 
 const DEFAULT_MODULE_ID: &str = "ai-proxy";
-const DEFAULT_LISTEN: &str = "127.0.0.1:8377";
+const DEFAULT_LISTEN: &str = "127.0.0.1:8378";
 const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
 

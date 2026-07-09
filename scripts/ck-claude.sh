@@ -20,8 +20,10 @@
 #
 # Usage:  ck-claude [any claude args...]
 # Env:
-#   AIPROXY_LISTEN   proxy listen spec (default 127.0.0.1:8377), used to point
-#                    ANTHROPIC_BASE_URL at the proxy.
+#   AIPROXY_LISTEN   proxy listen spec (default 127.0.0.1:8378 — the prod canonical
+#                    port), used to point ANTHROPIC_BASE_URL at the proxy. Dev rigs
+#                    pin a nonstandard port EXPLICITLY (e.g. 8377); the default points
+#                    at prod so a bare invocation never silently routes to a rig.
 set -euo pipefail
 
 # Mint a per-launch token. Prefer uuidgen; fall back to /proc-independent randomness.
@@ -37,7 +39,7 @@ else
 fi
 
 # Point Claude Code at the proxy's loopback listener.
-listen="${AIPROXY_LISTEN:-127.0.0.1:8377}"
+listen="${AIPROXY_LISTEN:-127.0.0.1:8378}"
 # A bare port means loopback.
 case "$listen" in
   *:*) base_host="$listen" ;;
