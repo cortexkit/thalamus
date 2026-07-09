@@ -185,29 +185,45 @@ impl MidStore {
             // presents as `match_len < prior_len && match_len < current_len` — the
             // reused prefix is shorter than BOTH the old and new arrays.
             //
-            // EXCEPTION — a TRAILING SWAP is not a switch. Claude Code interleaves
-            // side-requests (a "suggestion mode" spinner) that reuse the whole
-            // conversation prefix but replace ONLY the last message with an ephemeral
-            // prompt. That side-request persists a pin for its ephemeral last message;
-            // the next REAL turn then shares the first `N-1` messages and differs only at
-            // the last, i.e. `match_len == prior_len - 1` at EQUAL length. A genuine
-            // switch can never look like this: a `/clear` mints a new WIRE session-id (it
-            // forks by session-id, never reaching this same-key path), and a native
-            // compaction collapses the prefix (match_len falls far below `prior_len - 1`).
-            // So an equal-length, last-position-only divergence with a real preserved
-            // prefix is provably a side-request, not a switch — do NOT bump the epoch.
+            // EXCEPTION — a TRAILING SIDE-REQUEST is not a switch. Claude Code
+            // interleaves side-requests (a "suggestion mode" spinner) that reuse the whole
+            // conversation prefix but replace prior's LAST message with ephemeral content;
+            // that side-request persists a pin for its ephemeral last message. The next
+            // REAL turn then shares the first `prior_len - 1` messages (everything except
+            // prior's ephemeral last) and diverges only from there. This shows up as
+            // `match_len == prior_len - 1`: the reused prefix is exactly all-but-prior's-
+            // last. Two observed shapes: an equal-length SWAP (replace the last;
+            // `current_len == prior_len`) and a SWAP+APPEND (replace the last and append
+            // more, e.g. a <system-reminder> + nudge; `current_len > prior_len`).
             //
-            // The `prior_len >= 2` floor is load-bearing: at `prior_len == 1` a
-            // "match_len == prior_len - 1" is `match_len == 0` = TOTAL divergence (`[A]`
-            // to `[B]`, no shared prefix), which is a legitimate single-message rewrite
-            // that SHOULD switch — not a trailing swap (a trailing swap requires a
-            // non-empty preserved prefix).
-            let is_trailing_swap = result.prior_len >= 2
-                && current_fps.len() == result.prior_len
+            // `match_len == prior_len - 1` is provably NEVER a genuine lineage switch on
+            // the same key, for ANY `current_len >= prior_len`: it means prior's entire
+            // `[0 .. prior_len-1]` prefix survived verbatim. A `/clear` mints a NEW WIRE
+            // session-id (it forks by session-id and never reaches this same-key path), and
+            // a native compaction collapses the prefix into a summary (`match_len` falls to
+            // ~0, nowhere near `prior_len - 1`). No same-key event drops ONLY prior's last
+            // message while preserving all the rest — except a side-request over a live
+            // conversation (or a genuine edit of the last message, which is also safe to
+            // keep on-lineage: the edited message gets a fresh mid, prefix identity is
+            // preserved, and exact LKG hashing prevents any wrong replay). So do NOT bump.
+            //
+            // The `prior_len >= 2` floor is load-bearing: at `prior_len == 1`,
+            // `match_len == prior_len - 1` is `match_len == 0` = TOTAL divergence (`[A]` to
+            // `[B]`, no shared prefix), a legitimate single-message rewrite that SHOULD
+            // switch — not a trailing side-request (which requires a non-empty preserved
+            // prefix).
+            //
+            // NOTE: `current_len >= prior_len` is the structural generalization; only
+            // `current_len == prior_len` (swap) and `current_len == prior_len + 1`
+            // (swap+append) are empirically observed on the wire. The `>=` rests on the
+            // proof above (any `current_len >= prior_len` with `match_len == prior_len - 1`
+            // preserves the full prior prefix), reviewed adversarially.
+            let is_trailing_side_request = result.prior_len >= 2
+                && current_fps.len() >= result.prior_len
                 && result.match_len == result.prior_len - 1;
             let is_switch = result.match_len < result.prior_len
                 && result.match_len < current_fps.len()
-                && !is_trailing_swap;
+                && !is_trailing_side_request;
             if !is_switch {
                 persist_pins(conn, &key_current, &result, now_ms)?;
                 return Ok(ResolvedLineage {
@@ -597,6 +613,64 @@ mod tests {
             "prior_len==2 with the first message preserved is a trailing swap, not a switch"
         );
         assert_eq!(r.conversation_key, "sid");
+    }
+
+    #[test]
+    fn swap_plus_append_side_request_does_not_switch() {
+        // The ex183 real shape: a spinner drops prior's ephemeral last message AND appends
+        // (a <system-reminder> + a nudge) → match_len==prior_len-1 with current_len>prior_len.
+        // prior [a,b,c,d] → side-request [a,b,c,X,Y]: match_len=3, prior_len=4, current_len=5.
+        let store = MidStore::from_shared(temp_store("swap-append")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "X", "Y"]), 1001)
+            .unwrap();
+        assert!(!r.switched, "swap+append side-request (match_len==prior_len-1) must not fork");
+        assert_eq!(r.conversation_key, "sid");
+    }
+
+    #[test]
+    fn swap_plus_multi_append_does_not_switch_generalization() {
+        // The structural generalization (current_len >= prior_len): prior's full
+        // [0..prior_len-1] prefix is preserved, last swapped, TWO appended. Still a
+        // trailing side-request, still must not fork. prior [a,b,c] → [a,b,X,Y,Z]:
+        // match_len=2, prior_len=3, current_len=5.
+        let store = MidStore::from_shared(temp_store("swap-multi-append")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1000)
+            .unwrap();
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "X", "Y", "Z"]), 1001)
+            .unwrap();
+        assert!(
+            !r.switched,
+            "any current_len>=prior_len with match_len==prior_len-1 preserves the full prior prefix → not a switch"
+        );
+        assert_eq!(r.conversation_key, "sid");
+    }
+
+    #[test]
+    fn deeper_divergence_still_switches_not_a_trailing_side_request() {
+        // The negative boundary of the generalization: a divergence that drops MORE than
+        // just prior's last message (match_len < prior_len-1) is NOT a trailing side-
+        // request and must still switch. prior [a,b,c,d] → [a,b,W,Z]: match_len=2,
+        // prior_len=4 (match_len=2 != prior_len-1=3), current_len=4. A real non-prefix
+        // rewrite of the tail-2 → switch.
+        let store = MidStore::from_shared(temp_store("deeper-diverge")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        let now = 1_783_420_000_000_i64;
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "W", "Z"]), now)
+            .unwrap();
+        assert!(
+            r.switched,
+            "a divergence deeper than prior's last message (match_len < prior_len-1) must still switch"
+        );
+        assert_eq!(r.conversation_key, format!("sid\u{241f}{now}"));
     }
 
     #[test]

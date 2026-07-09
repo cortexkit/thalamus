@@ -16,6 +16,8 @@
 //! Configuration is env-driven (a config-file layer lands later):
 //!   AIPROXY_LISTEN       listen spec (bare port or host:port), default 127.0.0.1:8378
 //!   AIPROXY_CAPTURE_DIR  request/response dump dir; capture disabled when unset
+//!   AIPROXY_RESPONSE_DUMP_DIR  opt-in: raw magic-context TransformResponse bytes +
+//!                        parsed coverage_ordinal per pass (a boundary-diagnostic)
 //!   AIPROXY_STATE_DIR    dir for the durable failure-state file; default a temp
 //!                        subdir keyed by module id
 //!
@@ -703,12 +705,18 @@ async fn install_pipeline(
     // shares the SAME usage store the proxy records responses into (the proxy records
     // by the plan's scope key, the transform reads by the resolved key — one store,
     // one keying).
-    let transform = SubcTransform::new(
+    let mut transform = SubcTransform::new(
         Arc::new(consumer),
         target.to_string(),
         Arc::new(mids),
         usage_store,
     );
+    // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
+    // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
+    // diagnostic drive can capture responses without turning on full wire capture.
+    if let Some(dir) = std::env::var_os("AIPROXY_RESPONSE_DUMP_DIR") {
+        transform = transform.with_response_dump(std::path::PathBuf::from(dir));
+    }
     // Capture the deadline-trip counters before boxing the transform behind
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
     let deadline_stats = transform.deadline_stats();

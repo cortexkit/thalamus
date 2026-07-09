@@ -24,9 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aiproxy_core::{
-    byte_splice::{
-        locate_messages, splice_messages_prefix_parts, PrefixPart, SummaryMessage, SummaryRole,
-    },
+    byte_splice::{locate_messages, splice_messages_prefix_parts, PrefixPart, SummaryMessage},
     check_splice, MidStore, SpliceElement, Transform, TransformInput, TransformOutcome,
     TransformResult, TransformUsage, UsageStore,
 };
@@ -222,6 +220,13 @@ pub struct SubcTransform {
     /// separate limit is needed here.
     usage_store: UsageStore,
     deadline_stats: Arc<DeadlineStats>,
+    /// Opt-in diagnostic: when set, the RAW magic-context TransformResponse bytes are
+    /// written here per pass (keyed by the array fingerprint so a response file
+    /// correlates 1:1 with the submitted module-request). This is the instrument that
+    /// makes the coverage_ordinal magic-context RETURNED directly observable, ending
+    /// cross-boundary inference about what the transform actually served vs what the
+    /// proxy forwarded. Off unless a dump dir is configured.
+    response_dump_dir: Option<std::path::PathBuf>,
 }
 
 impl SubcTransform {
@@ -241,7 +246,50 @@ impl SubcTransform {
             mids,
             usage_store,
             deadline_stats: Arc::new(DeadlineStats::default()),
+            response_dump_dir: None,
         }
+    }
+
+    /// Enable raw TransformResponse capture into `dir` (a diagnostic instrument; see
+    /// the field docs). Creates the directory; a create failure leaves capture off
+    /// (diagnostics must never fail the transform).
+    pub fn with_response_dump(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        let dir = dir.into();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            self.response_dump_dir = Some(dir);
+        }
+        self
+    }
+
+    /// Write the raw response bytes for a pass, keyed by the array fingerprint (so it
+    /// pairs with the NNN-module-req.json / the submitted request). Best-effort; never
+    /// blocks or fails the transform. The sidecar carries the conversation key + the
+    /// parsed `coverage_ordinal` for a one-look answer to "what boundary did MC return".
+    fn dump_response(&self, key: &str, fingerprint: &str, resp_bytes: &[u8]) {
+        let Some(dir) = &self.response_dump_dir else {
+            return;
+        };
+        let fp16 = &fingerprint[..fingerprint.len().min(16)];
+        let ts = now_ms();
+        // Parse coverage_ordinal for the sidecar (best-effort; a shallow/None boundary
+        // is exactly the signal we are hunting).
+        let coverage = serde_json::from_slice::<serde_json::Value>(resp_bytes)
+            .ok()
+            .and_then(|v| v.get("coverage_ordinal").cloned())
+            .unwrap_or(serde_json::Value::Null);
+        let sidecar = serde_json::json!({
+            "ts_ms": ts,
+            "conversation_key": key,
+            "full_array_fingerprint": fingerprint,
+            "coverage_ordinal": coverage,
+            "response_len": resp_bytes.len(),
+        });
+        let base = dir.join(format!("{ts}-{fp16}"));
+        let _ = std::fs::write(base.with_extension("response.json"), resp_bytes);
+        let _ = std::fs::write(
+            base.with_extension("meta.json"),
+            serde_json::to_vec_pretty(&sidecar).unwrap_or_default(),
+        );
     }
 
     /// The shared per-tier deadline-trip counters (for `proxy.status`).
@@ -394,6 +442,9 @@ impl Transform for SubcTransform {
                     }
                 }
             };
+        // Diagnostic: capture the raw response (with its coverage_ordinal) so what MC
+        // RETURNED is directly observable, independent of what the proxy forwards.
+        self.dump_response(&key, &fingerprint, &resp_bytes);
         let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
             Ok(r) => r,
             Err(e) => {
@@ -417,6 +468,16 @@ impl Transform for SubcTransform {
 /// submitted conversation CK, their assigned mids/ordinals, the sent fingerprint,
 /// the response) so the whole decode→split→tripwire→splice decision is testable
 /// without a live consumer.
+///
+/// magic-context's build_output for the claude-code-anthropic profile returns the
+/// canonical CK array already in wire order: `[m0 (synthetic user), m1 (synthetic
+/// user), verbatim tail]`, with ZERO system-role messages in the synthetic prefix.
+/// Any mid-array systems the fold covered are absorbed into m0's text (a
+/// `<covered-system-messages>` block) on MC's side, so the proxy no longer carves,
+/// tripwires, or re-splices covered systems — it maps the synthetic prefix to
+/// rendered summaries and splices `[m0, m1..] ++ verbatim tail`. A system-role
+/// message appearing in the synthetic prefix would be an MC regression; we fence it
+/// to raw (fail-safe) rather than emit an invalid `[…, system, user, …]` shape.
 fn plan_outcome(
     body: &[u8],
     conversation: &[CkMessage],
@@ -448,58 +509,26 @@ fn plan_outcome(
     // a clean leading count.
     let wire_boundary = assigned.iter().filter(|a| a.ordinal <= coverage).count();
 
-    // Three-segment split of MC's canonical CK array:
-    //   [ leading non-synthetic covered System(s) ] ++ [ synthetic m0/m1 ] ++ [ tail ]
-    // MC's build_output prepends any covered (folded-over) system message ahead of the
-    // m0/m1 synthetics (system content is never summarized), so on a fold that covers
-    // the mid-array <system-reminder> the returned array leads with it. take_while over
-    // the non-synthetic head captures exactly those preserved systems; the guarantee
-    // that they are the ONLY non-synthetic messages ahead of m0/m1 is asserted below,
-    // not trusted.
-    let preserved_count = ck_messages.iter().take_while(|m| !is_synthetic(m)).count();
-    let preserved = &ck_messages[..preserved_count];
-    let after_preserved = &ck_messages[preserved_count..];
-    let synthetic_count = after_preserved.iter().take_while(|m| is_synthetic(m)).count();
-    let synthetic = &after_preserved[..synthetic_count];
-    let returned_tail = &after_preserved[synthetic_count..];
+    // Two-segment split of MC's canonical CK array: [ synthetic m0/m1 ] ++ [ tail ].
+    // Post-absorb the synthetic prefix is user-text only (covered systems live inside
+    // m0's text), so the leading synthetic run is exactly m0/m1 and everything after
+    // is the verbatim tail. take_while over the synthetic head captures the summary;
+    // the tail is asserted verbatim below.
+    let synthetic_count = ck_messages.iter().take_while(|m| is_synthetic(m)).count();
+    let synthetic = &ck_messages[..synthetic_count];
+    let returned_tail = &ck_messages[synthetic_count..];
     let original_tail = &conversation[wire_boundary..];
 
-    // The covered systems in MY submitted originals, with their original element indices
-    // (conversation is 1:1 with the wire messages array after the leading system-run
-    // strip, so these indices also index locate_messages' elements for the verbatim
-    // splice below).
-    let covered_system_indices: Vec<usize> = conversation[..wire_boundary]
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.role == Role::System)
-        .map(|(i, _)| i)
-        .collect();
-
-    // HEAD-TRIPWIRE (mirrors the tail tripwire): every preserved element must be a
-    // Role::System, and must fingerprint-match — in order — the covered systems I
-    // submitted. A non-System preserved head, a count mismatch, or a content mismatch
-    // all mean MC returned a prefix I did not submit → the only safe forward is raw.
-    for m in preserved {
-        if m.role != Role::System {
-            return TransformOutcome::RawOnlyFence(format!(
-                "preserved head role is {:?}, expected system",
-                m.role
-            ));
-        }
-    }
-    if preserved.len() != covered_system_indices.len() {
+    // SYSTEM-IN-PREFIX FENCE (defense against an MC regression): MC's build_output
+    // guarantees no system-role message in the synthetic prefix (covered systems are
+    // absorbed into m0's text). If one ever appears, splicing it would emit a
+    // provider-invalid `[…, system, user, …]` shape (Anthropic 400s a system not
+    // followed by an assistant). Fence to raw rather than trust the invariant.
+    if let Some(bad) = synthetic.iter().find(|m| m.role == Role::System) {
         return TransformOutcome::RawOnlyFence(format!(
-            "covered-system count mismatch: returned {} vs submitted {}",
-            preserved.len(),
-            covered_system_indices.len()
+            "synthetic prefix contains a {:?} message (covered systems must be absorbed into m0)",
+            bad.role
         ));
-    }
-    for (r, &idx) in preserved.iter().zip(&covered_system_indices) {
-        if content_fingerprint_ck(r) != content_fingerprint_ck(&conversation[idx]) {
-            return TransformOutcome::RawOnlyFence(
-                "covered-system tripwire: preserved system modified".into(),
-            );
-        }
     }
 
     // Verbatim-tail tripwire: MC must return my tail unchanged (v1). A mismatch is
@@ -536,36 +565,10 @@ fn plan_outcome(
     // A fold that covered a prefix (wire_boundary > 0) but returned NO synthetic summary
     // would splice an empty `parts` list, deleting the compacted region with nothing in
     // its place — dropping conversation context, or emitting an empty messages array when
-    // the whole array was covered. Neither is safe; fence. (Subsumes the narrower
-    // "covered system with no m0" case: a covered system needs an m0 before it or it
-    // lands at messages[0].)
+    // the whole array was covered. Neither is safe; fence.
     if summary.is_empty() {
         return TransformOutcome::RawOnlyFence(
             "fold covered a prefix but returned no synthetic summary".into(),
-        );
-    }
-
-    // The interleaved placement puts covered systems contiguously ([m0, s0, s1, m1]). Two
-    // adjacent system messages are a provider error (consecutive system messages are
-    // rejected), and a correct N>1 layout would need a user turn between each — machinery
-    // for a shape Claude Code does not currently send (it emits exactly one
-    // <system-reminder> per turn). Fence on more than one rather than emit an invalid
-    // request.
-    if covered_system_indices.len() > 1 {
-        return TransformOutcome::RawOnlyFence(format!(
-            "{} covered systems: interleaved multi-system placement not supported",
-            covered_system_indices.len()
-        ));
-    }
-
-    // The covered system slots immediately after m0, so m0 must be a USER turn for the
-    // system to follow a user (an Anthropic placement rule). magic-context emits m0/m1 as
-    // synthetic user text, so this holds — assert it rather than trust it.
-    if !covered_system_indices.is_empty()
-        && summary.first().map(|m| m.role) != Some(SummaryRole::User)
-    {
-        return TransformOutcome::RawOnlyFence(
-            "covered system's preceding summary (m0) is not a user turn".into(),
         );
     }
 
@@ -591,27 +594,20 @@ fn plan_outcome(
         return TransformOutcome::SpliceUnsafe(format!("boundary at mid={mid} unsafe: {e:?}"));
     }
 
-    // Build the interleaved prefix [ m0, covered-System(s) verbatim, m1.. ]. The covered
-    // systems slot immediately after m0 (the first synthetic) and before the volatile
-    // m1, so the byte-stable [m0, system] span stays in CC's moving-tail cached prefix
-    // when only m1 changes. Systems are copied VERBATIM from the original request bytes
-    // (their bytes are CC's, not ours — no re-render, no cache_control injection). When
-    // there are no covered systems this reduces to [m0, m1] = the prior 2-segment shape.
+    // Build the compacted prefix [ m0, m1.. ] and splice it in front of the verbatim
+    // tail. All prefix parts are rendered synthetic summaries — no covered-system
+    // verbatim interleave, since MC absorbs covered systems into m0's text.
     let located = match locate_messages(body) {
         Ok(l) => l,
         Err(e) => return TransformOutcome::RawOnlyFence(format!("locate messages: {e:?}")),
     };
-    // INDEX-ALIGNMENT FENCE (load-bearing): covered_system_indices and the Verbatim
-    // splice below index `conversation`, but the splice copies bytes from
-    // `located.elements` — correct ONLY if conversation[i] == located.elements[i] for the
-    // compacted region. That holds because `conversation` is the wire messages array with
-    // the leading Role::System run (decoded from the top-level `system` field) stripped,
-    // and Claude Code always sends a user message at wire index 0 (so the strip is a
-    // no-op). If a wire body ever led with a system message, the strip would shift
-    // `conversation` left of `located.elements` and Verbatim(idx) would copy the WRONG
-    // element while the fingerprint tripwire (which compares in conversation space) still
-    // passed. Equal lengths prove no wire-leading message was stripped, so the mapping is
-    // 1:1. Fence loud rather than splice a shifted index.
+    // INDEX-ALIGNMENT FENCE (load-bearing): the splice copies tail bytes from
+    // `located.elements[wire_boundary..]`, correct ONLY if conversation[i] ==
+    // located.elements[i]. That holds because `conversation` is the wire messages array
+    // with the leading Role::System run (decoded from the top-level `system` field)
+    // stripped, and Claude Code always sends a user message at wire index 0 (so the
+    // strip is a no-op). Equal lengths prove no wire-leading message was stripped, so
+    // the mapping is 1:1. Fence loud rather than splice a shifted index.
     if located.elements.len() != conversation.len() {
         return TransformOutcome::RawOnlyFence(format!(
             "message index misalignment: {} wire elements vs {} conversation messages",
@@ -619,25 +615,15 @@ fn plan_outcome(
             conversation.len()
         ));
     }
-    let mut parts: Vec<PrefixPart> =
-        Vec::with_capacity(summary.len() + covered_system_indices.len());
-    if let Some((m0, rest)) = summary.split_first() {
-        parts.push(PrefixPart::Rendered(m0));
-        for &idx in &covered_system_indices {
-            parts.push(PrefixPart::Verbatim(idx));
-        }
-        for m in rest {
-            parts.push(PrefixPart::Rendered(m));
-        }
-    }
+    let parts: Vec<PrefixPart> = summary.iter().map(PrefixPart::Rendered).collect();
     let bytes = match splice_messages_prefix_parts(body, &located, wire_boundary, &parts) {
         Ok(b) => b,
         Err(e) => return TransformOutcome::RawOnlyFence(format!("splice: {e:?}")),
     };
 
-    // Post-splice validity gate: the interleaved reorder is more error-prone than the
-    // flat splice, and a successful-but-malformed output would 400 a live user. Confirm
-    // the result parses, does not put a system at messages[0], and stays within
+    // Post-splice validity gate: a successful-but-malformed output would 400 a live
+    // user. Confirm the result parses, does not put a system at messages[0], every
+    // in-array system is followed by an assistant or ends the array, and stays within
     // Anthropic's cache_control marker cap — else forward raw.
     match validate_rewritten(&bytes) {
         Ok(()) => TransformOutcome::Rewritten(bytes),
@@ -687,8 +673,8 @@ fn validate_rewritten(bytes: &[u8]) -> Result<(), String> {
             continue;
         }
         match messages.get(i + 1).and_then(role_at) {
-            None => {}                // last message — a trailing system ends the array, valid.
-            Some("assistant") => {}   // valid: system precedes an assistant.
+            None => {} // last message — a trailing system ends the array, valid.
+            Some("assistant") => {} // valid: system precedes an assistant.
             Some(next) => {
                 return Err(format!(
                     "messages[{i}] system is followed by '{next}' (must be 'assistant' or end the array)"
@@ -869,6 +855,104 @@ mod tests {
             .collect()
     }
 
+    /// Feed magic-context's REAL returned TransformResponse bytes through the proxy's
+    /// `plan_outcome` pure function, for a captured pass, and report the exact outcome —
+    /// settling "does the splice consume a DEEP-collapse response" with zero cross-boundary
+    /// inference. Inputs (all files):
+    ///   - AIPROXY_REPLAY_DIR/<NNN>-req-body     : the original CC request bytes.
+    ///   - AIPROXY_REPLAY_DIR/<NNN>-module-req.json : the {mid,ordinal,ck} array the proxy
+    ///     submitted (gives conversation + assigned + fingerprint, exactly as sent).
+    ///   - AIPROXY_MC_RESPONSE_FILE              : magic-context's raw response bytes.
+    ///
+    /// Run:
+    ///   AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/ai-proxy/aiproxy-dump \
+    ///   AIPROXY_REPLAY_CAP=185 \
+    ///   AIPROXY_MC_RESPONSE_FILE=/tmp/mc-replay-out/185-module-req.json.response.json \
+    ///   cargo test -p aiproxy-module plan_outcome_over_real_mc_response -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn plan_outcome_over_real_mc_response() {
+        use std::path::PathBuf;
+        let dir = PathBuf::from(std::env::var("AIPROXY_REPLAY_DIR").expect("AIPROXY_REPLAY_DIR"));
+        let cap = std::env::var("AIPROXY_REPLAY_CAP").expect("AIPROXY_REPLAY_CAP");
+        let resp_file =
+            PathBuf::from(std::env::var("AIPROXY_MC_RESPONSE_FILE").expect("AIPROXY_MC_RESPONSE_FILE"));
+
+        let body = std::fs::read(dir.join(format!("{cap}-req-body"))).expect("req-body");
+        let modreq: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(format!("{cap}-module-req.json"))).unwrap())
+                .unwrap();
+        let resp_bytes = std::fs::read(&resp_file).expect("mc response bytes");
+
+        // Reconstruct conversation + assigned from the submitted module-request (exactly
+        // what plan_outcome saw live).
+        let msgs = modreq["messages"].as_array().unwrap();
+        let mut conversation: Vec<CkMessage> = Vec::with_capacity(msgs.len());
+        let mut assigned: Vec<aiproxy_core::AssignedMid> = Vec::with_capacity(msgs.len());
+        for m in msgs {
+            conversation.push(serde_json::from_value(m["ck"].clone()).expect("ck decode"));
+            assigned.push(aiproxy_core::AssignedMid {
+                mid: m["mid"].as_str().unwrap().to_string(),
+                ordinal: m["ordinal"].as_u64().unwrap(),
+            });
+        }
+        let fingerprint = modreq["full_array_fingerprint"].as_str().unwrap_or("").to_string();
+
+        let resp: TransformResponse = serde_json::from_slice(&resp_bytes).expect("MC response parse");
+        println!(
+            "MC response: status={} coverage_ordinal={:?} ck_messages_len={:?}",
+            resp.status,
+            resp.coverage_ordinal,
+            resp.ck_messages.as_ref().map(|m| m.len())
+        );
+        println!(
+            "submitted: {} messages, fingerprint={}",
+            conversation.len(),
+            &fingerprint[..fingerprint.len().min(16)]
+        );
+
+        let outcome = plan_outcome(&body, &conversation, &assigned, &fingerprint, &resp);
+        match &outcome {
+            TransformOutcome::Rewritten(bytes) => {
+                let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                let arr = v["messages"].as_array().cloned().unwrap_or_default();
+                let n = arr.len();
+                let big = arr.iter().filter(|m| serde_json::to_vec(m).unwrap().len() > 20000).count();
+                println!(
+                    "\n==> REWRITTEN: forwarded {} messages, {} KB, {} file-reads(>20KB) surviving",
+                    n,
+                    bytes.len() / 1024,
+                    big
+                );
+                // Role sequence — the 400 was "messages.1: role system must precede an
+                // assistant or end the array", so print each message's role to see the
+                // system placement.
+                let roles: Vec<String> = arr
+                    .iter()
+                    .map(|m| m["role"].as_str().unwrap_or("?").to_string())
+                    .collect();
+                println!("    role sequence: {roles:?}");
+                for (i, w) in roles.windows(2).enumerate() {
+                    if w[0] == "system" && w[1] != "assistant" {
+                        println!(
+                            "    !! INVALID: system at messages[{i}] is followed by '{}' (not assistant, not end) -> Anthropic 400",
+                            w[1]
+                        );
+                    }
+                }
+                if roles.last().map(|r| r == "system").unwrap_or(false) {
+                    println!("    (a trailing system is valid: ends the array)");
+                }
+                let _ = std::fs::write("/tmp/aiproxy-ex185-rewritten.json", bytes);
+                println!("    wrote forwarded body -> /tmp/aiproxy-ex185-rewritten.json");
+            }
+            other => {
+                println!("\n==> {other:?}");
+                println!("    => the splice does NOT consume the deep response — real (B), splice fix needed.");
+            }
+        }
+    }
+
     /// Replay real captured Claude Code request bodies through the REAL
     /// decode → strip → fingerprint → mid-assign pipeline against a fresh store,
     /// evolving the sidecar state turn-by-turn exactly as prod did. Emits the
@@ -923,8 +1007,12 @@ mod tests {
         let mut drift_hits: Vec<String> = Vec::new();
         let mut now = 1_000_000i64;
         let mut emitted = 0;
+        // Optional filter: only replay captures whose x-claude-code-session-id starts
+        // with this prefix (so one session can be isolated out of a mixed dump for a
+        // targeted module-request emit, instead of replaying every session).
+        let session_filter = std::env::var("AIPROXY_REPLAY_SESSION_PREFIX").ok();
 
-        for i in 0..=300u32 {
+        for i in 0..=400u32 {
             let body_path = dir.join(format!("{i:03}-req-body"));
             let meta_path = dir.join(format!("{i:03}-req-meta.json"));
             if !body_path.exists() {
@@ -957,6 +1045,12 @@ mod tests {
             let Some(identity) = extract_identity(header_refs, &body_json) else {
                 continue;
             };
+            // Session filter: skip captures from other sessions when a prefix is set.
+            if let Some(prefix) = &session_filter {
+                if !identity.session_id.starts_with(prefix.as_str()) {
+                    continue;
+                }
+            }
             // Exact compactable gate the proxy applies.
             if identity.project_root.is_none() || !identity.agent.is_compactable() {
                 println!("cap {i:03}: SKIP (non-compactable: project_root or agent gate)");
@@ -1243,31 +1337,30 @@ mod tests {
 
     // The body shape real Claude Code sends: user at index 0, a role=system
     // <system-reminder> at index 1, user at index 2. `content` on the system is a
-    // scalar string (the real wire form). locate_messages sees 3 elements; the covered
-    // system is elements[1].
+    // scalar string (the real wire form). locate_messages sees 3 elements.
     const SYSTEM_AT_1_BODY: &[u8] = br#"{"messages":[{"role":"user","content":"u0"},{"role":"system","content":"sysreminder"},{"role":"user","content":"u1"}],"system":"s"}"#;
 
     #[test]
-    fn fold_with_covered_leading_system_fences_to_raw() {
-        // The covered-system splice produces [m0(user), system, m1(user), tail] — the
-        // system sits between two user messages, which Anthropic 400s ("role 'system' must
-        // precede an 'assistant' message or end the array"). This exact shape 400'd real
-        // prod traffic on the covered path's first live exercise. validate_rewritten now
-        // catches it, so plan_outcome fences to RawOnlyFence and the proxy forwards CC's
-        // raw bytes (valid, just no reclaim on that turn) instead of a user-facing 400.
-        //
-        // This is the correct INTERIM behavior. MC's absorb-into-m0 redesign removes the
-        // covered-system-as-a-message path entirely (covered systems become <covered-
-        // system-messages> text inside m0), after which this shape can never be produced.
+    fn transition_pass_absorbs_covered_system_into_m0() {
+        // The one transition-window shape (MC's pinned edge): a CC session whose PRIOR
+        // wire array carried a role=system <system-reminder> at index 1 takes its first
+        // pass under the absorb-enabled mc-module. That pass is a HARD whose m0 carries the
+        // covered system as text — so the returned ck_messages have NO system-role message
+        // (the covered system disappears from the array and reappears inside m0's text),
+        // just [m0(user), m1(user), verbatim tail]. plan_outcome must produce a clean
+        // Rewritten [m0, m1, tail] with no system-role message anywhere and a byte-verbatim
+        // tail. The wire body still has the system at index 1 (this turn's live array), but
+        // the fold covers [u0, system] (coverage_ordinal=1 → wire_boundary=2), so both are
+        // compacted into the summary and only u1 survives as the tail.
         let conv = vec![
             text(Role::User, "u0", false),
             text(Role::System, "sysreminder", false),
             text(Role::User, "u1", false),
         ];
         let ck_messages = vec![
-            text(Role::System, "sysreminder", false), // covered system (non-synthetic head)
-            text(Role::User, "SUMMARY", true),         // m0 synthetic summary
-            text(Role::User, "u1", false),             // verbatim tail
+            text(Role::User, "SUMMARY0", true), // m0 (carries the covered system as text, MC-side)
+            text(Role::User, "SUMMARY1", true), // m1 (volatile delta)
+            text(Role::User, "u1", false),      // verbatim tail
         ];
         let resp = TransformResponse {
             status: "ok".into(),
@@ -1276,28 +1369,40 @@ mod tests {
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
-        assert!(
-            matches!(
-                &out,
-                TransformOutcome::RawOnlyFence(r)
-                    if r.contains("system is followed by 'user'")
-            ),
-            "covered-system splice must fence to raw (invalid provider shape), got {out:?}"
-        );
+        match out {
+            TransformOutcome::Rewritten(bytes) => {
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let msgs = v["messages"].as_array().unwrap();
+                assert_eq!(msgs.len(), 3, "[m0, m1, tail]");
+                assert_eq!(msgs[0]["content"][0]["text"], "SUMMARY0");
+                assert_eq!(msgs[1]["content"][0]["text"], "SUMMARY1");
+                assert_eq!(msgs[2]["content"], "u1", "verbatim tail preserved");
+                // No system-role message anywhere in the rewritten array.
+                assert!(
+                    msgs.iter().all(|m| m["role"] != "system"),
+                    "post-absorb output must contain no system-role message"
+                );
+                assert_eq!(v["system"], "s", "top-level preserved");
+            }
+            other => panic!("expected Rewritten, got {other:?}"),
+        }
     }
 
     #[test]
-    fn covered_system_count_mismatch_fences() {
-        // MC returns TWO preserved systems but only one was covered → RawOnlyFence.
+    fn system_role_in_synthetic_prefix_fences_to_raw() {
+        // DEFENSE against an absorb regression: MC's build_output guarantees no system-role
+        // message in the synthetic prefix (covered systems are absorbed into m0's text). If
+        // one ever appeared, splicing it would emit a provider-invalid [m0(user), system,
+        // m1(user), …] shape (Anthropic 400s a system not followed by an assistant). The
+        // synthetic-prefix fence must catch it and forward raw, never emit the 400 shape.
         let conv = vec![
             text(Role::User, "u0", false),
             text(Role::System, "sysreminder", false),
             text(Role::User, "u1", false),
         ];
         let ck_messages = vec![
-            text(Role::System, "sysreminder", false),
-            text(Role::System, "phantom", false), // a system the proxy never submitted
             text(Role::User, "SUMMARY", true),
+            text(Role::System, "leaked", true), // a system-role message inside the synthetic prefix
             text(Role::User, "u1", false),
         ];
         let resp = TransformResponse {
@@ -1308,62 +1413,8 @@ mod tests {
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
         assert!(
-            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("count mismatch")),
-            "expected count-mismatch fence, got {out:?}"
-        );
-    }
-
-    #[test]
-    fn covered_system_fingerprint_mismatch_fences() {
-        // MC returns a preserved system whose content differs from what I submitted →
-        // RawOnlyFence (MC must not modify a preserved system).
-        let conv = vec![
-            text(Role::User, "u0", false),
-            text(Role::System, "sysreminder", false),
-            text(Role::User, "u1", false),
-        ];
-        let ck_messages = vec![
-            text(Role::System, "TAMPERED", false), // content differs from the submitted "sysreminder"
-            text(Role::User, "SUMMARY", true),
-            text(Role::User, "u1", false),
-        ];
-        let resp = TransformResponse {
-            status: "ok".into(),
-            full_array_fingerprint: Some("fp".into()),
-            coverage_ordinal: Some(1),
-            ck_messages: Some(ck_messages),
-        };
-        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
-        assert!(
-            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("preserved system modified")),
-            "expected fingerprint-mismatch fence, got {out:?}"
-        );
-    }
-
-    #[test]
-    fn non_system_preserved_head_fences() {
-        // A non-synthetic NON-system message ahead of the synthetics (a shape MC's
-        // build_output must never produce) must fence, not be silently swallowed.
-        let conv = vec![
-            text(Role::User, "u0", false),
-            text(Role::System, "sysreminder", false),
-            text(Role::User, "u1", false),
-        ];
-        let ck_messages = vec![
-            text(Role::Assistant, "sneaky", false), // a non-synthetic non-system head: only covered systems may lead
-            text(Role::User, "SUMMARY", true),
-            text(Role::User, "u1", false),
-        ];
-        let resp = TransformResponse {
-            status: "ok".into(),
-            full_array_fingerprint: Some("fp".into()),
-            coverage_ordinal: Some(1),
-            ck_messages: Some(ck_messages),
-        };
-        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
-        assert!(
-            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("expected system")),
-            "expected non-system-head fence, got {out:?}"
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("synthetic prefix contains")),
+            "a system-role message in the synthetic prefix must fence to raw, got {out:?}"
         );
     }
 
@@ -1372,15 +1423,15 @@ mod tests {
         // A fold that covers a prefix (coverage_ordinal set) but returns NO synthetic
         // summary must fence: splicing empty parts would delete the compacted region with
         // nothing in its place (context loss / empty messages array), never Rewritten.
-        // Isolated case: MC returns the covered system but forgot m0/m1 — the head-tripwire
-        // passes (the system matches), then the summary-empty fence catches it.
-        let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"system","content":"sys"}],"system":"s"}"#;
-        let conv = vec![text(Role::User, "u0", false), text(Role::System, "sys", false)];
-        let ck_messages = vec![text(Role::System, "sys", false)]; // covered system, NO m0/m1
+        // Post-absorb the returned array is all verbatim tail with no synthetic head.
+        let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"user","content":"u1"}],"system":"s"}"#;
+        let conv = vec![text(Role::User, "u0", false), text(Role::User, "u1", false)];
+        // Coverage says the prefix folded, but the array carries only the tail — no m0/m1.
+        let ck_messages = vec![text(Role::User, "u1", false)];
         let resp = TransformResponse {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
-            coverage_ordinal: Some(1),
+            coverage_ordinal: Some(0),
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(body, &conv, &assigned(&[0, 1]), "fp", &resp);
@@ -1391,60 +1442,24 @@ mod tests {
     }
 
     #[test]
-    fn multiple_covered_systems_fence() {
-        // Two covered systems would be placed contiguously ([m0, s0, s1, m1]) = two
-        // adjacent system messages = a provider error. Fence until N>1 is supported.
-        let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"system","content":"s0"},{"role":"system","content":"s1"},{"role":"user","content":"u1"}],"system":"s"}"#;
-        let conv = vec![
-            text(Role::User, "u0", false),
-            text(Role::System, "s0", false),
-            text(Role::System, "s1", false),
-            text(Role::User, "u1", false),
-        ];
-        let ck_messages = vec![
-            text(Role::System, "s0", false),
-            text(Role::System, "s1", false),
-            text(Role::User, "SUMMARY", true),
-            text(Role::User, "u1", false),
-        ];
-        let resp = TransformResponse {
-            status: "ok".into(),
-            full_array_fingerprint: Some("fp".into()),
-            coverage_ordinal: Some(2),
-            ck_messages: Some(ck_messages),
-        };
-        let out = plan_outcome(body, &conv, &assigned(&[0, 1, 2, 3]), "fp", &resp);
-        assert!(
-            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("multi-system")),
-            "expected multi-system fence, got {out:?}"
-        );
-    }
-
-    #[test]
     fn index_misalignment_fences() {
         // If the submitted `conversation` is SHORTER than the wire messages array (a
-        // wire-leading system message was stripped), the covered_system_indices no longer
-        // index the right wire elements → fence rather than splice a shifted index. Here
-        // the wire body has 4 messages but conversation has 3, simulating a stripped
-        // wire-leading system.
-        let body = br#"{"messages":[{"role":"system","content":"wire-lead"},{"role":"user","content":"u0"},{"role":"system","content":"sys"},{"role":"user","content":"u1"}],"system":"s"}"#;
-        let conv = vec![
-            text(Role::User, "u0", false),
-            text(Role::System, "sys", false),
-            text(Role::User, "u1", false),
-        ];
+        // wire-leading system message was stripped), the tail splice would copy bytes from
+        // a shifted element → fence rather than splice a shifted index. Here the wire body
+        // has 3 messages but conversation has 2, simulating a stripped wire-leading system.
+        let body = br#"{"messages":[{"role":"system","content":"wire-lead"},{"role":"user","content":"u0"},{"role":"user","content":"u1"}],"system":"s"}"#;
+        let conv = vec![text(Role::User, "u0", false), text(Role::User, "u1", false)];
         let ck_messages = vec![
-            text(Role::System, "sys", false),
             text(Role::User, "SUMMARY", true),
             text(Role::User, "u1", false),
         ];
         let resp = TransformResponse {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
-            coverage_ordinal: Some(1),
+            coverage_ordinal: Some(0),
             ck_messages: Some(ck_messages),
         };
-        let out = plan_outcome(body, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
+        let out = plan_outcome(body, &conv, &assigned(&[0, 1]), "fp", &resp);
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("misalignment")),
             "expected index-misalignment fence, got {out:?}"
@@ -1466,21 +1481,6 @@ mod tests {
         assert!(
             validate_rewritten(br#"{"messages":[{"role":"user"}]}"#).is_ok(),
             "valid"
-        );
-    }
-
-    #[test]
-    fn validate_rewritten_rejects_adjacent_system_messages() {
-        // Two adjacent system messages ([user, system, system, assistant]) must be
-        // rejected: the first system is followed by a system (not an assistant, not
-        // end-of-array), which Anthropic 400s. This is a special case of the broader rule
-        // pinned in validate_rewritten_enforces_system_precede_assistant_or_end.
-        assert!(
-            validate_rewritten(
-                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"system"},{"role":"assistant"}]}"#
-            )
-            .is_err(),
-            "adjacent systems must be rejected"
         );
     }
 
@@ -1513,6 +1513,21 @@ mod tests {
             )
             .is_ok(),
             "a trailing system ends the array and is valid"
+        );
+    }
+
+    #[test]
+    fn validate_rewritten_rejects_adjacent_system_messages() {
+        // Two adjacent system messages ([user, system, system, assistant]) must be
+        // rejected: the first system is followed by a system (not an assistant, not
+        // end-of-array), which Anthropic 400s. This is a special case of the broader rule
+        // pinned in validate_rewritten_enforces_system_precede_assistant_or_end.
+        assert!(
+            validate_rewritten(
+                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"system"},{"role":"assistant"}]}"#
+            )
+            .is_err(),
+            "adjacent systems must be rejected"
         );
     }
 
