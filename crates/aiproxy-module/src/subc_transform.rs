@@ -652,12 +652,18 @@ fn plan_outcome(
 /// rewrite could introduce:
 ///   - valid JSON with a NON-EMPTY `messages` array (absent / non-array / empty → reject),
 ///   - `messages[0].role != "system"` (a leading system message is rejected by the API),
-///   - no two ADJACENT `system` messages (consecutive system messages 400 under the
-///     mid-conversation-system beta; real Claude Code never emits them adjacent),
+///   - every in-array `system` message is immediately followed by an `assistant`
+///     message or ends the array — Anthropic's exact rule ("role 'system' must precede
+///     an 'assistant' message or end the array"). A `system` followed by a `user` (or by
+///     another `system`) 400s. This subsumes the adjacent-system check (system→system is
+///     one failing case of it).
 ///   - within Anthropic's 4 `cache_control` marker cap.
-/// Fails CLOSED. Under the current path the proxy emits none of these invalid shapes,
-/// so the gate is belt-and-suspenders; it turns any future positioning/marker bug into
-/// a safe raw-forward instead of a user-facing 400.
+/// Fails CLOSED — a rewrite that would 400 is strictly worse than forwarding CC's raw
+/// bytes, so an invalid shape here becomes a safe raw-forward instead of a user-facing
+/// 400. This is not belt-and-suspenders: the covered-system splice emits
+/// `[m0(user), system, m1(user), tail]`, whose in-array system is followed by a user —
+/// exactly the shape this gate now catches (it 400'd real prod traffic on the covered
+/// path's first live exercise).
 fn validate_rewritten(bytes: &[u8]) -> Result<(), String> {
     let v: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("rewritten body is not valid JSON: {e}"))?;
@@ -671,18 +677,23 @@ fn validate_rewritten(bytes: &[u8]) -> Result<(), String> {
     if first.get("role").and_then(|r| r.as_str()) == Some("system") {
         return Err("messages[0].role == system".into());
     }
-    // Consecutive system messages are a provider error under the mid-conversation-system
-    // beta. Scan adjacent pairs for two systems in a row.
-    let role_at = |m: &serde_json::Value| {
-        m.get("role")
-            .and_then(|r| r.as_str())
-            .map(str::to_string)
-    };
-    for pair in messages.windows(2) {
-        if role_at(&pair[0]).as_deref() == Some("system")
-            && role_at(&pair[1]).as_deref() == Some("system")
-        {
-            return Err("adjacent system messages (consecutive system is a provider error)".into());
+    // An in-array system message must be immediately followed by an assistant or end the
+    // array (Anthropic's rule). A system followed by a user — or by another system — 400s.
+    fn role_at(m: &serde_json::Value) -> Option<&str> {
+        m.get("role").and_then(|r| r.as_str())
+    }
+    for i in 0..messages.len() {
+        if role_at(&messages[i]) != Some("system") {
+            continue;
+        }
+        match messages.get(i + 1).and_then(role_at) {
+            None => {}                // last message — a trailing system ends the array, valid.
+            Some("assistant") => {}   // valid: system precedes an assistant.
+            Some(next) => {
+                return Err(format!(
+                    "messages[{i}] system is followed by '{next}' (must be 'assistant' or end the array)"
+                ));
+            }
         }
     }
     let markers = count_cache_control(&v);
@@ -1237,12 +1248,17 @@ mod tests {
     const SYSTEM_AT_1_BODY: &[u8] = br#"{"messages":[{"role":"user","content":"u0"},{"role":"system","content":"sysreminder"},{"role":"user","content":"u1"}],"system":"s"}"#;
 
     #[test]
-    fn fold_with_covered_leading_system_splices_verbatim() {
-        // The fold covers [u0, system] (coverage_ordinal=1 → wire_boundary=2). MC's
-        // canonical array leads with the covered system (non-synthetic), then the m0
-        // synthetic summary, then the verbatim tail. plan_outcome must splice the system
-        // VERBATIM from the original bytes into the prefix as [m0, system, tail] — system
-        // at wire index 1 (never messages[0]), byte-identical to CC's original.
+    fn fold_with_covered_leading_system_fences_to_raw() {
+        // The covered-system splice produces [m0(user), system, m1(user), tail] — the
+        // system sits between two user messages, which Anthropic 400s ("role 'system' must
+        // precede an 'assistant' message or end the array"). This exact shape 400'd real
+        // prod traffic on the covered path's first live exercise. validate_rewritten now
+        // catches it, so plan_outcome fences to RawOnlyFence and the proxy forwards CC's
+        // raw bytes (valid, just no reclaim on that turn) instead of a user-facing 400.
+        //
+        // This is the correct INTERIM behavior. MC's absorb-into-m0 redesign removes the
+        // covered-system-as-a-message path entirely (covered systems become <covered-
+        // system-messages> text inside m0), after which this shape can never be produced.
         let conv = vec![
             text(Role::User, "u0", false),
             text(Role::System, "sysreminder", false),
@@ -1260,22 +1276,14 @@ mod tests {
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
-        match out {
-            TransformOutcome::Rewritten(bytes) => {
-                let v: serde_json::Value =
-                    serde_json::from_slice(&bytes).expect("rewritten body must be valid JSON");
-                let msgs = v["messages"].as_array().unwrap();
-                assert_eq!(msgs.len(), 3, "[m0, system, tail]");
-                assert_eq!(msgs[0]["role"], "user");
-                assert_eq!(msgs[0]["content"][0]["text"], "SUMMARY");
-                // System spliced VERBATIM at index 1 (scalar content preserved), NOT [0].
-                assert_eq!(msgs[1]["role"], "system");
-                assert_eq!(msgs[1]["content"], "sysreminder");
-                assert_eq!(msgs[2]["content"], "u1", "verbatim tail preserved");
-                assert_eq!(v["system"], "s", "top-level preserved");
-            }
-            other => panic!("expected Rewritten, got {other:?}"),
-        }
+        assert!(
+            matches!(
+                &out,
+                TransformOutcome::RawOnlyFence(r)
+                    if r.contains("system is followed by 'user'")
+            ),
+            "covered-system splice must fence to raw (invalid provider shape), got {out:?}"
+        );
     }
 
     #[test]
@@ -1463,22 +1471,48 @@ mod tests {
 
     #[test]
     fn validate_rewritten_rejects_adjacent_system_messages() {
-        // A request with two adjacent system messages ([user, system, system, user])
-        // must be rejected (Anthropic 400s consecutive system messages); a single
-        // in-array system between user turns ([user, system, user]) is valid.
+        // Two adjacent system messages ([user, system, system, assistant]) must be
+        // rejected: the first system is followed by a system (not an assistant, not
+        // end-of-array), which Anthropic 400s. This is a special case of the broader rule
+        // pinned in validate_rewritten_enforces_system_precede_assistant_or_end.
         assert!(
             validate_rewritten(
-                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"system"},{"role":"user"}]}"#
+                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"system"},{"role":"assistant"}]}"#
             )
             .is_err(),
             "adjacent systems must be rejected"
         );
+    }
+
+    #[test]
+    fn validate_rewritten_enforces_system_precede_assistant_or_end() {
+        // The real Anthropic rule (from a live 400): an in-array system must be followed
+        // by an assistant or be the last message.
+        // INVALID — the covered-system splice shape [user m0, system, user m1, ...]:
+        // system at [1] is followed by a user → must fail-closed (this exact shape 400'd
+        // real prod traffic on the covered path's first live exercise).
         assert!(
             validate_rewritten(
-                br#"{"messages":[{"role":"user"},{"role":"system"},{"role":"user"}]}"#
+                br#"{"messages":[{"role":"user","content":"m0"},{"role":"system","content":"s"},{"role":"user","content":"m1"}]}"#
+            )
+            .is_err(),
+            "system followed by user must be rejected"
+        );
+        // VALID — system followed by an assistant.
+        assert!(
+            validate_rewritten(
+                br#"{"messages":[{"role":"user","content":"u"},{"role":"system","content":"s"},{"role":"assistant","content":"a"}]}"#
             )
             .is_ok(),
-            "single non-leading system is valid"
+            "system followed by assistant is valid"
+        );
+        // VALID — a trailing system ends the array.
+        assert!(
+            validate_rewritten(
+                br#"{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"a"},{"role":"system","content":"s"}]}"#
+            )
+            .is_ok(),
+            "a trailing system ends the array and is valid"
         );
     }
 
