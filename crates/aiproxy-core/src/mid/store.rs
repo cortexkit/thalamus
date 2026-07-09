@@ -180,8 +180,34 @@ impl MidStore {
             let result = assign_mids(&prior, current_fps, next_ordinal)
                 .map_err(assign_error_to_sqlite)?;
 
-            let is_switch =
-                result.match_len < result.prior_len && result.match_len < current_fps.len();
+            // A LINEAGE SWITCH is a non-prefix rewrite of the array (a `/clear`-minted
+            // new conversation, or a native compaction that collapses the prefix). It
+            // presents as `match_len < prior_len && match_len < current_len` — the
+            // reused prefix is shorter than BOTH the old and new arrays.
+            //
+            // EXCEPTION — a TRAILING SWAP is not a switch. Claude Code interleaves
+            // side-requests (a "suggestion mode" spinner) that reuse the whole
+            // conversation prefix but replace ONLY the last message with an ephemeral
+            // prompt. That side-request persists a pin for its ephemeral last message;
+            // the next REAL turn then shares the first `N-1` messages and differs only at
+            // the last, i.e. `match_len == prior_len - 1` at EQUAL length. A genuine
+            // switch can never look like this: a `/clear` mints a new WIRE session-id (it
+            // forks by session-id, never reaching this same-key path), and a native
+            // compaction collapses the prefix (match_len falls far below `prior_len - 1`).
+            // So an equal-length, last-position-only divergence with a real preserved
+            // prefix is provably a side-request, not a switch — do NOT bump the epoch.
+            //
+            // The `prior_len >= 2` floor is load-bearing: at `prior_len == 1` a
+            // "match_len == prior_len - 1" is `match_len == 0` = TOTAL divergence (`[A]`
+            // to `[B]`, no shared prefix), which is a legitimate single-message rewrite
+            // that SHOULD switch — not a trailing swap (a trailing swap requires a
+            // non-empty preserved prefix).
+            let is_trailing_swap = result.prior_len >= 2
+                && current_fps.len() == result.prior_len
+                && result.match_len == result.prior_len - 1;
+            let is_switch = result.match_len < result.prior_len
+                && result.match_len < current_fps.len()
+                && !is_trailing_swap;
             if !is_switch {
                 persist_pins(conn, &key_current, &result, now_ms)?;
                 return Ok(ResolvedLineage {
@@ -497,6 +523,80 @@ mod tests {
             "epoch persisted across passes"
         );
         assert_eq!(epoch_after.conversation_key, format!("sid\u{241f}{now}"));
+    }
+
+    #[test]
+    fn trailing_swap_side_request_does_not_switch_epoch() {
+        // Reproduces the Claude Code spinner side-request fork: a real N-message array,
+        // then a side-request that reuses the first N-1 messages and swaps ONLY the last
+        // (equal length, match_len == prior_len-1). The real turn after it presents the
+        // same shape. Neither must fork the lineage.
+        let store = MidStore::from_shared(temp_store("trailing-swap")).unwrap();
+        // Real turn: [a,b,c,d] (4 msgs).
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        // SPINNER side-request: [a,b,c,SPIN] — reuses a,b,c, swaps the last. Equal
+        // length, only the last differs → trailing swap, NOT a switch.
+        let spin = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "SPIN"]), 1001)
+            .unwrap();
+        assert!(!spin.switched, "a spinner trailing-swap must not fork the lineage");
+        assert_eq!(spin.conversation_key, "sid", "key stays on the base lineage");
+        // Next REAL turn: [a,b,c,REAL] — again a trailing swap vs the spinner's pins.
+        // Must self-heal: no fork, and the real last message re-mints a fresh ordinal
+        // (superseding the spinner's ephemeral pin), never reusing the SPIN mid.
+        let real = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "REAL"]), 1002)
+            .unwrap();
+        assert!(!real.switched, "the real turn after a spinner must not fork either");
+        assert_eq!(real.conversation_key, "sid");
+        // Then a genuine APPEND continues cleanly on the same lineage.
+        let cont = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "REAL", "e"]), 1003)
+            .unwrap();
+        assert!(!cont.switched, "appending after the healed swap is a normal append");
+        assert_eq!(cont.conversation_key, "sid");
+    }
+
+    #[test]
+    fn single_message_total_rewrite_still_switches_not_a_trailing_swap() {
+        // The prior_len<=1 floor: at prior_len==1, "match_len == prior_len-1" is
+        // match_len==0 = TOTAL divergence ([a] -> [b], no shared prefix). That is a
+        // legitimate lineage rewrite that MUST switch — it is NOT a trailing swap (a
+        // trailing swap requires a real preserved prefix, prior_len>=2).
+        let store = MidStore::from_shared(temp_store("single-rewrite")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a"]), 1000)
+            .unwrap();
+        let now = 1_783_420_000_000_i64;
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["b"]), now)
+            .unwrap();
+        assert!(
+            r.switched,
+            "a single-message total rewrite (no shared prefix) must switch, not be excused as a trailing swap"
+        );
+        assert_eq!(r.conversation_key, format!("sid\u{241f}{now}"));
+    }
+
+    #[test]
+    fn two_message_last_only_swap_is_a_trailing_swap_not_a_switch() {
+        // The boundary case of the floor: prior_len==2, match_len==1 (first message
+        // preserved, second swapped) IS a trailing swap — a real 1-message prefix
+        // survives, so it must not switch.
+        let store = MidStore::from_shared(temp_store("two-msg-swap")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        let r = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "c"]), 1001)
+            .unwrap();
+        assert!(
+            !r.switched,
+            "prior_len==2 with the first message preserved is a trailing swap, not a switch"
+        );
+        assert_eq!(r.conversation_key, "sid");
     }
 
     #[test]
