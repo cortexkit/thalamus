@@ -678,11 +678,12 @@ async fn forward(
         sink.ok();
     }
 
-    // Record last-known-good: a healthy transform decision the upstream accepted
-    // becomes the LKG for this identity. A degrade-path forward records nothing. The
-    // plan carries its own resolved scope key, so the record lands under exactly the
-    // lineage the lookup used.
-
+    // Record last-known-good after any raw-retry: keyed on `lkg_plan` so a rejected
+    // rewrite retried with original bytes does not store the rewritten plan (2xx gate
+    // is inside `TransformPipeline::record`).
+    if let (Some(pipeline), Some(plan)) = (pipeline.as_ref(), lkg_plan) {
+        pipeline.record(plan, resp_parts.status.as_u16(), now_ms() as i64);
+    }
 
     // Stream the response back through a tee that captures the verbatim bytes and
     // flushes the response capture (and records the session's usage) at end-of-stream.
