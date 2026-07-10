@@ -167,6 +167,11 @@ impl ModuleConfig {
     }
 }
 
+/// Only an abnormal control-plane exit should stop the data-plane listener.
+fn should_abort_proxy_on_control_exit(loop_result: &Result<(), ModuleError>) -> bool {
+    loop_result.is_err()
+}
+
 async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // Build the shared proxy state (capture + durable failure sink + upstream
     // client) and bind the listener BEFORE registering, so a bind failure is a
@@ -227,6 +232,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         decision_log: decision_log.clone(),
         context_1m_seen: Arc::clone(&context_1m_seen),
+        connection_semaphore: aiproxy_core::default_connection_semaphore(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -293,8 +299,16 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     )
     .await;
     drop(tx);
-    proxy_task.abort();
+    // A clean control-plane shutdown must not tear down a healthy data plane: the
+    // listener keeps serving (raw pass-through when the pipeline slot is empty).
+    if should_abort_proxy_on_control_exit(&loop_result) {
+        proxy_task.abort();
+    }
     sweep_task.abort();
+
+    if loop_result.is_ok() {
+        let _ = proxy_task.await;
+    }
 
     let writer_result = writer
         .await
@@ -1274,6 +1288,18 @@ mod tests {
             err.to_string().contains("writer failed before HELLO_ACK"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn clean_control_exit_does_not_abort_proxy_listener() {
+        assert!(!should_abort_proxy_on_control_exit(&Ok(())));
+    }
+
+    #[test]
+    fn control_error_still_aborts_proxy_listener() {
+        assert!(should_abort_proxy_on_control_exit(&Err(ModuleError::Message(
+            "read error".into()
+        ))));
     }
 
     #[test]
