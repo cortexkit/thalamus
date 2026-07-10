@@ -411,10 +411,7 @@ impl Transform for SubcTransform {
         // adds it at system level), so submitting g<hash> without a wire prepend
         // desyncs nothing on its side.
         let guidance_hash16 = match &self.guidance {
-            Some(g) => {
-                g.resolve_frozen(&input.session_id, input.project_root.as_deref())
-                    .await
-            }
+            Some(g) => g.resolve_frozen(&input.session_id).await,
             None => "0".to_string(),
         };
 

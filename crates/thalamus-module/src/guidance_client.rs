@@ -61,6 +61,24 @@ impl Frozen {
     }
 }
 
+/// The outcome of one guidance resolution attempt — the distinction that decides
+/// whether the result may be FROZEN for the session's lifetime.
+enum FetchOutcome {
+    /// magic-context returned a usable guidance block. Freeze it.
+    Block(Frozen),
+    /// magic-context answered DEFINITIVELY that this profile/session has no guidance
+    /// (a well-formed response that yields no block). Freeze lifetime-none — stable and
+    /// correct, guidance genuinely does not apply.
+    DefinitiveNone,
+    /// A TRANSIENT failure — a transport-class `CallError` (module warming / target
+    /// unavailable / timeout / route error / not-sent). Do NOT freeze: leave the
+    /// session unfrozen so the NEXT prependable request retries. This is what lets
+    /// guidance self-heal after a magic-context deploy bounce instead of silently
+    /// degrading every session whose first turn landed during the bounce. Cache-safe:
+    /// a later-turn first-freeze is a designed one-time HARD, the same class as attach.
+    Transient,
+}
+
 /// Fetches + freezes guidance per session, and serves the frozen block to core via
 /// [`GuidanceProvider`]. Cheap to clone the `Arc`; the transform and the proxy hold the
 /// SAME instance so the freeze the transform performs is the one the proxy prepends.
@@ -68,9 +86,22 @@ pub struct GuidanceCache {
     consumer: Arc<SubcConsumer>,
     module_id: String,
     harness: String,
+    /// The STABLE bind root for every `guidance.get` call — a directory guaranteed to
+    /// exist (the module's `state_dir`). guidance.get is purely `(session_id, variant)`
+    /// keyed on magic-context's side (project_root is never read there, verified at
+    /// source; on_bind mints no durable state for the root), so the bind root is only a
+    /// `route.open` validity formality. Using a stable existing root — NOT the wire
+    /// request's transient `project_root`, which is `None` on a session's small first
+    /// turns — is what makes the freeze succeed on the first touch: a `None`/nonexistent
+    /// root makes route.open reject `invalid_project_root`, which previously froze the
+    /// session lifetime-none. The bind SESSION stays the real conversation session (the
+    /// frozen-date row keys on it); only the root is stabilized.
+    bind_root: String,
     /// Per-session frozen state. `Mutex` (not held across the fetch await) guards a
     /// read-once map: miss → drop lock → fetch → re-lock → insert-if-absent (first
-    /// writer wins, so a rare concurrent first-turn still yields ONE frozen value).
+    /// writer wins, so a rare concurrent first-turn still yields ONE frozen value). A
+    /// key is inserted ONLY for a positive block or a definitive-none; a transient
+    /// failure leaves the key ABSENT so the next touch re-attempts.
     frozen: Mutex<HashMap<String, Arc<Frozen>>>,
 }
 
@@ -79,11 +110,13 @@ impl GuidanceCache {
         consumer: Arc<SubcConsumer>,
         module_id: impl Into<String>,
         harness: impl Into<String>,
+        bind_root: impl Into<String>,
     ) -> Self {
         Self {
             consumer,
             module_id: module_id.into(),
             harness: harness.into(),
+            bind_root: bind_root.into(),
             frozen: Mutex::new(HashMap::new()),
         }
     }
@@ -97,11 +130,8 @@ impl GuidanceCache {
     /// Called by the transform's `apply` at step 0, BEFORE it builds the render_config,
     /// so the `g` member returned here and the block the core forward path later
     /// prepends (via [`GuidanceProvider`]) come from this one frozen value.
-    pub async fn resolve_frozen(&self, session_id: &str, project_root: Option<&str>) -> String {
-        self.resolve_frozen_record(session_id, project_root)
-            .await
-            .hash16
-            .clone()
+    pub async fn resolve_frozen(&self, session_id: &str) -> String {
+        self.resolve_frozen_record(session_id).await.hash16.clone()
     }
 
     /// Resolve (fetch + freeze on first call) and return the whole frozen record. The
@@ -109,25 +139,28 @@ impl GuidanceCache {
     /// the proxy provider (which takes `.block` to prepend), so the two never diverge.
     /// Idempotent per session; insert-if-absent so concurrent first-turns converge on
     /// one value.
-    async fn resolve_frozen_record(
-        &self,
-        session_id: &str,
-        project_root: Option<&str>,
-    ) -> Arc<Frozen> {
+    async fn resolve_frozen_record(&self, session_id: &str) -> Arc<Frozen> {
         if let Some(hit) = self.get_cached(session_id) {
             return hit;
         }
-        // Miss: fetch outside the lock. A fetch failure freezes lifetime-none.
-        let frozen = match self.fetch(session_id, project_root).await {
-            Some(f) => Arc::new(f),
-            None => Arc::new(Frozen::none()),
-        };
-        // Insert-if-absent: first writer wins so concurrent first-turns converge.
+        // Miss: fetch outside the lock, then decide what to serve + whether to freeze.
+        let (serve, freeze) = freeze_decision(self.fetch(session_id).await);
+        if !freeze {
+            // TRANSIENT: serve none for THIS turn (no prepend, byte-identical to the
+            // pre-guidance shape) but cache NOTHING, so the next prependable request
+            // retries — guidance self-heals after an mc bounce.
+            return serve;
+        }
+        // DEFINITIVE (block or definitive-none): freeze it. Insert-if-absent so a rare
+        // concurrent first-turn converges on ONE value, and — once present — this key is
+        // FINAL for the session lifetime (the get_cached early-return above never
+        // re-fetches or re-classifies it, so an mc bounce mid-session cannot churn an
+        // already-frozen prefix).
         let mut map = match self.frozen.lock() {
             Ok(m) => m,
             Err(p) => p.into_inner(),
         };
-        Arc::clone(map.entry(session_id.to_string()).or_insert(frozen))
+        Arc::clone(map.entry(session_id.to_string()).or_insert(serve))
     }
 
     fn get_cached(&self, session_id: &str) -> Option<Arc<Frozen>> {
@@ -138,54 +171,48 @@ impl GuidanceCache {
         map.get(session_id).map(Arc::clone)
     }
 
-    /// Fetch guidance.get for one session. Returns `Some(Frozen)` with a block on a
-    /// well-formed non-empty response, `None` on any failure/empty (→ lifetime-none).
-    /// Parsing is deliberately fail-safe: any schema drift or missing field yields
-    /// `None` (no guidance) rather than a malformed prepend — the worst case is a
-    /// session runs guidance-less, never a corrupt system field.
-    async fn fetch(&self, session_id: &str, project_root: Option<&str>) -> Option<Frozen> {
-        let resp = match self
-            .fetch_variant_raw(session_id, project_root, GUIDANCE_VARIANT)
-            .await
-        {
+    /// Fetch guidance.get for one session and CLASSIFY the outcome (block /
+    /// definitive-none / transient) — the distinction that decides whether the result
+    /// may be frozen. A transport failure and an unparseable body are BOTH transient
+    /// (retry next touch); only an explicit well-formed empty-guidance response is a
+    /// definitive-none. This is what makes guidance self-heal after an mc bounce rather
+    /// than silently freezing lifetime-none on the first turn that lands during it.
+    async fn fetch(&self, session_id: &str) -> FetchOutcome {
+        let resp = match self.fetch_variant_raw(session_id, GUIDANCE_VARIANT).await {
             Some(r) => r,
             None => {
-                // The transport call itself failed (route unbound / MC down) — distinct
-                // from a well-formed response we reject below. Logged so a guidance-OFF
-                // session is diagnosable (a healthy freeze is silent).
-                eprintln!(
-                    "thalamus guidance freeze: guidance.get fetch failed for session (guidance OFF this session)"
-                );
-                return None;
+                // The call itself failed (route error / MC warming / timeout / not-sent /
+                // a module error frame) — none of these is a definitive "no guidance"
+                // answer, so do NOT freeze; retry on the next prependable request. The
+                // specific CallError is logged by fetch_variant_raw.
+                return FetchOutcome::Transient;
             }
         };
-        match parse_guidance_response(&resp) {
-            Some(f) => Some(f),
-            None => {
-                // MC answered but the body did not yield a usable block (missing/short
-                // content_hash, empty bytes, or a schema this build cannot use). Log the
-                // reason + a bounded head of the raw bytes so the exact drift is visible
-                // without a rebuild — this is the difference between "guidance silently
-                // OFF" being a 1-look diagnosis vs a multi-round hunt.
-                let head: String = String::from_utf8_lossy(&resp).chars().take(240).collect();
-                eprintln!(
-                    "thalamus guidance freeze: guidance.get response REJECTED (guidance OFF this session); raw head: {head}"
-                );
-                None
-            }
+        // magic-context answered. A usable block freezes; an explicit empty-guidance
+        // answer is a definitive-none (freeze, stable); anything else (drift: missing/
+        // short content_hash, unexpected shape) is treated as TRANSIENT — a
+        // well-formed-but-unusable body is not a definitive "no guidance" answer, so we
+        // retry (and a permanent drift is caught by the deploy-gate smoke, never
+        // shipping). Loud either way.
+        if let Some(f) = parse_guidance_response(&resp) {
+            return FetchOutcome::Block(f);
         }
+        if is_definitive_no_guidance(&resp) {
+            return FetchOutcome::DefinitiveNone;
+        }
+        let head: String = String::from_utf8_lossy(&resp).chars().take(240).collect();
+        eprintln!(
+            "thalamus guidance freeze: guidance.get response unusable (treating as TRANSIENT, will retry next turn); raw head: {head}"
+        );
+        FetchOutcome::Transient
     }
 
-    /// Fetch one guidance variant and return the RAW response bytes (or `None` on any
-    /// transport failure). Used by the freeze path (via [`fetch`]) and by the
-    /// deploy-gate smoke, which fetches two variants to assert magic-context honors the
-    /// `variant` field.
-    pub async fn fetch_variant_raw(
-        &self,
-        session_id: &str,
-        project_root: Option<&str>,
-        variant: &str,
-    ) -> Option<Vec<u8>> {
+    /// Fetch one guidance variant and return the RAW response bytes, or `None` when the
+    /// call FAILED (a transport/route error or a module error frame — a transient class,
+    /// never a definitive answer). Used by the freeze path (via [`fetch`]) and by the
+    /// deploy-gate smoke. Binds to the cache's STABLE `bind_root` (not the request's
+    /// transient project_root) so route.open always succeeds.
+    pub async fn fetch_variant_raw(&self, session_id: &str, variant: &str) -> Option<Vec<u8>> {
         let body = serde_json::to_vec(&serde_json::json!({
             "kind": "guidance.get",
             "session_id": session_id,
@@ -193,7 +220,7 @@ impl GuidanceCache {
         }))
         .ok()?;
         let identity = BindIdentity {
-            project_root: project_root.map(std::path::PathBuf::from).unwrap_or_default(),
+            project_root: std::path::PathBuf::from(&self.bind_root),
             harness: self.harness.clone(),
             session: session_id.to_string(),
         };
@@ -208,17 +235,48 @@ impl GuidanceCache {
             Ok(bytes) => Some(bytes),
             Err(e) => {
                 // Surface the transport/route error (route_unbound / session_mismatch /
-                // module error) instead of swallowing it — the exact code is what tells
-                // whether the guidance route bound and matched the session. project_root
-                // is logged too since an empty/wrong root is a common bind-reject cause.
+                // module error) instead of swallowing it — the exact code names the
+                // failure. This whole `None` path is TRANSIENT (see `fetch`): the session
+                // is left unfrozen and retried, never frozen lifetime-none on a hiccup.
                 eprintln!(
-                    "thalamus guidance.get call failed (variant={variant}, session={session_id}, root={:?}): {e}",
-                    project_root
+                    "thalamus guidance.get call failed (variant={variant}, session={session_id}, root={}): {e}",
+                    self.bind_root
                 );
                 None
             }
         }
     }
+}
+
+/// Map a fetch outcome to `(value_to_serve, should_freeze)`. Pure so the freeze policy
+/// is unit-testable without a live route:
+///   - `Block`          → serve the block, FREEZE (final for the session).
+///   - `DefinitiveNone` → serve none, FREEZE (final; guidance genuinely doesn't apply).
+///   - `Transient`      → serve none THIS turn, do NOT freeze (retry next turn).
+/// The served `none` value is byte-identical whether frozen (DefinitiveNone) or not
+/// (Transient), so a session that starts during an mc bounce and freezes a block the
+/// next turn takes exactly ONE designed HARD (none → block), never two.
+fn freeze_decision(outcome: FetchOutcome) -> (Arc<Frozen>, bool) {
+    match outcome {
+        FetchOutcome::Block(f) => (Arc::new(f), true),
+        FetchOutcome::DefinitiveNone => (Arc::new(Frozen::none()), true),
+        FetchOutcome::Transient => (Arc::new(Frozen::none()), false),
+    }
+}
+
+/// Whether a well-formed guidance.get response is an explicit "no guidance for this
+/// profile/session" answer — the ONLY body-level outcome that may freeze lifetime-none
+/// (a definitive answer, stable). `ok:false` or an explicit empty-guidance flag qualify;
+/// everything else (drift / unexpected shape) is treated as transient and retried.
+fn is_definitive_no_guidance(resp: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(resp) else {
+        return false;
+    };
+    // An explicit ok:false is a definitive answer. (magic-context's current contract
+    // returns typed errors for failures rather than ok:false, so this is a
+    // forward-compatible belt: if MC ever returns an explicit "no guidance" body, honor
+    // it as definitive rather than retrying forever.)
+    v.get("ok") == Some(&serde_json::Value::Bool(false))
 }
 
 /// The default guidance variant (the reduce-less Claude Code gateway surface pre-U1).
@@ -236,12 +294,11 @@ impl GuidanceProvider for GuidanceCache {
     async fn system_prefix_block(
         &self,
         session_id: &str,
-        project_root: Option<&str>,
+        _project_root: Option<&str>,
     ) -> Option<Vec<u8>> {
-        self.resolve_frozen_record(session_id, project_root)
-            .await
-            .block
-            .clone()
+        // project_root is intentionally ignored: guidance binds to the cache's stable
+        // `bind_root`, not the request's transient root (see `bind_root`).
+        self.resolve_frozen_record(session_id).await.block.clone()
     }
 }
 
@@ -449,6 +506,46 @@ mod tests {
     fn frozen_none_has_zero_g_member() {
         assert_eq!(Frozen::none().hash16, "0");
         assert!(Frozen::none().block.is_none());
+    }
+
+    #[test]
+    fn freeze_decision_only_freezes_definitive_outcomes() {
+        // SUBC pin 1 (frozen-is-final substrate) + pin 2 (transient-turn bytes): a Block
+        // and a DefinitiveNone FREEZE; a Transient does NOT. The served-none value is
+        // identical for DefinitiveNone and Transient (block:None, hash16:"0"), so a
+        // later-turn freeze is one HARD, never two.
+        let block = Frozen {
+            block: Some(b"{\"type\":\"text\",\"text\":\"g\"}".to_vec()),
+            hash16: "0123456789abcdef".to_string(),
+        };
+        let (v, freeze) = freeze_decision(FetchOutcome::Block(block));
+        assert!(freeze && v.block.is_some(), "Block freezes with its block");
+
+        let (v, freeze) = freeze_decision(FetchOutcome::DefinitiveNone);
+        assert!(freeze, "DefinitiveNone freezes (stable lifetime-none)");
+        assert!(v.block.is_none() && v.hash16 == "0");
+
+        let (v, freeze) = freeze_decision(FetchOutcome::Transient);
+        assert!(!freeze, "Transient does NOT freeze (retry next turn)");
+        assert!(
+            v.block.is_none() && v.hash16 == "0",
+            "transient-turn served value is byte-identical to definitive-none (no prepend, no placeholder)"
+        );
+    }
+
+    #[test]
+    fn only_explicit_ok_false_is_definitive_no_guidance() {
+        // The freeze may cache lifetime-none ONLY on a definitive answer. An explicit
+        // ok:false qualifies; a transport failure, an unparseable body, or a drifted
+        // shape must NOT (they are transient → retried, so guidance self-heals after an
+        // mc bounce instead of silently freezing off for the session's life).
+        assert!(is_definitive_no_guidance(br#"{"ok":false}"#));
+        assert!(is_definitive_no_guidance(br#"{"ok":false,"reason":"no guidance for profile"}"#));
+        // NOT definitive → transient:
+        assert!(!is_definitive_no_guidance(br#"{"ok":true,"bytes":"x"}"#));
+        assert!(!is_definitive_no_guidance(br#"not json"#));
+        assert!(!is_definitive_no_guidance(br#"{"unexpected":"shape"}"#));
+        assert!(!is_definitive_no_guidance(b""));
     }
 
     // A valid 16+ ASCII-hex content_hash (what the freeze requires). Distinct per

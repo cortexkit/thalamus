@@ -818,10 +818,16 @@ async fn install_pipeline(
     // builds the render_config, and the proxy forward path reads the SAME frozen block
     // to prepend — one freeze per session drives both, or the render_config and the
     // prepended bytes would disagree and bust the cache.
+    // The guidance cache binds every guidance.get to a STABLE existing root (the
+    // module's state_dir) rather than the wire request's transient project_root — see
+    // GuidanceCache::bind_root. magic-context confirmed guidance.get is purely
+    // (session_id, variant) keyed and a state_dir-rooted bind mints no durable state on
+    // its side.
     let guidance_cache = Arc::new(GuidanceCache::new(
         Arc::clone(&consumer),
         target.to_string(),
         HARNESS_CLAUDE_CODE,
+        config.state_dir.to_string_lossy().to_string(),
     ));
         // Deploy-gate smoke: guidance-prepend activates ONLY when magic-context honors the
         // `variant` field (the two variants differ) AND the reduce-less variant is coherent
@@ -830,7 +836,7 @@ async fn install_pipeline(
         // AND the wire prepend, together — so the two never disagree. The transform itself
         // still runs (guidance is an additive system-prompt prepend; its absence is safe).
         // A smoke that cannot fetch is treated as fail-safe OFF.
-    let guidance = match run_guidance_smoke(&guidance_cache, &probe_root).await {
+    let guidance = match run_guidance_smoke(&guidance_cache).await {
         GuidanceSmoke::Pass => Some(Arc::clone(&guidance_cache)),
         GuidanceSmoke::Fail(reason) => {
             eprintln!("thalamus guidance smoke FAILED (guidance-prepend OFF, value leg intact): {reason}");
@@ -874,16 +880,14 @@ async fn install_pipeline(
 /// variant is a fail-safe smoke FAIL (guidance stays off; the transform still runs
 /// without it). Uses a fixed probe session — the guidance content is profile-level, not
 /// session-specific.
-async fn run_guidance_smoke(guidance: &GuidanceCache, probe_root: &std::path::Path) -> GuidanceSmoke {
+async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
+    // The smoke uses a fixed probe session and the cache's own stable bind_root (set at
+    // construction to state_dir), so it exercises the EXACT bind params the real freeze
+    // uses — making smoke-pass genuinely predictive of freeze-success.
     let session = "thalamus-guidance-smoke";
-    // magic-context's route.open rejects a nonexistent project_root, so the smoke binds
-    // to the module's state_dir (always present), same as the attach status probe.
-    let root = probe_root.to_string_lossy();
-    let full = guidance
-        .fetch_variant_raw(session, Some(&root), "full")
-        .await;
+    let full = guidance.fetch_variant_raw(session, "full").await;
     let no_reduce = guidance
-        .fetch_variant_raw(session, Some(&root), guidance_client::DEFAULT_VARIANT)
+        .fetch_variant_raw(session, guidance_client::DEFAULT_VARIANT)
         .await;
     match (full, no_reduce) {
         (Some(f), Some(nr)) => guidance_client::classify_guidance_smoke(&f, &nr),
