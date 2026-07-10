@@ -144,8 +144,36 @@ impl GuidanceCache {
     /// `None` (no guidance) rather than a malformed prepend — the worst case is a
     /// session runs guidance-less, never a corrupt system field.
     async fn fetch(&self, session_id: &str, project_root: Option<&str>) -> Option<Frozen> {
-        let resp = self.fetch_variant_raw(session_id, project_root, GUIDANCE_VARIANT).await?;
-        parse_guidance_response(&resp)
+        let resp = match self
+            .fetch_variant_raw(session_id, project_root, GUIDANCE_VARIANT)
+            .await
+        {
+            Some(r) => r,
+            None => {
+                // The transport call itself failed (route unbound / MC down) — distinct
+                // from a well-formed response we reject below. Logged so a guidance-OFF
+                // session is diagnosable (a healthy freeze is silent).
+                eprintln!(
+                    "thalamus guidance freeze: guidance.get fetch failed for session (guidance OFF this session)"
+                );
+                return None;
+            }
+        };
+        match parse_guidance_response(&resp) {
+            Some(f) => Some(f),
+            None => {
+                // MC answered but the body did not yield a usable block (missing/short
+                // content_hash, empty bytes, or a schema this build cannot use). Log the
+                // reason + a bounded head of the raw bytes so the exact drift is visible
+                // without a rebuild — this is the difference between "guidance silently
+                // OFF" being a 1-look diagnosis vs a multi-round hunt.
+                let head: String = String::from_utf8_lossy(&resp).chars().take(240).collect();
+                eprintln!(
+                    "thalamus guidance freeze: guidance.get response REJECTED (guidance OFF this session); raw head: {head}"
+                );
+                None
+            }
+        }
     }
 
     /// Fetch one guidance variant and return the RAW response bytes (or `None` on any
@@ -257,6 +285,21 @@ pub fn classify_guidance_smoke(full: &[u8], no_reduce: &[u8]) -> GuidanceSmoke {
                 "no_reduce variant leaked a ctx_reduce/§-sigil substring".to_string(),
             );
         }
+    }
+    // FREEZE-SUCCESS GUARANTEE: the smoke must not pass unless the `no_reduce` variant
+    // (the one the per-session freeze actually consumes) parses into a usable block via
+    // the SAME path the freeze uses. Without this, the differ/coherence checks above can
+    // pass on a response the freeze then rejects (e.g. a missing/short/non-hex
+    // `content_hash`, which `variant_identity` tolerates via its `bytes` fallback but
+    // `parse_guidance_response` requires) — guidance would be silently OFF on the wire
+    // while the smoke reports green. Running the real parse here makes smoke-pass ⟹
+    // freeze-success by construction.
+    if parse_guidance_response(no_reduce).is_none() {
+        return GuidanceSmoke::Fail(
+            "no_reduce variant does not parse into a usable guidance block (freeze would reject \
+             it — likely a missing/short/non-hex content_hash); guidance would be silently OFF"
+                .to_string(),
+        );
     }
     GuidanceSmoke::Pass
 }
@@ -394,22 +437,33 @@ mod tests {
         assert!(Frozen::none().block.is_none());
     }
 
+    // A valid 16+ ASCII-hex content_hash (what the freeze requires). Distinct per
+    // variant so the differ check passes.
+    const HASH_A: &str = "aaaa1111bbbb2222cccc";
+    const HASH_B: &str = "1111aaaa2222bbbb3333";
+
     #[test]
     fn smoke_passes_when_variants_differ_and_no_reduce_is_clean() {
         // `full` legitimately carries ctx_reduce + the §N§ sigil (non-ASCII → string
-        // literal, not a byte literal); only the no_reduce variant must be clean.
-        let full =
-            r#"{"ok":true,"bytes":"full guidance with ctx_reduce and §N§","content_hash":"aaaa1111"}"#
-                .as_bytes();
-        let no_reduce = br#"{"ok":true,"bytes":"reduce-less guidance, four tools only","content_hash":"bbbb2222"}"#;
-        assert_eq!(classify_guidance_smoke(full, no_reduce), GuidanceSmoke::Pass);
+        // literal, not a byte literal); only the no_reduce variant must be clean. Both
+        // carry a valid content_hash so the freeze-success guarantee is satisfied.
+        let full = format!(
+            r#"{{"ok":true,"bytes":"full guidance with ctx_reduce and §N§","content_hash":"{HASH_A}"}}"#
+        );
+        let no_reduce = format!(
+            r#"{{"ok":true,"bytes":"reduce-less guidance, four tools only","content_hash":"{HASH_B}"}}"#
+        );
+        assert_eq!(
+            classify_guidance_smoke(full.as_bytes(), no_reduce.as_bytes()),
+            GuidanceSmoke::Pass
+        );
     }
 
     #[test]
     fn smoke_fails_when_variants_identical() {
         // Stale magic-context ignores `variant` → identical content_hash.
-        let same = br#"{"ok":true,"bytes":"same","content_hash":"cccc3333"}"#;
-        match classify_guidance_smoke(same, same) {
+        let same = format!(r#"{{"ok":true,"bytes":"same","content_hash":"{HASH_A}"}}"#);
+        match classify_guidance_smoke(same.as_bytes(), same.as_bytes()) {
             GuidanceSmoke::Fail(msg) => assert!(msg.contains("identical")),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -417,10 +471,11 @@ mod tests {
 
     #[test]
     fn smoke_fails_when_no_reduce_leaks_reduce_directive() {
-        let full = br#"{"ok":true,"bytes":"full","content_hash":"aaaa1111"}"#;
+        let full = format!(r#"{{"ok":true,"bytes":"full","content_hash":"{HASH_A}"}}"#);
         // no_reduce distinct hash but leaks ctx_reduce → coherence violation.
-        let no_reduce = br#"{"ok":true,"bytes":"uses ctx_reduce here","content_hash":"bbbb2222"}"#;
-        match classify_guidance_smoke(full, no_reduce) {
+        let no_reduce =
+            format!(r#"{{"ok":true,"bytes":"uses ctx_reduce here","content_hash":"{HASH_B}"}}"#);
+        match classify_guidance_smoke(full.as_bytes(), no_reduce.as_bytes()) {
             GuidanceSmoke::Fail(msg) => assert!(msg.contains("ctx_reduce")),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -428,26 +483,29 @@ mod tests {
 
     #[test]
     fn smoke_fails_when_no_reduce_leaks_sigil() {
-        let full = br#"{"ok":true,"bytes":"full text here","content_hash":"aaaa1111"}"#;
-        // The §-sigil is non-ASCII, so build the body as a UTF-8 string, not a byte
-        // literal.
+        let full = format!(r#"{{"ok":true,"bytes":"full text here","content_hash":"{HASH_A}"}}"#);
         let no_reduce =
-            r#"{"ok":true,"bytes":"tag like §3§ leaked","content_hash":"bbbb2222"}"#.as_bytes();
-        match classify_guidance_smoke(full, no_reduce) {
+            format!(r#"{{"ok":true,"bytes":"tag like §3§ leaked","content_hash":"{HASH_B}"}}"#);
+        match classify_guidance_smoke(full.as_bytes(), no_reduce.as_bytes()) {
             GuidanceSmoke::Fail(msg) => assert!(msg.contains("sigil")),
             other => panic!("expected Fail, got {other:?}"),
         }
     }
 
     #[test]
-    fn smoke_distinguishes_by_bytes_when_content_hash_absent() {
+    fn smoke_fails_when_no_reduce_lacks_content_hash_the_freeze_would_reject() {
+        // THE FALSE-PASS BUG (found live on the rig): variants that DIFFER by bytes but
+        // carry NO content_hash pass the differ/coherence checks, yet the freeze
+        // requires content_hash → guidance silently OFF on the wire. The freeze-success
+        // guarantee must fail the smoke here so a rebuild/repoint is forced, not a
+        // vacuous green.
         let full = br#"{"ok":true,"bytes":"full variant text"}"#;
         let no_reduce = br#"{"ok":true,"bytes":"reduce-less text"}"#;
-        assert_eq!(classify_guidance_smoke(full, no_reduce), GuidanceSmoke::Pass);
-        // Same bytes, no hash → identical → fail.
-        match classify_guidance_smoke(full, full) {
-            GuidanceSmoke::Fail(msg) => assert!(msg.contains("identical")),
-            other => panic!("expected Fail, got {other:?}"),
+        match classify_guidance_smoke(full, no_reduce) {
+            GuidanceSmoke::Fail(msg) => {
+                assert!(msg.contains("usable guidance block") || msg.contains("content_hash"))
+            }
+            other => panic!("expected Fail (freeze would reject), got {other:?}"),
         }
     }
 }
