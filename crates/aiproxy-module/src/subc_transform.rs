@@ -11,7 +11,8 @@
 //!
 //! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
 //!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
-//!   - CallError NotSent/OutcomeUnknown/Module → Unavailable.
+//!   - CallError NotSent/OutcomeUnknown → Unavailable.
+//!   - CallError Module → RawOnlyFence (handler rejected the request on correctness grounds).
 //!   - need_full_sync → Unavailable (the transform could not answer).
 //!   - a tripwire mismatch / unsupported summary shape / malformed response →
 //!     RawOnlyFence (forward only the current raw request; never replay LKG).
@@ -175,12 +176,11 @@ where
     let started = Instant::now();
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
-        // Surface a module-handler rejection verbatim: it carries the actionable
-        // code+message (e.g. magic-context's `transform_failed: CK message block
-        // identity drift`). Every other CallError is a transport-tier failure that
-        // degrades the same way, so a catch-all maps them all to Unavailable — and
-        // keeps this compiling if the sibling CallError enum gains new variants.
-        Ok(Err(CallError::Module(err))) => Err(TransformOutcome::Unavailable(format!(
+        // A module-handler rejection means the transform ran and rejected this
+        // request on correctness grounds (for example, block identity drift). That
+        // is not a transport outage: replaying last-known-good could fork the
+        // transform's durable view, so the only safe degrade is raw-only.
+        Ok(Err(CallError::Module(err))) => Err(TransformOutcome::RawOnlyFence(format!(
             "transform error: {} — {}",
             err.code, err.message
         ))),
@@ -1188,6 +1188,35 @@ mod tests {
         let (nonemergency, emergency) = stats.snapshot();
         assert_eq!(nonemergency, 1);
         assert_eq!(emergency, 0);
+    }
+
+    #[tokio::test]
+    async fn module_error_rejections_are_raw_only_fences() {
+        let stats = DeadlineStats::default();
+        let outcome = call_with_budget(
+            async {
+                Err::<Vec<u8>, CallError>(CallError::Module(subc_protocol::ErrorBody {
+                    code: "transform_failed".into(),
+                    message: "CK message block identity drift".into(),
+                }))
+            },
+            Duration::from_secs(1),
+            false,
+            &stats,
+        )
+        .await
+        .expect_err("module-handler rejection must fail open");
+
+        match outcome {
+            TransformOutcome::RawOnlyFence(reason) => {
+                assert!(reason.contains("transform_failed"), "preserves code: {reason}");
+                assert!(
+                    reason.contains("CK message block identity drift"),
+                    "preserves message: {reason}"
+                );
+            }
+            other => panic!("expected RawOnlyFence, got {other:?}"),
+        }
     }
 
     #[test]
