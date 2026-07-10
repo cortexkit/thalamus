@@ -480,14 +480,16 @@ mod tests {
     }
 
     #[test]
-    fn malformed_agent_id_with_marker_is_untrusted() {
-        // A non-hex (or delimiter-injecting) agent-id is rejected at extraction, and
-        // with the subagent marker present that disagreement is Untrusted.
+    fn malformed_agent_id_on_marked_turn_cannot_use_parent_path() {
+        // A malformed agent-id is rejected. Because the body still marks this as a
+        // subagent turn, extraction returns Untrusted and the caller forwards raw
+        // instead of entering the parent's compaction path.
         let headers = [
             ("x-claude-code-session-id", "sid"),
             ("x-claude-code-agent-id", "not/hex\u{241f}inject"),
         ];
         let id = extract_identity(headers, &subagent_body()).unwrap();
+        assert_ne!(id.agent, AgentClass::Parent);
         assert_eq!(id.agent, AgentClass::Untrusted);
         assert!(!id.agent.is_compactable());
     }

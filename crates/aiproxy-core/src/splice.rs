@@ -197,22 +197,6 @@ fn check_signed_thinking_continuity(
     Ok(())
 }
 
-/// Given a desired boundary, find the nearest splice-safe boundary at or before
-/// it (moving earlier never cuts a structure the later boundary didn't, and a
-/// boundary of 0 is always safe). Returns the largest safe `b <= desired`.
-pub fn largest_safe_boundary_at_most(elements: &[SpliceElement], desired: usize) -> usize {
-    let desired = desired.min(elements.len());
-    let mut b = desired;
-    loop {
-        if check_splice(elements, b).is_ok() {
-            return b;
-        }
-        if b == 0 {
-            return 0; // boundary 0 is always safe, but be explicit.
-        }
-        b -= 1;
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -374,19 +358,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn largest_safe_boundary_backs_off_over_an_arc() {
-        // m0: tool_use, m1: tool_result, m2: plain. Desired boundary 1 cuts the
-        // arc; the largest safe boundary at-most-1 is 0.
-        let mut req = el("m0");
-        req.arcs = vec![arc("t", ArcKind::Tool, ArcRole::Request)];
-        let mut resp = el("m1");
-        resp.arcs = vec![arc("t", ArcKind::Tool, ArcRole::Response)];
-        let els = vec![req, resp, el("m2")];
-        assert_eq!(largest_safe_boundary_at_most(&els, 1), 0);
-        // Desired 2 is safe (arc fully in prefix).
-        assert_eq!(largest_safe_boundary_at_most(&els, 2), 2);
-    }
 
     #[test]
     fn multi_block_message_with_internal_arc_is_not_cut() {
