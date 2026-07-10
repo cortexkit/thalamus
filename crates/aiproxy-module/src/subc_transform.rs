@@ -764,24 +764,9 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ck_map::tests::text_msg as text;
     use aiproxy_core::AssignedMid;
     use llmr_ck::{ContentBlock, ContentKind, HarnessMeta};
-
-    fn text(role: Role, t: &str, synthetic: bool) -> CkMessage {
-        CkMessage {
-            role,
-            content: vec![ContentBlock {
-                kind: ContentKind::Text { text: t.into() },
-                provider_extras: Default::default(),
-            }],
-            origin: None,
-            provider_extras: Default::default(),
-            meta: HarnessMeta {
-                synthetic,
-                ..Default::default()
-            },
-        }
-    }
 
     fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
         ords.iter()
@@ -1170,6 +1155,11 @@ mod tests {
                 println!("  {h}");
             }
         }
+        assert!(
+            drift_hits.is_empty(),
+            "MC-basis drift detected:\n{}",
+            drift_hits.join("\n")
+        );
     }
 
     #[test]
