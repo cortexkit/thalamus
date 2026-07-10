@@ -404,15 +404,17 @@ async fn forward(
     .await
     .map_err(|err| ForwardError::Local(rejected_request(err)))?;
 
-    // Capture the inbound request (headers in wire order).
+    // Capture the inbound request (headers in wire order). Sensitive values are
+    // redacted in the capture copy only; forwarding uses `parts.headers` verbatim.
     let req_headers = header_pairs(&parts.headers);
+    let capture_req_headers = header_pairs_for_capture(&parts.headers);
     if let Some(id) = exchange_id {
         state.capture.write_request(
             &RequestMeta {
                 exchange_id: id,
                 method: method.as_str(),
                 path: &path,
-                headers: &req_headers,
+                headers: &capture_req_headers,
                 body_len: body_bytes.len(),
                 received_at_ms: now_ms(),
             },
@@ -720,6 +722,22 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+const CAPTURE_REDACTED: &str = "<redacted>";
+
+/// Header names whose values must not be written to disk capture (live credentials
+/// and proxy-internal tokens). Matching is case-insensitive on the name only.
+fn is_capture_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "x-api-key"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-ck-instance"
+    )
+}
+
 fn header_pairs(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -728,6 +746,24 @@ fn header_pairs(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
                 name.as_str().to_string(),
                 String::from_utf8_lossy(value.as_bytes()).into_owned(),
             )
+        })
+        .collect()
+}
+
+/// Like [`header_pairs`], but replaces sensitive header values with a fixed
+/// placeholder for capture sidecars only. The upstream forward path uses the raw
+/// [`hyper::HeaderMap`], so wire bytes to Anthropic stay unchanged.
+fn header_pairs_for_capture(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name_str = name.as_str().to_string();
+            let value_str = if is_capture_sensitive_header(name.as_str()) {
+                CAPTURE_REDACTED.to_string()
+            } else {
+                String::from_utf8_lossy(value.as_bytes()).into_owned()
+            };
+            (name_str, value_str)
         })
         .collect()
 }
@@ -1040,6 +1076,136 @@ mod tests {
         // Loopback in either form is accepted.
         assert!(parse_listen_addr("127.0.0.1:8377").is_ok());
         assert!(parse_listen_addr("[::1]:8377").is_ok());
+    }
+
+    #[test]
+    fn capture_header_pairs_redact_credentials_not_plain_pairs() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-live-secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("key-live-secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        let plain = header_pairs(&headers);
+        let capture = header_pairs_for_capture(&headers);
+        assert_eq!(
+            plain.iter().find(|(k, _)| k == "authorization").unwrap().1,
+            "Bearer sk-live-secret"
+        );
+        assert_eq!(
+            capture.iter().find(|(k, _)| k == "authorization").unwrap().1,
+            CAPTURE_REDACTED
+        );
+        assert_eq!(
+            capture.iter().find(|(k, _)| k == "x-api-key").unwrap().1,
+            CAPTURE_REDACTED
+        );
+        assert_eq!(
+            capture.iter().find(|(k, _)| k == "content-type").unwrap().1,
+            "application/json"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_redacts_authorization_while_upstream_receives_real_value() {
+        use hyper::body::Incoming;
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Default)]
+        struct UpstreamAuth(Arc<StdMutex<Option<String>>>);
+        let auth_sink = UpstreamAuth::default();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let auth_for_server = auth_sink.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let auth = auth_for_server.clone();
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let auth = auth.clone();
+                async move {
+                    let token = req
+                        .headers()
+                        .get(hyper::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    *auth.0.lock().unwrap() = token;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from_static(b"ok")))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        let capture_dir = temp_capture_dir("auth-redact");
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let state = ProxyState {
+            upstream: Upstream::http_loopback(upstream_port),
+            client: build_upstream_client(),
+            capture: CaptureSink::to_dir(&capture_dir),
+            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: None,
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+        };
+        tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        let secret = "Bearer sk-ant-test-credential";
+        let body = br#"{"model":"x","messages":[]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             Authorization: {secret}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut discard = [0u8; 4096];
+        let _ = client.read(&mut discard).await;
+
+        let meta_json = fs::read_to_string(capture_dir.join("000-req-meta.json")).unwrap();
+        assert!(
+            meta_json.contains(CAPTURE_REDACTED),
+            "capture meta must not contain the live credential: {meta_json}"
+        );
+        assert!(
+            !meta_json.contains("sk-ant-test-credential"),
+            "capture meta leaked credential"
+        );
+        assert_eq!(
+            auth_sink.0.lock().unwrap().as_deref(),
+            Some(secret),
+            "upstream must receive the real Authorization value"
+        );
+        let _ = fs::remove_dir_all(capture_dir);
     }
 
     #[test]
