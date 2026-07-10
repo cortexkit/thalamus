@@ -16,12 +16,17 @@
 //!
 //! In-memory and per-launch: the token is a live-launch correlation, not durable
 //! state (a proxy restart drops the map, and the harness reconnects and re-warms it on
-//! its next request). Bounded by an idle sweep so a dead launch's entry ages out.
+//! its next request). Bounded by an idle sweep so a dead launch's entry ages out, and
+//! by a count cap so high-cardinality launches cannot grow RAM without bound.
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+
+/// Maximum instance-token entries retained; least-recently-trafficked parents are
+/// evicted when the cap is exceeded.
+pub const INSTANCE_MAP_CAP: usize = 10_000;
 
 /// A resolved instance entry: the conversation key that instance's PARENT traffic
 /// binds under, and the last time a parent request refreshed it.
@@ -55,6 +60,23 @@ impl InstanceMap {
                     last_traffic_ms: now_ms,
                 },
             );
+            Self::enforce_cap(&mut m);
+        }
+    }
+
+    /// Drop least-recently-trafficked entries when the map exceeds [`INSTANCE_MAP_CAP`].
+    fn enforce_cap(map: &mut HashMap<String, InstanceEntry>) {
+        if map.len() <= INSTANCE_MAP_CAP {
+            return;
+        }
+        let mut by_recency: Vec<(String, i64)> = map
+            .iter()
+            .map(|(k, e)| (k.clone(), e.last_traffic_ms))
+            .collect();
+        by_recency.sort_by_key(|(_, ts)| *ts);
+        let excess = map.len() - INSTANCE_MAP_CAP;
+        for (token, _) in by_recency.into_iter().take(excess) {
+            map.remove(&token);
         }
     }
 
@@ -121,6 +143,18 @@ mod tests {
         let e = m.resolve("tok-1").unwrap();
         assert_eq!(e.conversation_key, "sid\u{241f}1783420000000");
         assert_eq!(e.last_traffic_ms, 2000);
+    }
+
+    #[test]
+    fn cap_evicts_least_recently_trafficked() {
+        let m = InstanceMap::new();
+        for i in 0..=INSTANCE_MAP_CAP {
+            m.upsert_parent(&format!("tok-{i}"), "sid", i as i64);
+        }
+        assert_eq!(m.len(), INSTANCE_MAP_CAP);
+        assert!(m.resolve(&format!("tok-{INSTANCE_MAP_CAP}")).is_some());
+        assert!(m.resolve("tok-0").is_none(), "oldest token is LRU-evicted");
+        assert!(m.resolve("tok-1").is_some());
     }
 
     #[test]
