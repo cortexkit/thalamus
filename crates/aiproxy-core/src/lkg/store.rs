@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use cortexkit_store::{Migration, SqliteStore, StorageDescriptor, StoreError};
+use rusqlite::OptionalExtension;
 
 /// The maximum number of LKG rows retained per session. On write, the
 /// least-recently-seen rows beyond this cap are evicted. Sized to cover the
@@ -25,6 +26,11 @@ pub const PER_SESSION_CAP: usize = 8;
 /// Rows whose `last_seen_ms` is older than this are evicted on write. Bounds a
 /// long-lived proxy's accumulation of dead-session state. 24 hours.
 pub const SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// On `get`, reject (and delete) rows whose `created_at_ms` is older than this.
+/// Same-turn retry resilience during transform-down is seconds-to-minutes wide;
+/// `last_seen_ms` is refreshed on every read, so age must use `created_at_ms` only.
+pub const SERVE_RETRY_TTL_MS: i64 = 10 * 60 * 1000;
 
 /// The migration namespace for the LKG domain within the module's store.
 const LKG_NAMESPACE: &str = "lkg";
@@ -105,25 +111,36 @@ impl LkgStore {
     ) -> Result<Option<LkgEntry>, StoreError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT transformed, upstream_status FROM lkg \
+                "SELECT transformed, upstream_status, created_at_ms FROM lkg \
                  WHERE session_id = ?1 AND identity_hash = ?2",
             )?;
             let row = stmt
                 .query_row((session_id, identity_hash), |r| {
-                    Ok(LkgEntry {
-                        transformed: r.get::<_, Vec<u8>>(0)?,
-                        upstream_status: r.get::<_, i64>(1)? as u16,
-                    })
+                    Ok((
+                        LkgEntry {
+                            transformed: r.get::<_, Vec<u8>>(0)?,
+                            upstream_status: r.get::<_, i64>(1)? as u16,
+                        },
+                        r.get::<_, i64>(2)?,
+                    ))
                 })
-                .ok();
-            if row.is_some() {
+                .optional()?;
+            let Some((entry, created_at_ms)) = row else {
+                return Ok(None);
+            };
+            if now_ms.saturating_sub(created_at_ms) > SERVE_RETRY_TTL_MS {
                 conn.execute(
-                    "UPDATE lkg SET last_seen_ms = ?3 \
-                     WHERE session_id = ?1 AND identity_hash = ?2",
-                    (session_id, identity_hash, now_ms),
+                    "DELETE FROM lkg WHERE session_id = ?1 AND identity_hash = ?2",
+                    (session_id, identity_hash),
                 )?;
+                return Ok(None);
             }
-            Ok(row)
+            conn.execute(
+                "UPDATE lkg SET last_seen_ms = ?3 \
+                 WHERE session_id = ?1 AND identity_hash = ?2",
+                (session_id, identity_hash, now_ms),
+            )?;
+            Ok(Some(entry))
         })
     }
 
@@ -377,6 +394,43 @@ mod tests {
         let (dir, store) = open("ttl-floor");
         store.put("s1", "h", b"v", 200, i64::MIN).unwrap();
         assert_eq!(store.session_row_count("s1").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_propagates_store_errors_not_silent_miss() {
+        let (dir, store) = open("get-err");
+        store.put("s1", "h", b"v", 200, 1000).unwrap();
+        store
+            .shared_store()
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE lkg;")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store.get("s1", "h", 1001).is_err(),
+            "a missing table must surface Err, not Ok(None)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_rejects_entry_past_serve_retry_ttl_by_created_at() {
+        let (dir, store) = open("serve-ttl");
+        let created = 1_000_000_i64;
+        store.put("s1", "h", b"stale", 200, created).unwrap();
+        let within = created + SERVE_RETRY_TTL_MS;
+        let got = store.get("s1", "h", within).unwrap();
+        assert_eq!(got.unwrap().transformed, b"stale");
+
+        store.put("s1", "h2", b"old", 200, created).unwrap();
+        let past = created + SERVE_RETRY_TTL_MS + 1;
+        assert!(
+            store.get("s1", "h2", past).unwrap().is_none(),
+            "created_at past the serve bound must not replay"
+        );
+        assert_eq!(store.session_row_count("s1").unwrap(), 1, "stale row deleted on reject");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

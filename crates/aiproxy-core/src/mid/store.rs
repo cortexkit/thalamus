@@ -287,6 +287,49 @@ impl MidStore {
     pub fn pins(&self, key: &str) -> Result<Vec<PinnedMid>, StoreError> {
         self.store.with_conn(|conn| load_pins(conn, key))
     }
+
+    /// Delete `mid_sidecar` and `lineage_epoch` rows untouched longer than
+    /// [`MID_STALE_ROW_TTL_MS`]. Callers pass `protect_session_ids` so a session's
+    /// current epoch row is never removed while that session is still live on this
+    /// proxy (the epoch row is keyed by bare `session_id`).
+    pub fn evict_stale_rows(
+        &self,
+        now_ms: i64,
+        protect_session_ids: &[&str],
+    ) -> Result<(usize, usize), StoreError> {
+        let cutoff = now_ms.saturating_sub(MID_STALE_ROW_TTL_MS);
+        self.store.with_conn(|conn| {
+            let mut mid_deleted = 0usize;
+            let mut epoch_deleted = 0usize;
+            let mut stmt = conn.prepare(
+                "SELECT session_id FROM mid_sidecar WHERE updated_at_ms < ?1",
+            )?;
+            let stale_keys: Vec<String> = stmt
+                .query_map([cutoff], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for key in stale_keys {
+                conn.execute("DELETE FROM mid_sidecar WHERE session_id = ?1", (&key,))?;
+                mid_deleted += 1;
+            }
+            let mut stmt = conn.prepare(
+                "SELECT session_id FROM lineage_epoch WHERE updated_at_ms < ?1",
+            )?;
+            let stale_sessions: Vec<String> = stmt
+                .query_map([cutoff], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for session_id in stale_sessions {
+                if protect_session_ids.contains(&session_id.as_str()) {
+                    continue;
+                }
+                conn.execute(
+                    "DELETE FROM lineage_epoch WHERE session_id = ?1",
+                    (&session_id,),
+                )?;
+                epoch_deleted += 1;
+            }
+            Ok((mid_deleted, epoch_deleted))
+        })
+    }
 }
 
 fn load_pins(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<PinnedMid>> {
@@ -378,7 +421,9 @@ fn next_lineage_epoch(epoch: u64, now_ms: i64) -> rusqlite::Result<u64> {
             "lineage epoch overflowed",
         )))
     })?;
-    Ok(std::cmp::max(now_ms as u64, next_epoch))
+    // Negative clocks must not cast to u64::MAX and wedge every future bump for the session.
+    let now_u64 = now_ms.max(0) as u64;
+    Ok(std::cmp::max(now_u64, next_epoch))
 }
 
 #[cfg(test)]
@@ -413,6 +458,14 @@ mod tests {
     /// Content fingerprints for a list of message texts (the caller's basis).
     fn fps(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|t| content_fingerprint(&msg(t))).collect()
+    }
+
+    #[test]
+    fn negative_now_ms_does_not_wedge_lineage_epoch() {
+        assert_eq!(next_lineage_epoch(5, -1).unwrap(), 6);
+        assert_eq!(next_lineage_epoch(5, i64::MIN).unwrap(), 6);
+        assert!(next_lineage_epoch(u64::MAX, 1000).is_err());
+        assert_eq!(next_lineage_epoch(0, -1_000).unwrap(), 1);
     }
 
     #[test]
@@ -868,6 +921,48 @@ mod tests {
             .unwrap();
         assert_eq!(r.epoch, now as u64, "epoch recovered, not reset to 0");
         assert_eq!(r.conversation_key, format!("sid\u{241f}{now}"));
+    }
+
+    #[test]
+    fn evict_stale_rows_drops_idle_keys_but_keeps_protected_epoch() {
+        let shared = temp_store("evict-stale");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let stale_ms = 1_000_i64;
+        let fresh_ms = stale_ms + MID_STALE_ROW_TTL_MS + 1;
+        shared
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
+                     VALUES (?1, 0, '[]', ?2)",
+                    ("dead-key", stale_ms),
+                )?;
+                conn.execute(
+                    "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
+                     VALUES ('dead-session', 0, ?1)",
+                    (stale_ms,),
+                )?;
+                conn.execute(
+                    "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
+                     VALUES ('live-session', 3, ?1)",
+                    (stale_ms,),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        store
+            .resolve_and_assign_fps("live-session", None, &fps(&["a"]), fresh_ms)
+            .unwrap();
+        let (mid_del, epoch_del) = store
+            .evict_stale_rows(fresh_ms, &["live-session"])
+            .unwrap();
+        assert_eq!(mid_del, 1);
+        assert_eq!(epoch_del, 1, "only unprotected stale epoch rows go");
+        let epoch = shared
+            .with_conn(|conn| load_epoch(conn, "live-session"))
+            .unwrap();
+        assert_eq!(epoch, 3);
+        assert!(store.pins("dead-key").unwrap().is_empty());
     }
 
     #[test]
