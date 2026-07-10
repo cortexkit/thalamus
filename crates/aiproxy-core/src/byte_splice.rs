@@ -23,8 +23,6 @@
 //! defer passes). It does NOT reproduce llm-runner's renderer; it only needs valid
 //! Anthropic JSON that is byte-stable.
 
-use serde_json::Value;
-
 /// A byte span `[start, end)` of a value inside the original body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
@@ -341,15 +339,6 @@ pub fn splice_messages_prefix_parts(
     Ok(out)
 }
 
-/// The verbatim-tail tripwire (pure): the tail MC returned must match the original
-/// tail. Compares content fingerprints (marker-insensitive, from [`crate::mid`]) —
-/// phase 4 fingerprints the decoded original tail and MC's returned tail and calls
-/// this before splicing. `true` = safe to splice; `false` = MC modified the tail
-/// (a v1 violation) → the caller degrades loud, never splices.
-pub fn tail_is_verbatim(original_tail_fps: &[String], returned_tail_fps: &[String]) -> bool {
-    original_tail_fps == returned_tail_fps
-}
-
 /// A minimal JSON byte scanner: skips values with correct string/escape handling.
 struct Scanner<'a> {
     bytes: &'a [u8],
@@ -494,15 +483,10 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// Parse a request body into a Value (for the phase-4 identity/decode paths).
-/// Kept here so the byte-splice module is the one place that knows the body shape.
-pub fn parse_body(body: &[u8]) -> Result<Value, SpliceError> {
-    serde_json::from_slice(body).map_err(|e| SpliceError::Malformed(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn user(text: &str) -> SummaryMessage {
         SummaryMessage {
@@ -761,16 +745,6 @@ mod tests {
         let parts = [PrefixPart::Rendered(&user("m0")), PrefixPart::Verbatim(2)];
         let err = splice_messages_prefix_parts(body.as_bytes(), &l, 1, &parts).unwrap_err();
         assert!(matches!(err, SpliceError::Malformed(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn tail_verbatim_tripwire() {
-        let orig = vec!["fp_a".to_string(), "fp_b".to_string()];
-        assert!(tail_is_verbatim(&orig, &orig.clone()));
-        assert!(!tail_is_verbatim(
-            &orig,
-            &["fp_a".to_string(), "fp_MODIFIED".to_string()]
-        ));
     }
 
     #[test]
