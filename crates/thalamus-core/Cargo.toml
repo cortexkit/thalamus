@@ -1,9 +1,9 @@
 [package]
-name = "aiproxy-core"
+name = "thalamus-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Byte-honest MITM proxy spine (capture + forward + SSE tee) plus pure session-mapping / failure-state logic for the ai-proxy subc module. Wire-agnostic: no subc dependency."
+description = "Byte-honest local gateway spine (capture + forward + SSE tee) plus pure session-mapping / failure-state logic for the thalamus subc module: conversation-context and prompt-cache management on the provider wire. Wire-agnostic: no subc dependency."
 
 [dependencies]
 serde = { workspace = true }

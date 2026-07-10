@@ -74,7 +74,7 @@ impl AgentClass {
     }
 }
 
-/// The compaction identity extracted from an intercepted request.
+/// The compaction identity extracted from a gateway request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestIdentity {
     /// The wire session-id — shared by a parent conversation and ALL its subagents,
@@ -285,7 +285,7 @@ fn classify_agent(agent_id: Option<String>, subagent_marked: bool) -> AgentClass
     }
 }
 
-/// Extract the full compaction identity from an intercepted request's headers and
+/// Extract the full compaction identity from a gateway request's headers and
 /// decoded body. Returns `None` when there is no session-id (not a CC request we
 /// can key), otherwise a [`RequestIdentity`] whose `project_root` may still be
 /// `None` for non-compactable sub-requests.

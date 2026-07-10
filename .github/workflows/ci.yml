@@ -14,7 +14,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Linux-only. ai-proxy has no cfg(windows) code: the proxy spine is portable
+  # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
   # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
   # (needs a real Claude Code binary + credentials, not CI). macOS stays the
   # development platform (local cargo test + clippy).
@@ -29,14 +29,14 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     defaults:
       run:
-        working-directory: ai-proxy
+        working-directory: thalamus
     steps:
-      - name: Checkout ai-proxy
+      - name: Checkout thalamus
         uses: actions/checkout@v5
         with:
-          path: ai-proxy
+          path: thalamus
 
-      # aiproxy path-deps three private siblings: cortexkit/subconscious (subc wire
+      # thalamus path-deps three private siblings: cortexkit/subconscious (subc wire
       # — subc-protocol/subc-transport/subc-client-rs, subc-core as a dev-dep),
       # cortexkit/commons (managed LKG storage — cortexkit-store/-store-types/-lease),
       # and cortexkit/llm-runner (the value-leg codec — llmr-ck + the feature-free
@@ -53,7 +53,7 @@ jobs:
           repositories: subconscious,commons,llm-runner
 
       # The path-dep layout is ../subconscious, ../commons, ../llm-runner relative to
-      # the workspace, so check all three siblings out next to ai-proxy. (llm-runner's
+      # the workspace, so check all three siblings out next to thalamus. (llm-runner's
       # own path-deps on ../subconscious and ../commons resolve to these same
       # sibling checkouts.)
       - name: Checkout subconscious

@@ -405,7 +405,7 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
     }
 }
 
-/// Handle one intercepted request end-to-end: capture, forward, stream back.
+/// Handle one gateway request end-to-end: capture, forward, stream back.
 ///
 /// Never returns `Err`: upstream/proxy failures become a recorded 502, while a
 /// malformed local request body is rejected with a local 4xx response. A panic or
@@ -785,18 +785,18 @@ fn rejected_request(err: RequestBodyError) -> Response<ProxyBody> {
     let (status, reason) = match err {
         RequestBodyError::TooLarge { limit_bytes } => (
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("ai-proxy rejected request body larger than {limit_bytes} bytes"),
+            format!("thalamus rejected request body larger than {limit_bytes} bytes"),
         ),
         RequestBodyError::Timeout { timeout } => (
             StatusCode::REQUEST_TIMEOUT,
             format!(
-                "ai-proxy timed out reading the request body after {}s",
+                "thalamus timed out reading the request body after {}s",
                 timeout.as_secs()
             ),
         ),
         RequestBodyError::Read(reason) => (
             StatusCode::BAD_REQUEST,
-            format!("ai-proxy could not read the request body: {reason}"),
+            format!("thalamus could not read the request body: {reason}"),
         ),
     };
     Response::builder()
@@ -882,7 +882,7 @@ fn header_pairs_for_capture(headers: &hyper::HeaderMap) -> Vec<(String, String)>
 }
 
 fn gateway_timeout(reason: &str) -> Response<ProxyBody> {
-    let body = format!("ai-proxy upstream timeout: {reason}");
+    let body = format!("thalamus upstream timeout: {reason}");
     Response::builder()
         .status(StatusCode::GATEWAY_TIMEOUT)
         .header(HeaderName::from_static("content-type"), "text/plain")
@@ -891,7 +891,7 @@ fn gateway_timeout(reason: &str) -> Response<ProxyBody> {
 }
 
 fn bad_gateway(reason: &str) -> Response<ProxyBody> {
-    let body = format!("ai-proxy upstream error: {reason}");
+    let body = format!("thalamus upstream error: {reason}");
     Response::builder()
         .status(StatusCode::BAD_GATEWAY)
         .header(HeaderName::from_static("content-type"), "text/plain")
@@ -1161,7 +1161,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "aiproxy-proxy-tests-{label}-{}-{now}",
+            "thalamus-proxy-tests-{label}-{}-{now}",
             std::process::id()
         ))
     }
@@ -1488,8 +1488,8 @@ mod tests {
 
         let store_dir = temp_capture_dir("lkg-retry");
         let descriptor = StorageDescriptor {
-            module_id: "ai-proxy".to_string(),
-            storage_namespace: "aiproxy".to_string(),
+            module_id: "thalamus".to_string(),
+            storage_namespace: "thalamus".to_string(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: store_dir.join("store.db").to_string_lossy().into_owned(),

@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Shared consumer-side wire driver for the aiproxy-module e2e tests.
+//! Shared consumer-side wire driver for the ck-thalamus e2e tests.
 //!
 //! Mirrors the ai-provider-quota template: authenticate as a client, `catalog.list`,
 //! `route.open` the ManagementSurface, then drive `proxy.status` on the route
@@ -22,7 +22,7 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-pub const MODULE_ID: &str = "ai-proxy";
+pub const MODULE_ID: &str = "thalamus";
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -118,7 +118,7 @@ fn json_route_open(project_root: &Path, session: &str) -> Value {
     };
     let identity = BindIdentity {
         project_root: project_root.to_path_buf(),
-        harness: "aiproxy-e2e".to_string(),
+        harness: "thalamus-e2e".to_string(),
         session: session.to_string(),
     };
     serde_json::json!({

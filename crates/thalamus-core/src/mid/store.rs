@@ -443,11 +443,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("aiproxy-mid-{label}-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("thalamus-mid-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let descriptor = StorageDescriptor {
-            module_id: "ai-proxy".to_string(),
-            storage_namespace: "aiproxy".to_string(),
+            module_id: "thalamus".to_string(),
+            storage_namespace: "thalamus".to_string(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: dir.join("store.db").to_string_lossy().into_owned(),

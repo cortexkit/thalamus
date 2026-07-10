@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/aiproxy-core", "crates/aiproxy-module"]
+members = ["crates/thalamus-core", "crates/thalamus-module"]
 
-# ai-proxy — Magic Context for harnesses we do not own. A subc-supervised local
-# MITM proxy that intercepts a harness's provider requests (Claude Code first),
-# applies MC's compaction transform to the conversation prefix, and forwards the
-# rewritten request. See docs/charter.md.
+# thalamus — Magic Context for harnesses we do not own. A subc-supervised local
+# context gateway that manages a harness's provider conversations (Claude Code
+# first): it applies MC's compaction transform to the older conversation prefix and
+# keeps the prompt cache stable, then relays the request. See docs/charter.md.
 #
 # Two-crate split per the canonical module template (ai-provider-quota):
-#   aiproxy-core   = pure logic (proxy/capture/rewrite), unit-testable, no subc dep
-#   aiproxy-module = the subc wire binary (HELLO handshake + frame loop + listener)
+#   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
+#   ck-thalamus     = the subc wire binary (HELLO handshake + frame loop + listener)
 #
 # subc wire contract crates are PATH dependencies on the sibling subconscious
 # monorepo; subc-core is a dev-only dep for the real-daemon e2e test. Managed
@@ -39,7 +39,7 @@ subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = 
 # llm-runner: llmr-ck carries the CK message types (a golden-pinned wire contract
 # shared with magic-context's transform), llmr-provider carries the feature-free
 # anthropic decode(). Default features only — the `live` feature (reqwest/SSE) is
-# OFF, so the decode path drags no transport into ai-proxy's build. Both pinned to
+# OFF, so the decode path drags no transport into thalamus's build. Both pinned to
 # one llm-runner rev; they are not yet publishable (unversioned internal path deps).
 llmr-ck = { git = "https://github.com/cortexkit/llm-runner.git", rev = "afb0d575733afeec3070999113bf8570176e590d" }
 llmr-provider = { git = "https://github.com/cortexkit/llm-runner.git", rev = "afb0d575733afeec3070999113bf8570176e590d" }

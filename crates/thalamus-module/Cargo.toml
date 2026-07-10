@@ -1,16 +1,16 @@
 [package]
-name = "aiproxy-module"
+name = "thalamus-module"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "The ai-proxy subc module: HELLO-registers a ManagementSurface, launches the byte-honest MITM proxy listener for Claude Code's Anthropic traffic, and answers proxy.status over the subc wire."
+description = "The thalamus subc module: manages conversation context and prompt-cache stability for Claude Code's Anthropic traffic on a local loopback gateway, and answers proxy.status over the subc wire."
 
 [[bin]]
-name = "aiproxy-module"
+name = "ck-thalamus"
 path = "src/main.rs"
 
 [dependencies]
-aiproxy-core = { path = "../aiproxy-core" }
+thalamus-core = { path = "../thalamus-core" }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }

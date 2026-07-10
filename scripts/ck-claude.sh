@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
-# ck-claude — launch Claude Code through the ai-proxy with a per-launch instance token.
+# ck-claude — launch Claude Code through the thalamus gateway with a per-launch token.
 #
-# The ai-proxy compacts Claude Code's requests transparently. For magic-context's
-# ctx_* MCP tools to resolve THIS launch's conversation (MCP calls carry no
-# conversation identity of their own), every launch needs a stable token that rides
-# both the MCP shim's environment and the provider requests. This wrapper mints one
-# UUID per launch and exposes it two ways:
+# The gateway manages Claude Code's conversation context transparently. For
+# magic-context's ctx_* MCP tools to resolve THIS launch's conversation (MCP calls
+# carry no conversation identity of their own), every launch needs a stable token that
+# rides both the MCP shim's environment and the provider requests. This wrapper mints
+# one UUID per launch and exposes it two ways:
 #
 #   - CK_INSTANCE_TOKEN (env): inherited by the subc-mcp shim, which Claude Code spawns
 #     as a child process. The shim presents it at route-bind so magic-context's on_bind
 #     captures it.
 #   - x-ck-instance (header, via ANTHROPIC_CUSTOM_HEADERS): Claude Code attaches it to
-#     every /v1/messages request. The proxy reads it to map the token to this
-#     conversation, and STRIPS it before forwarding upstream (it never reaches
+#     every /v1/messages request. The gateway reads it to map the token to this
+#     conversation, and STRIPS it before relaying upstream (it never reaches
 #     Anthropic).
 #
-# The token is opaque: the proxy validates it only for store-key safety, never parses
-# it as a UUID, so this minting scheme can change without a proxy change.
+# The token is opaque: the gateway validates it only for store-key safety, never parses
+# it as a UUID, so this minting scheme can change without a gateway change.
 #
 # Usage:  ck-claude [any claude args...]
 # Env:
-#   AIPROXY_LISTEN   proxy listen spec (default 127.0.0.1:8378 — the prod canonical
-#                    port), used to point ANTHROPIC_BASE_URL at the proxy. Dev rigs
+#   AIPROXY_LISTEN   gateway listen spec (default 127.0.0.1:8378 — the prod canonical
+#                    port), used to point ANTHROPIC_BASE_URL at the gateway. Dev rigs
 #                    pin a nonstandard port EXPLICITLY (e.g. 8377); the default points
 #                    at prod so a bare invocation never silently routes to a rig.
 set -euo pipefail

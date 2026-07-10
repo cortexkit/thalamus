@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end supervision + forwarding proof: a real subc-core daemon supervises
-//! the ai-proxy module, and real HTTP traffic flows THROUGH the proxy
+//! the thalamus module, and real HTTP traffic flows THROUGH the proxy
 //! byte-verbatim to a mock upstream, captured to disk.
 //!
 //! What this proves:
 //!   - the standalone `subc-core` binary reads a `subc.jsonc`, spawns + supervises
-//!     `aiproxy-module` as a child it owns, and the module HELLO-registers;
+//!     `ck-thalamus` as a child it owns, and the module HELLO-registers;
 //!   - `proxy.status` routes end-to-end (real spawn + route), reporting the
 //!     module's live bound listener address;
 //!   - a real HTTP request sent to that listener is forwarded VERBATIM to the
@@ -184,16 +184,16 @@ async fn mock_respond(
 }
 
 /// Launch a real subc-core daemon whose subc.jsonc supervises our freshly-built
-/// aiproxy-module, configured to bind an ephemeral proxy port, capture to a dump
+/// ck-thalamus, configured to bind an ephemeral proxy port, capture to a dump
 /// dir, and forward to the mock upstream. `transform_target` sets
 /// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
     let subc_core = build_subc_core();
-    let aiproxy_module = PathBuf::from(env!("CARGO_BIN_EXE_aiproxy-module"));
-    assert!(aiproxy_module.exists());
+    let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
+    assert!(thalamus_module.exists());
 
-    let rig = unique_temp_dir("aiproxy-real-daemon");
+    let rig = unique_temp_dir("thalamus-real-daemon");
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
@@ -212,7 +212,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
         "storage": { "backend": "sqlite", "data_home": data_home },
         "modules": {
             MODULE_ID: {
-                "program": aiproxy_module,
+                "program": thalamus_module,
                 "args": [],
                 "env": {
                     "AIPROXY_LISTEN": "127.0.0.1:0",
@@ -295,7 +295,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
     // 2. route.open + proxy.status routes end-to-end, revealing the bound listener.
-    let project_root = unique_temp_dir("aiproxy-e2e-project");
+    let project_root = unique_temp_dir("thalamus-e2e-project");
     std::fs::create_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-e2e", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
@@ -411,7 +411,7 @@ async fn real_daemon_unknown_method_returns_error_frame() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
-    let project_root = unique_temp_dir("aiproxy-e2e-err");
+    let project_root = unique_temp_dir("thalamus-e2e-err");
     std::fs::create_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-err", 1).await;
 
@@ -704,7 +704,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     // Discover the proxy's bound listener + confirm the pipeline installed.
-    let project_root = unique_temp_dir("aiproxy-p2-project");
+    let project_root = unique_temp_dir("thalamus-p2-project");
     std::fs::create_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-p2", 1).await;
@@ -847,7 +847,7 @@ async fn usage_signal_across_turns(gzip: bool) {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
-    let project_root = unique_temp_dir("aiproxy-usage-project");
+    let project_root = unique_temp_dir("thalamus-usage-project");
     std::fs::create_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-usage", 1).await;
@@ -949,7 +949,7 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
-    let project_root = unique_temp_dir("aiproxy-resolve-project");
+    let project_root = unique_temp_dir("thalamus-resolve-project");
     std::fs::create_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-resolve", 1).await;

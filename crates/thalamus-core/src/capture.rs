@@ -1,6 +1,6 @@
 //! Byte-level request/response capture to a dump directory.
 //!
-//! Every intercepted exchange is dumped to disk verbatim so a reviewer can diff
+//! Every gateway exchange is dumped to disk verbatim so a reviewer can diff
 //! the exact bytes the proxy forwarded against what the harness sent, and prove
 //! byte-verbatim pass-through. The capture is deliberately dumb — raw bytes plus
 //! a small JSON sidecar of metadata — so it never rewrites the wire.
@@ -174,7 +174,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "aiproxy-capture-{label}-{}-{n}",
+            "thalamus-capture-{label}-{}-{n}",
             std::process::id()
         ))
     }

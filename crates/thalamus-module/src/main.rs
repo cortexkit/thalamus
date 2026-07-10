@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! The ai-proxy module: the wire binary that a subc daemon spawns and supervises.
+//! The thalamus module: the wire binary that a subc daemon spawns and supervises.
 //!
 //! Lifecycle:
 //!   1. read `--subc <connection-file>`, HMAC-authenticate as a client to the
 //!      daemon;
-//!   2. launch the byte-honest MITM proxy listener (aiproxy-core) on a loopback
+//!   2. launch the byte-honest local context gateway listener (thalamus-core) on a loopback
 //!      port — the wire-tap: Claude Code, pointed at it via ANTHROPIC_BASE_URL,
 //!      has its Anthropic traffic captured + forwarded verbatim;
 //!   3. send `HELLO { manifest }` registering a ManagementSurface exposing
@@ -23,7 +23,7 @@
 //!
 //! The daemon owns this process's stdio, so stderr is invisible; every failure
 //! path instead writes a readable reason into the durable failure state
-//! (aiproxy-core::failure).
+//! (thalamus-core::failure).
 
 use std::{
     error::Error,
@@ -36,8 +36,8 @@ use std::{
     },
 };
 
-use aiproxy_core::{DecisionLog};
-use aiproxy_core::{
+use thalamus_core::{DecisionLog};
+use thalamus_core::{
     build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
     CaptureSink, FailureSink, InstanceMap, LkgStats, LkgStore, MidStore, PipelineSlot,
     TransformPipeline, TransformStats, Upstream, UsageStore,
@@ -66,7 +66,7 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-const DEFAULT_MODULE_ID: &str = "ai-proxy";
+const DEFAULT_MODULE_ID: &str = "thalamus";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8378";
 const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
@@ -131,7 +131,7 @@ impl ModuleConfig {
         let state_dir = std::env::var_os("AIPROXY_STATE_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("aiproxy-state-{module_id}")));
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("thalamus-state-{module_id}")));
         // Hermetic-test escape hatch: point the upstream at a loopback mock instead
         // of api.anthropic.com. `host:port` form; forwarded over plain HTTP.
         let upstream_override = std::env::var("AIPROXY_UPSTREAM_HTTP")
@@ -149,7 +149,7 @@ impl ModuleConfig {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(aiproxy_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS);
+            .unwrap_or(thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS);
         Ok(Self {
             connection_file_path,
             module_id,
@@ -232,12 +232,12 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         decision_log: decision_log.clone(),
         context_1m_seen: Arc::clone(&context_1m_seen),
-        connection_semaphore: aiproxy_core::default_connection_semaphore(),
+        connection_semaphore: thalamus_core::default_connection_semaphore(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
             // The accept loop only returns on a fatal listener error.
-            eprintln!("ai-proxy listener stopped: {e}");
+            eprintln!("thalamus listener stopped: {e}");
         }
     });
 
@@ -619,8 +619,8 @@ fn boot_lkg_store(
             // proving the migrated table + single-writer lease are live end-to-end.
             let now = now_ms_i64();
             let check = store
-                .put("__aiproxy_boot__", "__self_check__", b"ok", 200, now)
-                .and_then(|_| store.get("__aiproxy_boot__", "__self_check__", now));
+                .put("__thalamus_boot__", "__self_check__", b"ok", 200, now)
+                .and_then(|_| store.get("__thalamus_boot__", "__self_check__", now));
             match check {
                 Ok(Some(entry)) if entry.transformed == b"ok" => (
                     LkgBootReport {
@@ -685,7 +685,7 @@ fn dev_descriptor(config: &ModuleConfig) -> StorageDescriptor {
     let path = config.state_dir.join("store.db");
     StorageDescriptor {
         module_id: config.module_id.clone(),
-        storage_namespace: "aiproxy".to_string(),
+        storage_namespace: "thalamus".to_string(),
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: path.to_string_lossy().into_owned(),
@@ -1138,7 +1138,7 @@ mod tests {
     use super::*;
 
     fn status_with_lkg(lkg: Option<LkgBootReport>) -> StatusView {
-        let dir = std::env::temp_dir().join(format!("aiproxy-health-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("thalamus-health-{}", std::process::id()));
         StatusView {
             listen: "127.0.0.1:0".into(),
             bound_addr: "127.0.0.1:0".into(),
@@ -1157,18 +1157,18 @@ mod tests {
 
     fn test_config(label: &str) -> ModuleConfig {
         let state_dir = std::env::temp_dir().join(format!(
-            "aiproxy-module-test-{label}-{}",
+            "ck-thalamus-test-{label}-{}",
             std::process::id()
         ));
         ModuleConfig {
             connection_file_path: PathBuf::from("/tmp/subc.json"),
-            module_id: "ai-proxy".into(),
+            module_id: "thalamus".into(),
             listen: "127.0.0.1:0".into(),
             capture_dir: None,
             state_dir,
             upstream_override: None,
             transform_target: None,
-            context_limit_tokens: aiproxy_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+            context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
         }
     }
 
@@ -1208,8 +1208,8 @@ mod tests {
     fn malformed_storage_descriptor_does_not_fallback_to_dev() {
         let config = test_config("malformed-storage");
         let ack = ack_with_storage(Some(json!({
-            "module_id": "ai-proxy",
-            "storage_namespace": "aiproxy",
+            "module_id": "thalamus",
+            "storage_namespace": "thalamus",
             "isolation": "module",
             "backend": {"kind": "not-a-real-backend"}
         })));

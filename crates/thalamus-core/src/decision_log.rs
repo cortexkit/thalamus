@@ -109,7 +109,7 @@ impl DecisionLog {
         let path = dir.join(format!("decisions-{launch_id}.jsonl"));
         let (tx, rx) = mpsc::sync_channel::<DecisionRow>(CHANNEL_CAP);
         let writer = thread::Builder::new()
-            .name("aiproxy-decision-log".into())
+            .name("thalamus-decision-log".into())
             .spawn(move || writer_loop(path, rx));
         let Ok(writer) = writer else {
             return Self::disabled();
@@ -209,7 +209,7 @@ mod tests {
 
     fn tmp_dir(label: &str) -> PathBuf {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("aiproxy-declog-{label}-{}-{n}", std::process::id()))
+        std::env::temp_dir().join(format!("thalamus-declog-{label}-{}-{n}", std::process::id()))
     }
 
     fn row(key: &str, outcome: &'static str, degrades: u32) -> DecisionRow {

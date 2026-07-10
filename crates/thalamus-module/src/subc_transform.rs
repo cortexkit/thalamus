@@ -1,4 +1,4 @@
-//! `SubcTransform` — the value-leg transform: decode the intercepted Anthropic
+//! `SubcTransform` — the value-leg transform: decode the received Anthropic
 //! request into CK, route it to magic-context's transform over subc, and
 //! byte-splice the compacted prefix back into the original request bytes.
 //!
@@ -9,7 +9,7 @@
 //!   coverage_ordinal → verbatim-tail tripwire → map synthetic prefix to
 //!   SummaryMessage → byte-splice → Rewritten.
 //!
-//! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
+//! Degrade (never fails the turn, feeds thalamus-core's decide_forward):
 //!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
 //!   - CallError NotSent/OutcomeUnknown → Unavailable.
 //!   - CallError Module code `store_unavailable` → Unavailable; code
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aiproxy_core::{
+use thalamus_core::{
     byte_splice::{locate_messages, splice_messages_prefix_parts, PrefixPart, SummaryMessage},
     check_splice, MidStore, SpliceElement, Transform, TransformInput, TransformOutcome,
     TransformResult, TransformUsage, UsageStore,
@@ -54,7 +54,7 @@ struct WireMessage<'a> {
     ck: &'a CkMessage,
 }
 
-/// The v2 transform request (mirrors MC's TransformRequest — the fields ai-proxy
+/// The v2 transform request (mirrors MC's TransformRequest — the fields thalamus
 /// sends; MC-owned fields it ignores are omitted). `usage` and
 /// `full_array_fingerprint` ARE sent (this leg is the LKG consumer).
 #[derive(Debug, Clone, Serialize)]
@@ -77,7 +77,7 @@ struct WireUsage {
     context_limit_tokens: u64,
 }
 
-/// The v2 transform response (the fields ai-proxy reads; MC diagnostics are
+/// The v2 transform response (the fields thalamus reads; MC diagnostics are
 /// ignored via serde's unknown-field default).
 #[derive(Debug, Clone, Deserialize)]
 struct TransformResponse {
@@ -352,7 +352,7 @@ impl Transform for SubcTransform {
             outcome,
         };
 
-        // 1. decode the intercepted request into CK. Structural garbage → degrade.
+        // 1. decode the received request into CK. Structural garbage → degrade.
         let decoded = match anthropic_decode::decode(&input.body) {
             Ok(d) => d,
             Err(e) => return degrade(TransformOutcome::Unavailable(format!("decode: {e}"))),
@@ -493,7 +493,7 @@ impl Transform for SubcTransform {
 fn plan_outcome(
     body: &[u8],
     conversation: &[CkMessage],
-    assigned: &[aiproxy_core::AssignedMid],
+    assigned: &[thalamus_core::AssignedMid],
     sent_fingerprint: &str,
     resp: &TransformResponse,
 ) -> TransformOutcome {
@@ -779,7 +779,7 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::ck_map::tests::text_msg as text;
-    use aiproxy_core::AssignedMid;
+    use thalamus_core::AssignedMid;
     use llmr_ck::{ContentBlock, ContentKind, HarnessMeta};
 
     fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
@@ -899,10 +899,10 @@ mod tests {
     ///   - AIPROXY_MC_RESPONSE_FILE              : magic-context's raw response bytes.
     ///
     /// Run:
-    ///   AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/ai-proxy/aiproxy-dump \
+    ///   AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/thalamus/thalamus-dump \
     ///   AIPROXY_REPLAY_CAP=185 \
     ///   AIPROXY_MC_RESPONSE_FILE=/tmp/mc-replay-out/185-module-req.json.response.json \
-    ///   cargo test -p aiproxy-module plan_outcome_over_real_mc_response -- --ignored --nocapture
+    ///   cargo test -p ck-thalamus plan_outcome_over_real_mc_response -- --ignored --nocapture
     #[test]
     #[ignore]
     fn plan_outcome_over_real_mc_response() {
@@ -922,10 +922,10 @@ mod tests {
         // what plan_outcome saw live).
         let msgs = modreq["messages"].as_array().unwrap();
         let mut conversation: Vec<CkMessage> = Vec::with_capacity(msgs.len());
-        let mut assigned: Vec<aiproxy_core::AssignedMid> = Vec::with_capacity(msgs.len());
+        let mut assigned: Vec<thalamus_core::AssignedMid> = Vec::with_capacity(msgs.len());
         for m in msgs {
             conversation.push(serde_json::from_value(m["ck"].clone()).expect("ck decode"));
-            assigned.push(aiproxy_core::AssignedMid {
+            assigned.push(thalamus_core::AssignedMid {
                 mid: m["mid"].as_str().unwrap().to_string(),
                 ordinal: m["ordinal"].as_u64().unwrap(),
             });
@@ -977,8 +977,8 @@ mod tests {
                 if roles.last().map(|r| r == "system").unwrap_or(false) {
                     println!("    (a trailing system is valid: ends the array)");
                 }
-                let _ = std::fs::write("/tmp/aiproxy-ex185-rewritten.json", bytes);
-                println!("    wrote forwarded body -> /tmp/aiproxy-ex185-rewritten.json");
+                let _ = std::fs::write("/tmp/thalamus-ex185-rewritten.json", bytes);
+                println!("    wrote forwarded body -> /tmp/thalamus-ex185-rewritten.json");
             }
             other => {
                 println!("\n==> {other:?}");
@@ -997,12 +997,12 @@ mod tests {
     /// proxy's own fingerprint is surfaced here.
     ///
     /// Ignored by default (reads a real capture dir). Run against the prod dump:
-    ///   AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/ai-proxy/aiproxy-dump \
-    ///   cargo test -p aiproxy-module replay_real_captures -- --ignored --nocapture
+    ///   AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/thalamus/thalamus-dump \
+    ///   cargo test -p ck-thalamus replay_real_captures -- --ignored --nocapture
     #[test]
     #[ignore]
     fn replay_real_captures_emit_module_reqs_and_report_drift() {
-        use aiproxy_core::{extract_identity, MidStore};
+        use thalamus_core::{extract_identity, MidStore};
         use std::path::PathBuf;
 
         let dir = PathBuf::from(
@@ -1012,11 +1012,11 @@ mod tests {
         // Fresh store from empty — the transform is a pure function of durable state +
         // input sequence, so replaying the session from ordinal 0 reproduces the exact
         // lineage including any first-drift.
-        let store_dir = std::env::temp_dir().join(format!("aiproxy-replay-{}", std::process::id()));
+        let store_dir = std::env::temp_dir().join(format!("thalamus-replay-{}", std::process::id()));
         std::fs::create_dir_all(&store_dir).unwrap();
         let descriptor = cortexkit_store::StorageDescriptor {
-            module_id: "ai-proxy".to_string(),
-            storage_namespace: "aiproxy".to_string(),
+            module_id: "thalamus".to_string(),
+            storage_namespace: "thalamus".to_string(),
             isolation: cortexkit_store::Isolation::Module,
             backend: cortexkit_store::StorageBackend::Sqlite {
                 path: store_dir.join("store.db").to_string_lossy().into_owned(),

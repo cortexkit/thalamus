@@ -5,10 +5,10 @@
 //! (status + headers, including `content-encoding`) and `NNN-resp-body` (the raw
 //! response bytes, gzipped SSE for Claude Code). This reads them in order,
 //! decodes each body, extracts the `message_start` usage, and renders a
-//! cache-read table (see [`aiproxy_core::cache_probe`]).
+//! cache-read table (see [`thalamus_core::cache_probe`]).
 //!
 //! Usage:
-//!   cargo run -p aiproxy-core --example cache-probe -- <capture-dir> [--json]
+//!   cargo run -p thalamus-core --example cache-probe -- <capture-dir> [--json]
 //!
 //! This is the MEASUREMENT half of the value-milestone cache-stability gate: run
 //! a real Claude Code session through the proxy (with a capture dir configured),
@@ -18,7 +18,7 @@
 
 use std::{collections::BTreeMap, path::Path, process::ExitCode};
 
-use aiproxy_core::cache_probe::{usage_from_capture, CacheReport, Usage};
+use thalamus_core::cache_probe::{usage_from_capture, CacheReport, Usage};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);

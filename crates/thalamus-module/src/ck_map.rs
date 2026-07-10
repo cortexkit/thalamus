@@ -1,19 +1,19 @@
-//! CkMessage ↔ value-leg-primitive mapping (module-side, keeps aiproxy-core pure).
+//! CkMessage ↔ value-leg-primitive mapping (module-side, keeps thalamus-core pure).
 //!
-//! aiproxy-core's byte-splice primitives are CkMessage-free by design (they take
+//! thalamus-core's byte-splice primitives are CkMessage-free by design (they take
 //! `SummaryMessage`, fingerprint strings, and serde `Value`). This module is the
 //! one place that knows `llmr_ck::CkMessage`, mapping between it and those
 //! primitives:
 //!   - [`is_synthetic`] / [`summary_message`]: detect an MC synthetic prefix
-//!     message and render its text into an aiproxy-core [`SummaryMessage`], failing
+//!     message and render its text into an thalamus-core [`SummaryMessage`], failing
 //!     loud if it is not the constrained text-only shape (the local renderer only
 //!     handles text).
 //!   - [`content_fingerprint_ck`]: a marker-insensitive content fingerprint of a
 //!     CkMessage, used for the verbatim-tail tripwire — MC's returned tail CK vs
 //!     the decoded original tail CK must fingerprint identically.
 
-use aiproxy_core::byte_splice::{SummaryMessage, SummaryRole};
-use aiproxy_core::{ArcKind, ArcRef, ArcRole, SpliceElement};
+use thalamus_core::byte_splice::{SummaryMessage, SummaryRole};
+use thalamus_core::{ArcKind, ArcRef, ArcRole, SpliceElement};
 use llmr_ck::{
     CkMessage, ContentBlock, ContentKind, OpaqueArcKind, OpaqueArcRole, Role, ToolResultOutputKind,
 };
@@ -28,7 +28,7 @@ pub fn is_synthetic(msg: &CkMessage) -> bool {
     msg.meta.synthetic
 }
 
-/// Map an MC synthetic summary message to an aiproxy-core [`SummaryMessage`].
+/// Map an MC synthetic summary message to an thalamus-core [`SummaryMessage`].
 /// Fails loud if the message is not user/assistant text-only (the constrained
 /// shape the deterministic local renderer supports) — a non-text summary block
 /// means MC produced a shape this leg cannot byte-stably render, so the caller
@@ -132,7 +132,7 @@ fn strip_extras(extras: &mut llmr_ck::ProviderExtras) {
 const ANTHROPIC_PROVIDER: &str = "anthropic";
 
 /// Map one submitted CK message to its splice-validity metadata (one message =
-/// one provider array element). This is what lets `aiproxy_core::check_splice`
+/// one provider array element). This is what lets `thalamus_core::check_splice`
 /// verify that magic-context's fold boundary does not cut a structure that spans
 /// it, BEFORE the byte-splice runs.
 ///
@@ -324,7 +324,7 @@ pub(crate) mod tests {
         assert_ne!(content_fingerprint_ck(&a), content_fingerprint_ck(&b));
     }
 
-    // Mirror canary for the two-layer shared-fingerprint coupling (the ai-proxy half;
+    // Mirror canary for the two-layer shared-fingerprint coupling (the thalamus half;
     // magic-context carries the other half). The lineage-switch discriminator is
     // `match_len`, computed over `content_fingerprint_ck`, so ANY per-turn-churning
     // field must be absent from that basis — otherwise a field that churns each turn
@@ -575,9 +575,9 @@ pub(crate) mod tests {
         assert_eq!(ec.arcs[0].role, ArcRole::Request);
         assert_eq!(er.arcs[0].role, ArcRole::Response);
         // Cutting between the call (prefix) and result (tail) severs the arc.
-        assert!(aiproxy_core::check_splice(&[ec.clone(), er.clone()], 1).is_err());
+        assert!(thalamus_core::check_splice(&[ec.clone(), er.clone()], 1).is_err());
         // Cutting after both (whole arc in prefix) is safe.
-        assert!(aiproxy_core::check_splice(&[ec, er], 2).is_ok());
+        assert!(thalamus_core::check_splice(&[ec, er], 2).is_ok());
     }
 
     #[test]

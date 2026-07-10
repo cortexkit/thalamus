@@ -226,7 +226,7 @@ impl TransformPipeline {
 
     /// Phase 1: run the transform and resolve the forward decision.
     ///
-    /// `raw` is the intercepted request body; `identity` is its extracted
+    /// `raw` is the gateway request body; `identity` is its extracted
     /// compaction identity (session-id key + project-root scope); `usage` is the
     /// freshest token-pressure signal for the session (the transform's fold input,
     /// `None` on turn 1). `now_ms` stamps an LKG read's recency.
@@ -380,11 +380,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("aiproxy-pipe-{label}-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("thalamus-pipe-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let descriptor = StorageDescriptor {
-            module_id: "ai-proxy".to_string(),
-            storage_namespace: "aiproxy".to_string(),
+            module_id: "thalamus".to_string(),
+            storage_namespace: "thalamus".to_string(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: dir.join("store.db").to_string_lossy().into_owned(),

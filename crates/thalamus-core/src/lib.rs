@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! aiproxy-core — the byte-honest MITM proxy spine plus the pure logic the
-//! ai-proxy module wraps. Wire-agnostic: this crate has no dependency on the
+//! thalamus-core — the byte-honest local gateway spine plus the pure logic the
+//! thalamus module wraps. Wire-agnostic: this crate has no dependency on the
 //! module's wire transport, so it is unit-testable in isolation (core = pure
 //! logic).
 //!
@@ -9,7 +9,7 @@
 //! - [`proxy`] accept a Claude Code request on a plain-HTTP loopback listener,
 //!   forward it verbatim to the upstream over TLS, stream the SSE response back
 //!   unchanged (byte-honest forwarding).
-//! - [`capture`] dump every intercepted exchange to disk verbatim, so a reviewer
+//! - [`capture`] dump every gateway exchange to disk verbatim, so a reviewer
 //!   can prove byte-verbatim pass-through.
 //! - [`failure`] durable self-reporting failure state (the module's stderr is
 //!   invisible under process supervision).

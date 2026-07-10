@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use aiproxy_core::{
+use thalamus_core::{
     build_upstream_client, default_connection_semaphore,
     capture::CaptureSink,
     failure::FailureSink,
@@ -130,7 +130,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let capture_dir =
-        std::env::temp_dir().join(format!("aiproxy-bh-{}-{}", std::process::id(), port));
+        std::env::temp_dir().join(format!("thalamus-bh-{}-{}", std::process::id(), port));
     let state = ProxyState {
         upstream: Upstream::http_loopback(upstream_port),
         client: build_upstream_client(),
@@ -139,12 +139,12 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
             capture_dir.join("failure.json"),
         ))),
         // No transform: this test asserts the pure byte-honest pass-through path.
-        pipeline: aiproxy_core::empty_pipeline_slot(),
+        pipeline: thalamus_core::empty_pipeline_slot(),
         usage_store: None,
         instance_map: None,
-        context_limit_tokens: aiproxy_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+        context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
         subagent_parse_miss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        decision_log: aiproxy_core::DecisionLog::disabled(),
+        decision_log: thalamus_core::DecisionLog::disabled(),
         context_1m_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         connection_semaphore: default_connection_semaphore(),
     };
