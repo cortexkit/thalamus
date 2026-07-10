@@ -113,6 +113,19 @@ impl CaptureSink {
         let _ = std::fs::write(inner.dir.join(format!("{stem}-req-body")), body);
     }
 
+    /// Persist the exact bytes FORWARDED upstream for an exchange (post-transform,
+    /// post-guidance-prepend) — i.e. what actually reached the provider, distinct from
+    /// the `-req-body` which is what the harness SENT. This is the only on-disk view of
+    /// the outbound wire, so a reviewer can prove the forwarded bytes byte-for-byte
+    /// (e.g. that the guidance block is present as the leading system block, or that a
+    /// degrade forwarded the original array). Written once per exchange; on a raw-retry
+    /// the last write wins (the bytes that actually went upstream).
+    pub fn write_forwarded(&self, exchange_id: u64, body: &[u8]) {
+        let Some(inner) = &self.inner else { return };
+        let stem = format!("{exchange_id:03}");
+        let _ = std::fs::write(inner.dir.join(format!("{stem}-fwd-body")), body);
+    }
+
     /// Persist a response's metadata + verbatim body bytes.
     pub fn write_response(&self, meta: &ResponseMeta<'_>, body: &[u8]) {
         let Some(inner) = &self.inner else { return };
@@ -255,6 +268,40 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("000-resp-body")).unwrap(), b"sse");
         let meta = std::fs::read_to_string(dir.join("000-req-meta.json")).unwrap();
         assert!(meta.contains("/v1/messages?beta=true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captures_forwarded_body_distinct_from_received() {
+        // The forwarded body (post-transform, post-guidance) is a SEPARATE artifact from
+        // the received `-req-body`, so a reviewer can prove the outbound wire bytes.
+        let dir = tmp_dir("fwd");
+        let sink = CaptureSink::to_dir(&dir);
+        let id = sink.next_exchange().unwrap();
+        sink.write_request(
+            &RequestMeta {
+                exchange_id: id,
+                method: "POST",
+                path: "/v1/messages",
+                headers: &[],
+                body_len: 8,
+                received_at_ms: 0,
+            },
+            b"received",
+        );
+        sink.write_forwarded(id, b"forwarded-with-guidance");
+        // Both exist and differ — the forwarded view is not the received view.
+        assert_eq!(std::fs::read(dir.join("000-req-body")).unwrap(), b"received");
+        assert_eq!(
+            std::fs::read(dir.join("000-fwd-body")).unwrap(),
+            b"forwarded-with-guidance"
+        );
+        // A raw-retry rewrites the forwarded file (last write wins).
+        sink.write_forwarded(id, b"raw-retry-original");
+        assert_eq!(
+            std::fs::read(dir.join("000-fwd-body")).unwrap(),
+            b"raw-retry-original"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

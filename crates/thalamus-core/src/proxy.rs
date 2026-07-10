@@ -652,6 +652,13 @@ async fn forward(
             },
             None => body,
         };
+        // Capture the exact bytes going upstream (post-transform, post-guidance) when
+        // capture is enabled — the only on-disk view of the outbound wire. On a
+        // raw-retry this is called again with the original body, so the last write is
+        // what actually reached the provider.
+        if let Some(id) = exchange_id {
+            state.capture.write_forwarded(id, &body);
+        }
         let mut builder = Request::builder().method(method.clone()).uri(format!(
             "{}://{}{}",
             state.upstream.scheme, state.upstream.host, path
