@@ -35,6 +35,11 @@ pub struct ResolvedLineage {
 
 const MID_NAMESPACE: &str = "mid";
 
+/// Rows in `mid_sidecar` / `lineage_epoch` whose `updated_at_ms` is older than this
+/// may be evicted by [`MidStore::evict_stale_rows`]. Active sessions refresh on every
+/// assign; only long-idle keys are removed.
+pub const MID_STALE_ROW_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
