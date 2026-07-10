@@ -253,11 +253,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use llmr_ck::HarnessMeta;
 
-    fn text_msg(role: Role, text: &str, synthetic: bool) -> CkMessage {
+    pub(crate) fn text_msg(role: Role, text: &str, synthetic: bool) -> CkMessage {
         CkMessage {
             role,
             content: vec![ContentBlock {

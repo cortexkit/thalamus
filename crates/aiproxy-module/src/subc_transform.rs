@@ -11,7 +11,8 @@
 //!
 //! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
 //!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
-//!   - CallError NotSent/OutcomeUnknown/Module → Unavailable.
+//!   - CallError NotSent/OutcomeUnknown → Unavailable.
+//!   - CallError Module → RawOnlyFence (handler rejected the request on correctness grounds).
 //!   - need_full_sync → Unavailable (the transform could not answer).
 //!   - a tripwire mismatch / unsupported summary shape / malformed response →
 //!     RawOnlyFence (forward only the current raw request; never replay LKG).
@@ -84,6 +85,8 @@ struct TransformResponse {
     full_array_fingerprint: Option<String>,
     #[serde(default)]
     coverage_ordinal: Option<u64>,
+    #[serde(default)]
+    boundary_id: Option<String>,
     #[serde(default)]
     ck_messages: Option<Vec<CkMessage>>,
 }
@@ -175,12 +178,11 @@ where
     let started = Instant::now();
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
-        // Surface a module-handler rejection verbatim: it carries the actionable
-        // code+message (e.g. magic-context's `transform_failed: CK message block
-        // identity drift`). Every other CallError is a transport-tier failure that
-        // degrades the same way, so a catch-all maps them all to Unavailable — and
-        // keeps this compiling if the sibling CallError enum gains new variants.
-        Ok(Err(CallError::Module(err))) => Err(TransformOutcome::Unavailable(format!(
+        // A module-handler rejection means the transform ran and rejected this
+        // request on correctness grounds (for example, block identity drift). That
+        // is not a transport outage: replaying last-known-good could fork the
+        // transform's durable view, so the only safe degrade is raw-only.
+        Ok(Err(CallError::Module(err))) => Err(TransformOutcome::RawOnlyFence(format!(
             "transform error: {} — {}",
             err.code, err.message
         ))),
@@ -500,6 +502,9 @@ fn plan_outcome(
     let Some(coverage) = resp.coverage_ordinal else {
         return TransformOutcome::Passthrough;
     };
+    if resp.full_array_fingerprint.is_none() {
+        return TransformOutcome::RawOnlyFence("fold missing fingerprint echo".into());
+    }
     let Some(ck_messages) = resp.ck_messages.as_deref() else {
         return TransformOutcome::RawOnlyFence("ok response missing ck_messages".into());
     };
@@ -508,6 +513,36 @@ fn plan_outcome(
     // compacted prefix). Ordinals increase monotonically with position, so this is
     // a clean leading count.
     let wire_boundary = assigned.iter().filter(|a| a.ordinal <= coverage).count();
+
+    // Coverage must land on the last assigned ordinal in the compacted prefix. The
+    // sidecar can mint monotonic ordinals with gaps after a revert or truncation; a
+    // stale coverage watermark inside such a gap must not splice at the leading-count
+    // boundary because that boundary is not the transform's covered anchor.
+    if wire_boundary > 0 && assigned[wire_boundary - 1].ordinal != coverage {
+        return TransformOutcome::RawOnlyFence(format!(
+            "coverage ordinal {coverage} does not match assigned boundary ordinal {}",
+            assigned[wire_boundary - 1].ordinal
+        ));
+    }
+    // boundary_id is MC's flat block anchor (`mid#content_block_index`). When MC
+    // includes it, it must name the final content block of the last covered message;
+    // otherwise coverage and the returned anchor disagree about where the fold ended.
+    if wire_boundary > 0 {
+        if let Some(boundary_id) = resp.boundary_id.as_deref() {
+            let boundary_index = wire_boundary - 1;
+            let Some(block_index) = conversation[boundary_index].content.len().checked_sub(1) else {
+                return TransformOutcome::RawOnlyFence(
+                    "boundary_id present but the covered boundary message has no content blocks".into(),
+                );
+            };
+            let expected = format!("{}#{block_index}", assigned[boundary_index].mid);
+            if boundary_id != expected {
+                return TransformOutcome::RawOnlyFence(format!(
+                    "boundary_id mismatch: returned {boundary_id:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
 
     // Two-segment split of MC's canonical CK array: [ synthetic m0/m1 ] ++ [ tail ].
     // Post-absorb the synthetic prefix is user-text only (covered systems live inside
@@ -729,24 +764,9 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ck_map::tests::text_msg as text;
     use aiproxy_core::AssignedMid;
     use llmr_ck::{ContentBlock, ContentKind, HarnessMeta};
-
-    fn text(role: Role, t: &str, synthetic: bool) -> CkMessage {
-        CkMessage {
-            role,
-            content: vec![ContentBlock {
-                kind: ContentKind::Text { text: t.into() },
-                provider_extras: Default::default(),
-            }],
-            origin: None,
-            provider_extras: Default::default(),
-            meta: HarnessMeta {
-                synthetic,
-                ..Default::default()
-            },
-        }
-    }
 
     fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
         ords.iter()
@@ -1135,6 +1155,11 @@ mod tests {
                 println!("  {h}");
             }
         }
+        assert!(
+            drift_hits.is_empty(),
+            "MC-basis drift detected:\n{}",
+            drift_hits.join("\n")
+        );
     }
 
     #[test]
@@ -1144,6 +1169,41 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: None,
             coverage_ordinal: None,
+            boundary_id: None,
+            ck_messages: None,
+        };
+        assert_eq!(
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
+            TransformOutcome::Passthrough
+        );
+    }
+
+    #[test]
+    fn folded_response_missing_fingerprint_echo_is_raw_only_fence() {
+        let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: None,
+            coverage_ordinal: Some(0),
+            boundary_id: None,
+            ck_messages: Some(vec![text(Role::User, "SUMMARY", true), text(Role::User, "m1", false)]),
+        };
+
+        let out = plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", &resp);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("missing fingerprint")),
+            "folded response without fingerprint echo must fence to raw, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_response_may_omit_fingerprint_echo() {
+        let conv = vec![text(Role::User, "a", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: None,
+            coverage_ordinal: None,
+            boundary_id: None,
             ck_messages: None,
         };
         assert_eq!(
@@ -1159,6 +1219,7 @@ mod tests {
             status: "need_full_sync".into(),
             full_array_fingerprint: None,
             coverage_ordinal: None,
+            boundary_id: None,
             ck_messages: None,
         };
         assert!(matches!(
@@ -1188,6 +1249,35 @@ mod tests {
         let (nonemergency, emergency) = stats.snapshot();
         assert_eq!(nonemergency, 1);
         assert_eq!(emergency, 0);
+    }
+
+    #[tokio::test]
+    async fn module_error_rejections_are_raw_only_fences() {
+        let stats = DeadlineStats::default();
+        let outcome = call_with_budget(
+            async {
+                Err::<Vec<u8>, CallError>(CallError::Module(subc_protocol::ErrorBody {
+                    code: "transform_failed".into(),
+                    message: "CK message block identity drift".into(),
+                }))
+            },
+            Duration::from_secs(1),
+            false,
+            &stats,
+        )
+        .await
+        .expect_err("module-handler rejection must fail open");
+
+        match outcome {
+            TransformOutcome::RawOnlyFence(reason) => {
+                assert!(reason.contains("transform_failed"), "preserves code: {reason}");
+                assert!(
+                    reason.contains("CK message block identity drift"),
+                    "preserves message: {reason}"
+                );
+            }
+            other => panic!("expected RawOnlyFence, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1285,6 +1375,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(1),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &resp);
@@ -1299,6 +1390,101 @@ mod tests {
             }
             other => panic!("expected Rewritten, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn coverage_ordinal_inside_assigned_gap_is_raw_only_fence() {
+        // Ordinals can have gaps after a revert/truncate. A stale watermark inside a
+        // gap (3 between assigned ordinals 1 and 4) would otherwise count the first two
+        // messages as covered and splice at a boundary that MC did not anchor.
+        let conv = vec![
+            text(Role::User, "m0", false),
+            text(Role::User, "m1", false),
+            text(Role::User, "m4", false),
+        ];
+        let ck_messages = vec![
+            text(Role::User, "SUMMARY", true),
+            text(Role::User, "m4", false),
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(3),
+            boundary_id: None,
+            ck_messages: Some(ck_messages),
+        };
+
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", &resp);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("coverage ordinal 3")),
+            "a gap watermark must fence to raw, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn coverage_ordinal_on_assigned_anchor_still_rewrites() {
+        // The ordinal-gap fence must not reject a watermark that lands exactly on an
+        // assigned ordinal. Here 1 is a real assigned ordinal even though the next
+        // message's ordinal jumps to 4.
+        let conv = vec![
+            text(Role::User, "m0", false),
+            text(Role::User, "m1", false),
+            text(Role::User, "m4", false),
+        ];
+        let ck_messages = vec![
+            text(Role::User, "SUMMARY", true),
+            text(Role::User, "m4", false),
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(1),
+            boundary_id: None,
+            ck_messages: Some(ck_messages),
+        };
+
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", &resp);
+        assert!(
+            matches!(out, TransformOutcome::Rewritten(_)),
+            "an exact assigned-ordinal watermark must still fold"
+        );
+    }
+
+    #[test]
+    fn boundary_id_cross_check_matches_last_covered_block() {
+        let conv = vec![
+            text(Role::User, "m0", false),
+            text(Role::User, "m1", false),
+            text(Role::User, "m2", false),
+        ];
+        let ck_messages = vec![
+            text(Role::User, "SUMMARY", true),
+            text(Role::User, "m2", false),
+        ];
+        let matching = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(1),
+            boundary_id: Some("ccm-1#0".into()),
+            ck_messages: Some(ck_messages.clone()),
+        };
+        assert!(
+            matches!(
+                plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &matching),
+                TransformOutcome::Rewritten(_)
+            ),
+            "matching mid#content-block boundary_id must fold"
+        );
+
+        let mismatched = TransformResponse {
+            boundary_id: Some("ccm-0#0".into()),
+            ..matching
+        };
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &mismatched);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("boundary_id mismatch")),
+            "mismatched boundary_id must fence to raw, got {out:?}"
+        );
     }
 
     #[test]
@@ -1366,6 +1552,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(1),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
@@ -1409,6 +1596,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(1),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
@@ -1432,6 +1620,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(body, &conv, &assigned(&[0, 1]), "fp", &resp);
@@ -1457,6 +1646,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(body, &conv, &assigned(&[0, 1]), "fp", &resp);
@@ -1597,6 +1787,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &resp);
@@ -1622,6 +1813,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: None,
         };
         assert!(matches!(
@@ -1642,6 +1834,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: Some(ck_messages),
         };
         assert!(matches!(
@@ -1657,6 +1850,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("WRONG".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: Some(vec![]),
         };
         assert!(matches!(
@@ -1679,6 +1873,7 @@ mod tests {
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
+            boundary_id: None,
             ck_messages: Some(vec![bad_summary, text(Role::User, "m1", false)]),
         };
         assert!(matches!(
