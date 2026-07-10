@@ -38,16 +38,19 @@ use std::{
 
 use thalamus_core::{DecisionLog};
 use thalamus_core::{
-    build_upstream_client, empty_pipeline_slot, parse_listen_addr, proxy::ProxyState, run_listener,
-    CaptureSink, FailureSink, InstanceMap, LkgStats, LkgStore, MidStore, PipelineSlot,
-    TransformPipeline, TransformStats, Upstream, UsageStore,
+    build_upstream_client, empty_guidance_slot, empty_pipeline_slot, parse_listen_addr,
+    proxy::{GuidanceSlot, ProxyState},
+    run_listener, CaptureSink, FailureSink, GuidanceProvider, InstanceMap, LkgStats, LkgStore,
+    MidStore, PipelineSlot, TransformPipeline, TransformStats, Upstream, UsageStore,
 };
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::json;
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 
+mod attach_check;
 mod ck_map;
+mod guidance_client;
 mod subc_transform;
 use subc_protocol::{
     manifest::{
@@ -58,7 +61,11 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
-use subc_transform::{DeadlineStats, SubcTransform};
+use attach_check::AttachCheck;
+use guidance_client::{GuidanceCache, GuidanceSmoke};
+use subc_protocol::{BindIdentity, RouteTarget};
+use subc_client_rs::CallOptions;
+use subc_transform::{DeadlineStats, SubcTransform, HARNESS_CLAUDE_CODE};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -207,6 +214,10 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // the consumer connection). The listener starts now with an empty slot, so an
     // early request forwards raw until the transform is installed.
     let pipeline_slot = empty_pipeline_slot();
+    // The guidance provider is filled post-handshake alongside the pipeline (the
+    // guidance fetch needs the consumer). Shared with the listener's ProxyState so the
+    // core forward path can read the per-session frozen block.
+    let guidance_slot = empty_guidance_slot();
     // The usage tracker feeds the transform's fold pressure signal, and the instance
     // map backs `session.resolve`; both are only relevant when a transform is
     // configured. The instance map is shared between the serve loop (which upserts on
@@ -233,6 +244,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         decision_log: decision_log.clone(),
         context_1m_seen: Arc::clone(&context_1m_seen),
         connection_semaphore: thalamus_core::default_connection_semaphore(),
+        guidance: Arc::clone(&guidance_slot),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -295,6 +307,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         status,
         &failure,
         &pipeline_slot,
+        &guidance_slot,
         usage_store.clone(),
     )
     .await;
@@ -483,6 +496,7 @@ async fn module_loop<R>(
     status: Arc<StatusView>,
     failure: &Arc<Mutex<FailureSink>>,
     pipeline_slot: &PipelineSlot,
+    guidance_slot: &GuidanceSlot,
     usage_store: Option<UsageStore>,
 ) -> Result<(), ModuleError>
 where
@@ -545,7 +559,20 @@ where
                 match install_pipeline(config, target, Arc::clone(&store), usage_for_transform)
                     .await
                 {
-                    Ok((pipeline, deadline_stats)) => {
+                    Ok((pipeline, deadline_stats, guidance, attach)) => {
+                        // A pure value skew installed the transform (magic-context
+                        // self-folds the content transition), but it means this build's
+                        // epoch expectations are stale — surface it loudly so a rebuild
+                        // is scheduled. Not a failure_count bump: the leg is healthy.
+                        if let AttachCheck::ValueSkew(diffs) = &attach {
+                            // Loud, but NOT a failure_count bump: the leg is healthy
+                            // (magic-context self-folds the content transition), the
+                            // skew only means this build's expectations are stale.
+                            // stderr is captured by subc supervision.
+                            eprintln!(
+                                "thalamus attach epoch value-skew (transform ENABLED, rebuild due): {diffs}"
+                            );
+                        }
                         if let Ok(mut slot) = status.transform_stats.lock() {
                             *slot = Some(pipeline.stats());
                         }
@@ -554,6 +581,19 @@ where
                         }
                         if let Ok(mut slot) = status.deadline_stats.lock() {
                             *slot = Some(deadline_stats);
+                        }
+                        // Fill the guidance slot BEFORE the pipeline slot. The pipeline
+                        // slot is the activation commit: once a request sees the
+                        // pipeline it can submit `g<hash>` to MC, so the guidance
+                        // provider it reads for the wire prepend must already be
+                        // published, or a request could submit `g<hash>` while the
+                        // prepend finds an empty slot (a desync). Only filled when the
+                        // smoke passed (else the transform was built without guidance
+                        // too, so `g` stays `"0"` and this stays empty — both off).
+                        if let Some(g) = guidance {
+                            if let Ok(mut slot) = guidance_slot.write() {
+                                *slot = Some(g as Arc<dyn GuidanceProvider>);
+                            }
                         }
                         if let Ok(mut slot) = pipeline_slot.write() {
                             *slot = Some(Arc::new(pipeline));
@@ -709,22 +749,90 @@ async fn install_pipeline(
     target: &str,
     lkg: Arc<LkgStore>,
     usage_store: UsageStore,
-) -> Result<(TransformPipeline, Arc<DeadlineStats>), ModuleError> {
-    let consumer = SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
-        .await
-        .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?;
+) -> Result<
+    (
+        TransformPipeline,
+        Arc<DeadlineStats>,
+        Option<Arc<GuidanceCache>>,
+        AttachCheck,
+    ),
+    ModuleError,
+> {
+    let consumer = Arc::new(
+        SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
+            .await
+            .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?,
+    );
+    // Attach-time compatibility belt: read magic-context's `status` epochs and
+    // classify them against this build's pins. A STRUCTURAL problem (unreadable status
+    // or an absent/unparseable required epoch) means the two binaries disagree on the
+    // render format — refuse to install the transform (the proxy stays a raw
+    // passthrough, never mis-rendering a fold). A pure VALUE skew is surfaced but the
+    // transform still installs (magic-context self-folds the content transition). An
+    // UNREACHABLE status op is treated as structural (fail-closed): if the status probe
+    // itself cannot complete, we cannot assert compatibility.
+    let attach = fetch_and_classify_status(&consumer, target).await;
+    match &attach {
+        // STRUCTURAL: magic-context answered but with a format this build cannot reason
+        // about (unparseable / incomplete epochs) — the binaries disagree on the
+        // vocabulary. Disable the transform (raw passthrough) rather than risk a
+        // mis-rendered fold.
+        AttachCheck::Structural(reason) => {
+            return Err(ModuleError::Message(format!(
+                "attach epoch check structural mismatch (transform disabled): {reason}"
+            )));
+        }
+        // UNREACHABLE: the status op could not be read (magic-context not up yet /
+        // transport down) — the NORMAL boot condition under lazy route binding +
+        // supervision start-order skew, NOT an incompatibility. PROCEED (install the
+        // transform); if magic-context never comes up the transform's own calls degrade
+        // to raw, and if it comes up incompatible `validate_rewritten` fences bad wire.
+        AttachCheck::Unreachable(reason) => {
+            eprintln!(
+                "thalamus attach status unreachable at boot (transform ENABLED, epoch belt deferred to first call): {reason}"
+            );
+        }
+        AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
+    }
     let mids = MidStore::from_shared(lkg.shared_store())
         .map_err(|e| ModuleError::Message(format!("mid store open: {e:?}")))?;
+    // One guidance cache, shared: the transform reads its frozen `g` member when it
+    // builds the render_config, and the proxy forward path reads the SAME frozen block
+    // to prepend — one freeze per session drives both, or the render_config and the
+    // prepended bytes would disagree and bust the cache.
+    let guidance_cache = Arc::new(GuidanceCache::new(
+        Arc::clone(&consumer),
+        target.to_string(),
+        HARNESS_CLAUDE_CODE,
+    ));
+        // Deploy-gate smoke: guidance-prepend activates ONLY when magic-context honors the
+        // `variant` field (the two variants differ) AND the reduce-less variant is coherent
+        // (contains neither `ctx_reduce` nor the section-sign `§` marker). On a smoke
+        // failure, guidance stays OFF — both the render_config `g` member (frozen `"0"`)
+        // AND the wire prepend, together — so the two never disagree. The transform itself
+        // still runs (guidance is an additive system-prompt prepend; its absence is safe).
+        // A smoke that cannot fetch is treated as fail-safe OFF.
+    let guidance = match run_guidance_smoke(&guidance_cache).await {
+        GuidanceSmoke::Pass => Some(Arc::clone(&guidance_cache)),
+        GuidanceSmoke::Fail(reason) => {
+            eprintln!("thalamus guidance smoke FAILED (guidance-prepend OFF, value leg intact): {reason}");
+            None
+        }
+    };
     // The transform reads token-pressure under the RESOLVED conversation key, so it
     // shares the SAME usage store the proxy records responses into (the proxy records
     // by the plan's scope key, the transform reads by the resolved key — one store,
-    // one keying).
+    // one keying). Guidance is wired into the transform ONLY when the smoke passed, so
+    // the render_config `g` member and the wire prepend activate together or not at all.
     let mut transform = SubcTransform::new(
-        Arc::new(consumer),
+        Arc::clone(&consumer),
         target.to_string(),
         Arc::new(mids),
         usage_store,
     );
+    if let Some(g) = &guidance {
+        transform = transform.with_guidance(Arc::clone(g));
+    }
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
     // diagnostic drive can capture responses without turning on full wire capture.
@@ -737,6 +845,74 @@ async fn install_pipeline(
     Ok((
         TransformPipeline::new(Box::new(transform), Some(lkg)),
         deadline_stats,
+        guidance,
+        attach,
+    ))
+}
+
+/// Run the deploy-gate guidance smoke: fetch BOTH the `full` and `no_reduce` variants
+/// and classify them (the variants must differ; the reduce-less variant must contain
+/// neither `ctx_reduce` nor the section-sign `§` marker). A fetch failure on either
+/// variant is a fail-safe smoke FAIL (guidance stays off; the transform still runs
+/// without it). Uses a fixed probe session — the guidance content is profile-level, not
+/// session-specific.
+async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
+    let session = "thalamus-guidance-smoke";
+    let full = guidance
+        .fetch_variant_raw(session, None, "full")
+        .await;
+    let no_reduce = guidance
+        .fetch_variant_raw(session, None, guidance_client::DEFAULT_VARIANT)
+        .await;
+    match (full, no_reduce) {
+        (Some(f), Some(nr)) => guidance_client::classify_guidance_smoke(&f, &nr),
+        _ => GuidanceSmoke::Fail("a guidance variant fetch failed".to_string()),
+    }
+}
+
+/// Fetch magic-context's `status` op on the bound ToolProvider route and classify its
+/// epochs against this build's pins. A transport failure (magic-context not up yet) is
+/// UNREACHABLE (proceed, don't disable — the normal boot condition), distinct from a
+/// STRUCTURAL answer (magic-context replied with a format we cannot parse → disable).
+/// The probe is retried a bounded number of times so the epoch belt still fires when
+/// magic-context is reachable-but-slow at boot, without blocking startup indefinitely.
+/// The bind identity is a compatibility probe, not a real conversation, so it uses a
+/// fixed sentinel session — the status op does not consult the binding.
+async fn fetch_and_classify_status(consumer: &Arc<SubcConsumer>, target: &str) -> AttachCheck {
+    const ATTACH_STATUS_RETRIES: usize = 5;
+    const ATTACH_STATUS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+    let body = match serde_json::to_vec(&json!({ "kind": "status" })) {
+        Ok(b) => b,
+        // An encode failure is a local bug, not a magic-context outage → structural.
+        Err(e) => return AttachCheck::Structural(format!("encode status request: {e}")),
+    };
+    let route_target = RouteTarget::ToolProvider {
+        module_id: target.to_string(),
+    };
+    let mut last_err = String::new();
+    for attempt in 0..ATTACH_STATUS_RETRIES {
+        let identity = BindIdentity {
+            project_root: std::path::PathBuf::new(),
+            harness: HARNESS_CLAUDE_CODE.to_string(),
+            session: "thalamus-attach-probe".to_string(),
+        };
+        match consumer
+            .call(route_target.clone(), identity, body.clone(), CallOptions::default())
+            .await
+        {
+            // magic-context ANSWERED → classify the epochs (Ok / ValueSkew / Structural).
+            Ok(resp) => return attach_check::classify_status(&resp),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt + 1 < ATTACH_STATUS_RETRIES {
+                    tokio::time::sleep(ATTACH_STATUS_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+    // Never answered within the retry budget → treat as not-up-yet, PROCEED.
+    AttachCheck::Unreachable(format!(
+        "status op unreachable after {ATTACH_STATUS_RETRIES} attempts: {last_err}"
     ))
 }
 

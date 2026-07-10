@@ -27,6 +27,7 @@ pub mod capture;
 pub mod conversation_key;
 pub mod decision_log;
 pub mod failure;
+pub mod guidance;
 pub mod identity;
 pub mod instance_map;
 pub mod lkg;
@@ -49,6 +50,7 @@ pub use capture::CaptureSink;
 pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use decision_log::{DecisionLog, DecisionRow};
 pub use failure::{FailureSink, FailureState};
+pub use guidance::{prepend_system_block, GuidanceProvider, PrependOutcome};
 pub use identity::{
     extract_identity, instance_token_from_headers, AgentClass, RequestIdentity,
     HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
@@ -58,9 +60,9 @@ pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore
 pub use mid::{assign_mids, content_fingerprint, AssignedMid, MidStore, PinnedMid};
 pub use pipeline::{ForwardPlan, LkgStats, TransformPipeline, TransformStats};
 pub use proxy::{
-    build_upstream_client, default_connection_semaphore, empty_pipeline_slot, parse_listen_addr,
-    run_listener, PipelineSlot,
-    ProxyState, Upstream, UpstreamClient,
+    build_upstream_client, default_connection_semaphore, empty_guidance_slot, empty_pipeline_slot,
+    parse_listen_addr, run_listener, GuidanceSlot, PipelineSlot, ProxyState, Upstream,
+    UpstreamClient,
 };
 pub use splice::{check_splice, ArcKind, ArcRef, ArcRole, SpliceElement, SpliceError};
 pub use transform::{

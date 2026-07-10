@@ -468,6 +468,50 @@ impl ModuleHandler for MockTransform {
                 }
             }
         };
+        // Dispatch on the op kind. The proxy makes three kinds of call on this route:
+        // an attach-time `status` (epoch compatibility read), a `guidance.get` (per
+        // variant, for the freeze + deploy-gate smoke), and the `transform` itself.
+        match req.get("kind").and_then(|k| k.as_str()) {
+            Some("status") => {
+                // Report epochs matching the proxy's build pins so the attach check
+                // classifies Ok (a mismatch would disable the transform).
+                return HandlerOutcome::Response(
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "store_open": true,
+                        "initialized": true,
+                        "row_version": 1,
+                        "epochs": {
+                            "profile_epoch": 1,
+                            "tagger_epoch": 0,
+                            "memory_render_epoch": 1,
+                        },
+                    }))
+                    .unwrap(),
+                );
+            }
+            Some("guidance.get") => {
+                // Return distinct content per variant so the guidance smoke passes: the
+                // variants must differ, and the `no_reduce` response must contain neither
+                // `ctx_reduce` nor the section-sign (`§`) marker.
+                let variant = req.get("variant").and_then(|v| v.as_str()).unwrap_or("full");
+                let (text, hash) = if variant == "no_reduce" {
+                    ("REDUCE-LESS GUIDANCE\n[date: 2026-07-10]", "b".repeat(64))
+                } else {
+                    ("FULL GUIDANCE ctx_reduce\n[date: 2026-07-10]", "a".repeat(64))
+                };
+                return HandlerOutcome::Response(
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "bytes": text,
+                        "hash": "f".repeat(64),
+                        "content_hash": hash,
+                    }))
+                    .unwrap(),
+                );
+            }
+            _ => {}
+        }
         self.usage_seen
             .lock()
             .unwrap()

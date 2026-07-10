@@ -48,6 +48,7 @@ use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
     decision_log::{DecisionLog, DecisionRow},
     failure::FailureSink,
+    guidance::{has_prependable_system, prepend_system_block, GuidanceProvider, PrependOutcome},
     identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
     instance_map::InstanceMap,
     pipeline::TransformPipeline,
@@ -324,6 +325,14 @@ pub struct ProxyState {
     pub context_1m_seen: Arc<AtomicU64>,
     /// Limits concurrent in-flight connection handlers (defense in depth on loopback).
     pub connection_semaphore: Arc<Semaphore>,
+    /// The guidance provider, filled after the handshake like `pipeline`. When present,
+    /// its frozen per-session block is prepended as the leading block of the outbound
+    /// `system` field on EVERY forwarding path (a transformed fold, a raw passthrough,
+    /// and a degrade-to-raw alike), because the guidance block is a property of the
+    /// outbound wire, not of transform health — a presence that tracked transform health
+    /// would flip the `system` bytes on every health change and bust the prompt cache.
+    /// Empty → the request body is forwarded unchanged (no guidance prepend).
+    pub guidance: GuidanceSlot,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -333,6 +342,16 @@ pub type PipelineSlot = Arc<std::sync::RwLock<Option<Arc<TransformPipeline>>>>;
 
 /// An empty pipeline slot (no transform installed yet / ever).
 pub fn empty_pipeline_slot() -> PipelineSlot {
+    Arc::new(std::sync::RwLock::new(None))
+}
+
+/// A shared, late-filled holder for the guidance provider. Like [`PipelineSlot`],
+/// it is filled after the handshake (the guidance fetch needs the consumer). While
+/// empty — and always, when no transform is configured — no guidance is prepended.
+pub type GuidanceSlot = Arc<std::sync::RwLock<Option<Arc<dyn GuidanceProvider>>>>;
+
+/// An empty guidance slot (no guidance provider installed yet / ever).
+pub fn empty_guidance_slot() -> GuidanceSlot {
     Arc::new(std::sync::RwLock::new(None))
 }
 
@@ -489,6 +508,10 @@ async fn forward(
     // not compactable, the raw body is forwarded verbatim (P0/P1 byte-honesty).
     let mut forward_plan = None;
     let mut forward_bytes = body_bytes.clone();
+    // The frozen guidance block to prepend onto the outbound `system` field, resolved
+    // once below (a pure read of the provider's per-session freeze) and applied
+    // uniformly to whatever bytes go upstream — primary forward AND raw-retry alike.
+    let mut guidance_block: Option<Vec<u8>> = None;
     let pipeline = state.pipeline.read().ok().and_then(|g| g.clone());
     if let Some(pipeline) = pipeline.as_ref() {
         if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
@@ -584,6 +607,28 @@ async fn forward(
                     forward_bytes = Bytes::from(plan.bytes.clone());
                     forward_plan = Some(plan);
                 }
+
+                // Resolve the guidance block to prepend. This RESOLVES (fetches +
+                // freezes on the session's first touch) for EVERY identified request
+                // whose `system` is a prependable array — compactable or not — so a
+                // cold non-compactable request (e.g. a title-gen) that never runs the
+                // transform's `apply` still freezes guidance, and a session's `system`
+                // field never flips absent→present mid-lifetime. The gate is the SHARED
+                // predicate `has_prependable_system`, identical to the one gating the
+                // transform's render_config `g` member, so the two never disagree about
+                // whether this request carries guidance. A string / absent `system` is
+                // not prependable: no resolve, no `g` (see apply), prepend skips.
+                if has_prependable_system(&body_bytes) {
+                    let guidance = state.guidance.read().ok().and_then(|g| g.clone());
+                    if let Some(provider) = guidance {
+                        guidance_block = provider
+                            .system_prefix_block(
+                                &identity.session_id,
+                                identity.project_root.as_deref(),
+                            )
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -595,6 +640,18 @@ async fn forward(
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
     let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
+        // Prepend the frozen guidance block as the leading `system` block, uniformly
+        // on whatever bytes go upstream (primary forward AND raw-retry). Fail-safe: a
+        // non-array/absent `system` (or no guidance) forwards the body untouched, so
+        // this never malforms the request. hyper restates Content-Length from the
+        // final bytes below.
+        let body = match guidance_block.as_deref() {
+            Some(block) => match prepend_system_block(&body, block) {
+                PrependOutcome::Prepended(bytes) => Bytes::from(bytes),
+                PrependOutcome::Skipped => body,
+            },
+            None => body,
+        };
         let mut builder = Request::builder().method(method.clone()).uri(format!(
             "{}://{}{}",
             state.upstream.scheme, state.upstream.host, path
@@ -646,7 +703,7 @@ async fn forward(
         }
         upstream_resp = match tokio::time::timeout(
             timeout,
-            state.client.request(build_upstream(Bytes::from(body_bytes.clone()))?),
+            state.client.request(build_upstream(body_bytes.clone())?),
         )
         .await
         {
@@ -1300,6 +1357,7 @@ mod tests {
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1378,6 +1436,7 @@ mod tests {
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1518,6 +1577,7 @@ mod tests {
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
         };
 
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1606,6 +1666,7 @@ mod tests {
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
         };
         let flaky_run = Arc::clone(&flaky);
         let state_run = state.clone();

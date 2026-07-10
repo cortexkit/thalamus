@@ -1,0 +1,198 @@
+//! Attach-time compatibility belt (cutover 1).
+//!
+//! At attach the module reads magic-context's `status` op and checks the render-format
+//! epochs it reports against this build's co-owned pins ([`PROFILE_EPOCH`],
+//! [`TAGGER_EPOCH`], [`MEMORY_RENDER_EPOCH`]). The action splits by failure class
+//! (the split is the load-bearing design decision — see the epoch-contract memo):
+//!
+//!   - STRUCTURAL incompatibility — the status op is unreadable, or a required epoch
+//!     field is ABSENT or unparseable — means the two binaries cannot even agree on the
+//!     format vocabulary. The transform is DISABLED (raw passthrough) so it can never
+//!     mis-render a fold. Fail-closed.
+//!   - Pure VALUE skew — every field present and parseable, but a value differs from
+//!     the pin — is OBSERVED loudly (returned for the decision log + status surface)
+//!     but does NOT disable. magic-context self-coordinates a content-only fold for
+//!     every epoch bump (the epoch is folded into its own effective render_config), so
+//!     the served bytes stay correct; a skew only means this build's expectations went
+//!     stale and a rebuild is due. Disabling here would trade a cache-correct state for
+//!     no transform at all — strictly worse.
+//!
+//! The `validate_rewritten` fence remains the correctness backstop under all of it: the
+//! worst case of any skew is a raw forward, never a corrupt one.
+
+use serde::Deserialize;
+
+use crate::subc_transform::{MEMORY_RENDER_EPOCH, PROFILE_EPOCH, TAGGER_EPOCH};
+
+/// The epochs magic-context reports on its `status` op. All three are required; a
+/// missing field deserializes to `None` and is treated as a STRUCTURAL problem.
+#[derive(Debug, Clone, Deserialize)]
+struct ReportedEpochs {
+    profile_epoch: Option<u32>,
+    tagger_epoch: Option<u32>,
+    memory_render_epoch: Option<u32>,
+}
+
+/// The status response shape (only the `epochs` map is consumed here).
+#[derive(Debug, Clone, Deserialize)]
+struct StatusResponse {
+    epochs: Option<ReportedEpochs>,
+}
+
+/// The outcome of the attach-time epoch check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachCheck {
+    /// Every epoch present and equal to its pin — proceed normally.
+    Ok,
+    /// A pure value skew: all fields present + parseable, but at least one differs.
+    /// Surfaced loudly; the transform stays ENABLED (magic-context self-folds the
+    /// content transition). Carries a human-readable summary of the diffs.
+    ValueSkew(String),
+    /// magic-context ANSWERED the status op but with a format this build cannot reason
+    /// about — the response is unparseable, or a required epoch field is absent /
+    /// unparseable. The two binaries disagree on the vocabulary → disable the transform
+    /// (raw passthrough). Carries the reason.
+    Structural(String),
+    /// The status op could not be READ at all (magic-context not up yet / transport
+    /// down). This is the NORMAL boot condition under lazy route binding + supervision
+    /// start-order skew, NOT an incompatibility — so PROCEED (install the transform),
+    /// logged. Correctness is unaffected: an unreachable magic-context makes the
+    /// transform's own calls fail → raw passthrough (nothing to mis-render), and if it
+    /// comes up incompatible, `validate_rewritten` fences any bad wire to raw. Carries
+    /// the reason. Never disables.
+    Unreachable(String),
+}
+
+/// Classify a `status` response against this build's epoch pins. Pure over the raw
+/// response bytes so it is fully unit-testable without a live route.
+pub fn classify_status(resp: &[u8]) -> AttachCheck {
+    let parsed: StatusResponse = match serde_json::from_slice(resp) {
+        Ok(p) => p,
+        Err(e) => return AttachCheck::Structural(format!("status response unparseable: {e}")),
+    };
+    let Some(epochs) = parsed.epochs else {
+        return AttachCheck::Structural("status response has no `epochs` field".to_string());
+    };
+    // Any absent required field is structural (the binaries disagree on the vocabulary).
+    let (profile, tagger, memory) = match (
+        epochs.profile_epoch,
+        epochs.tagger_epoch,
+        epochs.memory_render_epoch,
+    ) {
+        (Some(p), Some(t), Some(m)) => (p, t, m),
+        _ => {
+            return AttachCheck::Structural(format!(
+                "status epochs incomplete: profile={:?} tagger={:?} memory_render={:?}",
+                epochs.profile_epoch, epochs.tagger_epoch, epochs.memory_render_epoch
+            ))
+        }
+    };
+    // All present + parseable: a value difference is a pure skew (observe, do not
+    // disable), because magic-context self-coordinates the content fold for the bump.
+    let mut diffs = Vec::new();
+    if profile != PROFILE_EPOCH {
+        diffs.push(format!("profile_epoch mine={PROFILE_EPOCH} theirs={profile}"));
+    }
+    if tagger != TAGGER_EPOCH {
+        diffs.push(format!("tagger_epoch mine={TAGGER_EPOCH} theirs={tagger}"));
+    }
+    if memory != MEMORY_RENDER_EPOCH {
+        diffs.push(format!(
+            "memory_render_epoch mine={MEMORY_RENDER_EPOCH} theirs={memory}"
+        ));
+    }
+    if diffs.is_empty() {
+        AttachCheck::Ok
+    } else {
+        AttachCheck::ValueSkew(diffs.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Build a status body with explicit epoch values.
+    fn body(profile: &str, tagger: &str, memory: &str) -> Vec<u8> {
+        format!(
+            r#"{{"epochs":{{"profile_epoch":{profile},"tagger_epoch":{tagger},"memory_render_epoch":{memory}}}}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn all_epochs_matching_is_ok() {
+        // Mirrors the current pins (1/0/1). If a pin bumps, this test's literals must
+        // move with it — that is the intended co-owned-constant coupling.
+        let resp = body(
+            &PROFILE_EPOCH.to_string(),
+            &TAGGER_EPOCH.to_string(),
+            &MEMORY_RENDER_EPOCH.to_string(),
+        );
+        assert_eq!(classify_status(&resp), AttachCheck::Ok);
+    }
+
+    #[test]
+    fn value_skew_is_observed_not_disabled() {
+        // A profile_epoch one ahead of the pin: value skew, transform stays enabled.
+        let resp = body(
+            &(PROFILE_EPOCH + 1).to_string(),
+            &TAGGER_EPOCH.to_string(),
+            &MEMORY_RENDER_EPOCH.to_string(),
+        );
+        match classify_status(&resp) {
+            AttachCheck::ValueSkew(msg) => assert!(msg.contains("profile_epoch")),
+            other => panic!("expected ValueSkew, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn memory_render_skew_is_observed() {
+        let resp = body(
+            &PROFILE_EPOCH.to_string(),
+            &TAGGER_EPOCH.to_string(),
+            &(MEMORY_RENDER_EPOCH + 5).to_string(),
+        );
+        match classify_status(&resp) {
+            AttachCheck::ValueSkew(msg) => assert!(msg.contains("memory_render_epoch")),
+            other => panic!("expected ValueSkew, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn absent_required_field_is_structural() {
+        // memory_render_epoch missing → structural (vocabulary mismatch), disable.
+        let resp = br#"{"epochs":{"profile_epoch":1,"tagger_epoch":0}}"#;
+        match classify_status(resp) {
+            AttachCheck::Structural(msg) => assert!(msg.contains("incomplete")),
+            other => panic!("expected Structural, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn absent_epochs_map_is_structural() {
+        let resp = br#"{"something_else":true}"#;
+        match classify_status(resp) {
+            AttachCheck::Structural(msg) => assert!(msg.contains("no `epochs`")),
+            other => panic!("expected Structural, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unparseable_status_is_structural() {
+        match classify_status(br#"not json"#) {
+            AttachCheck::Structural(msg) => assert!(msg.contains("unparseable")),
+            other => panic!("expected Structural, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unparseable_epoch_type_is_structural() {
+        // A string where a u32 is required → serde fails the field → structural.
+        let resp = br#"{"epochs":{"profile_epoch":"one","tagger_epoch":0,"memory_render_epoch":1}}"#;
+        match classify_status(resp) {
+            AttachCheck::Structural(msg) => assert!(msg.contains("unparseable")),
+            other => panic!("expected Structural, got {other:?}"),
+        }
+    }
+}

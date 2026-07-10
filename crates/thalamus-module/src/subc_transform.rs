@@ -41,9 +41,47 @@ use crate::ck_map::{
     content_fingerprint_ck, is_synthetic, splice_element, strip_transport_cache_directives,
     summary_message,
 };
+use crate::guidance_client::GuidanceCache;
 
-const HARNESS_CLAUDE_CODE: &str = "claude-code";
+pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
 const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
+
+/// Epoch pins for the `claude-code-anthropic` profile: the render-format version
+/// numbers this build expects magic-context to report on its `status` op at attach.
+/// They are the compatibility contract between the two binaries — each names a distinct
+/// format magic-context can render m0/m1 in, and this build only understands one value
+/// of each:
+///   - `PROFILE_EPOCH` (`pe`): the message-composition format version.
+///   - `TAGGER_EPOCH` (`tf`): the tagger-feature format version.
+///   - `MEMORY_RENDER_EPOCH` (`mre`): the m0 memory-block render format version.
+///
+/// Only `pe` and `tf` are sent in the render_config STRING below (that string is an
+/// input to magic-context's per-session fold discipline; `mre` is one magic-context
+/// folds into its own effective config, so this build pins it for the attach check but
+/// does not send it). All three are checked at attach: a STRUCTURAL problem (a field
+/// absent or unparseable) means the binaries cannot agree on the format → disable the
+/// transform, forward raw; a pure VALUE difference (present, parseable, but != the pin)
+/// is logged loudly but does NOT disable — magic-context self-coordinates a
+/// content-only recomposition for every version bump, so the served bytes stay correct
+/// and a difference only means this build's expectations are stale and it should be
+/// rebuilt. Change these ONLY in a deploy coordinated with magic-context.
+pub const PROFILE_EPOCH: u32 = 1;
+pub const TAGGER_EPOCH: u32 = 0;
+pub const MEMORY_RENDER_EPOCH: u32 = 1;
+
+/// Build the render_config v2 string: `{profile}␟{harness}␟pe{pe}␟tf{tf}␟g{g16}`,
+/// U+241F-joined, no spaces. This string is an input to MC's fold discipline (stored
+/// per session as `last_render_config`): any member changing forces one coordinated
+/// HARD fold, so every byte-affecting knob on this side rides in it. `g16` is the
+/// session's frozen guidance content-hash prefix, or `"0"` when the session has no
+/// guidance — it MUST be the same value for every submit of a session's lifetime (the
+/// guidance cache freezes it at first consult), or a mid-session change would force a
+/// spurious fold.
+pub fn build_render_config(guidance_hash16: &str) -> String {
+    format!(
+        "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{PROFILE_EPOCH}\u{241f}tf{TAGGER_EPOCH}\u{241f}g{guidance_hash16}"
+    )
+}
 
 /// One submitted message on the transform wire: the `{mid, ordinal, ck}` envelope
 /// (mid/ordinal are sidecar fields, never part of the rendered CK).
@@ -232,6 +270,11 @@ pub struct SubcTransform {
     /// separate limit is needed here.
     usage_store: UsageStore,
     deadline_stats: Arc<DeadlineStats>,
+    /// The per-session guidance cache. `apply` resolves (fetches + freezes on the
+    /// first turn) the guidance here BEFORE building the render_config, so the `g`
+    /// member and the block the proxy later prepends come from one frozen value. `None`
+    /// when guidance is not wired (the render_config `g` member is then `"0"`).
+    guidance: Option<Arc<GuidanceCache>>,
     /// Opt-in diagnostic: when set, the RAW magic-context TransformResponse bytes are
     /// written here per pass (keyed by the array fingerprint so a response file
     /// correlates 1:1 with the submitted module-request). This is the instrument that
@@ -258,8 +301,18 @@ impl SubcTransform {
             mids,
             usage_store,
             deadline_stats: Arc::new(DeadlineStats::default()),
+            guidance: None,
             response_dump_dir: None,
         }
+    }
+
+    /// Wire the shared per-session guidance cache into the transform. At the top of
+    /// `apply` the transform resolves the frozen `g` member (the render_config guidance
+    /// hash) from it; the proxy forward path holds the SAME cache and prepends the
+    /// corresponding frozen guidance block, so both come from one per-session freeze.
+    pub fn with_guidance(mut self, guidance: Arc<GuidanceCache>) -> Self {
+        self.guidance = Some(guidance);
+        self
     }
 
     /// Enable raw TransformResponse capture into `dir` (a diagnostic instrument; see
@@ -339,6 +392,32 @@ impl Transform for SubcTransform {
     async fn apply(&self, input: &TransformInput) -> TransformResult {
         let agent_id = input.agent_id.as_deref();
 
+        // Step 0: resolve (fetch + freeze on the session's first turn) the guidance
+        // `g` member BEFORE building the render_config. Keyed on the bare wire
+        // session-id (the value the proxy forward path also reads under), so the `g`
+        // member here and the block the proxy prepends come from one frozen value for
+        // the whole session — the freeze is idempotent per session. `"0"` when no
+        // guidance is wired or the fetch failed (lifetime-none for this session).
+        //
+        // SESSION-STICKY, NOT per-request-gated (magic-context requirement): `g` is an
+        // input to magic-context's fold IDENTITY (meta.last_render_config), and it folds
+        // on any render_config identity change. So `g` must be the SAME string on every
+        // transform for this conversation key — including a string-system side-request.
+        // Gating `g` on the per-request system shape would make it alternate
+        // g<hash>/g0 turn-over-turn and force a HARD m0 rebuild on every alternation
+        // (the exact cache churn the epoch machinery prevents). The WIRE prepend is
+        // gated per-request (a string-system request gets no prepend), but that is
+        // DECOUPLED from `g`: magic-context's output never embeds guidance (the gateway
+        // adds it at system level), so submitting g<hash> without a wire prepend
+        // desyncs nothing on its side.
+        let guidance_hash16 = match &self.guidance {
+            Some(g) => {
+                g.resolve_frozen(&input.session_id, input.project_root.as_deref())
+                    .await
+            }
+            None => "0".to_string(),
+        };
+
         // A degrade before the lineage is resolved still needs a scope key for the
         // LKG lookup: use the CURRENT lineage key (a read-only epoch lookup, no switch
         // detection — a pre-decode failure is never a lineage switch). `None` only if
@@ -410,7 +489,7 @@ impl Transform for SubcTransform {
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
             session_id: &key,
-            render_config: format!("{SERIALIZER_PROFILE}\u{241f}claude-code"),
+            render_config: build_render_config(&guidance_hash16),
             full_array_fingerprint: Some(fingerprint.clone()),
             messages,
             usage: usage.map(|u| WireUsage {

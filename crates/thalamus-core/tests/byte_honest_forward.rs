@@ -147,6 +147,8 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         decision_log: thalamus_core::DecisionLog::disabled(),
         context_1m_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         connection_semaphore: default_connection_semaphore(),
+        // No guidance provider: this test asserts the pure byte-honest pass-through.
+        guidance: thalamus_core::empty_guidance_slot(),
     };
     tokio::spawn(async move {
         let _ = run_listener(listener, state).await;
