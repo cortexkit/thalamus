@@ -154,8 +154,9 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
 }
 
 /// Send a raw HTTP/1.1 POST through the proxy and return (status line + headers,
-/// body bytes, whether the two SSE events arrived as separate reads).
-async fn drive_request(proxy_port: u16, body: &[u8]) -> (String, Vec<u8>, bool) {
+/// body bytes, whether both SSE events arrived, whether the first arrived before
+/// the delayed second event).
+async fn drive_request(proxy_port: u16, body: &[u8]) -> (String, Vec<u8>, bool, bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
@@ -174,17 +175,23 @@ async fn drive_request(proxy_port: u16, body: &[u8]) -> (String, Vec<u8>, bool) 
     stream.write_all(body).await.unwrap();
     stream.flush().await.unwrap();
 
-    // Read the first chunk, then check that a second read is needed for the second
-    // event (streaming, not buffered). We read incrementally.
+    // Read incrementally and record whether the first event is observed before the
+    // delayed second event. A buffering proxy would return both markers together,
+    // making this value false.
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    let mut reads_with_data = 0;
+    let mut first_frame_seen = false;
+    let mut first_frame_before_second = false;
     while let Ok(n) = stream.read(&mut tmp).await {
         if n == 0 {
             break;
         }
-        reads_with_data += 1;
         buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        if !first_frame_seen && text.contains("message_start") {
+            first_frame_seen = true;
+            first_frame_before_second = !text.contains("message_stop");
+        }
     }
     let text = String::from_utf8_lossy(&buf);
     let header_end = text.find("\r\n\r\n").unwrap();
@@ -202,8 +209,7 @@ async fn drive_request(proxy_port: u16, body: &[u8]) -> (String, Vec<u8>, bool) 
         let bt = String::from_utf8_lossy(&body_bytes);
         bt.contains("message_start") && bt.contains("message_stop")
     };
-    let _ = reads_with_data;
-    (head, body_bytes, both_events)
+    (head, body_bytes, both_events, first_frame_before_second)
 }
 
 /// Minimal HTTP/1.1 chunked-transfer decoder for the test's client leg.
@@ -234,7 +240,8 @@ async fn forwards_request_verbatim_and_streams_sse_back() {
     let (proxy_port, capture_dir) = spawn_proxy(upstream_port).await;
 
     let request_body = br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
-    let (head, resp_body, both_events) = drive_request(proxy_port, request_body).await;
+    let (head, resp_body, both_events, first_frame_before_second) =
+        drive_request(proxy_port, request_body).await;
 
     // --- 1. upstream received the body VERBATIM
     let rec = record
@@ -260,6 +267,10 @@ async fn forwards_request_verbatim_and_streams_sse_back() {
         "content-type preserved: {head}"
     );
     assert!(both_events, "both SSE events must reach the client");
+    assert!(
+        first_frame_before_second,
+        "the first SSE frame must arrive before the delayed second frame"
+    );
 
     // --- 3. captured to disk verbatim
     let req_body_capture = std::fs::read(capture_dir.join("000-req-body")).unwrap();
