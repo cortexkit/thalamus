@@ -657,10 +657,21 @@ fn boot_lkg_store(
         Ok(store) => {
             // Self-check: write then read a sentinel under a reserved boot session,
             // proving the migrated table + single-writer lease are live end-to-end.
+            //
+            // The sentinel key is UNIQUE PER BOOT (`__self_check__:<now_ms>`), NOT a
+            // fixed key. A fixed key persists across restarts, and `put`'s upsert does
+            // NOT refresh `created_at_ms`, so on any restart >SERVE_RETRY_TTL_MS after
+            // the first boot the immediate read-back would hit the serve-age bound in
+            // `get` (which deletes + returns None for an aged entry) and fail the
+            // self-check spuriously — a liveness probe must not be subject to the
+            // serve-retry TTL. A fresh per-boot key is always inserted with
+            // `created_at_ms == now`, so the read-back is always age ~0. Old per-boot
+            // sentinels are bounded by the existing per-session LRU cap + 24h TTL.
             let now = now_ms_i64();
+            let check_key = format!("__self_check__:{now}");
             let check = store
-                .put("__thalamus_boot__", "__self_check__", b"ok", 200, now)
-                .and_then(|_| store.get("__thalamus_boot__", "__self_check__", now));
+                .put("__thalamus_boot__", &check_key, b"ok", 200, now)
+                .and_then(|_| store.get("__thalamus_boot__", &check_key, now));
             match check {
                 Ok(Some(entry)) if entry.transformed == b"ok" => (
                     LkgBootReport {

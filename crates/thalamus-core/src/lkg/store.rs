@@ -416,6 +416,46 @@ mod tests {
     }
 
     #[test]
+    fn boot_self_check_pattern_survives_a_restart_past_the_serve_ttl() {
+        // Regression: the boot self-check is a write-then-read liveness probe. A FIXED
+        // sentinel key persists across restarts, and put's upsert does not refresh
+        // created_at_ms, so a restart >SERVE_RETRY_TTL_MS after the first boot would hit
+        // the serve-age bound on read-back and fail spuriously. A UNIQUE-PER-BOOT key is
+        // always inserted fresh (created_at == now), so its read-back always succeeds
+        // regardless of how long the process has been alive or how old prior sentinels
+        // are. This test proves the per-boot-key pattern and pins the bug it fixes.
+        let (dir, store) = open("boot-self-check");
+        let first_boot = 1_000_000_i64;
+
+        // Boot 1: fresh per-boot key, immediate read-back passes.
+        let key1 = format!("__self_check__:{first_boot}");
+        store.put("__boot__", &key1, b"ok", 200, first_boot).unwrap();
+        assert_eq!(
+            store.get("__boot__", &key1, first_boot).unwrap().unwrap().transformed,
+            b"ok"
+        );
+
+        // Boot 2, well past the serve TTL: a NEW per-boot key still self-checks clean.
+        let later = first_boot + SERVE_RETRY_TTL_MS + 60_000;
+        let key2 = format!("__self_check__:{later}");
+        store.put("__boot__", &key2, b"ok", 200, later).unwrap();
+        assert_eq!(
+            store.get("__boot__", &key2, later).unwrap().unwrap().transformed,
+            b"ok",
+            "a fresh per-boot sentinel must read back clean no matter the uptime"
+        );
+
+        // Contrast — the OLD bug: re-reading the FIRST boot's key at the later time hits
+        // the serve-age bound and returns None (this is exactly the spurious self-check
+        // failure the per-boot key avoids).
+        assert!(
+            store.get("__boot__", &key1, later).unwrap().is_none(),
+            "a fixed sentinel re-read past the serve bound returns None — the bug"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn get_rejects_entry_past_serve_retry_ttl_by_created_at() {
         let (dir, store) = open("serve-ttl");
         let created = 1_000_000_i64;
