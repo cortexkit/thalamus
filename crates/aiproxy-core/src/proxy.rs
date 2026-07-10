@@ -42,6 +42,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
@@ -321,6 +322,8 @@ pub struct ProxyState {
     /// empirically derived), so this counter makes a 1M session observable the instant it
     /// appears — the signal to derive and promote its real ceiling from live data.
     pub context_1m_seen: Arc<AtomicU64>,
+    /// Limits concurrent in-flight connection handlers (defense in depth on loopback).
+    pub connection_semaphore: Arc<Semaphore>,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -333,16 +336,55 @@ pub fn empty_pipeline_slot() -> PipelineSlot {
     Arc::new(std::sync::RwLock::new(None))
 }
 
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const MAX_CONCURRENT_CONNECTIONS_ENV: &str = "AIPROXY_MAX_CONCURRENT_CONNECTIONS";
+
+/// Default bounded concurrency for accepted TCP connections.
+pub fn default_connection_semaphore() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(max_concurrent_connections()))
+}
+
+fn max_concurrent_connections() -> usize {
+    std::env::var(MAX_CONCURRENT_CONNECTIONS_ENV)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_CONNECTIONS)
+}
+
 /// Run the proxy accept loop on `listener` until it errors. Each accepted
 /// connection is served concurrently; a per-connection error is recorded to the
 /// failure sink and does not stop the listener.
 pub async fn run_listener(listener: TcpListener, state: ProxyState) -> std::io::Result<()> {
+    let mut accept_backoff = Duration::from_millis(50);
+    const ACCEPT_BACKOFF_CAP: Duration = Duration::from_secs(1);
     loop {
-        let (stream, _peer) = listener.accept().await?;
-        let state = state.clone();
-        tokio::spawn(async move {
-            serve_connection(stream, state).await;
-        });
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                accept_backoff = Duration::from_millis(50);
+                let state = state.clone();
+                let permit = state
+                    .connection_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("connection semaphore closed");
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve_connection(stream, state).await;
+                });
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if let Ok(mut sink) = state.failure.lock() {
+                    sink.fail(format!("listener accept: {e}"));
+                }
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_CAP);
+            }
+        }
     }
 }
 
@@ -371,7 +413,7 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
     match forward(req, &state).await {
         Ok(resp) => resp,
-        Err(ForwardError::Local(resp)) => resp,
+        Err(ForwardError::Local(resp)) => *resp,
         Err(ForwardError::Upstream(reason)) => {
             if let Ok(mut sink) = state.failure.lock() {
                 sink.fail(reason.clone());
@@ -386,7 +428,7 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
 }
 
 enum ForwardError {
-    Local(Response<ProxyBody>),
+    Local(Box<Response<ProxyBody>>),
     Upstream(String),
 }
 
@@ -419,7 +461,7 @@ async fn forward(
         REQUEST_BODY_READ_TIMEOUT,
     )
     .await
-    .map_err(|err| ForwardError::Local(rejected_request(err)))?;
+    .map_err(|err| ForwardError::Local(Box::new(rejected_request(err))))?;
 
     // Capture the inbound request (headers in wire order). Sensitive values are
     // redacted in the capture copy only; forwarding uses `parts.headers` verbatim.
@@ -657,7 +699,14 @@ async fn forward(
         state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
     }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        lkg_plan.map(|plan| (store.clone(), plan.scope_key.clone(), request_context_limit))
+        lkg_plan.map(|plan| {
+            (
+                store.clone(),
+                plan.scope_key.clone(),
+                request_context_limit,
+                store.allocate_sequence(),
+            )
+        })
     });
     let tee = TeeBody::new(
         resp_body,
@@ -905,7 +954,7 @@ pub struct TeeBody<B = Incoming> {
     /// using the third element as the context-limit denominator. Keying on the scope
     /// key (not the bare session-id) is what keeps a subagent's / a post-`/clear`
     /// lineage's fill separate from the parent's.
-    usage_record: Option<(UsageStore, String, u64)>,
+    usage_record: Option<(UsageStore, String, u64, u64)>,
 }
 
 enum StreamOutcome {
@@ -920,7 +969,7 @@ impl<B> TeeBody<B> {
         exchange_id: Option<u64>,
         status: u16,
         resp_headers: Vec<(String, String)>,
-        usage_record: Option<(UsageStore, String, u64)>,
+        usage_record: Option<(UsageStore, String, u64, u64)>,
     ) -> Self {
         Self {
             upstream,
@@ -972,7 +1021,7 @@ impl<B> TeeBody<B> {
         // history to include. Ignore partial or error-flushed 200s because those
         // are only diagnostic captures.
         if self.status == 200 && matches!(outcome, StreamOutcome::CleanEof) {
-            if let Some((store, scope_key, context_limit)) = &self.usage_record {
+            if let Some((store, scope_key, context_limit, sequence)) = &self.usage_record {
                 let enc = self.content_encoding().map(|s| s.to_string());
                 store.record_from_response(
                     scope_key,
@@ -980,8 +1029,17 @@ impl<B> TeeBody<B> {
                     enc.as_deref(),
                     *context_limit,
                     now_ms() as i64,
+                    *sequence,
                 );
             }
+        }
+    }
+}
+
+impl<B> Drop for TeeBody<B> {
+    fn drop(&mut self) {
+        if !self.flushed {
+            self.flush_capture(StreamOutcome::UpstreamError);
         }
     }
 }
@@ -1240,6 +1298,7 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1317,6 +1376,7 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1456,6 +1516,7 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
         };
 
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1500,6 +1561,124 @@ mod tests {
         );
         let _ = fs::remove_dir_all(capture_dir);
         let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[tokio::test]
+    async fn listener_survives_transient_accept_error() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyListener {
+            fail_once: AtomicBool,
+            inner: TcpListener,
+        }
+
+        impl FlakyListener {
+            async fn accept(&self) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+                if self
+                    .fail_once
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                }
+                self.inner.accept().await
+            }
+        }
+
+        let inner = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = inner.local_addr().unwrap().port();
+        let flaky = Arc::new(FlakyListener {
+            fail_once: AtomicBool::new(false),
+            inner,
+        });
+        let capture_dir = temp_capture_dir("accept-retry");
+        let state = ProxyState {
+            upstream: Upstream::http_loopback(1),
+            client: build_upstream_client(),
+            capture: CaptureSink::to_dir(&capture_dir),
+            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: None,
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+        };
+        let flaky_run = Arc::clone(&flaky);
+        let state_run = state.clone();
+        let serve = tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(50);
+            loop {
+                match flaky_run.accept().await {
+                    Ok((stream, _)) => {
+                        backoff = Duration::from_millis(50);
+                        let state = state_run.clone();
+                        let permit = state
+                            .connection_semaphore
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .unwrap();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            serve_connection(stream, state).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = TcpStream::connect(("127.0.0.1", port)).await;
+        serve.abort();
+        let _ = fs::remove_dir_all(capture_dir);
+    }
+
+    #[tokio::test]
+    async fn connection_semaphore_limits_concurrent_handlers() {
+        std::env::set_var(MAX_CONCURRENT_CONNECTIONS_ENV, "1");
+        let sem = default_connection_semaphore();
+        let permit1 = sem.clone().acquire_owned().await.unwrap();
+        let wait = tokio::time::timeout(
+            Duration::from_millis(200),
+            sem.clone().acquire_owned(),
+        )
+        .await;
+        assert!(wait.is_err(), "second connection should wait on the semaphore");
+        drop(permit1);
+        std::env::remove_var(MAX_CONCURRENT_CONNECTIONS_ENV);
+    }
+
+    #[tokio::test]
+    async fn tee_body_drop_flushes_partial_capture() {
+        use http_body_util::BodyExt;
+
+        let dir = temp_capture_dir("tee-drop");
+        let capture = CaptureSink::to_dir(&dir);
+        let exchange_id = capture.next_exchange().unwrap();
+        let data = Bytes::from_static(b"partial-bytes");
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            data.clone(),
+        ))]));
+        let mut tee = TeeBody::new(
+            upstream,
+            capture.clone(),
+            Some(exchange_id),
+            200,
+            vec![("content-type".to_string(), "text/plain".to_string())],
+            None,
+        );
+        let _ = tee.frame().await.unwrap().unwrap();
+        drop(tee);
+        let captured = fs::read(dir.join("000-resp-body")).unwrap();
+        assert_eq!(captured, data.as_ref());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1565,6 +1744,7 @@ mod tests {
                 usage_store.clone(),
                 scope_key.to_string(),
                 DEFAULT_CONTEXT_LIMIT_TOKENS,
+                1,
             )),
         );
 

@@ -19,7 +19,7 @@ use std::{
 };
 
 use aiproxy_core::{
-    build_upstream_client,
+    build_upstream_client, default_connection_semaphore,
     capture::CaptureSink,
     failure::FailureSink,
     proxy::{run_listener, ProxyState, Upstream},
@@ -146,6 +146,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         subagent_parse_miss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         decision_log: aiproxy_core::DecisionLog::disabled(),
         context_1m_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        connection_semaphore: default_connection_semaphore(),
     };
     tokio::spawn(async move {
         let _ = run_listener(listener, state).await;
