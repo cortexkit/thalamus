@@ -279,6 +279,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         capture_dir: config.capture_dir.as_ref().map(|d| d.display().to_string()),
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
+        transform_configured: config.transform_target.is_some(),
+        value_leg: Mutex::new(None),
+        value_leg_detail: Mutex::new(None),
         lkg: Mutex::new(None),
         transform_stats: Mutex::new(None),
         lkg_stats: Mutex::new(None),
@@ -350,12 +353,64 @@ struct LkgBootReport {
 }
 
 /// A read-only snapshot source for `proxy.status`.
+/// Why the value leg (the compaction transform plane) is not installed, when a
+/// transform IS configured. The token is the FIRST class in the health detail so fleet
+/// tooling can key on it without parsing prose. `Installed` means the pipeline is live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueLeg {
+    /// The transform pipeline is installed and serving.
+    Installed,
+    /// The LKG store boot self-check failed → no store → no pipeline (the transform's
+    /// mid sidecar shares the leased store, so a dead store means no compaction).
+    LkgBootFailed,
+    /// The transform consumer connection (or its mid-store handle) could not be stood
+    /// up — the route to magic-context is not established.
+    ConsumerConnectFailed,
+    /// The attach-time epoch check found a STRUCTURAL mismatch (magic-context speaks a
+    /// render format this build cannot reason about) → transform deliberately disabled.
+    AttachEpochMismatch,
+}
+
+/// A transform-install failure carrying its value-leg CLASS, so the caller records the
+/// right health token without string-matching the message.
+struct InstallFailure {
+    leg: ValueLeg,
+    message: String,
+}
+
+impl ValueLeg {
+    /// The stable first-token class for the health detail / status snapshot.
+    fn token(&self) -> &'static str {
+        match self {
+            ValueLeg::Installed => "installed",
+            ValueLeg::LkgBootFailed => "lkg_boot_failed",
+            ValueLeg::ConsumerConnectFailed => "consumer_connect_failed",
+            ValueLeg::AttachEpochMismatch => "attach_epoch_mismatch",
+        }
+    }
+}
+
 struct StatusView {
     listen: String,
     bound_addr: String,
     capture_dir: Option<String>,
     state_path: String,
     failure: Arc<Mutex<FailureSink>>,
+    /// Whether a transform is configured at all (transform_target set). When false,
+    /// there is no value leg to be off — raw passthrough is the whole contract, so a
+    /// missing pipeline is NOT degraded.
+    transform_configured: bool,
+    /// The value-leg (transform plane) liveness, set once the install path resolves.
+    /// `Installed` when the pipeline is live; a non-`Installed` value (with a transform
+    /// configured) is a DEGRADED condition surfaced with its class token, so a silently
+    /// off value leg (LKG boot fail, consumer connect fail, structural attach mismatch)
+    /// is a first-class health signal, not an inference from empty decision logs. `None`
+    /// until the install path runs (the brief pre-install window).
+    value_leg: Mutex<Option<ValueLeg>>,
+    /// The human-readable tail appended after the value-leg class token (e.g. the
+    /// underlying error message), or empty. Kept separate from the token so the token
+    /// stays a clean machine-keyable class.
+    value_leg_detail: Mutex<Option<String>>,
     /// Filled after HELLO_ACK when the LKG store boot completes.
     lkg: Mutex<Option<LkgBootReport>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
@@ -395,7 +450,46 @@ impl StatusView {
     /// was still serving. The proxy never reports `Failing` while it can answer the
     /// probe, because answering means it can still serve. Full detail rides the
     /// `metrics` snapshot regardless of status.
+    /// Record the value-leg (transform plane) liveness. `detail` is an optional
+    /// human-readable tail appended after the class token in the health string.
+    fn set_value_leg(&self, leg: ValueLeg, detail: Option<String>) {
+        if let Ok(mut slot) = self.value_leg.lock() {
+            *slot = Some(leg);
+        }
+        if let Ok(mut slot) = self.value_leg_detail.lock() {
+            *slot = detail.map(|d| format!(" ({d})"));
+        }
+    }
+
     fn health(&self) -> (HealthStatus, Option<String>) {
+        // The value leg (transform plane) is the primary health axis when a transform is
+        // configured: it can be OFF while the LKG store is fine (a consumer-connect
+        // failure or a structural attach-epoch mismatch), and the old health() reflected
+        // only the store, so those cases surfaced as OK while the value leg was silently
+        // dead. Report Degraded (never Failing — the listener still serves raw, and an
+        // auto-restart would kill in-flight streams to heal an off-wire plane) with the
+        // class token FIRST so fleet tooling keys on it without parsing prose.
+        if self.transform_configured {
+            match self.value_leg.lock().ok().and_then(|g| *g) {
+                Some(ValueLeg::Installed) => return (HealthStatus::Ok, None),
+                Some(off) => {
+                    let detail = self
+                        .value_leg_detail
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    return (
+                        HealthStatus::Degraded,
+                        Some(format!("value leg off: {}{}", off.token(), detail)),
+                    );
+                }
+                // Pre-install window (or a lock error): fall through to the store check.
+                None => {}
+            }
+        }
+        // No transform configured (raw passthrough is the whole contract), or the value
+        // leg is not yet resolved: a dead LKG store is still Degraded on its own.
         match self.lkg.lock().ok().and_then(|g| g.clone()) {
             Some(report) if !report.ok => (
                 HealthStatus::Degraded,
@@ -428,6 +522,12 @@ impl StatusView {
                 "descriptor_source": r.descriptor_source,
                 "error": r.error,
             })),
+            // First-class value-leg (transform plane) liveness — a transform can be OFF
+            // while lkg.ok=true, so this is not inferable from the lkg block alone.
+            "transform_configured": self.transform_configured,
+            "transform_installed": self.value_leg.lock().ok().and_then(|g| *g)
+                .map(|v| v == ValueLeg::Installed),
+            "value_leg": self.value_leg.lock().ok().and_then(|g| *g).map(|v| v.token()),
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
                 let (rewritten, passthrough, unavailable, raw_only_fence, splice_unsafe) = s.snapshot();
                 json!({
@@ -529,6 +629,13 @@ where
     if let Ok(mut slot) = status.lkg.lock() {
         *slot = Some(boot.clone());
     }
+    // A failed LKG boot means no store → no transform pipeline (the mid sidecar shares
+    // the leased store). Mark the value leg off with its class so health surfaces it,
+    // rather than only the lkg block reflecting it. Only meaningful when a transform is
+    // configured (else raw passthrough is the whole contract).
+    if !boot.ok && config.transform_target.is_some() {
+        status.set_value_leg(ValueLeg::LkgBootFailed, boot.error.clone());
+    }
 
     // LKG boot failure is NOT fatal. The proxy's core function is forwarding, and
     // raw passthrough still serves it; aborting here would cut the harness off from
@@ -598,11 +705,18 @@ where
                         if let Ok(mut slot) = pipeline_slot.write() {
                             *slot = Some(Arc::new(pipeline));
                         }
+                        // The value leg is live — record it so health() reports Ok on the
+                        // transform axis (a ValueSkew still installs, so it is Installed).
+                        status.set_value_leg(ValueLeg::Installed, None);
                     }
-                    Err(e) => {
+                    Err(InstallFailure { leg, message }) => {
+                        // The transform did not install — record the CLASS so health()
+                        // surfaces the value leg as Degraded with a machine-keyable token,
+                        // instead of it being silently off with health reading Ok.
                         if let Ok(mut sink) = failure.lock() {
-                            sink.fail(format!("transform consumer connect: {e}"));
+                            sink.fail(format!("transform install failed: {message}"));
                         }
+                        status.set_value_leg(leg, Some(message));
                     }
                 }
             }
@@ -767,12 +881,15 @@ async fn install_pipeline(
         Option<Arc<GuidanceCache>>,
         AttachCheck,
     ),
-    ModuleError,
+    InstallFailure,
 > {
     let consumer = Arc::new(
         SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
             .await
-            .map_err(|e| ModuleError::Message(format!("consumer connect: {e}")))?,
+            .map_err(|e| InstallFailure {
+                leg: ValueLeg::ConsumerConnectFailed,
+                message: format!("consumer connect: {e}"),
+            })?,
     );
     // Attach-time compatibility belt: read magic-context's `status` epochs and
     // classify them against this build's pins. A STRUCTURAL problem (unreadable status
@@ -796,9 +913,10 @@ async fn install_pipeline(
         // vocabulary. Disable the transform (raw passthrough) rather than risk a
         // mis-rendered fold.
         AttachCheck::Structural(reason) => {
-            return Err(ModuleError::Message(format!(
-                "attach epoch check structural mismatch (transform disabled): {reason}"
-            )));
+            return Err(InstallFailure {
+                leg: ValueLeg::AttachEpochMismatch,
+                message: format!("attach epoch check structural mismatch (transform disabled): {reason}"),
+            });
         }
         // UNREACHABLE: the status op could not be read (magic-context not up yet /
         // transport down) — the NORMAL boot condition under lazy route binding +
@@ -812,8 +930,10 @@ async fn install_pipeline(
         }
         AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
     }
-    let mids = MidStore::from_shared(lkg.shared_store())
-        .map_err(|e| ModuleError::Message(format!("mid store open: {e:?}")))?;
+    let mids = MidStore::from_shared(lkg.shared_store()).map_err(|e| InstallFailure {
+        leg: ValueLeg::ConsumerConnectFailed,
+        message: format!("mid store open: {e:?}"),
+    })?;
     // One guidance cache, shared: the transform reads its frozen `g` member when it
     // builds the render_config, and the proxy forward path reads the SAME frozen block
     // to prepend — one freeze per session drives both, or the render_config and the
@@ -1350,6 +1470,9 @@ mod tests {
             capture_dir: None,
             state_path: dir.join("failure.json").display().to_string(),
             failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
+            transform_configured: false,
+            value_leg: Mutex::new(None),
+            value_leg_detail: Mutex::new(None),
             lkg: Mutex::new(lkg),
             transform_stats: Mutex::new(None),
             lkg_stats: Mutex::new(None),
@@ -1531,6 +1654,50 @@ mod tests {
         let (status, detail) = status_with_lkg(Some(boot(false, Some("lease contended")))).health();
         assert_eq!(status, HealthStatus::Degraded);
         assert_eq!(detail.as_deref(), Some("lease contended"));
+    }
+
+    #[test]
+    fn health_degraded_when_value_leg_off_despite_lkg_ok() {
+        // The gap this fix closes: the transform plane can be OFF while the LKG store is
+        // fine (a consumer-connect failure or a structural attach-epoch mismatch), and
+        // the old health() reflected only the store → OK while the value leg was silently
+        // dead. Now a configured-but-not-installed transform is Degraded with the class
+        // token FIRST (machine-keyable), never Failing.
+        for (leg, tok) in [
+            (ValueLeg::ConsumerConnectFailed, "consumer_connect_failed"),
+            (ValueLeg::AttachEpochMismatch, "attach_epoch_mismatch"),
+            (ValueLeg::LkgBootFailed, "lkg_boot_failed"),
+        ] {
+            let mut s = status_with_lkg(Some(boot(true, None))); // LKG healthy
+            s.transform_configured = true;
+            s.set_value_leg(leg, Some("why".into()));
+            let (status, detail) = s.health();
+            assert_eq!(status, HealthStatus::Degraded, "{tok} must be Degraded");
+            let d = detail.expect("detail present");
+            assert!(
+                d.starts_with(&format!("value leg off: {tok}")),
+                "class token first, got {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_ok_when_value_leg_installed() {
+        let mut s = status_with_lkg(Some(boot(true, None)));
+        s.transform_configured = true;
+        s.set_value_leg(ValueLeg::Installed, None);
+        let (status, detail) = s.health();
+        assert_eq!(status, HealthStatus::Ok);
+        assert!(detail.is_none());
+    }
+
+    #[test]
+    fn health_ok_when_no_transform_configured_and_pipeline_absent() {
+        // A pure passthrough deployment (no transform_target) has no value leg to be
+        // off — a missing pipeline is the whole contract, not degraded.
+        let s = status_with_lkg(Some(boot(true, None))); // transform_configured = false
+        let (status, _) = s.health();
+        assert_eq!(status, HealthStatus::Ok);
     }
 
     fn status_with_instances(map: Option<InstanceMap>) -> StatusView {
