@@ -12,7 +12,8 @@
 //! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
 //!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
 //!   - CallError NotSent/OutcomeUnknown → Unavailable.
-//!   - CallError Module → RawOnlyFence (handler rejected the request on correctness grounds).
+//!   - CallError Module code `transform_unavailable` → Unavailable; code
+//!     `transform_failed` or an unknown code → RawOnlyFence.
 //!   - need_full_sync → Unavailable (the transform could not answer).
 //!   - a tripwire mismatch / unsupported summary shape / malformed response →
 //!     RawOnlyFence (forward only the current raw request; never replay LKG).
@@ -178,14 +179,19 @@ where
     let started = Instant::now();
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
-        // A module-handler rejection means the transform ran and rejected this
-        // request on correctness grounds (for example, block identity drift). That
-        // is not a transport outage: replaying last-known-good could fork the
-        // transform's durable view, so the only safe degrade is raw-only.
-        Ok(Err(CallError::Module(err))) => Err(TransformOutcome::RawOnlyFence(format!(
-            "transform error: {} — {}",
-            err.code, err.message
-        ))),
+        // A module Error frame can mean either a handler-signaled outage or a
+        // correctness rejection. Only the explicit outage code may replay LKG. The
+        // known correctness code and unknown future codes take the raw-only side,
+        // because losing replay is safe while replaying LKG on a correctness
+        // rejection can silently fork the transform's durable view.
+        Ok(Err(CallError::Module(err))) => {
+            let reason = format!("transform error: {} — {}", err.code, err.message);
+            match err.code.as_str() {
+                "transform_unavailable" => Err(TransformOutcome::Unavailable(reason)),
+                "transform_failed" => Err(TransformOutcome::RawOnlyFence(reason)),
+                _ => Err(TransformOutcome::RawOnlyFence(reason)),
+            }
+        }
         Ok(Err(other)) => {
             // Attribute a deadline trip to its tier: an error at/after the budget is
             // the deadline firing (nonemergency trip = wedge caught; emergency trip =
@@ -1251,14 +1257,15 @@ mod tests {
         assert_eq!(emergency, 0);
     }
 
-    #[tokio::test]
-    async fn module_error_rejections_are_raw_only_fences() {
+    async fn module_error_outcome(code: &str, message: &str) -> TransformOutcome {
         let stats = DeadlineStats::default();
-        let outcome = call_with_budget(
-            async {
+        let code = code.to_string();
+        let message = message.to_string();
+        call_with_budget(
+            async move {
                 Err::<Vec<u8>, CallError>(CallError::Module(subc_protocol::ErrorBody {
-                    code: "transform_failed".into(),
-                    message: "CK message block identity drift".into(),
+                    code,
+                    message,
                 }))
             },
             Duration::from_secs(1),
@@ -1266,13 +1273,57 @@ mod tests {
             &stats,
         )
         .await
-        .expect_err("module-handler rejection must fail open");
+        .expect_err("module Error frame must fail open")
+    }
+
+    #[tokio::test]
+    async fn module_error_rejections_are_raw_only_fences() {
+        let outcome =
+            module_error_outcome("transform_failed", "CK message block identity drift").await;
 
         match outcome {
             TransformOutcome::RawOnlyFence(reason) => {
                 assert!(reason.contains("transform_failed"), "preserves code: {reason}");
                 assert!(
                     reason.contains("CK message block identity drift"),
+                    "preserves message: {reason}"
+                );
+            }
+            other => panic!("expected RawOnlyFence, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transform_unavailable_module_error_is_lkg_eligible_unavailable() {
+        let outcome = module_error_outcome("transform_unavailable", "transform is down").await;
+
+        match outcome {
+            TransformOutcome::Unavailable(reason) => {
+                assert!(
+                    reason.contains("transform_unavailable"),
+                    "preserves code: {reason}"
+                );
+                assert!(
+                    reason.contains("transform is down"),
+                    "preserves message: {reason}"
+                );
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_module_error_code_is_raw_only_fence() {
+        let outcome = module_error_outcome("some_new_code", "new rejection class").await;
+
+        match outcome {
+            TransformOutcome::RawOnlyFence(reason) => {
+                assert!(
+                    reason.contains("some_new_code"),
+                    "preserves code: {reason}"
+                );
+                assert!(
+                    reason.contains("new rejection class"),
                     "preserves message: {reason}"
                 );
             }
