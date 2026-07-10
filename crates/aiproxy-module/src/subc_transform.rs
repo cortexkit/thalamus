@@ -12,7 +12,7 @@
 //! Degrade (never fails the turn, feeds aiproxy-core's decide_forward):
 //!   - DecodeError (structural garbage — real CC never produces it) → Unavailable.
 //!   - CallError NotSent/OutcomeUnknown → Unavailable.
-//!   - CallError Module code `transform_unavailable` → Unavailable; code
+//!   - CallError Module code `store_unavailable` → Unavailable; code
 //!     `transform_failed` or an unknown code → RawOnlyFence.
 //!   - need_full_sync → Unavailable (the transform could not answer).
 //!   - a tripwire mismatch / unsupported summary shape / malformed response →
@@ -180,14 +180,18 @@ where
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
         // A module Error frame can mean either a handler-signaled outage or a
-        // correctness rejection. Only the explicit outage code may replay LKG. The
-        // known correctness code and unknown future codes take the raw-only side,
-        // because losing replay is safe while replaying LKG on a correctness
-        // rejection can silently fork the transform's durable view.
+        // correctness rejection. Only the explicit outage code may replay LKG:
+        // `store_unavailable` is magic-context's storage-down signal (the module
+        // answered but cannot serve state). `transform_failed` is a correctness
+        // rejection, and unknown future codes take the raw-only side too, because
+        // losing replay is safe while replaying LKG on a correctness rejection can
+        // silently fork the transform's durable view. A module that is down entirely
+        // never produces a Module frame — that arrives transport-tier (NotSent /
+        // OutcomeUnknown) and stays Unavailable below.
         Ok(Err(CallError::Module(err))) => {
             let reason = format!("transform error: {} — {}", err.code, err.message);
             match err.code.as_str() {
-                "transform_unavailable" => Err(TransformOutcome::Unavailable(reason)),
+                "store_unavailable" => Err(TransformOutcome::Unavailable(reason)),
                 "transform_failed" => Err(TransformOutcome::RawOnlyFence(reason)),
                 _ => Err(TransformOutcome::RawOnlyFence(reason)),
             }
@@ -530,21 +534,25 @@ fn plan_outcome(
             assigned[wire_boundary - 1].ordinal
         ));
     }
-    // boundary_id is MC's flat block anchor (`mid#content_block_index`). When MC
-    // includes it, it must name the final content block of the last covered message;
-    // otherwise coverage and the returned anchor disagree about where the fold ended.
+    // boundary_id is MC's flat block anchor (`mid#content_block_index`, index
+    // 0-based over the message's CK content array). When MC includes it, its mid
+    // must name the last covered message — otherwise coverage and the returned
+    // anchor disagree about where the fold ended. The block index is deliberately
+    // NOT pinned to the last block: MC mints the anchor over the message's
+    // non-synthetic blocks (original indices kept) and falls back to `mid#0` on
+    // zero-usable-block edges, so a trailing synthetic block yields a valid
+    // non-last index. Requiring it to parse keeps the anchor well-formed without
+    // false-fencing those edges.
     if wire_boundary > 0 {
         if let Some(boundary_id) = resp.boundary_id.as_deref() {
-            let boundary_index = wire_boundary - 1;
-            let Some(block_index) = conversation[boundary_index].content.len().checked_sub(1) else {
-                return TransformOutcome::RawOnlyFence(
-                    "boundary_id present but the covered boundary message has no content blocks".into(),
-                );
-            };
-            let expected = format!("{}#{block_index}", assigned[boundary_index].mid);
-            if boundary_id != expected {
+            let expected_mid = &assigned[wire_boundary - 1].mid;
+            let well_formed = boundary_id
+                .strip_prefix(expected_mid.as_str())
+                .and_then(|rest| rest.strip_prefix('#'))
+                .is_some_and(|idx| idx.parse::<usize>().is_ok());
+            if !well_formed {
                 return TransformOutcome::RawOnlyFence(format!(
-                    "boundary_id mismatch: returned {boundary_id:?}, expected {expected:?}"
+                    "boundary_id mismatch: returned {boundary_id:?}, expected {expected_mid}#<block-index>"
                 ));
             }
         }
@@ -1294,17 +1302,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transform_unavailable_module_error_is_lkg_eligible_unavailable() {
-        let outcome = module_error_outcome("transform_unavailable", "transform is down").await;
+    async fn store_unavailable_module_error_is_lkg_eligible_unavailable() {
+        let outcome = module_error_outcome("store_unavailable", "store handle absent").await;
 
         match outcome {
             TransformOutcome::Unavailable(reason) => {
                 assert!(
-                    reason.contains("transform_unavailable"),
+                    reason.contains("store_unavailable"),
                     "preserves code: {reason}"
                 );
                 assert!(
-                    reason.contains("transform is down"),
+                    reason.contains("store handle absent"),
                     "preserves message: {reason}"
                 );
             }

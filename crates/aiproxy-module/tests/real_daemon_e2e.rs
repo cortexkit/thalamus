@@ -452,8 +452,10 @@ struct MockTransform {
 impl ModuleHandler for MockTransform {
     async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         if self.unavailable.load(Ordering::SeqCst) {
+            // `store_unavailable` is magic-context's real outage-class code (storage
+            // handle absent) — the one code the proxy treats as LKG-replay-eligible.
             return HandlerOutcome::Error {
-                code: "transform_unavailable".to_string(),
+                code: "store_unavailable".to_string(),
                 message: "mock transform is down".to_string(),
             };
         }
