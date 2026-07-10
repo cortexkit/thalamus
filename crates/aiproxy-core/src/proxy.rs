@@ -42,6 +42,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
@@ -128,6 +129,19 @@ const REQUEST_BODY_BYTES_ENV: &str = "AIPROXY_MAX_REQUEST_BODY_BYTES";
 /// Bound the TOTAL time spent reading one local request body so a never-ending
 /// chunked upload cannot pin the proxy forever.
 const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Max wait for upstream response headers (not total stream duration). A hung
+/// upstream must not pin the harness indefinitely.
+const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+const UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV: &str = "AIPROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS";
+
+fn upstream_response_header_timeout() -> Duration {
+    std::env::var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT)
+}
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1), the two we
 /// always recompute (`host`, `content-length`), and the proxy-internal instance
@@ -308,6 +322,8 @@ pub struct ProxyState {
     /// empirically derived), so this counter makes a 1M session observable the instant it
     /// appears — the signal to derive and promote its real ceiling from live data.
     pub context_1m_seen: Arc<AtomicU64>,
+    /// Limits concurrent in-flight connection handlers (defense in depth on loopback).
+    pub connection_semaphore: Arc<Semaphore>,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -320,16 +336,55 @@ pub fn empty_pipeline_slot() -> PipelineSlot {
     Arc::new(std::sync::RwLock::new(None))
 }
 
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const MAX_CONCURRENT_CONNECTIONS_ENV: &str = "AIPROXY_MAX_CONCURRENT_CONNECTIONS";
+
+/// Default bounded concurrency for accepted TCP connections.
+pub fn default_connection_semaphore() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(max_concurrent_connections()))
+}
+
+fn max_concurrent_connections() -> usize {
+    std::env::var(MAX_CONCURRENT_CONNECTIONS_ENV)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_CONNECTIONS)
+}
+
 /// Run the proxy accept loop on `listener` until it errors. Each accepted
 /// connection is served concurrently; a per-connection error is recorded to the
 /// failure sink and does not stop the listener.
 pub async fn run_listener(listener: TcpListener, state: ProxyState) -> std::io::Result<()> {
+    let mut accept_backoff = Duration::from_millis(50);
+    const ACCEPT_BACKOFF_CAP: Duration = Duration::from_secs(1);
     loop {
-        let (stream, _peer) = listener.accept().await?;
-        let state = state.clone();
-        tokio::spawn(async move {
-            serve_connection(stream, state).await;
-        });
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                accept_backoff = Duration::from_millis(50);
+                let state = state.clone();
+                let permit = state
+                    .connection_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("connection semaphore closed");
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve_connection(stream, state).await;
+                });
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if let Ok(mut sink) = state.failure.lock() {
+                    sink.fail(format!("listener accept: {e}"));
+                }
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_CAP);
+            }
+        }
     }
 }
 
@@ -358,18 +413,22 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
     match forward(req, &state).await {
         Ok(resp) => resp,
-        Err(ForwardError::Local(resp)) => resp,
+        Err(ForwardError::Local(resp)) => *resp,
         Err(ForwardError::Upstream(reason)) => {
             if let Ok(mut sink) = state.failure.lock() {
                 sink.fail(reason.clone());
             }
-            bad_gateway(&reason)
+            if reason.contains("timed out") {
+                gateway_timeout(&reason)
+            } else {
+                bad_gateway(&reason)
+            }
         }
     }
 }
 
 enum ForwardError {
-    Local(Response<ProxyBody>),
+    Local(Box<Response<ProxyBody>>),
     Upstream(String),
 }
 
@@ -402,17 +461,19 @@ async fn forward(
         REQUEST_BODY_READ_TIMEOUT,
     )
     .await
-    .map_err(|err| ForwardError::Local(rejected_request(err)))?;
+    .map_err(|err| ForwardError::Local(Box::new(rejected_request(err))))?;
 
-    // Capture the inbound request (headers in wire order).
+    // Capture the inbound request (headers in wire order). Sensitive values are
+    // redacted in the capture copy only; forwarding uses `parts.headers` verbatim.
     let req_headers = header_pairs(&parts.headers);
+    let capture_req_headers = header_pairs_for_capture(&parts.headers);
     if let Some(id) = exchange_id {
         state.capture.write_request(
             &RequestMeta {
                 exchange_id: id,
                 method: method.as_str(),
                 path: &path,
-                headers: &req_headers,
+                headers: &capture_req_headers,
                 body_len: body_bytes.len(),
                 received_at_ms: now_ms(),
             },
@@ -530,33 +591,83 @@ async fn forward(
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
     // the exact bytes we send (a transform changes the length).
-    let uri = format!(
-        "{}://{}{}",
-        state.upstream.scheme, state.upstream.host, path
-    );
-    let mut builder = Request::builder().method(method).uri(uri);
     // RFC 9110 §7.6.1: headers named in the `Connection` header are themselves
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
-    for (name, value) in parts.headers.iter() {
-        if should_strip_request_header(name.as_str(), &connection_nominated) {
-            continue;
+    let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
+        let mut builder = Request::builder().method(method.clone()).uri(format!(
+            "{}://{}{}",
+            state.upstream.scheme, state.upstream.host, path
+        ));
+        for (name, value) in parts.headers.iter() {
+            if should_strip_request_header(name.as_str(), &connection_nominated) {
+                continue;
+            }
+            builder = builder.header(name, value);
         }
-        builder = builder.header(name, value);
-    }
-    builder = builder.header(
-        HOST,
-        HeaderValue::from_str(state.upstream.host_header())
-            .map_err(|e| ForwardError::Upstream(format!("build host header: {e}")))?,
-    );
-    let upstream_req = builder
-        .body(Full::new(forward_bytes))
-        .map_err(|e| ForwardError::Upstream(format!("build upstream request: {e}")))?;
+        builder = builder.header(
+            HOST,
+            HeaderValue::from_str(state.upstream.host_header())
+                .map_err(|e| ForwardError::Upstream(format!("build host header: {e}")))?,
+        );
+        builder
+            .body(Full::new(body))
+            .map_err(|e| ForwardError::Upstream(format!("build upstream request: {e}")))
+    };
 
-    // Forward and get the streaming response.
-    let upstream_resp = state.client.request(upstream_req).await.map_err(|e| {
-        ForwardError::Upstream(format!("upstream request to {}: {e}", state.upstream.host))
-    })?;
+    let timeout = upstream_response_header_timeout();
+    let mut upstream_resp = match tokio::time::timeout(timeout, state.client.request(build_upstream(forward_bytes.clone())?)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            return Err(ForwardError::Upstream(format!(
+                "upstream request to {}: {e}",
+                state.upstream.host
+            )));
+        }
+        Err(_) => {
+            return Err(ForwardError::Upstream(format!(
+                "upstream response headers timed out after {}s waiting on {}",
+                timeout.as_secs(),
+                state.upstream.host
+            )));
+        }
+    };
+
+    let mut lkg_plan = forward_plan.as_ref();
+    let status = upstream_resp.status().as_u16();
+    let should_raw_retry = forward_plan
+        .as_ref()
+        .is_some_and(|p| p.outcome_label == "rewritten" && matches!(status, 400 | 422));
+    if should_raw_retry {
+        if let Ok(mut sink) = state.failure.lock() {
+            sink.fail(format!(
+                "upstream rejected rewritten body with {status}; retrying once with original bytes"
+            ));
+        }
+        upstream_resp = match tokio::time::timeout(
+            timeout,
+            state.client.request(build_upstream(Bytes::from(body_bytes.clone()))?),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                return Err(ForwardError::Upstream(format!(
+                    "upstream raw retry to {}: {e}",
+                    state.upstream.host
+                )));
+            }
+            Err(_) => {
+                return Err(ForwardError::Upstream(format!(
+                    "upstream raw retry timed out after {}s on {}",
+                    timeout.as_secs(),
+                    state.upstream.host
+                )));
+            }
+        };
+        // LKG and usage attribution must reflect the bytes actually forwarded.
+        lkg_plan = None;
+    }
 
     let (resp_parts, resp_body) = upstream_resp.into_parts();
     let resp_headers = header_pairs(&resp_parts.headers);
@@ -567,11 +678,10 @@ async fn forward(
         sink.ok();
     }
 
-    // Record last-known-good: a healthy transform decision the upstream accepted
-    // becomes the LKG for this identity. A degrade-path forward records nothing. The
-    // plan carries its own resolved scope key, so the record lands under exactly the
-    // lineage the lookup used.
-    if let (Some(pipeline), Some(plan)) = (pipeline.as_ref(), forward_plan.as_ref()) {
+    // Record last-known-good after any raw-retry: keyed on `lkg_plan` so a rejected
+    // rewrite retried with original bytes does not store the rewritten plan (2xx gate
+    // is inside `TransformPipeline::record`).
+    if let (Some(pipeline), Some(plan)) = (pipeline.as_ref(), lkg_plan) {
         pipeline.record(plan, resp_parts.status.as_u16(), now_ms() as i64);
     }
 
@@ -590,9 +700,14 @@ async fn forward(
         state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
     }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        forward_plan
-            .as_ref()
-            .map(|plan| (store.clone(), plan.scope_key.clone(), request_context_limit))
+        lkg_plan.map(|plan| {
+            (
+                store.clone(),
+                plan.scope_key.clone(),
+                request_context_limit,
+                store.allocate_sequence(),
+            )
+        })
     });
     let tee = TeeBody::new(
         resp_body,
@@ -720,6 +835,22 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+const CAPTURE_REDACTED: &str = "<redacted>";
+
+/// Header names whose values must not be written to disk capture (live credentials
+/// and proxy-internal tokens). Matching is case-insensitive on the name only.
+fn is_capture_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "x-api-key"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-ck-instance"
+    )
+}
+
 fn header_pairs(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -730,6 +861,33 @@ fn header_pairs(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// Like [`header_pairs`], but replaces sensitive header values with a fixed
+/// placeholder for capture sidecars only. The upstream forward path uses the raw
+/// [`hyper::HeaderMap`], so wire bytes to Anthropic stay unchanged.
+fn header_pairs_for_capture(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name_str = name.as_str().to_string();
+            let value_str = if is_capture_sensitive_header(name.as_str()) {
+                CAPTURE_REDACTED.to_string()
+            } else {
+                String::from_utf8_lossy(value.as_bytes()).into_owned()
+            };
+            (name_str, value_str)
+        })
+        .collect()
+}
+
+fn gateway_timeout(reason: &str) -> Response<ProxyBody> {
+    let body = format!("ai-proxy upstream timeout: {reason}");
+    Response::builder()
+        .status(StatusCode::GATEWAY_TIMEOUT)
+        .header(HeaderName::from_static("content-type"), "text/plain")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static gateway-timeout response is always valid")
 }
 
 fn bad_gateway(reason: &str) -> Response<ProxyBody> {
@@ -797,7 +955,7 @@ pub struct TeeBody<B = Incoming> {
     /// using the third element as the context-limit denominator. Keying on the scope
     /// key (not the bare session-id) is what keeps a subagent's / a post-`/clear`
     /// lineage's fill separate from the parent's.
-    usage_record: Option<(UsageStore, String, u64)>,
+    usage_record: Option<(UsageStore, String, u64, u64)>,
 }
 
 enum StreamOutcome {
@@ -812,7 +970,7 @@ impl<B> TeeBody<B> {
         exchange_id: Option<u64>,
         status: u16,
         resp_headers: Vec<(String, String)>,
-        usage_record: Option<(UsageStore, String, u64)>,
+        usage_record: Option<(UsageStore, String, u64, u64)>,
     ) -> Self {
         Self {
             upstream,
@@ -864,7 +1022,7 @@ impl<B> TeeBody<B> {
         // history to include. Ignore partial or error-flushed 200s because those
         // are only diagnostic captures.
         if self.status == 200 && matches!(outcome, StreamOutcome::CleanEof) {
-            if let Some((store, scope_key, context_limit)) = &self.usage_record {
+            if let Some((store, scope_key, context_limit, sequence)) = &self.usage_record {
                 let enc = self.content_encoding().map(|s| s.to_string());
                 store.record_from_response(
                     scope_key,
@@ -872,8 +1030,17 @@ impl<B> TeeBody<B> {
                     enc.as_deref(),
                     *context_limit,
                     now_ms() as i64,
+                    *sequence,
                 );
             }
+        }
+    }
+}
+
+impl<B> Drop for TeeBody<B> {
+    fn drop(&mut self) {
+        if !self.flushed {
+            self.flush_capture(StreamOutcome::UpstreamError);
         }
     }
 }
@@ -1043,6 +1210,479 @@ mod tests {
     }
 
     #[test]
+    fn capture_header_pairs_redact_credentials_not_plain_pairs() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-live-secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("key-live-secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        let plain = header_pairs(&headers);
+        let capture = header_pairs_for_capture(&headers);
+        assert_eq!(
+            plain.iter().find(|(k, _)| k == "authorization").unwrap().1,
+            "Bearer sk-live-secret"
+        );
+        assert_eq!(
+            capture.iter().find(|(k, _)| k == "authorization").unwrap().1,
+            CAPTURE_REDACTED
+        );
+        assert_eq!(
+            capture.iter().find(|(k, _)| k == "x-api-key").unwrap().1,
+            CAPTURE_REDACTED
+        );
+        assert_eq!(
+            capture.iter().find(|(k, _)| k == "content-type").unwrap().1,
+            "application/json"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_redacts_authorization_while_upstream_receives_real_value() {
+        use hyper::body::Incoming;
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Default)]
+        struct UpstreamAuth(Arc<StdMutex<Option<String>>>);
+        let auth_sink = UpstreamAuth::default();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let auth_for_server = auth_sink.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let auth = auth_for_server.clone();
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let auth = auth.clone();
+                async move {
+                    let token = req
+                        .headers()
+                        .get(hyper::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    *auth.0.lock().unwrap() = token;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from_static(b"ok")))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        let capture_dir = temp_capture_dir("auth-redact");
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let state = ProxyState {
+            upstream: Upstream::http_loopback(upstream_port),
+            client: build_upstream_client(),
+            capture: CaptureSink::to_dir(&capture_dir),
+            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: None,
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+        };
+        tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        let secret = "Bearer sk-ant-test-credential";
+        let body = br#"{"model":"x","messages":[]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             Authorization: {secret}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut discard = [0u8; 4096];
+        let _ = client.read(&mut discard).await;
+
+        let meta_json = fs::read_to_string(capture_dir.join("000-req-meta.json")).unwrap();
+        assert!(
+            meta_json.contains(CAPTURE_REDACTED),
+            "capture meta must not contain the live credential: {meta_json}"
+        );
+        assert!(
+            !meta_json.contains("sk-ant-test-credential"),
+            "capture meta leaked credential"
+        );
+        assert_eq!(
+            auth_sink.0.lock().unwrap().as_deref(),
+            Some(secret),
+            "upstream must receive the real Authorization value"
+        );
+        let _ = fs::remove_dir_all(capture_dir);
+    }
+
+    #[tokio::test]
+    async fn upstream_header_timeout_returns_gateway_timeout_not_hang() {
+        use hyper::body::Incoming;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        std::env::set_var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(|_req: Request<Incoming>| async {
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        let capture_dir = temp_capture_dir("upstream-timeout");
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let state = ProxyState {
+            upstream: Upstream::http_loopback(upstream_port),
+            client: build_upstream_client(),
+            capture: CaptureSink::to_dir(&capture_dir),
+            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: None,
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+        };
+        tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        let body = b"{}";
+        let started = std::time::Instant::now();
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while let Ok(n) = client.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "handler hung instead of timing out: {:?}",
+            elapsed
+        );
+        let head = String::from_utf8_lossy(&buf);
+        assert!(
+            head.contains("504") || head.to_lowercase().contains("gateway timeout"),
+            "expected gateway timeout response, got: {head}"
+        );
+        let _ = fs::remove_dir_all(capture_dir);
+        std::env::remove_var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV);
+    }
+
+    #[tokio::test]
+    async fn rewritten_upstream_400_retries_once_with_raw_body() {
+        use crate::{
+            pipeline::TransformPipeline,
+            transform::{Transform, TransformInput, TransformOutcome, TransformResult},
+        };
+        use async_trait::async_trait;
+        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+        use hyper::body::Incoming;
+        use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone)]
+        struct UpstreamCalls(Arc<AtomicUsize>, Arc<StdMutex<Vec<Vec<u8>>>>);
+
+        let calls = UpstreamCalls(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(StdMutex::new(Vec::new())),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let calls_server = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_server.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let calls = calls.clone();
+                        async move {
+                            let n = calls.0.fetch_add(1, Ordering::Relaxed);
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            calls.1.lock().unwrap().push(body.to_vec());
+                            let status = if n == 0 { 400 } else { 200 };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "text/plain")
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        struct RewriteOnce;
+        #[async_trait]
+        impl Transform for RewriteOnce {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                let mut rewritten = input.body.clone();
+                rewritten.push(b'!');
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(rewritten),
+                    conversation_key: Some("sess-retry".to_string()),
+                }
+            }
+        }
+
+        let store_dir = temp_capture_dir("lkg-retry");
+        let descriptor = StorageDescriptor {
+            module_id: "ai-proxy".to_string(),
+            storage_namespace: "aiproxy".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: store_dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let lkg = Arc::new(crate::lkg::LkgStore::open(&descriptor).unwrap());
+        let pipeline = Arc::new(TransformPipeline::new(
+            Box::new(RewriteOnce),
+            Some(Arc::clone(&lkg)),
+        ));
+        let slot = empty_pipeline_slot();
+        *slot.write().unwrap() = Some(pipeline);
+
+        let capture_dir = temp_capture_dir("retry-proxy");
+        let raw_body = br#"{"model":"m","system":"Primary working directory: /w/p","messages":[{"role":"user","content":"hi"}]}"#;
+        let state = ProxyState {
+            upstream: Upstream::http_loopback(upstream_port),
+            client: build_upstream_client(),
+            capture: CaptureSink::to_dir(&capture_dir),
+            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
+            pipeline: slot,
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+        };
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-retry\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            raw_body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(raw_body).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while let Ok(n) = client.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf);
+        assert!(head.starts_with("HTTP/1.1 200"), "status: {head}");
+        let bodies = calls.1.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "expected rewritten then raw upstream calls");
+        assert_ne!(bodies[0], raw_body.to_vec());
+        assert_eq!(bodies[1], raw_body.to_vec());
+        let hash = crate::lkg::identity_hash(raw_body);
+        assert!(
+            lkg.get("sess-retry", &hash, now_ms() as i64)
+                .unwrap()
+                .is_none(),
+            "rejected rewrite must not be recorded as LKG"
+        );
+        let _ = fs::remove_dir_all(capture_dir);
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[tokio::test]
+    async fn listener_survives_transient_accept_error() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyListener {
+            fail_once: AtomicBool,
+            inner: TcpListener,
+        }
+
+        impl FlakyListener {
+            async fn accept(&self) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+                if self
+                    .fail_once
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                }
+                self.inner.accept().await
+            }
+        }
+
+        let inner = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = inner.local_addr().unwrap().port();
+        let flaky = Arc::new(FlakyListener {
+            fail_once: AtomicBool::new(false),
+            inner,
+        });
+        let capture_dir = temp_capture_dir("accept-retry");
+        let state = ProxyState {
+            upstream: Upstream::http_loopback(1),
+            client: build_upstream_client(),
+            capture: CaptureSink::to_dir(&capture_dir),
+            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: None,
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+        };
+        let flaky_run = Arc::clone(&flaky);
+        let state_run = state.clone();
+        let serve = tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(50);
+            loop {
+                match flaky_run.accept().await {
+                    Ok((stream, _)) => {
+                        backoff = Duration::from_millis(50);
+                        let state = state_run.clone();
+                        let permit = state
+                            .connection_semaphore
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .unwrap();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            serve_connection(stream, state).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = TcpStream::connect(("127.0.0.1", port)).await;
+        serve.abort();
+        let _ = fs::remove_dir_all(capture_dir);
+    }
+
+    #[tokio::test]
+    async fn connection_semaphore_limits_concurrent_handlers() {
+        std::env::set_var(MAX_CONCURRENT_CONNECTIONS_ENV, "1");
+        let sem = default_connection_semaphore();
+        let permit1 = sem.clone().acquire_owned().await.unwrap();
+        let wait = tokio::time::timeout(
+            Duration::from_millis(200),
+            sem.clone().acquire_owned(),
+        )
+        .await;
+        assert!(wait.is_err(), "second connection should wait on the semaphore");
+        drop(permit1);
+        std::env::remove_var(MAX_CONCURRENT_CONNECTIONS_ENV);
+    }
+
+    #[tokio::test]
+    async fn tee_body_drop_flushes_partial_capture() {
+        use http_body_util::BodyExt;
+
+        let dir = temp_capture_dir("tee-drop");
+        let capture = CaptureSink::to_dir(&dir);
+        let exchange_id = capture.next_exchange().unwrap();
+        let data = Bytes::from_static(b"partial-bytes");
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            data.clone(),
+        ))]));
+        let mut tee = TeeBody::new(
+            upstream,
+            capture.clone(),
+            Some(exchange_id),
+            200,
+            vec![("content-type".to_string(), "text/plain".to_string())],
+            None,
+        );
+        let _ = tee.frame().await.unwrap().unwrap();
+        drop(tee);
+        let captured = fs::read(dir.join("000-resp-body")).unwrap();
+        assert_eq!(captured, data.as_ref());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn strip_headers_covers_host_and_content_length() {
         assert!(STRIP_HEADERS.contains(&"host"));
         assert!(STRIP_HEADERS.contains(&"content-length"));
@@ -1105,6 +1745,7 @@ mod tests {
                 usage_store.clone(),
                 scope_key.to_string(),
                 DEFAULT_CONTEXT_LIMIT_TOKENS,
+                1,
             )),
         );
 

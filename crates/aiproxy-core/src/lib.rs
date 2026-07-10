@@ -58,7 +58,8 @@ pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore
 pub use mid::{assign_mids, content_fingerprint, AssignedMid, MidStore, PinnedMid};
 pub use pipeline::{ForwardPlan, LkgStats, TransformPipeline, TransformStats};
 pub use proxy::{
-    build_upstream_client, empty_pipeline_slot, parse_listen_addr, run_listener, PipelineSlot,
+    build_upstream_client, default_connection_semaphore, empty_pipeline_slot, parse_listen_addr,
+    run_listener, PipelineSlot,
     ProxyState, Upstream, UpstreamClient,
 };
 pub use splice::{check_splice, ArcKind, ArcRef, ArcRole, SpliceElement, SpliceError};

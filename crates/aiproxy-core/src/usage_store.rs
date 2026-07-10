@@ -15,7 +15,10 @@
 use std::{
     collections::HashMap,
     io::Read,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use crate::{
@@ -28,18 +31,35 @@ use crate::{
 struct UsageEntry {
     usage: TransformUsage,
     last_record_ms: i64,
+    /// Monotonic per-key sequence; stale out-of-order completions are ignored.
+    sequence: u64,
 }
 
 /// A cloneable handle to the per-conversation usage map, keyed on the conversation
 /// key (so a subagent / a post-`/clear` lineage tracks its own fill).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct UsageStore {
     inner: Arc<Mutex<HashMap<String, UsageEntry>>>,
+    next_sequence: Arc<AtomicU64>,
+}
+
+impl Default for UsageStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            next_sequence: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 impl UsageStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonic sequence for a usage record on this store (one per in-flight turn).
+    pub fn allocate_sequence(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The freshest usage observed for a conversation key, if any.
@@ -59,8 +79,13 @@ impl UsageStore {
     /// dropped the beta cannot briefly shrink the denominator and false-trigger an
     /// emergency fold on a 1M session. Shrinking is the harm direction (over-trigger →
     /// premature fold); growing is safe. The token COUNT always takes the fresh value.
-    pub fn record(&self, key: &str, usage: TransformUsage, now_ms: i64) {
+    pub fn record(&self, key: &str, usage: TransformUsage, now_ms: i64, sequence: u64) {
         if let Ok(mut m) = self.inner.lock() {
+            if let Some(prev) = m.get(key) {
+                if sequence < prev.sequence {
+                    return;
+                }
+            }
             let mut usage = usage;
             if let Some(prev) = m.get(key) {
                 usage.context_limit_tokens =
@@ -71,6 +96,7 @@ impl UsageStore {
                 UsageEntry {
                     usage,
                     last_record_ms: now_ms,
+                    sequence,
                 },
             );
         }
@@ -89,9 +115,15 @@ impl UsageStore {
         content_encoding: Option<&str>,
         context_limit_tokens: u64,
         now_ms: i64,
+        sequence: u64,
     ) {
         if let Ok(Some(usage)) = usage_from_response_prefix(body, content_encoding) {
-            self.record(key, to_transform_usage(usage, context_limit_tokens), now_ms);
+            self.record(
+                key,
+                to_transform_usage(usage, context_limit_tokens),
+                now_ms,
+                sequence,
+            );
         }
     }
 
@@ -135,6 +167,9 @@ fn usage_from_response_prefix(
     }
 }
 
+/// Max decompressed bytes scanned for `message_start` usage (gzip bomb defense).
+const GZIP_USAGE_DECODE_CAP: usize = 256 * 1024;
+
 fn usage_from_gzip_prefix(body: &[u8]) -> Result<Option<Usage>, String> {
     let mut decoder = flate2::read::GzDecoder::new(body);
     let mut decoded = Vec::new();
@@ -147,9 +182,16 @@ fn usage_from_gzip_prefix(body: &[u8]) -> Result<Option<Usage>, String> {
                 )))
             }
             Ok(n) => {
-                decoded.extend_from_slice(&chunk[..n]);
+                if decoded.len() >= GZIP_USAGE_DECODE_CAP {
+                    return Ok(None);
+                }
+                let take = n.min(GZIP_USAGE_DECODE_CAP - decoded.len());
+                decoded.extend_from_slice(&chunk[..take]);
                 if let Some(usage) = parse_message_start_usage(&String::from_utf8_lossy(&decoded)) {
                     return Ok(Some(usage));
+                }
+                if decoded.len() >= GZIP_USAGE_DECODE_CAP {
+                    return Ok(None);
                 }
             }
             Err(e) => {
@@ -192,6 +234,7 @@ mod tests {
                 context_limit_tokens: 200_000,
             },
             1000,
+            1,
         );
         assert_eq!(s.latest("s1").unwrap().current_total_input_tokens, 100);
         assert_eq!(s.latest("s2"), None);
@@ -207,11 +250,13 @@ mod tests {
             "k",
             TransformUsage { current_total_input_tokens: 300_000, context_limit_tokens: 1_000_000 },
             1,
+            1,
         );
         // A later request with the small (167k) denominator must NOT shrink the latch.
         s.record(
             "k",
             TransformUsage { current_total_input_tokens: 310_000, context_limit_tokens: 167_000 },
+            2,
             2,
         );
         let u = s.latest("k").unwrap();
@@ -221,6 +266,7 @@ mod tests {
         s.record(
             "k",
             TransformUsage { current_total_input_tokens: 320_000, context_limit_tokens: 1_000_000 },
+            3,
             3,
         );
         assert_eq!(s.latest("k").unwrap().context_limit_tokens, 1_000_000);
@@ -233,8 +279,8 @@ mod tests {
             current_total_input_tokens: 1,
             context_limit_tokens: 200_000,
         };
-        s.record("live", u, 10_000);
-        s.record("dead", u, 1_000);
+        s.record("live", u, 10_000, 1);
+        s.record("dead", u, 1_000, 2);
         // TTL 5s at t=10_000: "dead" (age 9000) evicts, "live" survives.
         assert_eq!(s.sweep_idle(10_000, 5_000), 1);
         assert!(s.latest("live").is_some());
@@ -252,7 +298,7 @@ mod tests {
         let gz = enc.finish().unwrap();
 
         let s = UsageStore::new();
-        s.record_from_response("s1", &gz, Some("gzip"), 200_000, 1000);
+        s.record_from_response("s1", &gz, Some("gzip"), 200_000, 1000, 1);
         let u = s.latest("s1").unwrap();
         // total_input = 10 + 35000 + 120
         assert_eq!(u.current_total_input_tokens, 35_130);
@@ -262,7 +308,7 @@ mod tests {
     #[test]
     fn response_without_usage_is_ignored() {
         let s = UsageStore::new();
-        s.record_from_response("s1", b"event: ping\ndata: {}\n\n", None, 200_000, 1000);
+        s.record_from_response("s1", b"event: ping\ndata: {}\n\n", None, 200_000, 1000, 1);
         assert_eq!(s.latest("s1"), None);
     }
 
@@ -281,9 +327,38 @@ mod tests {
         let truncated = &gz[..gz.len() - 8];
 
         let s = UsageStore::new();
-        s.record_from_response("s1", truncated, Some("gzip"), 200_000, 1000);
+        s.record_from_response("s1", truncated, Some("gzip"), 200_000, 1000, 1);
         let usage = s.latest("s1").unwrap();
         assert_eq!(usage.current_total_input_tokens, 22_020);
         assert_eq!(usage.context_limit_tokens, 200_000);
+    }
+
+    #[test]
+    fn stale_sequence_does_not_overwrite_newer_usage() {
+        let s = UsageStore::new();
+        let u2 = TransformUsage {
+            current_total_input_tokens: 200,
+            context_limit_tokens: 167_000,
+        };
+        let u1 = TransformUsage {
+            current_total_input_tokens: 50,
+            context_limit_tokens: 167_000,
+        };
+        s.record("k", u2, 100, 2);
+        s.record("k", u1, 101, 1);
+        assert_eq!(s.latest("k").unwrap().current_total_input_tokens, 200);
+    }
+
+    #[test]
+    fn gzip_decode_stops_at_cap_without_panic() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let huge = vec![b'x'; 2 * 1024 * 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&huge).unwrap();
+        let gz = enc.finish().unwrap();
+        let result = usage_from_gzip_prefix(&gz);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), None);
     }
 }
