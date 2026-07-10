@@ -771,7 +771,14 @@ async fn install_pipeline(
     // transform still installs (magic-context self-folds the content transition). An
     // UNREACHABLE status op is treated as structural (fail-closed): if the status probe
     // itself cannot complete, we cannot assert compatibility.
-    let attach = fetch_and_classify_status(&consumer, target).await;
+    // The attach probe + guidance smoke bind throwaway sessions on the transform route.
+    // magic-context's route.open REJECTS a nonexistent project_root, so the probes bind
+    // to the module's state_dir (always present) rather than an empty path — an empty
+    // project_root makes route.open fail `invalid_project_root`, which would silently
+    // leave the epoch belt deferred and guidance OFF. The real per-session guidance
+    // freeze uses the actual request's project_root and is unaffected.
+    let probe_root = config.state_dir.clone();
+    let attach = fetch_and_classify_status(&consumer, target, &probe_root).await;
     match &attach {
         // STRUCTURAL: magic-context answered but with a format this build cannot reason
         // about (unparseable / incomplete epochs) — the binaries disagree on the
@@ -812,7 +819,7 @@ async fn install_pipeline(
         // AND the wire prepend, together — so the two never disagree. The transform itself
         // still runs (guidance is an additive system-prompt prepend; its absence is safe).
         // A smoke that cannot fetch is treated as fail-safe OFF.
-    let guidance = match run_guidance_smoke(&guidance_cache).await {
+    let guidance = match run_guidance_smoke(&guidance_cache, &probe_root).await {
         GuidanceSmoke::Pass => Some(Arc::clone(&guidance_cache)),
         GuidanceSmoke::Fail(reason) => {
             eprintln!("thalamus guidance smoke FAILED (guidance-prepend OFF, value leg intact): {reason}");
@@ -856,13 +863,16 @@ async fn install_pipeline(
 /// variant is a fail-safe smoke FAIL (guidance stays off; the transform still runs
 /// without it). Uses a fixed probe session — the guidance content is profile-level, not
 /// session-specific.
-async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
+async fn run_guidance_smoke(guidance: &GuidanceCache, probe_root: &std::path::Path) -> GuidanceSmoke {
     let session = "thalamus-guidance-smoke";
+    // magic-context's route.open rejects a nonexistent project_root, so the smoke binds
+    // to the module's state_dir (always present), same as the attach status probe.
+    let root = probe_root.to_string_lossy();
     let full = guidance
-        .fetch_variant_raw(session, None, "full")
+        .fetch_variant_raw(session, Some(&root), "full")
         .await;
     let no_reduce = guidance
-        .fetch_variant_raw(session, None, guidance_client::DEFAULT_VARIANT)
+        .fetch_variant_raw(session, Some(&root), guidance_client::DEFAULT_VARIANT)
         .await;
     match (full, no_reduce) {
         (Some(f), Some(nr)) => guidance_client::classify_guidance_smoke(&f, &nr),
@@ -878,7 +888,11 @@ async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
 /// magic-context is reachable-but-slow at boot, without blocking startup indefinitely.
 /// The bind identity is a compatibility probe, not a real conversation, so it uses a
 /// fixed sentinel session — the status op does not consult the binding.
-async fn fetch_and_classify_status(consumer: &Arc<SubcConsumer>, target: &str) -> AttachCheck {
+async fn fetch_and_classify_status(
+    consumer: &Arc<SubcConsumer>,
+    target: &str,
+    probe_root: &std::path::Path,
+) -> AttachCheck {
     const ATTACH_STATUS_RETRIES: usize = 5;
     const ATTACH_STATUS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
     let body = match serde_json::to_vec(&json!({ "kind": "status" })) {
@@ -892,7 +906,7 @@ async fn fetch_and_classify_status(consumer: &Arc<SubcConsumer>, target: &str) -
     let mut last_err = String::new();
     for attempt in 0..ATTACH_STATUS_RETRIES {
         let identity = BindIdentity {
-            project_root: std::path::PathBuf::new(),
+            project_root: probe_root.to_path_buf(),
             harness: HARNESS_CLAUDE_CODE.to_string(),
             session: "thalamus-attach-probe".to_string(),
         };
