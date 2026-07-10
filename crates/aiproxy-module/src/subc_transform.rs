@@ -502,6 +502,9 @@ fn plan_outcome(
     let Some(coverage) = resp.coverage_ordinal else {
         return TransformOutcome::Passthrough;
     };
+    if resp.full_array_fingerprint.is_none() {
+        return TransformOutcome::RawOnlyFence("fold missing fingerprint echo".into());
+    }
     let Some(ck_messages) = resp.ck_messages.as_deref() else {
         return TransformOutcome::RawOnlyFence("ok response missing ck_messages".into());
     };
@@ -1171,6 +1174,40 @@ mod tests {
 
     #[test]
     fn coverage_none_is_passthrough() {
+        let conv = vec![text(Role::User, "a", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: None,
+            coverage_ordinal: None,
+            boundary_id: None,
+            ck_messages: None,
+        };
+        assert_eq!(
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
+            TransformOutcome::Passthrough
+        );
+    }
+
+    #[test]
+    fn folded_response_missing_fingerprint_echo_is_raw_only_fence() {
+        let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: None,
+            coverage_ordinal: Some(0),
+            boundary_id: None,
+            ck_messages: Some(vec![text(Role::User, "SUMMARY", true), text(Role::User, "m1", false)]),
+        };
+
+        let out = plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", &resp);
+        assert!(
+            matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("missing fingerprint")),
+            "folded response without fingerprint echo must fence to raw, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_response_may_omit_fingerprint_echo() {
         let conv = vec![text(Role::User, "a", false)];
         let resp = TransformResponse {
             status: "ok".into(),
