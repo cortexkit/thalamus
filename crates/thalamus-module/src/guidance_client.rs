@@ -200,10 +200,24 @@ impl GuidanceCache {
         let target = RouteTarget::ToolProvider {
             module_id: self.module_id.clone(),
         };
-        self.consumer
+        match self
+            .consumer
             .call(target, identity, body, CallOptions::default())
             .await
-            .ok()
+        {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                // Surface the transport/route error (route_unbound / session_mismatch /
+                // module error) instead of swallowing it — the exact code is what tells
+                // whether the guidance route bound and matched the session. project_root
+                // is logged too since an empty/wrong root is a common bind-reject cause.
+                eprintln!(
+                    "thalamus guidance.get call failed (variant={variant}, session={session_id}, root={:?}): {e}",
+                    project_root
+                );
+                None
+            }
+        }
     }
 }
 
