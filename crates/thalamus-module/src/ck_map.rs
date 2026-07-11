@@ -285,7 +285,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use llmr_ck::HarnessMeta;
+    use llmr_ck::{HarnessMeta, MessageOrigin};
 
     pub(crate) fn text_msg(role: Role, text: &str, synthetic: bool) -> CkMessage {
         CkMessage {
@@ -352,6 +352,73 @@ pub(crate) mod tests {
             text: "diff".into(),
         };
         assert_ne!(content_fingerprint_ck(&a), content_fingerprint_ck(&b));
+    }
+
+    #[test]
+    fn identity_fingerprint_includes_block_provider_extras() {
+        let plain = text_msg(Role::User, "same", false);
+        let marked = with_cache_control(plain.clone());
+
+        assert_eq!(
+            content_fingerprint_ck(&plain),
+            content_fingerprint_ck(&marked),
+            "structural fingerprint intentionally ignores block provider extras"
+        );
+        assert_ne!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&marked),
+            "identity fingerprint protects the exact block bytes submitted downstream"
+        );
+        assert_eq!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&plain.clone()),
+            "byte-identical messages have identical identity fingerprints"
+        );
+    }
+
+    #[test]
+    fn identity_fingerprint_ignores_message_origin_and_meta() {
+        let plain = text_msg(Role::Assistant, "same", false);
+        let mut origin_changed = plain.clone();
+        origin_changed.origin = Some(MessageOrigin {
+            provider: "anthropic".into(),
+            model: "claude-test".into(),
+            api: "messages".into(),
+        });
+        assert_eq!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&origin_changed),
+            "message-level origin does not alter per-mid block identity"
+        );
+
+        let mut meta_changed = plain.clone();
+        meta_changed.meta.harness_id = Some("different-harness".into());
+        meta_changed.meta.ordinal = Some(42);
+        meta_changed.meta.synthetic = true;
+        assert_eq!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&meta_changed),
+            "message-level harness metadata does not alter per-mid block identity"
+        );
+    }
+
+    #[test]
+    fn transport_cache_directives_affect_raw_identity_but_not_post_strip_identity() {
+        let plain = text_msg(Role::User, "same", false);
+        let mut marked = with_cache_control(plain.clone());
+        assert_ne!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&marked),
+            "a cache directive is part of a raw block's exact identity"
+        );
+
+        // The real pipeline strips transport directives before calculating identity_fp.
+        strip_transport_cache_directives(&mut marked);
+        assert_eq!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&marked),
+            "post-strip identity matches the unmarked message sent to the transform"
+        );
     }
 
     // Mirror canary for the two-layer shared-fingerprint coupling (the thalamus half;

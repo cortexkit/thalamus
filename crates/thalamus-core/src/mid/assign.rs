@@ -787,4 +787,78 @@ mod tests {
             "per-index history is capped (got {at_index_1})"
         );
     }
+
+    #[test]
+    fn total_history_cap_retains_recent_wide_suffix_variants() {
+        // Rewrite a suffix wider than the global cap twice. The second rewrite must
+        // retain its newly archived variants ahead of the older first-rewrite variants.
+        let width = MAX_HISTORY_TOTAL + 2;
+        let first: Vec<String> = (0..width).map(|i| format!("v0-{i}")).collect();
+        let second: Vec<String> = (0..width).map(|i| format!("v1-{i}")).collect();
+        let third: Vec<String> = (0..width).map(|i| format!("v2-{i}")).collect();
+        let first_fps = || fps(&first.iter().map(String::as_str).collect::<Vec<_>>());
+        let second_fps = || fps(&second.iter().map(String::as_str).collect::<Vec<_>>());
+        let third_fps = || fps(&third.iter().map(String::as_str).collect::<Vec<_>>());
+
+        let t1 = assign_mids(&[], &[], &first_fps(), 0).unwrap();
+        let t2 = assign_mids(&t1.pinned, &t1.history, &second_fps(), t1.next_ordinal).unwrap();
+        assert_eq!(t2.history.len(), MAX_HISTORY_TOTAL);
+        let t3 = assign_mids(&t2.pinned, &t2.history, &third_fps(), t2.next_ordinal).unwrap();
+
+        assert_eq!(t3.history.len(), MAX_HISTORY_TOTAL, "global history is capped");
+        assert!(
+            t3.history.iter().all(|h| h.content_fp.starts_with("v1-")),
+            "the newest archived suffix replaces older retained history"
+        );
+        assert!(
+            !t3.history.iter().any(|h| h.content_fp == "v0-0"),
+            "the oldest variant is evicted when the newer wide suffix fills the cap"
+        );
+
+        // A retained recent variant at the first position can recover its original mid.
+        let recent_return = assign_mids(&t3.pinned, &t3.history, &second_fps(), t3.next_ordinal).unwrap();
+        assert_eq!(
+            recent_return.assigned[0].ordinal,
+            t2.assigned[0].ordinal,
+            "a recently archived variant recovers"
+        );
+
+        // The old v0 variant was evicted, so returning it has no recovery candidate and
+        // must mint at the high-water mark rather than reusing its original ordinal.
+        let old_return = assign_mids(&t3.pinned, &t3.history, &first_fps(), t3.next_ordinal).unwrap();
+        assert_eq!(old_return.assigned[0].ordinal, t3.next_ordinal);
+        assert_ne!(old_return.assigned[0].ordinal, t1.assigned[0].ordinal);
+    }
+
+    #[test]
+    fn evicted_per_index_variant_mints_fresh_when_it_returns() {
+        // Keep replacing one position until its first variant falls beyond the per-index
+        // MRU cap. Returning that evicted variant must re-mint instead of promising
+        // unbounded historical recovery.
+        let mut current = assign_mids(&[], &[], &fps(&["a", "v0"]), 0).unwrap();
+        for i in 1..=(MAX_HISTORY_PER_INDEX + 1) {
+            let variant = format!("v{i}");
+            current = assign_mids(
+                &current.pinned,
+                &current.history,
+                &fps(&["a", &variant]),
+                current.next_ordinal,
+            )
+            .unwrap();
+        }
+
+        assert!(
+            !current.history.iter().any(|h| h.index == 1 && h.content_fp == "v0"),
+            "the oldest per-index variant is evicted"
+        );
+        let returned = assign_mids(
+            &current.pinned,
+            &current.history,
+            &fps(&["a", "v0"]),
+            current.next_ordinal,
+        )
+        .unwrap();
+        assert_eq!(returned.assigned[1].ordinal, current.next_ordinal);
+        assert_ne!(returned.assigned[1].ordinal, 1, "the evicted v0 mid is not recovered");
+    }
 }

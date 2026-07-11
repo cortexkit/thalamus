@@ -1127,6 +1127,11 @@ mod tests {
         let mut seen_mid_basis: std::collections::HashMap<String, (String, u32)> =
             std::collections::HashMap::new();
         let mut drift_hits: Vec<String> = Vec::new();
+        let mut seen_identity_mid: std::collections::HashMap<
+            (String, usize, String),
+            (String, u32),
+        > = std::collections::HashMap::new();
+        let mut reverse_churn_hits: Vec<String> = Vec::new();
         let mut now = 1_000_000i64;
         let mut emitted = 0;
         // Optional filter: only replay captures whose x-claude-code-session-id starts
@@ -1204,6 +1209,37 @@ mod tests {
                 .expect("resolve_and_assign_fps");
             let assigned = resolved.assigned;
 
+            // Reverse no-churn check: if the same exact post-strip identity returns at
+            // the same position under one resolved key, it must keep the first mid.
+            // This catches a returning message that is assigned a fresh identity even
+            // when no existing mid has yet revealed a Magic Context identity-basis drift.
+            for (array_index, (fps, assigned_mid)) in fps.iter().zip(&assigned).enumerate() {
+                let identity_fp = fps
+                    .identity_fp
+                    .as_ref()
+                    .expect("replay fingerprints always include exact identity");
+                let identity_key = (
+                    resolved.conversation_key.clone(),
+                    array_index,
+                    identity_fp.clone(),
+                );
+                if let Some((first_mid, first_cap)) = seen_identity_mid.get(&identity_key) {
+                    if first_mid != &assigned_mid.mid {
+                        reverse_churn_hits.push(format!(
+                            "cap {i:03}: key {} index {} identity {} MID CHURN vs first-seen cap {:03} — {} became {}",
+                            resolved.conversation_key,
+                            array_index,
+                            &identity_fp[..identity_fp.len().min(16)],
+                            first_cap,
+                            first_mid,
+                            assigned_mid.mid
+                        ));
+                    }
+                } else {
+                    seen_identity_mid.insert(identity_key, (assigned_mid.mid.clone(), i));
+                }
+            }
+
             // Drift check on MC's basis: for each (mid, post-strip block), has this mid
             // been seen with DIFFERENT MC-basis bytes before?
             let sys_count = conversation.iter().filter(|m| m.role == Role::System).count();
@@ -1263,10 +1299,23 @@ mod tests {
                 println!("  {h}");
             }
         }
+        if reverse_churn_hits.is_empty() {
+            println!("NO reverse mid churn: every recurring (key, index, identity) kept its first mid.");
+        } else {
+            println!("REVERSE MID CHURN DETECTED ({} hits):", reverse_churn_hits.len());
+            for hit in &reverse_churn_hits {
+                println!("  {hit}");
+            }
+        }
         assert!(
             drift_hits.is_empty(),
             "MC-basis drift detected:\n{}",
             drift_hits.join("\n")
+        );
+        assert!(
+            reverse_churn_hits.is_empty(),
+            "reverse mid churn detected:\n{}",
+            reverse_churn_hits.join("\n")
         );
     }
 

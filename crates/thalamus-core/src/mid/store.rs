@@ -1262,6 +1262,235 @@ mod tests {
     }
 
     #[test]
+    fn historical_recovery_survives_store_reopen() {
+        let shared = temp_store("history-reopen");
+        let original_mid = {
+            let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+            let real = store
+                .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+                .unwrap();
+            store
+                .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "SPIN"]), 1001)
+                .unwrap();
+            real.assigned[3].mid.clone()
+        };
+
+        // Re-attach to the same SQLite store after the first MidStore has been dropped.
+        let reopened = MidStore::from_shared(shared).unwrap();
+        let returned = reopened
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e"]), 1002)
+            .unwrap();
+        assert_eq!(
+            returned.assigned[3].mid,
+            original_mid,
+            "the archived pin survives the SQLite round-trip and store reopen"
+        );
+    }
+
+    #[test]
+    fn subagent_history_recovers_without_touching_parent_history() {
+        let shared = temp_store("subagent-history");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+
+        // Give the parent key its own history so isolation checks cover both pins and
+        // archived entries rather than merely checking an otherwise empty parent row.
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["p0", "p1", "p2"]), 1000)
+            .unwrap();
+        let parent = store
+            .resolve_and_assign_fps("sid", None, &fps(&["p0", "p1", "PARENT-SPIN"]), 1001)
+            .unwrap();
+        let parent_pins = store.pins(&parent.conversation_key).unwrap();
+        let parent_history = shared
+            .with_conn(|conn| {
+                let next = load_next_ordinal(conn, &parent.conversation_key)?;
+                Ok(load_history(conn, &parent.conversation_key, next))
+            })
+            .unwrap();
+        assert!(!parent_history.is_empty(), "the parent has archived state to protect");
+
+        let sub_first = store
+            .resolve_and_assign_fps("sid", Some("abc123"), &fps(&["a", "b", "c", "d"]), 1002)
+            .unwrap();
+        let sub_spin = store
+            .resolve_and_assign_fps("sid", Some("abc123"), &fps(&["a", "b", "c", "SPIN"]), 1003)
+            .unwrap();
+        let sub_return = store
+            .resolve_and_assign_fps("sid", Some("abc123"), &fps(&["a", "b", "c", "d", "e"]), 1004)
+            .unwrap();
+
+        assert_ne!(sub_first.conversation_key, parent.conversation_key);
+        assert_eq!(sub_return.conversation_key, sub_first.conversation_key);
+        assert_eq!(
+            sub_return.assigned[3].mid,
+            sub_first.assigned[3].mid,
+            "the subagent's composite key recovers its own archived pin"
+        );
+        assert_eq!(
+            store.pins(&parent.conversation_key).unwrap(),
+            parent_pins,
+            "subagent persistence leaves the parent pins unchanged"
+        );
+        let parent_history_after = shared
+            .with_conn(|conn| {
+                let next = load_next_ordinal(conn, &parent.conversation_key)?;
+                Ok(load_history(conn, &parent.conversation_key, next))
+            })
+            .unwrap();
+        assert_eq!(
+            parent_history_after,
+            parent_history,
+            "subagent persistence leaves the parent history unchanged"
+        );
+        assert!(!sub_spin.switched && !sub_return.switched);
+    }
+
+    #[test]
+    fn eviction_removes_history_and_forces_a_fresh_assignment() {
+        let shared = temp_store("evict-history");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "SPIN"]), 1001)
+            .unwrap();
+        let archived_variant = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "RETURNING"]), 1002)
+            .unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "OTHER"]), 1003)
+            .unwrap();
+        let archived_ordinal = archived_variant.assigned[3].ordinal;
+        let persisted_history = shared
+            .with_conn(|conn| {
+                let next = load_next_ordinal(conn, "sid")?;
+                Ok(load_history(conn, "sid", next))
+            })
+            .unwrap();
+        assert!(
+            persisted_history.iter().any(|h| h.ordinal == archived_ordinal),
+            "the variant to return is present in history before eviction"
+        );
+
+        let eviction_time = 1003 + MID_STALE_ROW_TTL_MS + 1;
+        let (mid_deleted, _) = store.evict_stale_rows(eviction_time, &[]).unwrap();
+        assert_eq!(mid_deleted, 1);
+        let remaining_rows: i64 = shared
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM mid_sidecar WHERE session_id = 'sid'",
+                    (),
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(remaining_rows, 0, "eviction removes the row holding pins and history");
+
+        let returned = store
+            .resolve_and_assign_fps(
+                "sid",
+                None,
+                &fps(&["a", "b", "c", "RETURNING"]),
+                eviction_time + 1,
+            )
+            .unwrap();
+        assert_eq!(returned.assigned[3].ordinal, 3, "empty state mints from zero");
+        assert_ne!(
+            returned.assigned[3].ordinal,
+            archived_ordinal,
+            "the evicted historical ordinal is not recovered"
+        );
+    }
+
+    #[test]
+    fn repeated_migration_keeps_existing_history_intact() {
+        let shared = temp_store("migration-idempotent");
+        let first = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        first
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        first
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "SPIN"]), 1001)
+            .unwrap();
+        let history_before: String = shared
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT history_json FROM mid_sidecar WHERE session_id = 'sid'",
+                    (),
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_ne!(history_before, "[]", "the row contains history before re-migrating");
+
+        // A second attachment applies the already-recorded migrations without error.
+        let second = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let history_after: String = shared
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT history_json FROM mid_sidecar WHERE session_id = 'sid'",
+                    (),
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(history_after, history_before, "the v3 history column keeps its data");
+        let returned = second
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1002)
+            .unwrap();
+        assert_eq!(returned.assigned[1].ordinal, 1, "preserved history still recovers");
+    }
+
+    #[test]
+    fn v2_style_row_gets_default_empty_history_and_continues() {
+        let shared = temp_store("v2-row-upgrade");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let first_fps = fps(&["a"]);
+        let legacy_pins = serde_json::to_string(&[PinRow {
+            ordinal: 0,
+            content_fp: first_fps[0].content_fp.clone(),
+            identity_fp: first_fps[0].identity_fp.clone(),
+        }])
+        .unwrap();
+        // Omit history_json just as a v2 writer would. Migration v3's default must
+        // backfill a parseable empty array rather than losing the existing pin row.
+        shared
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
+                     VALUES ('sid', 1, ?1, 1000)",
+                    (&legacy_pins,),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let history_json: String = shared
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT history_json FROM mid_sidecar WHERE session_id = 'sid'",
+                    (),
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let history: Vec<HistoryRow> = serde_json::from_str(&history_json).unwrap();
+        assert!(history.is_empty(), "the v2-style row gets an empty v3 history value");
+
+        let continued = reopened
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1001)
+            .unwrap();
+        assert_eq!(
+            continued.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
+            vec![0, 1],
+            "the existing pin is preserved and the next message can be assigned"
+        );
+    }
+
+    #[test]
     fn separate_sessions_are_isolated() {
         let store = MidStore::from_shared(temp_store("iso")).unwrap();
         store.assign_and_persist("s1", &[msg("a")], 1000).unwrap();
