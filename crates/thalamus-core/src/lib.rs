@@ -34,6 +34,7 @@ pub mod lkg;
 pub mod mid;
 pub mod pipeline;
 pub mod proxy;
+pub mod reduce_intercept;
 pub mod splice;
 pub mod transform;
 pub mod usage_store;
@@ -51,6 +52,9 @@ pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use decision_log::{DecisionLog, DecisionRow};
 pub use failure::{FailureSink, FailureState};
 pub use guidance::{append_system_block, AppendOutcome, GuidanceProvider};
+pub use reduce_intercept::{
+    is_reduce_tool, parse_reduce_calls, ReduceCall, REDUCE_DROP_ARG, REDUCE_TOOL_SUFFIX,
+};
 pub use identity::{
     extract_identity, instance_token_from_headers, AgentClass, RequestIdentity,
     HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
