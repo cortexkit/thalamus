@@ -272,7 +272,7 @@ pub struct SubcTransform {
     deadline_stats: Arc<DeadlineStats>,
     /// The per-session guidance cache. `apply` resolves (fetches + freezes on the
     /// first turn) the guidance here BEFORE building the render_config, so the `g`
-    /// member and the block the proxy later prepends come from one frozen value. `None`
+    /// member and the block the proxy later appends come from one frozen value. `None`
     /// when guidance is not wired (the render_config `g` member is then `"0"`).
     guidance: Option<Arc<GuidanceCache>>,
     /// Opt-in diagnostic: when set, the RAW magic-context TransformResponse bytes are
@@ -308,7 +308,7 @@ impl SubcTransform {
 
     /// Wire the shared per-session guidance cache into the transform. At the top of
     /// `apply` the transform resolves the frozen `g` member (the render_config guidance
-    /// hash) from it; the proxy forward path holds the SAME cache and prepends the
+    /// hash) from it; the proxy forward path holds the SAME cache and appends the
     /// corresponding frozen guidance block, so both come from one per-session freeze.
     pub fn with_guidance(mut self, guidance: Arc<GuidanceCache>) -> Self {
         self.guidance = Some(guidance);
@@ -395,7 +395,7 @@ impl Transform for SubcTransform {
         // Step 0: resolve (fetch + freeze on the session's first turn) the guidance
         // `g` member BEFORE building the render_config. Keyed on the bare wire
         // session-id (the value the proxy forward path also reads under), so the `g`
-        // member here and the block the proxy prepends come from one frozen value for
+        // member here and the block the proxy appends come from one frozen value for
         // the whole session — the freeze is idempotent per session. `"0"` when no
         // guidance is wired or the fetch failed (lifetime-none for this session).
         //
@@ -405,10 +405,10 @@ impl Transform for SubcTransform {
         // transform for this conversation key — including a string-system side-request.
         // Gating `g` on the per-request system shape would make it alternate
         // g<hash>/g0 turn-over-turn and force a HARD m0 rebuild on every alternation
-        // (the exact cache churn the epoch machinery prevents). The WIRE prepend is
-        // gated per-request (a string-system request gets no prepend), but that is
+        // (the exact cache churn the epoch machinery prevents). The WIRE append is
+        // gated per-request (a string-system request gets no append), but that is
         // DECOUPLED from `g`: magic-context's output never embeds guidance (the gateway
-        // adds it at system level), so submitting g<hash> without a wire prepend
+        // adds it at system level), so submitting g<hash> without a wire append
         // desyncs nothing on its side.
         let guidance_hash16 = match &self.guidance {
             Some(g) => g.resolve_frozen(&input.session_id).await,

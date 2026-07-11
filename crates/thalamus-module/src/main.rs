@@ -692,9 +692,9 @@ where
                         // Fill the guidance slot BEFORE the pipeline slot. The pipeline
                         // slot is the activation commit: once a request sees the
                         // pipeline it can submit `g<hash>` to MC, so the guidance
-                        // provider it reads for the wire prepend must already be
+                        // provider it reads for the wire append must already be
                         // published, or a request could submit `g<hash>` while the
-                        // prepend finds an empty slot (a desync). Only filled when the
+                        // append finds an empty slot (a desync). Only filled when the
                         // smoke passed (else the transform was built without guidance
                         // too, so `g` stays `"0"` and this stays empty — both off).
                         if let Some(g) = guidance {

@@ -20,10 +20,10 @@
 //! absent→present mid-session flip is structurally impossible.
 //!
 //! The FETCH is the only guidance path that talks to subc; it lives here in the module
-//! (core stays subc-free). [`GuidanceProvider::system_prefix_block`] is a pure read of
-//! the frozen map — it never fetches, so a non-compactable request that never ran
-//! `apply` simply has no frozen entry and gets no guidance (correct: guidance is a
-//! property of the agentic conversation, not of one-off side-requests).
+//! (core stays subc-free). [`GuidanceProvider::system_guidance_block`] resolves + reads
+//! the frozen map — the fetch happens on the first touch, so a non-compactable request
+//! that never ran `apply` still freezes and gets guidance (guidance is a property of
+//! the agentic conversation, appended to every identified request's system array).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -291,7 +291,7 @@ impl GuidanceProvider for GuidanceCache {
     /// mid-session. Idempotent: a later `apply` (or another forward) reads the SAME
     /// frozen value. Shares the exact resolve path the transform uses, so the render
     /// config `g` member and this block come from one freeze.
-    async fn system_prefix_block(
+    async fn system_guidance_block(
         &self,
         session_id: &str,
         _project_root: Option<&str>,

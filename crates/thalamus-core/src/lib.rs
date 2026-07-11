@@ -50,7 +50,7 @@ pub use capture::CaptureSink;
 pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use decision_log::{DecisionLog, DecisionRow};
 pub use failure::{FailureSink, FailureState};
-pub use guidance::{prepend_system_block, GuidanceProvider, PrependOutcome};
+pub use guidance::{append_system_block, AppendOutcome, GuidanceProvider};
 pub use identity::{
     extract_identity, instance_token_from_headers, AgentClass, RequestIdentity,
     HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,

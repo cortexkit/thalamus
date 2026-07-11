@@ -48,7 +48,7 @@ use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
     decision_log::{DecisionLog, DecisionRow},
     failure::FailureSink,
-    guidance::{has_prependable_system, prepend_system_block, GuidanceProvider, PrependOutcome},
+    guidance::{append_system_block, has_appendable_system, AppendOutcome, GuidanceProvider},
     identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
     instance_map::InstanceMap,
     pipeline::TransformPipeline,
@@ -608,21 +608,21 @@ async fn forward(
                     forward_plan = Some(plan);
                 }
 
-                // Resolve the guidance block to prepend. This RESOLVES (fetches +
+                // Resolve the guidance block to append. This RESOLVES (fetches +
                 // freezes on the session's first touch) for EVERY identified request
-                // whose `system` is a prependable array — compactable or not — so a
+                // whose `system` is an appendable array — compactable or not — so a
                 // cold non-compactable request (e.g. a title-gen) that never runs the
                 // transform's `apply` still freezes guidance, and a session's `system`
                 // field never flips absent→present mid-lifetime. The gate is the SHARED
-                // predicate `has_prependable_system`, identical to the one gating the
+                // predicate `has_appendable_system`, identical to the one gating the
                 // transform's render_config `g` member, so the two never disagree about
                 // whether this request carries guidance. A string / absent `system` is
-                // not prependable: no resolve, no `g` (see apply), prepend skips.
-                if has_prependable_system(&body_bytes) {
+                // not appendable: no resolve, no `g` (see apply), append skips.
+                if has_appendable_system(&body_bytes) {
                     let guidance = state.guidance.read().ok().and_then(|g| g.clone());
                     if let Some(provider) = guidance {
                         guidance_block = provider
-                            .system_prefix_block(
+                            .system_guidance_block(
                                 &identity.session_id,
                                 identity.project_root.as_deref(),
                             )
@@ -640,15 +640,17 @@ async fn forward(
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
     let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
-        // Prepend the frozen guidance block as the leading `system` block, uniformly
-        // on whatever bytes go upstream (primary forward AND raw-retry). Fail-safe: a
-        // non-array/absent `system` (or no guidance) forwards the body untouched, so
-        // this never malforms the request. hyper restates Content-Length from the
-        // final bytes below.
+        // Append the frozen guidance block as the TRAILING `system` block, uniformly
+        // on whatever bytes go upstream (primary forward AND raw-retry). Trailing (not
+        // leading) so CC's own identity blocks stay at the head of the array — a leading
+        // block draws Anthropic's anti-spoofing 429 (see guidance.rs header). Fail-safe:
+        // a non-array/absent `system` (or no guidance) forwards the body untouched, so
+        // this never malforms the request. hyper restates Content-Length from the final
+        // bytes below.
         let body = match guidance_block.as_deref() {
-            Some(block) => match prepend_system_block(&body, block) {
-                PrependOutcome::Prepended(bytes) => Bytes::from(bytes),
-                PrependOutcome::Skipped => body,
+            Some(block) => match append_system_block(&body, block) {
+                AppendOutcome::Appended(bytes) => Bytes::from(bytes),
+                AppendOutcome::Skipped => body,
             },
             None => body,
         };

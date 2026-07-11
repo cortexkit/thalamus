@@ -831,7 +831,11 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     );
 
     // A DIFFERENT request under the same session, with the transform still down and
-    // NO LKG entry for its identity, degrades to RAW passthrough (never fails).
+    // NO LKG entry for its identity, degrades to RAW passthrough (never fails). The
+    // raw request bytes are forwarded verbatim EXCEPT that guidance rides as a trailing
+    // system block on every forward uniformly (fold / passthrough / degrade alike), so
+    // the transform-down path carries the same appended guidance as a healthy one — the
+    // system field must not oscillate on transform-health flips.
     let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
     *upstream_record.lock().unwrap() = None;
     let _ = drive_cc_request(&bound_addr, "sess-p2", &body2).await;
@@ -840,9 +844,35 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         .unwrap()
         .clone()
         .expect("upstream received the raw passthrough");
+    let pv: serde_json::Value = serde_json::from_slice(&passthrough).unwrap();
+    let b2v: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    // Every non-system field is byte-identical to the raw request (messages verbatim).
     assert_eq!(
-        passthrough, body2,
-        "a no-LKG-match degrade must pass through the RAW request verbatim"
+        pv["messages"], b2v["messages"],
+        "a no-LKG-match degrade must pass through the RAW messages verbatim"
+    );
+    // CC's own system blocks stay at the head, byte- and position-identical...
+    let orig_system = b2v["system"].as_array().unwrap();
+    let fwd_system = pv["system"].as_array().unwrap();
+    assert_eq!(
+        &fwd_system[..orig_system.len()],
+        &orig_system[..],
+        "CC's authored system blocks must ride verbatim at the head (enforcement-safe)"
+    );
+    // ...and guidance is the single trailing block appended after them.
+    assert_eq!(
+        fwd_system.len(),
+        orig_system.len() + 1,
+        "exactly one guidance block appended"
+    );
+    assert!(
+        fwd_system
+            .last()
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("GUIDANCE"),
+        "the trailing system block is the appended guidance"
     );
 
     // Telemetry now shows the two degrades (LKG replay + raw passthrough) as
