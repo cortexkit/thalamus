@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end supervision + forwarding proof: a real subc-core daemon supervises
+//! End-to-end supervision + forwarding proof: a real ck-subc daemon supervises
 //! the thalamus module, and real HTTP traffic flows THROUGH the proxy
 //! byte-verbatim to a mock upstream, captured to disk.
 //!
 //! What this proves:
-//!   - the standalone `subc-core` binary reads a `subc.jsonc`, spawns + supervises
+//!   - the standalone `ck-subc` binary reads a `subc.jsonc`, spawns + supervises
 //!     `ck-thalamus` as a child it owns, and the module HELLO-registers;
 //!   - `proxy.status` routes end-to-end (real spawn + route), reporting the
 //!     module's live bound listener address;
@@ -16,7 +16,7 @@
 //! Hermetic: no network, no TLS, no real Claude Code — a loopback mock upstream
 //! stands in for api.anthropic.com (via the AIPROXY_UPSTREAM_HTTP escape hatch). A
 //! drive against a real Claude Code binary is verified separately, out of band.
-//! `#[ignore]` because it builds subc-core in the sibling ../subconscious checkout
+//! `#[ignore]` because it builds ck-subc in the sibling ../subconscious checkout
 //! and binds loopback ports.
 
 mod common;
@@ -62,7 +62,7 @@ const MOCK_TRANSFORM_ID: &str = "mock-transform";
 
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 
-/// A real `subc-core` daemon process plus its isolated rig dir; killed on drop.
+/// A real `ck-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
     child: Child,
     rig: PathBuf,
@@ -85,18 +85,18 @@ fn subconscious_root() -> PathBuf {
         .expect("sibling ../subconscious repo must exist for the real-daemon test")
 }
 
-fn build_subc_core() -> PathBuf {
+fn build_ck_subc() -> PathBuf {
     let root = subconscious_root();
     let status = std::process::Command::new(env!("CARGO"))
         .current_dir(&root)
-        .args(["build", "--bin", "subc-core"])
+        .args(["build", "--bin", "ck-subc"])
         .status()
-        .expect("run cargo build for subc-core");
-    assert!(status.success(), "building subc-core failed");
-    let bin = root.join("target/debug/subc-core");
+        .expect("run cargo build for ck-subc");
+    assert!(status.success(), "building ck-subc failed");
+    let bin = root.join("target/debug/ck-subc");
     assert!(
         bin.exists(),
-        "subc-core binary missing at {}",
+        "ck-subc binary missing at {}",
         bin.display()
     );
     bin
@@ -183,13 +183,13 @@ async fn mock_respond(
     builder.body(StreamBody::new(stream).boxed()).unwrap()
 }
 
-/// Launch a real subc-core daemon whose subc.jsonc supervises our freshly-built
+/// Launch a real ck-subc daemon whose subc.jsonc supervises our freshly-built
 /// ck-thalamus, configured to bind an ephemeral proxy port, capture to a dump
 /// dir, and forward to the mock upstream. `transform_target` sets
 /// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
-    let subc_core = build_subc_core();
+    let ck_subc = build_ck_subc();
     let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
     assert!(thalamus_module.exists());
 
@@ -230,7 +230,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
     )
     .unwrap();
 
-    let child = Command::new(&subc_core)
+    let child = Command::new(&ck_subc)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_DATA_HOME", &data_home)
@@ -239,7 +239,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .expect("spawn real subc-core daemon");
+        .expect("spawn real ck-subc daemon");
 
     let connection_file = runtime_dir.join("subc-connection.json");
     let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
@@ -284,7 +284,7 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     // Pure pass-through: no transform installed, so the byte-honest path is asserted.
@@ -404,7 +404,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
 /// The module-level error contract holds through a REAL daemon: an unknown method
 /// on the route channel returns a canonical Error frame, not a Response.
 #[tokio::test]
-#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn real_daemon_unknown_method_returns_error_frame() {
     let (upstream_port, _rec) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, None).await;
@@ -735,7 +735,7 @@ async fn drive_cc_request_hdrs(
 /// path (transform flipped unavailable) replays the exact LKG entry — all verified
 /// against the UPSTREAM's view of what the proxy actually forwarded.
 #[tokio::test]
-#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
@@ -897,7 +897,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
 /// transform records the `usage` field of every request it receives, and the test
 /// asserts that the recorded values progress from absent to present.
 #[tokio::test]
-#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn usage_signal_reaches_transform_across_turns() {
     usage_signal_across_turns(false).await;
 }
@@ -907,7 +907,7 @@ async fn usage_signal_reaches_transform_across_turns() {
 /// it recorded the raw gzipped bytes instead, turn-2 usage would silently arrive
 /// absent.
 #[tokio::test]
-#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn usage_signal_reaches_transform_across_turns_gzip() {
     usage_signal_across_turns(true).await;
 }
@@ -1013,7 +1013,7 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
 /// compaction transform that consumes this proxy) integrates against for its ctx_*
 /// tools.
 #[tokio::test]
-#[ignore = "builds subc-core in ../subconscious and binds loopback ports"]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     let (upstream_port, _rec) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;

@@ -223,6 +223,36 @@ fn hash_block(h: &mut Sha256, block: &ContentBlock) {
     h.update(&kind_bytes);
 }
 
+/// The EXACT identity fingerprint of a normalized CkMessage: role + every content
+/// block serialized in full (kind AND block-level provider_extras). This is the
+/// stronger companion to [`content_fingerprint_ck`]: the structural fingerprint
+/// deliberately ignores provider_extras (so a relocating cache_control marker does
+/// not churn mids), but magic-context's per-mid identity hashes the full block
+/// bytes — so proving "this returning message is byte-identical to what MC saw
+/// under this mid" requires the extras too. Used as the history-recovery guard:
+/// recovery on the structural fingerprint alone could resurrect a mid whose
+/// MC-visible bytes differ, turning a safe re-mint into an identity-drift poison.
+///
+/// Call on the POST-normalization message (after `strip_transport_cache_directives`),
+/// i.e. the exact object submitted to MC. Message-level `origin` and `meta` are
+/// EXCLUDED: they are request-varying annotations (a mid-session model switch
+/// re-stamps `origin` on every assistant message) and are structurally excluded from
+/// MC's block-level identity, so hashing them would only cause mass spurious missed
+/// recoveries without guarding anything MC can see per-mid.
+///
+/// Serialization is deterministic: `ContentBlock` serializes typed fields in fixed
+/// order and `ProviderExtras` is a `BTreeMap` (sorted keys).
+pub fn identity_fingerprint_ck(msg: &CkMessage) -> String {
+    let mut h = Sha256::new();
+    h.update(role_tag(msg.role).as_bytes());
+    for block in &msg.content {
+        h.update(b"\x1f");
+        let block_bytes = serde_json::to_vec(block).unwrap_or_default();
+        h.update(&block_bytes);
+    }
+    hex(&h.finalize())
+}
+
 fn role_tag(role: Role) -> &'static str {
     match role {
         Role::System => "system",

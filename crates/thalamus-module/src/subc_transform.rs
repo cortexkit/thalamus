@@ -38,8 +38,8 @@ use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::ck_map::{
-    content_fingerprint_ck, is_synthetic, splice_element, strip_transport_cache_directives,
-    summary_message,
+    content_fingerprint_ck, identity_fingerprint_ck, is_synthetic, splice_element,
+    strip_transport_cache_directives, summary_message,
 };
 use crate::guidance_client::GuidanceCache;
 
@@ -456,7 +456,19 @@ impl Transform for SubcTransform {
         //    a parent this runs switch-detection (a `/clear` bumps the epoch and forks
         //    the key BEFORE the bind below); a subagent reads the parent's epoch. The
         //    resolved key is THE scope key for the MC bind, usage, and LKG.
-        let fps: Vec<String> = conversation.iter().map(content_fingerprint_ck).collect();
+        //
+        //    Each message carries a fingerprint PAIR: the structural fp (prefix match +
+        //    switch classification) and the exact identity fp of the normalized bytes
+        //    submitted to MC — the guard that lets a displaced-then-returning message
+        //    (spinner swap, truncation) recover its ORIGINAL mid only when MC would see
+        //    byte-identical content under it.
+        let fps: Vec<thalamus_core::MessageFps> = conversation
+            .iter()
+            .map(|m| thalamus_core::MessageFps {
+                content_fp: content_fingerprint_ck(m),
+                identity_fp: Some(identity_fingerprint_ck(m)),
+            })
+            .collect();
         let resolved =
             match self
                 .mids
@@ -1179,7 +1191,13 @@ mod tests {
             for msg in &mut conversation {
                 strip_transport_cache_directives(msg);
             }
-            let fps: Vec<String> = conversation.iter().map(content_fingerprint_ck).collect();
+            let fps: Vec<thalamus_core::MessageFps> = conversation
+                .iter()
+                .map(|m| thalamus_core::MessageFps {
+                    content_fp: content_fingerprint_ck(m),
+                    identity_fp: Some(identity_fingerprint_ck(m)),
+                })
+                .collect();
             now += 1;
             let resolved = mids
                 .resolve_and_assign_fps(&identity.session_id, identity.agent.agent_id(), &fps, now)

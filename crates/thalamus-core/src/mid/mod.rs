@@ -9,6 +9,7 @@ pub mod assign;
 pub mod store;
 
 pub use assign::{
-    assign_mids, content_fingerprint, mid_for_ordinal, AssignedMid, MidAssignment, PinnedMid,
+    assign_mids, content_fingerprint, mid_for_ordinal, AssignedMid, HistoricalPin, MessageFps,
+    MidAssignment, PinnedMid,
 };
 pub use store::MidStore;

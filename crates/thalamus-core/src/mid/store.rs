@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::conversation_key::conversation_key;
-use crate::mid::assign::{assign_mids, content_fingerprint, AssignedMid, AssignError, MidAssignment, PinnedMid};
+use crate::mid::assign::{
+    assign_mids, content_fingerprint, AssignedMid, AssignError, HistoricalPin, MessageFps,
+    MidAssignment, PinnedMid,
+};
 
 /// The outcome of resolving a request's lineage: the composite conversation key to
 /// use for EVERY per-conversation store (LKG, mids, usage) and the MC bind, the
@@ -70,13 +73,29 @@ const MIGRATIONS: &[Migration] = &[
         );
     ",
     },
+    Migration {
+        version: 3,
+        // Historical (superseded) pins for leave-and-return mid recovery: a message
+        // displaced from its position (spinner side-request swap, prefix truncation)
+        // keeps its retired pin here so byte-identical content returning at the SAME
+        // position recovers its original ordinal instead of re-minting. Rides the
+        // sidecar row so eviction/restart behavior is inherited. Existing rows get
+        // an empty history.
+        statements: "
+        ALTER TABLE mid_sidecar ADD COLUMN history_json TEXT NOT NULL DEFAULT '[]';
+    ",
+    },
 ];
 
-/// A serializable pinned entry (the on-disk form of [`PinnedMid`]).
+/// A serializable pinned entry (the on-disk form of [`PinnedMid`]). `identity_fp`
+/// is optional for backward compatibility with rows persisted before the history
+/// mechanism (those deserialize as `None` and are backfilled on the next reuse).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PinRow {
     ordinal: u64,
     content_fp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_fp: Option<String>,
 }
 
 impl From<&PinnedMid> for PinRow {
@@ -84,6 +103,7 @@ impl From<&PinnedMid> for PinRow {
         Self {
             ordinal: p.ordinal,
             content_fp: p.content_fp.clone(),
+            identity_fp: p.identity_fp.clone(),
         }
     }
 }
@@ -93,6 +113,38 @@ impl From<PinRow> for PinnedMid {
         Self {
             ordinal: r.ordinal,
             content_fp: r.content_fp,
+            identity_fp: r.identity_fp,
+        }
+    }
+}
+
+/// The on-disk form of [`HistoricalPin`] (see `history_json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HistoryRow {
+    index: u64,
+    ordinal: u64,
+    content_fp: String,
+    identity_fp: String,
+}
+
+impl From<&HistoricalPin> for HistoryRow {
+    fn from(h: &HistoricalPin) -> Self {
+        Self {
+            index: h.index,
+            ordinal: h.ordinal,
+            content_fp: h.content_fp.clone(),
+            identity_fp: h.identity_fp.clone(),
+        }
+    }
+}
+
+impl From<HistoryRow> for HistoricalPin {
+    fn from(r: HistoryRow) -> Self {
+        Self {
+            index: r.index,
+            ordinal: r.ordinal,
+            content_fp: r.content_fp,
+            identity_fp: r.identity_fp,
         }
     }
 }
@@ -119,13 +171,14 @@ impl MidStore {
     pub fn assign_and_persist_fps(
         &self,
         key: &str,
-        current_fps: &[String],
+        current: &[MessageFps],
         now_ms: i64,
     ) -> Result<Vec<AssignedMid>, StoreError> {
         self.store.with_conn(|conn| {
             let prior = load_pins(conn, key)?;
             let next_ordinal = load_next_ordinal(conn, key)?;
-            let result = assign_mids(&prior, current_fps, next_ordinal)
+            let history = load_history(conn, key, next_ordinal);
+            let result = assign_mids(&prior, &history, current, next_ordinal)
                 .map_err(assign_error_to_sqlite)?;
             persist_pins(conn, key, &result, now_ms)?;
             Ok(result.assigned)
@@ -155,19 +208,21 @@ impl MidStore {
         &self,
         session_id: &str,
         agent_id: Option<&str>,
-        current_fps: &[String],
+        current: &[MessageFps],
         now_ms: i64,
     ) -> Result<ResolvedLineage, StoreError> {
         self.store.with_conn_fenced(|conn| {
             let epoch = load_epoch(conn, session_id)?;
 
             // A subagent reads the parent's current epoch and never runs
-            // switch-detection (it cannot start a new lineage).
+            // switch-detection (it cannot start a new lineage). Recovery applies
+            // under its composite key exactly like a parent's.
             if let Some(agent_id) = agent_id {
                 let key = conversation_key(session_id, Some(agent_id), epoch);
                 let prior = load_pins(conn, &key)?;
                 let next_ordinal = load_next_ordinal(conn, &key)?;
-                let result = assign_mids(&prior, current_fps, next_ordinal)
+                let history = load_history(conn, &key, next_ordinal);
+                let result = assign_mids(&prior, &history, current, next_ordinal)
                     .map_err(assign_error_to_sqlite)?;
                 persist_pins(conn, &key, &result, now_ms)?;
                 return Ok(ResolvedLineage {
@@ -178,11 +233,14 @@ impl MidStore {
                 });
             }
 
-            // Parent: run switch-detection against the current-epoch key.
+            // Parent: run switch-detection against the current-epoch key. The
+            // discriminator (`match_len`) is computed on structural fingerprints
+            // BEFORE any history recovery, so recovery can never mask a rewrite.
             let key_current = conversation_key(session_id, None, epoch);
             let prior = load_pins(conn, &key_current)?;
             let next_ordinal = load_next_ordinal(conn, &key_current)?;
-            let result = assign_mids(&prior, current_fps, next_ordinal)
+            let history = load_history(conn, &key_current, next_ordinal);
+            let result = assign_mids(&prior, &history, current, next_ordinal)
                 .map_err(assign_error_to_sqlite)?;
 
             // A LINEAGE SWITCH is a non-prefix rewrite of the array (a `/clear`-minted
@@ -224,10 +282,10 @@ impl MidStore {
             // proof above (any `current_len >= prior_len` with `match_len == prior_len - 1`
             // preserves the full prior prefix), reviewed adversarially.
             let is_trailing_side_request = result.prior_len >= 2
-                && current_fps.len() >= result.prior_len
+                && current.len() >= result.prior_len
                 && result.match_len == result.prior_len - 1;
             let is_switch = result.match_len < result.prior_len
-                && result.match_len < current_fps.len()
+                && result.match_len < current.len()
                 && !is_trailing_side_request;
             if !is_switch {
                 persist_pins(conn, &key_current, &result, now_ms)?;
@@ -240,11 +298,12 @@ impl MidStore {
             }
 
             // Lineage switch: bump the epoch (persisted BEFORE the key is used for
-            // any downstream bind), then start a fresh lineage under the new key.
+            // any downstream bind), then start a fresh lineage under the new key —
+            // with EMPTY history (recovery never crosses conversation keys).
             let new_epoch = next_lineage_epoch(epoch, now_ms)?;
             persist_epoch(conn, session_id, new_epoch, now_ms)?;
             let key_new = conversation_key(session_id, None, new_epoch);
-            let fresh = assign_mids(&[], current_fps, 0).map_err(assign_error_to_sqlite)?;
+            let fresh = assign_mids(&[], &[], current, 0).map_err(assign_error_to_sqlite)?;
             persist_pins(conn, &key_new, &fresh, now_ms)?;
             Ok(ResolvedLineage {
                 conversation_key: key_new,
@@ -257,15 +316,22 @@ impl MidStore {
 
     /// Assign mids directly from message `Value`s (fingerprints them with the
     /// core marker-insensitive [`content_fingerprint`]). Convenience over
-    /// [`Self::assign_and_persist_fps`] for callers holding serde values.
+    /// [`Self::assign_and_persist_fps`] for callers holding serde values. No
+    /// identity fingerprints → prefix reuse only, never history recovery.
     pub fn assign_and_persist(
         &self,
         session_id: &str,
         messages: &[Value],
         now_ms: i64,
     ) -> Result<Vec<AssignedMid>, StoreError> {
-        let fps: Vec<String> = messages.iter().map(content_fingerprint).collect();
-        self.assign_and_persist_fps(session_id, &fps, now_ms)
+        let current: Vec<MessageFps> = messages
+            .iter()
+            .map(|m| MessageFps {
+                content_fp: content_fingerprint(m),
+                identity_fp: None,
+            })
+            .collect();
+        self.assign_and_persist_fps(session_id, &current, now_ms)
     }
 
     /// The current conversation key WITHOUT switch-detection — a read-only lookup of
@@ -364,7 +430,8 @@ fn load_next_ordinal(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result
     Ok(n.unwrap_or(0) as u64)
 }
 
-/// Persist the advanced pin state for a conversation key.
+/// Persist the advanced pin state (active pins + evolved history) for a
+/// conversation key, in the same row write.
 fn persist_pins(
     conn: &rusqlite::Connection,
     key: &str,
@@ -374,16 +441,72 @@ fn persist_pins(
     let rows: Vec<PinRow> = result.pinned.iter().map(PinRow::from).collect();
     let pins_json = serde_json::to_string(&rows)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let history_rows: Vec<HistoryRow> = result.history.iter().map(HistoryRow::from).collect();
+    let history_json = serde_json::to_string(&history_rows)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     conn.execute(
-        "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
-         VALUES (?1, ?2, ?3, ?4) \
+        "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, history_json, updated_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT(session_id) DO UPDATE SET \
            next_ordinal = excluded.next_ordinal, \
            pins_json = excluded.pins_json, \
+           history_json = excluded.history_json, \
            updated_at_ms = excluded.updated_at_ms",
-        (key, result.next_ordinal, &pins_json, now_ms),
+        (key, result.next_ordinal, &pins_json, &history_json, now_ms),
     )?;
     Ok(())
+}
+
+/// Load the historical pins for a conversation key, VALIDATED for recovery use.
+///
+/// History is advisory (a recovery source), never authoritative, so every failure
+/// mode here returns an EMPTY set (recovery skipped, fresh minting — today's
+/// behavior) rather than an error: malformed JSON, a duplicate `(index,
+/// content_fp, identity_fp)` key mapping to different ordinals, one ordinal
+/// claimed by two identities, or an ordinal at/above the high-water mark (which
+/// was therefore never durably minted). A wrong recovery is the catastrophic
+/// direction; a missed one is the status quo.
+fn load_history(
+    conn: &rusqlite::Connection,
+    key: &str,
+    next_ordinal: u64,
+) -> Vec<HistoricalPin> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT history_json FROM mid_sidecar WHERE session_id = ?1",
+            (key,),
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(json) = json else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_str::<Vec<HistoryRow>>(&json) else {
+        return Vec::new();
+    };
+    let history: Vec<HistoricalPin> = rows.into_iter().map(HistoricalPin::from).collect();
+
+    // Validate: unique key → ordinal, unique ordinal → identity, all below the mark.
+    let mut by_key: std::collections::HashMap<(u64, &str, &str), u64> =
+        std::collections::HashMap::new();
+    let mut by_ordinal: std::collections::HashMap<u64, (&str, &str)> =
+        std::collections::HashMap::new();
+    for h in &history {
+        if h.ordinal >= next_ordinal {
+            return Vec::new();
+        }
+        let key = (h.index, h.content_fp.as_str(), h.identity_fp.as_str());
+        if *by_key.entry(key).or_insert(h.ordinal) != h.ordinal {
+            return Vec::new();
+        }
+        let ident = (h.content_fp.as_str(), h.identity_fp.as_str());
+        if *by_ordinal.entry(h.ordinal).or_insert(ident) != ident {
+            return Vec::new();
+        }
+    }
+    history
 }
 
 /// Load the current parent-lineage epoch for a session (0 = never switched).
@@ -460,9 +583,21 @@ mod tests {
         json!({"role": "user", "content": text})
     }
 
-    /// Content fingerprints for a list of message texts (the caller's basis).
-    fn fps(texts: &[&str]) -> Vec<String> {
-        texts.iter().map(|t| content_fingerprint(&msg(t))).collect()
+    /// Fingerprint pairs for a list of message texts (the caller's basis). The
+    /// identity fp is derived from the content fp, so identical text == identical
+    /// exact identity, mirroring the real caller's two fingerprint bases.
+    fn fps(texts: &[&str]) -> Vec<MessageFps> {
+        texts
+            .iter()
+            .map(|t| {
+                let content_fp = content_fingerprint(&msg(t));
+                let identity_fp = Some(format!("id-{content_fp}"));
+                MessageFps {
+                    content_fp,
+                    identity_fp,
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -840,7 +975,8 @@ mod tests {
         let corrupt_key = conversation_key("sid", None, corrupt_epoch);
         let pins_json = serde_json::to_string(&vec![PinRow {
             ordinal: 0,
-            content_fp: fps(&["a"])[0].clone(),
+            content_fp: fps(&["a"])[0].content_fp.clone(),
+            identity_fp: None,
         }])
         .unwrap();
 
@@ -1007,6 +1143,122 @@ mod tests {
             "prior last message keeps its mid"
         );
         assert_eq!(t2[2].ordinal, 2);
+    }
+
+    /// End-to-end through the store: the spinner-displacement recovery persists —
+    /// the returning message recovers its original mid across separate calls (and
+    /// therefore across restarts, since state round-trips through SQLite each call).
+    #[test]
+    fn store_spinner_return_recovers_original_mid() {
+        let store = MidStore::from_shared(temp_store("spinner-recovery")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        let spin = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "SPIN"]), 1001)
+            .unwrap();
+        assert!(!spin.switched);
+        assert_eq!(spin.assigned[3].ordinal, 4, "spinner mints fresh");
+        let real = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e"]), 1002)
+            .unwrap();
+        assert!(!real.switched);
+        assert_eq!(
+            real.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 5],
+            "d recovers its pre-spinner ordinal through the persisted history"
+        );
+        assert_eq!(real.assigned[3].mid, "ccm-3");
+    }
+
+    /// A lineage switch starts the new key with EMPTY history: content from the old
+    /// epoch never recovers across the fork.
+    #[test]
+    fn switch_starts_with_empty_history() {
+        let store = MidStore::from_shared(temp_store("switch-empty-history")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1000)
+            .unwrap();
+        // Non-prefix rewrite → switch.
+        let switched = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x", "y"]), 2000)
+            .unwrap();
+        assert!(switched.switched);
+        // "a" returns at index 0 under the NEW key: must mint fresh (ordinal 2 on the
+        // new lineage), never recover the old epoch's ordinal 0 pin from history.
+        let ret = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x", "y", "a"]), 2001)
+            .unwrap();
+        assert!(!ret.switched);
+        assert_eq!(
+            ret.assigned[2].ordinal, 2,
+            "old-epoch content never recovers across a switch"
+        );
+    }
+
+    /// Corrupt history JSON is advisory state: it disables recovery (fresh mint) but
+    /// never errors the assignment.
+    #[test]
+    fn corrupt_history_json_disables_recovery_without_failing() {
+        let store = MidStore::from_shared(temp_store("corrupt-history")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "SPIN"]), 1001)
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mid_sidecar SET history_json = 'not json' WHERE session_id = 'sid'",
+                    (),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let ret = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1002)
+            .unwrap();
+        assert_eq!(
+            ret.assigned[1].ordinal, 3,
+            "corrupt history → recovery skipped, fresh mint, no error"
+        );
+    }
+
+    /// Migration v3 upgrade: a pre-history row (no identity_fp in pins_json, no
+    /// history awareness) loads cleanly and continues operating; its legacy pins
+    /// reuse by prefix but never recover from history.
+    #[test]
+    fn legacy_row_without_identity_fp_upgrades_cleanly() {
+        let shared = temp_store("legacy-upgrade");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        // Simulate a legacy row: pins_json WITHOUT identity_fp fields (the v2-era
+        // shape) written directly.
+        let legacy_pins = r#"[{"ordinal":0,"content_fp":"CFP-a"},{"ordinal":1,"content_fp":"CFP-b"}]"#;
+        shared
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
+                     VALUES ('sid', 2, ?1, 1000)",
+                    (legacy_pins,),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let current = vec![
+            MessageFps { content_fp: "CFP-a".into(), identity_fp: Some("id-a".into()) },
+            MessageFps { content_fp: "CFP-b".into(), identity_fp: Some("id-b".into()) },
+            MessageFps { content_fp: "CFP-c".into(), identity_fp: Some("id-c".into()) },
+        ];
+        let r = store
+            .resolve_and_assign_fps("sid", None, &current, 1001)
+            .unwrap();
+        assert_eq!(
+            r.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "legacy pins reuse by prefix; the append mints"
+        );
     }
 
     #[test]

@@ -61,7 +61,9 @@ pub use identity::{
 };
 pub use instance_map::{InstanceEntry, InstanceMap};
 pub use lkg::{decide_forward, identity_hash, ForwardDecision, LkgEntry, LkgStore};
-pub use mid::{assign_mids, content_fingerprint, AssignedMid, MidStore, PinnedMid};
+pub use mid::{
+    assign_mids, content_fingerprint, AssignedMid, HistoricalPin, MessageFps, MidStore, PinnedMid,
+};
 pub use pipeline::{ForwardPlan, LkgStats, TransformPipeline, TransformStats};
 pub use proxy::{
     build_upstream_client, default_connection_semaphore, empty_guidance_slot, empty_pipeline_slot,
