@@ -1124,7 +1124,11 @@ mod tests {
             format!("{:x}", h.finalize())
         };
 
-        let mut seen_mid_basis: std::collections::HashMap<String, (String, u32)> =
+        // Keyed by (resolved conversation key, mid): mids are only unique WITHIN a
+        // conversation, so a mixed-session dump replayed against one store would
+        // otherwise cross-match ccm-0 of one session against ccm-0 of another and
+        // report phantom drift.
+        let mut seen_mid_basis: std::collections::HashMap<(String, String), (String, u32)> =
             std::collections::HashMap::new();
         let mut drift_hits: Vec<String> = Vec::new();
         let mut seen_identity_mid: std::collections::HashMap<
@@ -1245,15 +1249,16 @@ mod tests {
             let sys_count = conversation.iter().filter(|m| m.role == Role::System).count();
             for (ck, a) in conversation.iter().zip(&assigned) {
                 let basis = mc_basis(ck);
-                if let Some((prev, first_cap)) = seen_mid_basis.get(&a.mid) {
+                let mid_key = (resolved.conversation_key.clone(), a.mid.clone());
+                if let Some((prev, first_cap)) = seen_mid_basis.get(&mid_key) {
                     if prev != &basis {
                         drift_hits.push(format!(
-                            "cap {i:03}: mid {} (ordinal {}) DRIFT vs first-seen cap {:03} — MC-basis bytes changed (role={:?})",
-                            a.mid, a.ordinal, first_cap, ck.role
+                            "cap {i:03}: key {} mid {} (ordinal {}) DRIFT vs first-seen cap {:03} — MC-basis bytes changed (role={:?})",
+                            resolved.conversation_key, a.mid, a.ordinal, first_cap, ck.role
                         ));
                     }
                 } else {
-                    seen_mid_basis.insert(a.mid.clone(), (basis, i));
+                    seen_mid_basis.insert(mid_key, (basis, i));
                 }
             }
 
