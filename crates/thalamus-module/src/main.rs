@@ -1108,7 +1108,8 @@ async fn send_hello(
             .filter(|value| !value.is_empty()),
     })
     .map_err(ModuleError::Json)?;
-    let frame = Frame::build(FrameType::Hello, control_flags(), 0, HELLO_CORR, body)
+    // Channel-0 control frames carry the reserved epoch 0 (wire v2 §3.1).
+    let frame = Frame::build(FrameType::Hello, control_flags(), 0, 0, HELLO_CORR, body)
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
 }
@@ -1178,6 +1179,7 @@ async fn handle_frame(
                 FrameType::Pong,
                 frame.header.flags,
                 0,
+                frame.header.epoch,
                 frame.header.corr,
                 Vec::new(),
             )
@@ -1234,6 +1236,7 @@ async fn handle_control_request(
         FrameType::Response,
         control_flags(),
         0,
+        frame.header.epoch,
         frame.header.corr,
         body,
     )
@@ -1256,6 +1259,9 @@ async fn handle_status_request(
     status: &Arc<StatusView>,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
+    // Replies ride the SAME binding as the request: echo the request frame's
+    // epoch so the daemon's per-slot validation forwards them (wire v2 §3.3).
+    let epoch = frame.header.epoch;
     let corr = frame.header.corr;
     let ver = frame.header.ver;
 
@@ -1266,6 +1272,7 @@ async fn handle_status_request(
                 writer,
                 ver,
                 channel,
+                epoch,
                 corr,
                 "invalid_request",
                 &format!("status request body not decodable: {e}"),
@@ -1279,7 +1286,8 @@ async fn handle_status_request(
         SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
             Ok(v) => v,
             Err(msg) => {
-                return send_route_error(writer, ver, channel, corr, "invalid_request", &msg).await;
+                return send_route_error(writer, ver, channel, epoch, corr, "invalid_request", &msg)
+                    .await;
             }
         },
         other => {
@@ -1287,6 +1295,7 @@ async fn handle_status_request(
                 writer,
                 ver,
                 channel,
+                epoch,
                 corr,
                 "unknown_method",
                 &format!(
@@ -1303,6 +1312,7 @@ async fn handle_status_request(
         FrameType::Response,
         Flags::new(false, Priority::Interactive, false),
         channel,
+        epoch,
         corr,
         body,
     )
@@ -1344,6 +1354,7 @@ async fn send_route_error(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
     channel: u16,
+    epoch: u32,
     corr: u64,
     code: &str,
     message: &str,
@@ -1358,6 +1369,7 @@ async fn send_route_error(
         FrameType::Error,
         Flags::new(false, Priority::Interactive, false),
         channel,
+        epoch,
         corr,
         body,
     )
@@ -1566,8 +1578,8 @@ mod tests {
                 storage: None,
             })
             .unwrap();
-            let frame =
-                Frame::build(FrameType::HelloAck, control_flags(), 0, HELLO_CORR, body).unwrap();
+            let frame = Frame::build(FrameType::HelloAck, control_flags(), 0, 0, HELLO_CORR, body)
+                .unwrap();
             write_frame(&mut server, &frame).await.unwrap();
         });
 

@@ -49,10 +49,12 @@ pub async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
 }
 
 /// Send a channel-0 control request and read until its channel-0 reply for `corr`.
+/// Channel-0 frames carry the reserved epoch 0 (wire v2 §3.1).
 pub async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> Frame {
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
+        0,
         0,
         corr,
         serde_json::to_vec(&body).unwrap(),
@@ -128,13 +130,21 @@ fn json_route_open(project_root: &Path, session: &str) -> Value {
     })
 }
 
-/// `route.open` the management surface; returns the route channel.
+/// A bound route as the client sees it: the daemon-assigned channel slot plus the
+/// slot's binding epoch (wire v2 §3). Every frame on the route stamps both.
+#[derive(Debug, Clone, Copy)]
+pub struct Route {
+    pub channel: u16,
+    pub epoch: u32,
+}
+
+/// `route.open` the management surface; returns the bound route (channel + epoch).
 pub async fn route_open(
     stream: &mut TcpStream,
     project_root: &Path,
     session: &str,
     corr: u64,
-) -> u16 {
+) -> Route {
     let frame = control_rpc(stream, corr, json_route_open(project_root, session)).await;
     assert_eq!(
         frame.header.ty,
@@ -143,14 +153,17 @@ pub async fn route_open(
         String::from_utf8_lossy(&frame.body)
     );
     let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    value["route_channel"].as_u64().unwrap() as u16
+    Route {
+        channel: value["route_channel"].as_u64().unwrap() as u16,
+        epoch: value["route_epoch"].as_u64().unwrap() as u32,
+    }
 }
 
-/// Send a `proxy.status` request on the route channel and return the `result`.
-pub async fn proxy_status(stream: &mut TcpStream, route_channel: u16, corr: u64) -> Value {
+/// Send a `proxy.status` request on the route and return the `result`.
+pub async fn proxy_status(stream: &mut TcpStream, route: Route, corr: u64) -> Value {
     let body = raw_route_request(
         stream,
-        route_channel,
+        route,
         corr,
         serde_json::json!({ "method": "proxy.status" }),
     )
@@ -162,13 +175,13 @@ pub async fn proxy_status(stream: &mut TcpStream, route_channel: u16, corr: u64)
 /// (`{ session_id, last_traffic_ms }` or `{ session_id: null }`).
 pub async fn session_resolve(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: Route,
     corr: u64,
     instance_token: &str,
 ) -> Value {
     let body = raw_route_request(
         stream,
-        route_channel,
+        route,
         corr,
         serde_json::json!({
             "method": "session.resolve",
@@ -183,11 +196,11 @@ pub async fn session_resolve(
 /// the terminal Response (panics on Error).
 pub async fn raw_route_request(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: Route,
     corr: u64,
     body: Value,
 ) -> Value {
-    let frame = raw_route_frame(stream, route_channel, corr, body).await;
+    let frame = raw_route_frame(stream, route, corr, body).await;
     match frame.header.ty {
         FrameType::Response => serde_json::from_slice(&frame.body).unwrap(),
         FrameType::Error => panic!(
@@ -202,14 +215,15 @@ pub async fn raw_route_request(
 /// Error) for callers asserting the error contract.
 pub async fn raw_route_frame(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: Route,
     corr: u64,
     body: Value,
 ) -> Frame {
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        route_channel,
+        route.channel,
+        route.epoch,
         corr,
         serde_json::to_vec(&body).unwrap(),
     )

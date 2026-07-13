@@ -30,10 +30,10 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 # dep within the subconscious tree, so pinning subc-protocol from a different source
 # (e.g. a registry version) would compile two incompatible subc-protocol copies. The
 # registry end-state waits until subc-client-rs itself publishes to crates.io.
-subc-protocol = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
-subc-transport = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
-subc-core = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
-subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = "8e74b2c9194f3b174004f9866431bf0ede729d3b" }
+subc-protocol = { git = "https://github.com/cortexkit/subconscious.git", rev = "f4c66051" }
+subc-transport = { git = "https://github.com/cortexkit/subconscious.git", rev = "f4c66051" }
+subc-core = { git = "https://github.com/cortexkit/subconscious.git", rev = "f4c66051" }
+subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = "f4c66051" }
 
 # The Anthropic /v1/messages codec (the value leg's decode side) lives in
 # llm-runner: llmr-ck carries the CK message types (a golden-pinned wire contract
