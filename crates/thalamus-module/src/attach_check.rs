@@ -1,8 +1,8 @@
-//! Attach-time compatibility belt (cutover 1).
+//! Attach-time compatibility belt.
 //!
 //! At attach the module reads magic-context's `status` op and checks the render-format
 //! epochs it reports against this build's co-owned pins ([`PROFILE_EPOCH`],
-//! [`TAGGER_EPOCH`], [`MEMORY_RENDER_EPOCH`]). The action splits by failure class
+//! [`TAGGER_EPOCH`], [`MEMORY_RENDER_EPOCH`], [`COMPARTMENT_RENDER_EPOCH`]). The action splits by failure class
 //! (the split is the load-bearing design decision — see the epoch-contract memo):
 //!
 //!   - STRUCTURAL incompatibility — the status op is unreadable, or a required epoch
@@ -22,15 +22,18 @@
 
 use serde::Deserialize;
 
-use crate::subc_transform::{MEMORY_RENDER_EPOCH, PROFILE_EPOCH, TAGGER_EPOCH};
+use crate::subc_transform::{
+    COMPARTMENT_RENDER_EPOCH, MEMORY_RENDER_EPOCH, PROFILE_EPOCH, TAGGER_EPOCH,
+};
 
-/// The epochs magic-context reports on its `status` op. All three are required; a
+/// The epochs magic-context reports on its `status` op. All four are required; a
 /// missing field deserializes to `None` and is treated as a STRUCTURAL problem.
 #[derive(Debug, Clone, Deserialize)]
 struct ReportedEpochs {
     profile_epoch: Option<u32>,
     tagger_epoch: Option<u32>,
     memory_render_epoch: Option<u32>,
+    compartment_render_epoch: Option<u32>,
 }
 
 /// The status response shape (only the `epochs` map is consumed here).
@@ -74,16 +77,20 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
         return AttachCheck::Structural("status response has no `epochs` field".to_string());
     };
     // Any absent required field is structural (the binaries disagree on the vocabulary).
-    let (profile, tagger, memory) = match (
+    let (profile, tagger, memory, compartment) = match (
         epochs.profile_epoch,
         epochs.tagger_epoch,
         epochs.memory_render_epoch,
+        epochs.compartment_render_epoch,
     ) {
-        (Some(p), Some(t), Some(m)) => (p, t, m),
+        (Some(p), Some(t), Some(m), Some(c)) => (p, t, m, c),
         _ => {
             return AttachCheck::Structural(format!(
-                "status epochs incomplete: profile={:?} tagger={:?} memory_render={:?}",
-                epochs.profile_epoch, epochs.tagger_epoch, epochs.memory_render_epoch
+                "status epochs incomplete: profile={:?} tagger={:?} memory_render={:?} compartment_render={:?}",
+                epochs.profile_epoch,
+                epochs.tagger_epoch,
+                epochs.memory_render_epoch,
+                epochs.compartment_render_epoch
             ))
         }
     };
@@ -103,6 +110,11 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
             "memory_render_epoch mine={MEMORY_RENDER_EPOCH} theirs={memory}"
         ));
     }
+    if compartment != COMPARTMENT_RENDER_EPOCH {
+        diffs.push(format!(
+            "compartment_render_epoch mine={COMPARTMENT_RENDER_EPOCH} theirs={compartment}"
+        ));
+    }
     if diffs.is_empty() {
         AttachCheck::Ok
     } else {
@@ -115,21 +127,21 @@ mod tests {
     use super::*;
 
     // Build a status body with explicit epoch values.
-    fn body(profile: &str, tagger: &str, memory: &str) -> Vec<u8> {
+    fn body(profile: &str, tagger: &str, memory: &str, compartment: &str) -> Vec<u8> {
         format!(
-            r#"{{"epochs":{{"profile_epoch":{profile},"tagger_epoch":{tagger},"memory_render_epoch":{memory}}}}}"#
+            r#"{{"epochs":{{"profile_epoch":{profile},"tagger_epoch":{tagger},"memory_render_epoch":{memory},"compartment_render_epoch":{compartment}}}}}"#
         )
         .into_bytes()
     }
 
     #[test]
     fn all_epochs_matching_is_ok() {
-        // Mirrors the current pins (1/0/1). If a pin bumps, this test's literals must
-        // move with it — that is the intended co-owned-constant coupling.
+        // If a pin bumps, this test moves with it. The co-owned constants are the test basis.
         let resp = body(
             &PROFILE_EPOCH.to_string(),
             &TAGGER_EPOCH.to_string(),
             &MEMORY_RENDER_EPOCH.to_string(),
+            &COMPARTMENT_RENDER_EPOCH.to_string(),
         );
         assert_eq!(classify_status(&resp), AttachCheck::Ok);
     }
@@ -141,6 +153,7 @@ mod tests {
             &(PROFILE_EPOCH + 1).to_string(),
             &TAGGER_EPOCH.to_string(),
             &MEMORY_RENDER_EPOCH.to_string(),
+            &COMPARTMENT_RENDER_EPOCH.to_string(),
         );
         match classify_status(&resp) {
             AttachCheck::ValueSkew(msg) => assert!(msg.contains("profile_epoch")),
@@ -154,6 +167,7 @@ mod tests {
             &PROFILE_EPOCH.to_string(),
             &TAGGER_EPOCH.to_string(),
             &(MEMORY_RENDER_EPOCH + 5).to_string(),
+            &COMPARTMENT_RENDER_EPOCH.to_string(),
         );
         match classify_status(&resp) {
             AttachCheck::ValueSkew(msg) => assert!(msg.contains("memory_render_epoch")),
@@ -162,10 +176,25 @@ mod tests {
     }
 
     #[test]
+    fn compartment_render_skew_is_observed() {
+        let resp = body(
+            &PROFILE_EPOCH.to_string(),
+            &TAGGER_EPOCH.to_string(),
+            &MEMORY_RENDER_EPOCH.to_string(),
+            &(COMPARTMENT_RENDER_EPOCH + 1).to_string(),
+        );
+        match classify_status(&resp) {
+            AttachCheck::ValueSkew(msg) => assert!(msg.contains("compartment_render_epoch")),
+            other => panic!("expected ValueSkew, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn absent_required_field_is_structural() {
-        // memory_render_epoch missing → structural (vocabulary mismatch), disable.
-        let resp = br#"{"epochs":{"profile_epoch":1,"tagger_epoch":0}}"#;
-        match classify_status(resp) {
+        let resp = format!(
+            r#"{{"epochs":{{"profile_epoch":{PROFILE_EPOCH},"tagger_epoch":{TAGGER_EPOCH},"memory_render_epoch":{MEMORY_RENDER_EPOCH}}}}}"#
+        );
+        match classify_status(resp.as_bytes()) {
             AttachCheck::Structural(msg) => assert!(msg.contains("incomplete")),
             other => panic!("expected Structural, got {other:?}"),
         }

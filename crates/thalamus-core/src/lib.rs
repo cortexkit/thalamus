@@ -59,8 +59,8 @@ pub use mid::{
     assign_mids, content_fingerprint, AssignedMid, HistoricalPin, MessageFps, MidStore, PinnedMid,
 };
 pub use outbound::{
-    encoded_messages_cache_control_count, preserved_cache_control_count,
-    validate_anthropic_outbound,
+    encoded_messages_cache_control_count, latest_message_cache_control,
+    preserved_cache_control_count, validate_anthropic_outbound,
 };
 pub use pipeline::{ForwardPlan, LkgStats, TransformPipeline, TransformStats};
 pub use proxy::{

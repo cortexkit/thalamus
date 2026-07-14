@@ -80,4 +80,4 @@ It is hermetic: a loopback mock stands in for `api.anthropic.com` (no network, n
 TLS, no real Claude Code). The live real-CC drive is verified separately.
 
 Sibling checkouts expected next to this repo: `../subconscious` (`subc-protocol`,
-`subc-transport`, `ck-subc`), `../magic-context`, and `../llm-runner`.
+`subc-transport`, `ck-subc`), `../magic-context`, and `../broca`.

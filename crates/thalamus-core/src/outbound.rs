@@ -69,10 +69,34 @@ pub fn preserved_cache_control_count(bytes: &[u8]) -> Result<usize, String> {
             .unwrap_or(0))
 }
 
-/// Count provider markers already present in encoded message objects.
-///
-/// Standard CK blocks are normalized before encoding, but raw Opaque blocks are
-/// intentionally untouched and may carry a marker that must consume the same budget.
+/// Return the exact newest authored cache marker attached to a direct message content
+/// block. Nested markers still count toward the global provider budget, but they are not
+/// Claude Code's movable top-level message breakpoint and must not define its TTL policy.
+pub fn latest_message_cache_control(body: &[u8]) -> Result<Option<serde_json::Value>, String> {
+    let root: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let messages = match root.get("messages").and_then(serde_json::Value::as_array) {
+        Some(messages) => messages,
+        None => return Ok(None),
+    };
+
+    for message in messages.iter().rev() {
+        let Some(blocks) = message.get("content").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for block in blocks.iter().rev() {
+            let Some(marker) = block.get("cache_control") else {
+                continue;
+            };
+            if marker.is_object() {
+                return Ok(Some(marker.clone()));
+            }
+            return Err("message cache_control must be an object".to_string());
+        }
+    }
+    Ok(None)
+}
+
 pub fn encoded_messages_cache_control_count(
     messages: &[Box<serde_json::value::RawValue>],
 ) -> Result<usize, String> {
@@ -240,6 +264,33 @@ mod tests {
             }]
         });
         validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn latest_message_marker_preserves_policy_and_ignores_nested_user_data() {
+        let body = br#"{
+            "messages": [
+                {"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"b","cache_control":{"type":"nested-user-data"}}]}]}
+            ]
+        }"#;
+        assert_eq!(
+            latest_message_cache_control(body).unwrap(),
+            Some(serde_json::json!({"type":"ephemeral","ttl":"1h"}))
+        );
+        assert_eq!(
+            latest_message_cache_control(br#"{"messages":[]}"#).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_top_level_message_marker_is_rejected() {
+        let body = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":"bad"}]}]}"#;
+        assert_eq!(
+            latest_message_cache_control(body).unwrap_err(),
+            "message cache_control must be an object"
+        );
     }
 
     #[test]

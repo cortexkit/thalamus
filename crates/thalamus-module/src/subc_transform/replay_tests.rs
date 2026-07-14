@@ -1,6 +1,6 @@
 use super::*;
 
-use llmr_provider::families::anthropic_encode::encode_messages;
+use broca_provider::families::anthropic_encode::encode_messages;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -69,8 +69,9 @@ fn encode_with_marker_budget(
     let marker_free = encode_messages(messages).expect("marker-free CK output must encode");
     let existing = preserved_cache_control_count(body).unwrap()
         + encoded_messages_cache_control_count(&marker_free).unwrap();
+    let authored_policy = thalamus_core::latest_message_cache_control(body).unwrap();
     let mut planned = messages.to_vec();
-    let applied = apply_cc_cache_markers(&mut planned, existing).unwrap();
+    let applied = apply_cc_cache_markers(&mut planned, existing, authored_policy.as_ref()).unwrap();
     let encoded = if applied.is_empty() {
         marker_free
     } else {
@@ -514,4 +515,103 @@ fn replay_real_transform_responses_verify_u0_rendering() {
         "response replay validated only {rendered_count} healthy full arrays"
     );
     println!("validated {rendered_count} captured full-array responses");
+}
+
+/// Prove that complete-array rendering reproduces a retained steady-state body from
+/// the legacy prefix-splice path byte-for-byte. The request supplies Claude Code's
+/// authored messages; the forwarded body supplies the unchanged residual fields plus
+/// the trailing guidance append.
+#[test]
+#[ignore]
+fn replay_pre_u0_defer_is_byte_identical_under_full_array_apply() {
+    let request_path = PathBuf::from(
+        std::env::var("AIPROXY_EQUIVALENCE_REQUEST")
+            .expect("set AIPROXY_EQUIVALENCE_REQUEST to a captured request body"),
+    );
+    let forwarded_path = PathBuf::from(
+        std::env::var("AIPROXY_EQUIVALENCE_FORWARDED")
+            .expect("set AIPROXY_EQUIVALENCE_FORWARDED to its pre-U0 forwarded body"),
+    );
+    let request = std::fs::read(&request_path).expect("read captured request");
+    let forwarded = std::fs::read(&forwarded_path).expect("read pre-U0 forwarded body");
+
+    let decoded = anthropic_decode::decode(&request).expect("captured request must decode");
+    let mut conversation: Vec<CkMessage> = decoded
+        .messages
+        .into_iter()
+        .skip_while(|message| message.role == Role::System)
+        .collect();
+    for message in &mut conversation {
+        strip_transport_cache_directives(message);
+    }
+    let (_, encoded) = encode_with_marker_budget(&forwarded, &conversation);
+    let rendered = replace_messages_array(&forwarded, &encoded)
+        .expect("pre-U0 forwarded body must accept complete messages replacement");
+    validate_anthropic_outbound(&rendered).expect("U0-rendered body must remain provider-valid");
+    let rendered_json: serde_json::Value =
+        serde_json::from_slice(&rendered).expect("U0-rendered body must be JSON");
+    let forwarded_json: serde_json::Value =
+        serde_json::from_slice(&forwarded).expect("pre-U0 forwarded body must be JSON");
+    fn first_json_diff(
+        left: &serde_json::Value,
+        right: &serde_json::Value,
+        path: &str,
+    ) -> Option<String> {
+        match (left, right) {
+            (serde_json::Value::Object(left), serde_json::Value::Object(right)) => {
+                let mut keys: Vec<&String> = left.keys().chain(right.keys()).collect();
+                keys.sort();
+                keys.dedup();
+                for key in keys {
+                    let next = format!("{path}.{key}");
+                    match (left.get(key), right.get(key)) {
+                        (Some(left), Some(right)) => {
+                            if let Some(diff) = first_json_diff(left, right, &next) {
+                                return Some(diff);
+                            }
+                        }
+                        (left, right) => return Some(format!("{next}: {left:?} != {right:?}")),
+                    }
+                }
+                None
+            }
+            (serde_json::Value::Array(left), serde_json::Value::Array(right)) => {
+                if left.len() != right.len() {
+                    return Some(format!("{path}.length: {} != {}", left.len(), right.len()));
+                }
+                for (index, (left, right)) in left.iter().zip(right).enumerate() {
+                    if let Some(diff) = first_json_diff(left, right, &format!("{path}[{index}]")) {
+                        return Some(diff);
+                    }
+                }
+                None
+            }
+            _ if left != right => Some(format!("{path}: {left:?} != {right:?}")),
+            _ => None,
+        }
+    }
+    if let Some(diff) = first_json_diff(&rendered_json, &forwarded_json, "$") {
+        panic!(
+            "U0 changed provider semantics for retained steady-state defer {}: {diff}",
+            forwarded_path.display()
+        );
+    }
+    if rendered != forwarded {
+        let first_diff = rendered
+            .iter()
+            .zip(&forwarded)
+            .position(|(left, right)| left != right)
+            .unwrap_or(rendered.len().min(forwarded.len()));
+        let start = first_diff.saturating_sub(48);
+        let rendered_end = (first_diff + 96).min(rendered.len());
+        let forwarded_end = (first_diff + 96).min(forwarded.len());
+        panic!(
+            "U0 preserved semantics but changed provider bytes for {} at offset {first_diff} (rendered_len={}, forwarded_len={}):\nrendered={}\nforwarded={}",
+            forwarded_path.display(),
+            rendered.len(),
+            forwarded.len(),
+            String::from_utf8_lossy(&rendered[start..rendered_end]),
+            String::from_utf8_lossy(&forwarded[start..forwarded_end]),
+        );
+    }
 }

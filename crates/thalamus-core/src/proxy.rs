@@ -1142,7 +1142,11 @@ impl<B> TeeBody<B> {
             return;
         };
         if self.body_len != self.accumulated.len() {
-            stats.record_parse_failure();
+            stats.record_parse_failure(format!(
+                "response side copy truncated: retained {} of {} bytes",
+                self.accumulated.len(),
+                self.body_len
+            ));
             return;
         }
         let body = self.accumulated.clone();
@@ -1151,28 +1155,28 @@ impl<B> TeeBody<B> {
         let stats = Arc::clone(stats);
         let conversation_key = conversation_key.clone();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            stats.record_parse_failure();
+            stats.record_parse_failure("Tokio runtime unavailable at response EOF");
             return;
         };
         runtime.spawn_blocking(move || {
             let decoded = match decode_body(&body, encoding.as_deref()) {
                 Ok(bytes) => bytes,
-                Err(_) => {
-                    stats.record_parse_failure();
+                Err(error) => {
+                    stats.record_parse_failure(format!("response decode: {error}"));
                     return;
                 }
             };
             let sse = match std::str::from_utf8(&decoded) {
                 Ok(sse) => sse,
-                Err(_) => {
-                    stats.record_parse_failure();
+                Err(error) => {
+                    stats.record_parse_failure(format!("decoded response is not UTF-8: {error}"));
                     return;
                 }
             };
             let calls = match parse_reduce_calls(sse) {
                 Ok(calls) => calls,
-                Err(_) => {
-                    stats.record_parse_failure();
+                Err(error) => {
+                    stats.record_parse_failure(format!("Anthropic SSE parse: {error}"));
                     return;
                 }
             };
@@ -1894,6 +1898,8 @@ mod tests {
 data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"drop\":\"3-5,9\"}"}}
 
 data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null}}
 
 data: {"type":"message_stop"}
 

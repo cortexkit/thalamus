@@ -39,7 +39,7 @@ use std::{
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::json;
-use subc_client_rs::{ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, ConsumerOptions, SubcConsumer};
 use thalamus_core::DecisionLog;
 use thalamus_core::{
     build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
@@ -298,6 +298,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         transform_configured: config.transform_target.is_some(),
         value_leg: Mutex::new(None),
         value_leg_detail: Mutex::new(None),
+        attach_epoch_check: Mutex::new(None),
         lkg: Mutex::new(None),
         transform_stats: Mutex::new(None),
         lkg_stats: Mutex::new(None),
@@ -394,6 +395,7 @@ enum ValueLeg {
 struct InstallFailure {
     leg: ValueLeg,
     message: String,
+    attach_check: Option<AttachCheck>,
 }
 
 impl ValueLeg {
@@ -429,6 +431,9 @@ struct StatusView {
     /// underlying error message), or empty. Kept separate from the token so the token
     /// stays a clean machine-keyable class.
     value_leg_detail: Mutex<Option<String>>,
+    /// Result of the attach-time epoch probe for an installed pipeline. This makes a
+    /// clean match distinguishable from a value skew without scraping supervised stderr.
+    attach_epoch_check: Mutex<Option<AttachCheck>>,
     /// Filled after HELLO_ACK when the LKG store boot completes.
     lkg: Mutex<Option<LkgBootReport>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
@@ -481,6 +486,12 @@ impl StatusView {
         }
     }
 
+    fn set_attach_epoch_check(&self, check: AttachCheck) {
+        if let Ok(mut slot) = self.attach_epoch_check.lock() {
+            *slot = Some(check);
+        }
+    }
+
     fn health(&self) -> (HealthStatus, Option<String>) {
         // The value leg (transform plane) is the primary health axis when a transform is
         // configured: it can be OFF while the LKG store is fine (a consumer-connect
@@ -528,6 +539,23 @@ impl StatusView {
             .unwrap_or_default();
         let lkg = self.lkg.lock().ok().and_then(|g| g.clone());
         let reduce = self.reduce_stats.snapshot();
+        let attach_epoch_check = self
+            .attach_epoch_check
+            .lock()
+            .ok()
+            .and_then(|check| check.clone())
+            .map(|check| match check {
+                AttachCheck::Ok => json!({"status": "ok", "detail": null}),
+                AttachCheck::ValueSkew(detail) => {
+                    json!({"status": "value_skew", "detail": detail})
+                }
+                AttachCheck::Unreachable(detail) => {
+                    json!({"status": "unreachable", "detail": detail})
+                }
+                AttachCheck::Structural(detail) => {
+                    json!({"status": "structural", "detail": detail})
+                }
+            });
         json!({
             "listen": self.listen,
             "bound_addr": self.bound_addr,
@@ -549,6 +577,7 @@ impl StatusView {
             "transform_installed": self.value_leg.lock().ok().and_then(|g| *g)
                 .map(|v| v == ValueLeg::Installed),
             "value_leg": self.value_leg.lock().ok().and_then(|g| *g).map(|v| v.token()),
+            "attach_epoch_check": attach_epoch_check,
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
                 let (rewritten, passthrough, unavailable, raw_only_fence) = s.snapshot();
                 json!({
@@ -583,6 +612,7 @@ impl StatusView {
                 "queued": reduce.queued,
                 "queue_dropped": reduce.queue_dropped,
                 "parse_failed": reduce.parse_failed,
+                "last_parse_error": self.reduce_stats.last_parse_error(),
                 "server_queued": reduce.server_queued,
                 "server_noop": reduce.server_noop,
                 "server_duplicate": reduce.server_duplicate,
@@ -703,6 +733,7 @@ where
                 .await
                 {
                     Ok((pipeline, deadline_stats, guidance, reduce_sink, attach)) => {
+                        status.set_attach_epoch_check(attach.clone());
                         // A pure value skew installed the transform (magic-context
                         // self-folds the content transition), but it means this build's
                         // epoch expectations are stale — surface it loudly so a rebuild
@@ -748,10 +779,17 @@ where
                         // transform axis (a ValueSkew still installs, so it is Installed).
                         status.set_value_leg(ValueLeg::Installed, None);
                     }
-                    Err(InstallFailure { leg, message }) => {
+                    Err(InstallFailure {
+                        leg,
+                        message,
+                        attach_check,
+                    }) => {
                         // The transform did not install — record the CLASS so health()
                         // surfaces the value leg as Degraded with a machine-keyable token,
                         // instead of it being silently off with health reading Ok.
+                        if let Some(check) = attach_check {
+                            status.set_attach_epoch_check(check);
+                        }
                         if let Ok(mut sink) = failure.lock() {
                             sink.fail(format!("transform install failed: {message}"));
                         }
@@ -930,16 +968,17 @@ async fn install_pipeline(
             .map_err(|e| InstallFailure {
                 leg: ValueLeg::ConsumerConnectFailed,
                 message: format!("consumer connect: {e}"),
+                attach_check: None,
             })?,
     );
     // Attach-time compatibility belt: read magic-context's `status` epochs and
-    // classify them against this build's pins. A STRUCTURAL problem (unreadable status
-    // or an absent/unparseable required epoch) means the two binaries disagree on the
-    // render format — refuse to install the transform (the proxy stays a raw
-    // passthrough, never mis-rendering a fold). A pure VALUE skew is surfaced but the
-    // transform still installs (magic-context self-folds the content transition). An
-    // UNREACHABLE status op is treated as structural (fail-closed): if the status probe
-    // itself cannot complete, we cannot assert compatibility.
+    // classify them against this build's pins. A STRUCTURAL response (an absent or
+    // unparseable required epoch) means the two binaries disagree on the render format,
+    // so the transform is not installed. A pure VALUE skew is surfaced but the transform
+    // still installs because magic-context self-folds the content transition. An
+    // UNREACHABLE status op proceeds with the belt deferred: transform calls remain
+    // fail-open to raw until the target becomes reachable, and final validation still
+    // fences invalid provider bytes.
     // The attach probe + guidance smoke bind throwaway sessions on the transform route.
     // magic-context's route.open REJECTS a nonexistent project_root, so the probes bind
     // to the module's state_dir (always present) rather than an empty path — an empty
@@ -959,16 +998,17 @@ async fn install_pipeline(
                 message: format!(
                     "attach epoch check structural mismatch (transform disabled): {reason}"
                 ),
+                attach_check: Some(attach.clone()),
             });
         }
-        // UNREACHABLE: the status op could not be read (magic-context not up yet /
+        // UNREACHABLE: no terminal response was observed (magic-context not up yet /
         // transport down) — the NORMAL boot condition under lazy route binding +
         // supervision start-order skew, NOT an incompatibility. PROCEED (install the
         // transform); if magic-context never comes up the transform's own calls degrade
         // to raw, and if it comes up incompatible `validate_rewritten` fences bad wire.
         AttachCheck::Unreachable(reason) => {
             eprintln!(
-                "thalamus attach status unreachable at boot (transform ENABLED, epoch belt deferred to first call): {reason}"
+                "thalamus attach status unreachable at boot (transform ENABLED, status belt unavailable): {reason}"
             );
         }
         AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
@@ -976,6 +1016,7 @@ async fn install_pipeline(
     let mids = MidStore::from_shared(lkg.shared_store()).map_err(|e| InstallFailure {
         leg: ValueLeg::ConsumerConnectFailed,
         message: format!("mid store open: {e:?}"),
+        attach_check: None,
     })?;
     // One guidance cache, shared: the transform reads its frozen `g` member when it
     // builds the render_config, and the proxy forward path reads the SAME frozen block
@@ -1064,6 +1105,21 @@ async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
     }
 }
 
+fn structural_attach_call_error(error: &CallError) -> Option<String> {
+    match error {
+        // A terminal ERROR frame means the target answered but did not provide the
+        // status vocabulary required by this build. It is not an availability miss.
+        CallError::Module(body) => Some(format!(
+            "status op returned ERROR frame {}: {}",
+            body.code, body.message
+        )),
+        CallError::NotSent(_)
+        | CallError::OutcomeUnknown(_)
+        | CallError::SubscriptionBackpressure(_)
+        | CallError::StaleRouteHandle(_) => None,
+    }
+}
+
 /// Fetch magic-context's `status` op on the bound ToolProvider route and classify its
 /// epochs against this build's pins. A transport failure (magic-context not up yet) is
 /// UNREACHABLE (proceed, don't disable — the normal boot condition), distinct from a
@@ -1106,6 +1162,9 @@ async fn fetch_and_classify_status(
             // magic-context ANSWERED → classify the epochs (Ok / ValueSkew / Structural).
             Ok(resp) => return attach_check::classify_status(&resp),
             Err(e) => {
+                if let Some(reason) = structural_attach_call_error(&e) {
+                    return AttachCheck::Structural(reason);
+                }
                 last_err = e.to_string();
                 if attempt + 1 < ATTACH_STATUS_RETRIES {
                     tokio::time::sleep(ATTACH_STATUS_RETRY_DELAY).await;
@@ -1547,6 +1606,7 @@ mod tests {
             transform_configured: false,
             value_leg: Mutex::new(None),
             value_leg_detail: Mutex::new(None),
+            attach_epoch_check: Mutex::new(None),
             lkg: Mutex::new(lkg),
             transform_stats: Mutex::new(None),
             lkg_stats: Mutex::new(None),
@@ -1778,6 +1838,43 @@ mod tests {
         let s = status_with_lkg(Some(boot(true, None))); // transform_configured = false
         let (status, _) = s.health();
         assert_eq!(status, HealthStatus::Ok);
+    }
+
+    #[test]
+    fn status_error_frame_is_structural() {
+        let error = CallError::Module(ErrorBody {
+            code: "unsupported_operation".into(),
+            message: "status is not implemented".into(),
+        });
+        let reason = structural_attach_call_error(&error).expect("ERROR frame is structural");
+        assert!(reason.contains("unsupported_operation"));
+        assert!(reason.contains("status is not implemented"));
+
+        let unavailable = CallError::NotSent(Box::new(std::io::Error::other("route not up")));
+        assert!(structural_attach_call_error(&unavailable).is_none());
+    }
+
+    #[test]
+    fn status_snapshot_exposes_attach_epoch_result() {
+        let s = status_with_lkg(Some(boot(true, None)));
+        s.set_attach_epoch_check(AttachCheck::Ok);
+        assert_eq!(s.snapshot()["attach_epoch_check"]["status"], "ok");
+
+        s.set_attach_epoch_check(AttachCheck::ValueSkew("memory_render_epoch 1 != 2".into()));
+        let snapshot = s.snapshot();
+        assert_eq!(snapshot["attach_epoch_check"]["status"], "value_skew");
+        assert_eq!(
+            snapshot["attach_epoch_check"]["detail"],
+            "memory_render_epoch 1 != 2"
+        );
+
+        s.set_attach_epoch_check(AttachCheck::Structural("missing compartment epoch".into()));
+        let snapshot = s.snapshot();
+        assert_eq!(snapshot["attach_epoch_check"]["status"], "structural");
+        assert_eq!(
+            snapshot["attach_epoch_check"]["detail"],
+            "missing compartment epoch"
+        );
     }
 
     fn status_with_instances(map: Option<InstanceMap>) -> StatusView {

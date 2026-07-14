@@ -1,12 +1,12 @@
 //! Claude Code CK normalization and full-array provider projection helpers.
 //!
-//! This module is the only Thalamus layer that knows `llmr_ck::CkMessage`. It
+//! This module is the only Thalamus layer that knows `broca_ck::CkMessage`. It
 //! strips transport cache directives before Magic Context submission, computes
 //! structural and exact identity fingerprints, and places provider cache markers on its complete
 //! output before the shared Anthropic encoder renders it.
 
-use llmr_ck::{CkMessage, ContentBlock, ContentKind, Role, ToolResultOutputKind};
-use llmr_provider::cache_markers::{plan_markers, MarkerViewMessage};
+use broca_ck::{CkMessage, ContentBlock, ContentKind, Role, ToolResultOutputKind};
+use broca_provider::cache_markers::{plan_markers, MarkerViewMessage};
 use sha2::{Digest, Sha256};
 
 /// A full-array marker plan cannot be applied within Anthropic's global budget.
@@ -18,12 +18,13 @@ pub struct MarkerPlanError(pub String);
 ///
 /// Magic Context output is marker-free after submit normalization. The provider-facing
 /// projection receives at most two message anchors, in priority order: newest
-/// non-synthetic tail message first, then m0 (the synthetic message at index 0).
+/// non-synthetic user-side boundary first, then m0 (the synthetic message at index 0).
 /// Reasoning, media, and raw Opaque blocks are never selected. The shared provider
 /// planner owns bounded anchor selection over this ranked candidate view.
 pub fn apply_cc_cache_markers(
     messages: &mut [CkMessage],
     existing_markers: usize,
+    authored_policy: Option<&serde_json::Value>,
 ) -> Result<Vec<(usize, usize)>, MarkerPlanError> {
     const PROVIDER_MARKER_LIMIT: usize = 4;
     const MESSAGE_MARKER_LIMIT: usize = 2;
@@ -44,7 +45,7 @@ pub fn apply_cc_cache_markers(
         .enumerate()
         .rev()
         .find_map(|(index, message)| {
-            (!message.meta.synthetic)
+            (!message.meta.synthetic && matches!(message.role, Role::User | Role::Tool))
                 .then(|| last_cacheable_ck_block(message).map(|block| (index, block)))
                 .flatten()
         });
@@ -76,6 +77,15 @@ pub fn apply_cc_cache_markers(
         .collect();
     let plan = plan_markers(LOOKBACK_BLOCKS, budget as u32, 0, &views);
 
+    let marker_policy = authored_policy
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "type": "ephemeral" }));
+    if !marker_policy.is_object() {
+        return Err(MarkerPlanError(
+            "authored message cache policy must be an object".to_string(),
+        ));
+    }
+
     let mut applied = Vec::new();
     for candidate_index in plan.message_anchors {
         let (message_index, block_index) = candidates[candidate_index];
@@ -83,10 +93,7 @@ pub fn apply_cc_cache_markers(
             .provider_extras
             .entry("anthropic".to_string())
             .or_default()
-            .insert(
-                "cache_control".to_string(),
-                serde_json::json!({ "type": "ephemeral" }),
-            );
+            .insert("cache_control".to_string(), marker_policy.clone());
         applied.push((message_index, block_index));
     }
     Ok(applied)
@@ -118,8 +125,9 @@ fn last_cacheable_ck_block(message: &CkMessage) -> Option<usize> {
 /// other change.
 const TRANSPORT_CACHE_DIRECTIVES: &[(&str, &str)] = &[(ANTHROPIC_PROVIDER, "cache_control")];
 
-/// Strip transport-layer cache directives from a CkMessage's provider_extras before it
-/// is submitted to the magic-context compaction transform.
+/// Strip transport-layer cache directives from a CkMessage's block and tool-result
+/// provider extras before it is submitted to the magic-context compaction transform.
+/// Message-level provider extras are pass-through wire annotations and remain intact.
 ///
 /// The rule: a caching directive the harness relocates/rewrites on old messages must
 /// not reach the transform, because the transform assigns each message a stable id and
@@ -159,7 +167,7 @@ pub fn strip_transport_cache_directives(msg: &mut CkMessage) {
 /// Remove every transport cache directive from one provider-extras bag, dropping a
 /// provider sub-map left empty so the normalized bytes match a block that never
 /// carried the directive at all.
-fn strip_extras(extras: &mut llmr_ck::ProviderExtras) {
+fn strip_extras(extras: &mut broca_ck::ProviderExtras) {
     for (provider, key) in TRANSPORT_CACHE_DIRECTIVES {
         if let Some(sub) = extras.get_mut(*provider) {
             sub.remove(*key);
@@ -201,17 +209,16 @@ fn hash_block(h: &mut Sha256, block: &ContentBlock) {
 /// stronger companion to [`content_fingerprint_ck`]: the structural fingerprint
 /// deliberately ignores provider_extras (so a relocating cache_control marker does
 /// not churn mids), but magic-context's per-mid identity hashes the full block
-/// bytes — so proving "this returning message is byte-identical to what MC saw
-/// under this mid" requires the extras too. Used as the history-recovery guard:
+/// bytes, so proving "this returning message is byte-identical to what MC saw
+/// under this mid" requires the block extras too. Used as the history-recovery guard:
 /// recovery on the structural fingerprint alone could resurrect a mid whose
 /// MC-visible bytes differ, turning a safe re-mint into an identity-drift poison.
 ///
 /// Call on the POST-normalization message (after `strip_transport_cache_directives`),
-/// i.e. the exact object submitted to MC. Message-level `origin` and `meta` are
-/// EXCLUDED: they are request-varying annotations (a mid-session model switch
-/// re-stamps `origin` on every assistant message) and are structurally excluded from
-/// MC's block-level identity, so hashing them would only cause mass spurious missed
-/// recoveries without guarding anything MC can see per-mid.
+/// i.e. the exact object submitted to MC. Message-level `origin`, `provider_extras`,
+/// and `meta` are EXCLUDED because MC's identity projection fingerprints serialized
+/// blocks only. In particular, provider-wire annotations such as Anthropic's scalar
+/// content shape do not remint a semantically identical message.
 ///
 /// Serialization is deterministic: `ContentBlock` serializes typed fields in fixed
 /// order and `ProviderExtras` is a `BTreeMap` (sorted keys).
@@ -246,7 +253,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use llmr_ck::{HarnessMeta, MessageOrigin};
+    use broca_ck::{HarnessMeta, MessageOrigin};
 
     pub(crate) fn text_msg(role: Role, text: &str, synthetic: bool) -> CkMessage {
         CkMessage {
@@ -272,37 +279,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn full_array_markers_prioritize_newest_tail_then_m0() {
+    fn full_array_markers_prioritize_newest_user_side_tail_then_m0() {
         let mut messages = vec![
             text_msg(Role::User, "m0", true),
             text_msg(Role::User, "m1", true),
             text_msg(Role::User, "older tail", false),
             text_msg(Role::Assistant, "newest tail", false),
         ];
-        let applied = apply_cc_cache_markers(&mut messages, 2).unwrap();
-        assert_eq!(applied, vec![(3, 0), (0, 0)]);
-        assert!(has_cache_marker(&messages[3], 0));
+        let applied = apply_cc_cache_markers(&mut messages, 2, None).unwrap();
+        assert_eq!(applied, vec![(2, 0), (0, 0)]);
+        assert!(has_cache_marker(&messages[2], 0));
         assert!(has_cache_marker(&messages[0], 0));
         assert!(!has_cache_marker(&messages[1], 0));
-        assert!(!has_cache_marker(&messages[2], 0));
+        assert!(!has_cache_marker(&messages[3], 0));
 
-        let encoded = llmr_provider::families::anthropic_encode::encode_messages(&messages)
+        let encoded = broca_provider::families::anthropic_encode::encode_messages(&messages)
             .expect("marked CK encodes");
-        assert!(encoded[3].get().contains("cache_control"));
+        assert!(encoded[2].get().contains("cache_control"));
         assert!(encoded[0].get().contains("cache_control"));
     }
 
     #[test]
-    fn reduced_marker_budget_keeps_newest_tail_not_m0() {
+    fn assistant_tail_falls_back_to_m0_when_budget_is_reduced() {
         let mut messages = vec![
             text_msg(Role::User, "m0", true),
             text_msg(Role::User, "m1", true),
             text_msg(Role::Assistant, "tail", false),
         ];
-        let applied = apply_cc_cache_markers(&mut messages, 3).unwrap();
-        assert_eq!(applied, vec![(2, 0)]);
-        assert!(has_cache_marker(&messages[2], 0));
-        assert!(!has_cache_marker(&messages[0], 0));
+        let applied = apply_cc_cache_markers(&mut messages, 3, None).unwrap();
+        assert_eq!(applied, vec![(0, 0)]);
+        assert!(!has_cache_marker(&messages[2], 0));
+        assert!(has_cache_marker(&messages[0], 0));
     }
 
     #[test]
@@ -311,7 +318,9 @@ pub(crate) mod tests {
             text_msg(Role::User, "m0", true),
             text_msg(Role::Assistant, "tail", false),
         ];
-        assert!(apply_cc_cache_markers(&mut messages, 4).unwrap().is_empty());
+        assert!(apply_cc_cache_markers(&mut messages, 4, None)
+            .unwrap()
+            .is_empty());
         assert!(!has_cache_marker(&messages[0], 0));
         assert!(!has_cache_marker(&messages[1], 0));
     }
@@ -329,32 +338,65 @@ pub(crate) mod tests {
                 },
             ),
         ];
-        let applied = apply_cc_cache_markers(&mut messages, 3).unwrap();
+        let applied = apply_cc_cache_markers(&mut messages, 3, None).unwrap();
         assert_eq!(applied, vec![(1, 0)]);
         assert!(!has_cache_marker(&messages[2], 0));
     }
 
     #[test]
-    fn raw_conversation_without_m0_anchors_only_newest_tail() {
+    fn raw_conversation_anchors_newest_user_side_boundary() {
         let mut messages = vec![
             text_msg(Role::User, "first", false),
             text_msg(Role::Assistant, "last", false),
         ];
-        let applied = apply_cc_cache_markers(&mut messages, 2).unwrap();
-        assert_eq!(applied, vec![(1, 0)]);
-        assert!(!has_cache_marker(&messages[0], 0));
+        let applied = apply_cc_cache_markers(&mut messages, 2, None).unwrap();
+        assert_eq!(applied, vec![(0, 0)]);
+        assert!(has_cache_marker(&messages[0], 0));
+    }
+
+    #[test]
+    fn marker_policy_encodes_provider_field_order() {
+        let authored = serde_json::json!({"type":"ephemeral","ttl":"1h"});
+        let mut messages = vec![text_msg(Role::User, "tail", false)];
+        apply_cc_cache_markers(&mut messages, 2, Some(&authored)).unwrap();
+
+        let encoded = broca_provider::families::anthropic_encode::encode_messages(&messages)
+            .expect("planned marker must encode");
+        assert!(
+            encoded[0]
+                .get()
+                .contains(r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#),
+            "Anthropic cache_control field order must match Claude Code's authored bytes: {}",
+            encoded[0].get()
+        );
+    }
+
+    #[test]
+    fn trailing_system_does_not_steal_authored_user_marker_policy() {
+        let mut messages = vec![
+            text_msg(Role::User, "prompt", false),
+            text_msg(Role::System, "reminder", false),
+        ];
+        let policy = serde_json::json!({"type":"ephemeral","ttl":"1h"});
+        let applied = apply_cc_cache_markers(&mut messages, 2, Some(&policy)).unwrap();
+        assert_eq!(applied, vec![(0, 0)]);
+        assert_eq!(
+            messages[0].content[0].provider_extras["anthropic"]["cache_control"],
+            policy
+        );
+        assert!(!has_cache_marker(&messages[1], 0));
     }
 
     #[test]
     fn system_marker_overflow_fails_closed() {
         let mut messages = vec![text_msg(Role::User, "tail", false)];
-        let error = apply_cc_cache_markers(&mut messages, 5).unwrap_err();
+        let error = apply_cc_cache_markers(&mut messages, 5, None).unwrap_err();
         assert!(error.0.contains("provider limit 4"));
     }
 
     #[test]
     fn opaque_inherited_markers_are_charged_before_planning() {
-        use llmr_ck::{OpaqueBlock, OpaqueSource};
+        use broca_ck::{OpaqueBlock, OpaqueSource};
 
         let opaque = || CkMessage {
             role: Role::Assistant,
@@ -375,12 +417,12 @@ pub(crate) mod tests {
             meta: Default::default(),
         };
         let mut messages = vec![opaque(), opaque(), opaque()];
-        let encoded = llmr_provider::families::anthropic_encode::encode_messages(&messages)
+        let encoded = broca_provider::families::anthropic_encode::encode_messages(&messages)
             .expect("opaque messages encode");
         let inherited = thalamus_core::encoded_messages_cache_control_count(&encoded).unwrap();
         assert_eq!(inherited, 3);
 
-        let error = apply_cc_cache_markers(&mut messages, 2 + inherited).unwrap_err();
+        let error = apply_cc_cache_markers(&mut messages, 2 + inherited, None).unwrap_err();
         assert!(error.0.contains("provider limit 4"));
     }
 
@@ -424,6 +466,32 @@ pub(crate) mod tests {
             identity_fingerprint_ck(&plain),
             identity_fingerprint_ck(&plain.clone()),
             "byte-identical messages have identical identity fingerprints"
+        );
+    }
+
+    #[test]
+    fn identity_fingerprint_ignores_message_provider_extras() {
+        let plain = text_msg(Role::System, "same", false);
+        let mut scalar = plain.clone();
+        scalar.provider_extras.insert(
+            "anthropic".into(),
+            std::collections::BTreeMap::from([(
+                broca_provider::families::anthropic_decode::CONTENT_FORM_EXTRA.into(),
+                serde_json::Value::String(
+                    broca_provider::families::anthropic_decode::CONTENT_FORM_SCALAR.into(),
+                ),
+            )]),
+        );
+
+        assert_eq!(
+            content_fingerprint_ck(&plain),
+            content_fingerprint_ck(&scalar),
+            "wire-shape provenance does not change structural message content"
+        );
+        assert_eq!(
+            identity_fingerprint_ck(&plain),
+            identity_fingerprint_ck(&scalar),
+            "MC's per-mid identity projection fingerprints blocks, not message extras"
         );
     }
 
@@ -556,15 +624,31 @@ pub(crate) mod tests {
             m
         });
         msg.content[0].provider_extras = extras;
+        msg.provider_extras.insert(
+            "anthropic".into(),
+            std::collections::BTreeMap::from([(
+                broca_provider::families::anthropic_decode::CONTENT_FORM_EXTRA.into(),
+                serde_json::Value::String(
+                    broca_provider::families::anthropic_decode::CONTENT_FORM_SCALAR.into(),
+                ),
+            )]),
+        );
 
         strip_transport_cache_directives(&mut msg);
         let a = &msg.content[0].provider_extras;
         assert!(!a["anthropic"].contains_key("cache_control"));
         assert_eq!(a["anthropic"]["other"], serde_json::json!(true));
         assert_eq!(a["openai"]["keep"], serde_json::json!(1));
+        assert_eq!(
+            msg.provider_extras["anthropic"]
+                [broca_provider::families::anthropic_decode::CONTENT_FORM_EXTRA],
+            serde_json::Value::String(
+                broca_provider::families::anthropic_decode::CONTENT_FORM_SCALAR.into(),
+            )
+        );
     }
 
-    fn cache_control_extras() -> llmr_ck::ProviderExtras {
+    fn cache_control_extras() -> broca_ck::ProviderExtras {
         let mut anthropic = std::collections::BTreeMap::new();
         anthropic.insert(
             "cache_control".to_string(),
@@ -580,7 +664,7 @@ pub(crate) mod tests {
     // must be stripped, or an unstripped nested marker drifts MC's per-message identity.
     #[test]
     fn strip_reaches_nested_tool_result_blocks() {
-        use llmr_ck::{ResultBlock, ResultBlockKind, ToolResultOutput, ToolResultOutputKind};
+        use broca_ck::{ResultBlock, ResultBlockKind, ToolResultOutput, ToolResultOutputKind};
         let nested = ResultBlock {
             kind: ResultBlockKind::Text { text: "r".into() },
             provider_extras: cache_control_extras(),
@@ -631,7 +715,7 @@ pub(crate) mod tests {
     // verbatim; only the block-level provider_extras bag is normalized.
     #[test]
     fn strip_leaves_opaque_raw_untouched() {
-        use llmr_ck::{OpaqueBlock, OpaqueSource};
+        use broca_ck::{OpaqueBlock, OpaqueSource};
         let raw = br#"{"type":"server_tool_use","cache_control":{"type":"ephemeral"}}"#.to_vec();
         let mut msg = CkMessage {
             role: Role::Assistant,

@@ -5,7 +5,7 @@
 //!   decode(raw) → strip leading top-level system → assign per-message mids →
 //!   submit v2 `{mid, ordinal, ck}` envelope with fingerprint and usage → validate
 //!   the complete response → place bounded provider cache markers → encode the full
-//!   CK array through `llmr-provider` → replace only the raw top-level `messages`
+//!   CK array through `broca-provider` → replace only the raw top-level `messages`
 //!   value → Rewritten. This applies on every healthy pass, including no-fold passes.
 //!
 //! Degrade never fails the turn and feeds `thalamus-core`'s forwarding decision:
@@ -13,7 +13,7 @@
 //!   - Module code `store_unavailable` → Unavailable.
 //!   - `transform_failed`, unknown module codes, malformed response envelopes,
 //!     encode failures, and provider-invalid output → RawOnlyFence.
-//!   - `need_full_sync` → Unavailable.
+//!   - `need_full_sync` → RawOnlyFence.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use llmr_ck::{CkMessage, Role};
-use llmr_provider::families::anthropic_decode;
+use broca_ck::{CkMessage, Role};
+use broca_provider::families::anthropic_decode;
 use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -47,11 +47,12 @@ const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 ///   - `PROFILE_EPOCH` (`pe`): the message-composition format version.
 ///   - `TAGGER_EPOCH` (`tf`): the tagger-feature format version.
 ///   - `MEMORY_RENDER_EPOCH` (`mre`): the m0 memory-block render format version.
+///   - `COMPARTMENT_RENDER_EPOCH` (`cre`): the m0/m1 compartment render format version.
 ///
 /// Only `pe` and `tf` are sent in the render_config STRING below (that string is an
-/// input to magic-context's per-session fold discipline; `mre` is one magic-context
-/// folds into its own effective config, so this build pins it for the attach check but
-/// does not send it). All three are checked at attach: a STRUCTURAL problem (a field
+/// input to magic-context's per-session fold discipline; `mre` and `cre` are folded by
+/// magic-context into its own effective config, so this build pins them for the attach
+/// check but does not send them). All four are checked at attach: a STRUCTURAL problem (a field
 /// absent or unparseable) means the binaries cannot agree on the format → disable the
 /// transform, forward raw; a pure VALUE difference (present, parseable, but != the pin)
 /// is logged loudly but does NOT disable — magic-context self-coordinates a
@@ -60,7 +61,8 @@ const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 /// rebuilt. Change these ONLY in a deploy coordinated with magic-context.
 pub const PROFILE_EPOCH: u32 = 1;
 pub const TAGGER_EPOCH: u32 = 0;
-pub const MEMORY_RENDER_EPOCH: u32 = 1;
+pub const MEMORY_RENDER_EPOCH: u32 = 2;
+pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 
 /// Build the render_config v2 string: `{profile}␟{harness}␟pe{pe}␟tf{tf}␟g{g16}`,
 /// U+241F-joined, no spaces. This string is an input to MC's fold discipline (stored
@@ -650,8 +652,16 @@ fn plan_outcome(
             ))
         }
     };
+    let authored_message_policy = match thalamus_core::latest_message_cache_control(body) {
+        Ok(policy) => policy,
+        Err(error) => {
+            return TransformOutcome::RawOnlyFence(format!(
+                "read authored message cache policy: {error}"
+            ))
+        }
+    };
     let marker_free_encoded =
-        match llmr_provider::families::anthropic_encode::encode_messages(&rendered) {
+        match broca_provider::families::anthropic_encode::encode_messages(&rendered) {
             Ok(messages) => messages,
             Err(error) => {
                 return TransformOutcome::RawOnlyFence(format!(
@@ -669,7 +679,11 @@ fn plan_outcome(
             }
         };
     let existing_markers = preserved_markers.saturating_add(opaque_markers);
-    let applied_markers = match apply_cc_cache_markers(&mut rendered, existing_markers) {
+    let applied_markers = match apply_cc_cache_markers(
+        &mut rendered,
+        existing_markers,
+        authored_message_policy.as_ref(),
+    ) {
         Ok(applied) => applied,
         Err(error) => {
             return TransformOutcome::RawOnlyFence(format!("cache marker plan: {}", error.0))
@@ -679,7 +693,7 @@ fn plan_outcome(
     let encoded = if applied_markers.is_empty() {
         marker_free_encoded
     } else {
-        match llmr_provider::families::anthropic_encode::encode_messages(&rendered) {
+        match broca_provider::families::anthropic_encode::encode_messages(&rendered) {
             Ok(messages) => messages,
             Err(error) => {
                 return TransformOutcome::RawOnlyFence(format!(
@@ -706,21 +720,44 @@ fn plan_outcome(
     }
 }
 
-/// A stable fingerprint over the submitted CK array's marker-insensitive content
-/// (the LKG identity cross-check the response echoes).
+/// A stable render-correlation fingerprint over the complete normalized CK array.
+/// Magic Context treats this value as caller-owned opaque data and echoes it on every
+/// success-shaped response, allowing Thalamus to reject a stale or cross-request array.
+///
+/// This basis is intentionally stronger than MID identity. It includes message-level
+/// provider extras (such as Anthropic scalar-content shape) and full blocks, while
+/// excluding request-varying `origin` and harness `meta`. Transport cache directives
+/// have already been stripped before this function runs.
 fn array_fingerprint(conversation: &[CkMessage]) -> String {
+    use serde::Serialize;
     use sha2::{Digest, Sha256};
+
+    #[derive(Serialize)]
+    struct RenderMessage<'a> {
+        role: Role,
+        content: &'a [broca_ck::ContentBlock],
+        #[serde(skip_serializing_if = "broca_ck::ProviderExtras::is_empty")]
+        provider_extras: &'a broca_ck::ProviderExtras,
+    }
+
     let mut h = Sha256::new();
-    for m in conversation {
-        h.update(content_fingerprint_ck(m).as_bytes());
-        h.update(b"\x1e");
+    h.update(b"thalamus-full-array-v2\0");
+    for message in conversation {
+        let rendered = RenderMessage {
+            role: message.role,
+            content: &message.content,
+            provider_extras: &message.provider_extras,
+        };
+        let bytes = serde_json::to_vec(&rendered).unwrap_or_default();
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
     }
-    let d = h.finalize();
-    let mut s = String::with_capacity(d.len() * 2);
-    for b in d {
-        s.push_str(&format!("{b:02x}"));
+    let digest = h.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push_str(&format!("{byte:02x}"));
     }
-    s
+    encoded
 }
 
 fn now_ms() -> i64 {
@@ -737,7 +774,7 @@ mod replay_tests;
 mod tests {
     use super::*;
     use crate::ck_map::tests::text_msg as text;
-    use llmr_ck::{ContentBlock, ContentKind, HarnessMeta};
+    use broca_ck::{ContentBlock, ContentKind, HarnessMeta};
     use thalamus_core::AssignedMid;
 
     fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
@@ -754,6 +791,38 @@ mod tests {
             .map(|i| format!(r#"{{"role":"user","content":"m{i}"}}"#))
             .collect();
         format!(r#"{{"messages":[{}],"system":"s"}}"#, msgs.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn full_array_fingerprint_tracks_render_provenance_not_request_annotations() {
+        let plain = text(Role::System, "same", false);
+        let mut scalar = plain.clone();
+        scalar.provider_extras.insert(
+            "anthropic".into(),
+            std::collections::BTreeMap::from([(
+                broca_provider::families::anthropic_decode::CONTENT_FORM_EXTRA.into(),
+                serde_json::Value::String(
+                    broca_provider::families::anthropic_decode::CONTENT_FORM_SCALAR.into(),
+                ),
+            )]),
+        );
+        assert_ne!(
+            array_fingerprint(std::slice::from_ref(&plain)),
+            array_fingerprint(std::slice::from_ref(&scalar)),
+        );
+
+        let mut annotated = plain.clone();
+        annotated.origin = Some(broca_ck::MessageOrigin {
+            provider: "anthropic".into(),
+            model: "different-request-model".into(),
+            api: "messages".into(),
+        });
+        annotated.meta = HarnessMeta {
+            synthetic: true,
+            ordinal: Some(99),
+            ..HarnessMeta::default()
+        };
+        assert_eq!(array_fingerprint(&[plain]), array_fingerprint(&[annotated]));
     }
 
     #[test]
@@ -1553,12 +1622,13 @@ mod tests {
                 name: "read".into(),
                 input: serde_json::json!({}),
                 provider_executed: false,
+                thought_signature: None,
             }
         } else {
             ContentKind::ToolResult {
                 id: id.into(),
                 tool_name: "read".into(),
-                output: llmr_ck::ToolResultOutput::bare(llmr_ck::ToolResultOutputKind::Text {
+                output: broca_ck::ToolResultOutput::bare(broca_ck::ToolResultOutputKind::Text {
                     text: "ok".into(),
                 }),
                 provider_executed: false,

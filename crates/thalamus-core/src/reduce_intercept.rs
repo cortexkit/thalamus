@@ -25,7 +25,10 @@
 //! to `subc`. Suffix-matching means a hand-renamed MCP server entry still reduces instead
 //! of silently no-opping.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 
 use serde::Deserialize;
 
@@ -92,6 +95,7 @@ pub struct ReduceStats {
     queued: AtomicU64,
     queue_dropped: AtomicU64,
     parse_failed: AtomicU64,
+    last_parse_error: Mutex<Option<String>>,
     server_queued: AtomicU64,
     server_noop: AtomicU64,
     server_duplicate: AtomicU64,
@@ -125,8 +129,29 @@ impl ReduceStats {
             .fetch_add(count as u64, Ordering::Relaxed);
     }
 
-    pub fn record_parse_failure(&self) {
+    pub fn record_parse_failure(&self, error: impl Into<String>) {
+        const MAX_ERROR_BYTES: usize = 512;
+
         self.parse_failed.fetch_add(1, Ordering::Relaxed);
+        let mut error = error.into();
+        if error.len() > MAX_ERROR_BYTES {
+            let mut end = MAX_ERROR_BYTES;
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            error.truncate(end);
+            error.push_str("...");
+        }
+        if let Ok(mut last) = self.last_parse_error.lock() {
+            *last = Some(error);
+        }
+    }
+
+    pub fn last_parse_error(&self) -> Option<String> {
+        self.last_parse_error
+            .lock()
+            .ok()
+            .and_then(|last| last.clone())
     }
 
     pub fn record_enqueue_result(&self, queued: u64, duplicate: bool) {
@@ -196,7 +221,7 @@ struct ContentBlock {
 
 #[derive(Deserialize)]
 struct Delta {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     kind: String,
     #[serde(default)]
     partial_json: Option<String>,
@@ -383,6 +408,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_stats_retain_the_latest_failure_reason() {
+        let stats = ReduceStats::default();
+        stats.record_parse_failure("first");
+        stats.record_parse_failure("second");
+        assert_eq!(stats.snapshot().parse_failed, 2);
+        assert_eq!(stats.last_parse_error().as_deref(), Some("second"));
+
+        stats.record_parse_failure("é".repeat(300));
+        let bounded = stats.last_parse_error().unwrap();
+        assert!(bounded.len() <= 515);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    #[ignore]
+    fn replay_captured_anthropic_response_is_semantically_complete() {
+        let path = std::env::var("AIPROXY_REDUCE_RESPONSE")
+            .expect("set AIPROXY_REDUCE_RESPONSE to a captured response body");
+        let body = std::fs::read(path).expect("read captured response body");
+        let encoding = std::env::var("AIPROXY_REDUCE_RESPONSE_ENCODING").ok();
+        let decoded = crate::cache_probe::decode_body(&body, encoding.as_deref())
+            .expect("decode captured response body");
+        let sse = std::str::from_utf8(&decoded).expect("decoded response must be UTF-8");
+        parse_reduce_calls(sse).expect("captured response must be a complete Anthropic stream");
+    }
+
+    #[test]
     fn matcher_accepts_canonical_and_renamed_prefixes() {
         // Canonical standard-install name.
         assert!(is_reduce_tool("mcp__subc__magic-context_ctx_reduce"));
@@ -449,6 +501,19 @@ mod tests {
         // A `Read` tool call must not be mistaken for a reduce call.
         let sse = stream_tool_use(1, "toolu_read", "Read", &["{\"file_path\":\"/x\"}"]);
         assert!(parse_reduce_calls(&sse).unwrap().is_empty());
+    }
+
+    #[test]
+    fn accepts_terminal_message_delta_without_nested_type() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\"}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert!(parse_reduce_calls(sse).unwrap().is_empty());
     }
 
     #[test]

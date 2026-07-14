@@ -10,7 +10,7 @@
 //! rather than trusting `Map` iteration order.
 //!
 //! Numbers use `serde_json`'s formatter (deterministic). The output is compact
-//! (no insignificant whitespace). This mirrors llm-runner's `canonical_json_bytes`
+//! (no insignificant whitespace). This mirrors Broca's `canonical_json_bytes`
 //! — reimplemented here rather than depended on, so this crate's only sibling
 //! path-deps are the storage/wire crates it genuinely needs.
 

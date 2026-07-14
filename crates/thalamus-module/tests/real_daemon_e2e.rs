@@ -504,8 +504,7 @@ impl ModuleHandler for MockTransform {
         // variant, for the freeze + deploy-gate smoke), and the `transform` itself.
         match req.get("kind").and_then(|k| k.as_str()) {
             Some("status") => {
-                // Report epochs matching the proxy's build pins so the attach check
-                // classifies Ok (a mismatch would disable the transform).
+                // Report the complete epoch vocabulary matching this build's attach pins.
                 return HandlerOutcome::Response(
                     serde_json::to_vec(&serde_json::json!({
                         "ok": true,
@@ -515,7 +514,8 @@ impl ModuleHandler for MockTransform {
                         "epochs": {
                             "profile_epoch": 1,
                             "tagger_epoch": 0,
-                            "memory_render_epoch": 1,
+                            "memory_render_epoch": 2,
+                            "compartment_render_epoch": 2,
                         },
                     }))
                     .unwrap(),
@@ -576,10 +576,10 @@ impl ModuleHandler for MockTransform {
     }
 }
 
-/// A synthetic summary CkMessage as JSON, built from the real llmr_ck type so it
+/// A synthetic summary CkMessage as JSON, built from the real broca_ck type so it
 /// deserializes back into a CkMessage with `meta.synthetic == true` in the proxy.
 fn synthetic_summary_ck() -> serde_json::Value {
-    use llmr_ck::{CkMessage, ContentBlock, ContentKind, HarnessMeta, Role};
+    use broca_ck::{CkMessage, ContentBlock, ContentKind, HarnessMeta, Role};
     let msg = CkMessage {
         role: Role::User,
         content: vec![ContentBlock {
