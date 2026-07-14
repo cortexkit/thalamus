@@ -16,8 +16,8 @@ subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 cortexkit-store-types = { workspace = true }
 # The value-leg codec: CK message types + the feature-free Anthropic decode(). The
-# CkMessage↔SummaryMessage/decode mapping lives here (the module), not in
-# aiproxy-core, so core keeps its no-subc / no-llm-runner purity.
+# CK decoding, normalization, and provider encoding live here (the module), not
+# in thalamus-core, so core keeps its no-subc / no-llm-runner purity.
 llmr-ck = { workspace = true }
 llmr-provider = { workspace = true }
 serde = { workspace = true }

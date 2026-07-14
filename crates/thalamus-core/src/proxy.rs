@@ -1,9 +1,9 @@
-//! The byte-honest proxy engine.
+//! The byte-honest context gateway engine.
 //!
-//! Accept a Claude Code request on a plain-HTTP loopback listener, capture it
-//! verbatim, forward it to `api.anthropic.com` over TLS, and stream the response
-//! back unchanged while teeing the bytes to the capture dir. No transform yet —
-//! this is the wire-tap that later work splices into.
+//! Accept a Claude Code request on a plain-HTTP loopback listener, capture the
+//! inbound bytes, apply an optional complete-array context transform, append frozen
+//! guidance, forward over TLS, and stream the response unchanged while teeing a
+//! bounded side copy for diagnostics, usage, and response-tool interception.
 //!
 //! Byte-honesty rules:
 //!   - The request body is forwarded verbatim; only hop-by-hop headers and the
@@ -45,13 +45,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::{
+    cache_probe::decode_body,
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
     decision_log::{DecisionLog, DecisionRow},
     failure::FailureSink,
-    guidance::{append_system_block, has_appendable_system, AppendOutcome, GuidanceProvider},
+    guidance::{append_system_block, AppendOutcome, GuidanceMaterial, GuidanceProvider},
     identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
     instance_map::InstanceMap,
+    outbound::validate_anthropic_outbound,
     pipeline::TransformPipeline,
+    reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
     usage_store::UsageStore,
 };
 
@@ -111,7 +114,8 @@ const CONTEXT_1M_BETA: &str = "context-1m";
 pub fn context_limit_for_request(configured: u64, headers: &[(String, String)]) -> (u64, bool) {
     let is_1m = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("anthropic-beta")
-            && v.split(',').any(|tok| tok.trim().starts_with(CONTEXT_1M_BETA))
+            && v.split(',')
+                .any(|tok| tok.trim().starts_with(CONTEXT_1M_BETA))
     });
     if is_1m {
         (CONTEXT_WINDOW_1M_NOMINAL, true)
@@ -267,13 +271,19 @@ pub type UpstreamClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Fu
 /// Build the rustls-backed client for upstream forwarding. Allows both `https`
 /// (the real Anthropic path) and `http` (loopback mock upstreams in hermetic
 /// tests); the real config always points at an `https` upstream.
-pub fn build_upstream_client() -> UpstreamClient {
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .expect("native root certificates must load for upstream TLS")
-        .https_or_http()
-        .enable_http1()
-        .build();
+pub fn build_upstream_client(upstream: &Upstream) -> UpstreamClient {
+    let builder = hyper_rustls::HttpsConnectorBuilder::new();
+    let builder = if upstream.scheme == "http" {
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        builder.with_tls_config(tls)
+    } else {
+        builder
+            .with_native_roots()
+            .expect("native root certificates must load for upstream TLS")
+    };
+    let https = builder.https_or_http().enable_http1().build();
     Client::builder(TokioExecutor::new()).build(https)
 }
 
@@ -326,13 +336,18 @@ pub struct ProxyState {
     /// Limits concurrent in-flight connection handlers (defense in depth on loopback).
     pub connection_semaphore: Arc<Semaphore>,
     /// The guidance provider, filled after the handshake like `pipeline`. When present,
-    /// its frozen per-session block is prepended as the leading block of the outbound
-    /// `system` field on EVERY forwarding path (a transformed fold, a raw passthrough,
-    /// and a degrade-to-raw alike), because the guidance block is a property of the
-    /// outbound wire, not of transform health — a presence that tracked transform health
-    /// would flip the `system` bytes on every health change and bust the prompt cache.
-    /// Empty → the request body is forwarded unchanged (no guidance prepend).
+    /// its frozen per-session block is appended to the outbound `system` array on every
+    /// forwarding path (transformed, raw passthrough, or degrade) because the block is a
+    /// property of the outbound wire, not transform health. Toggling its presence with
+    /// transform health would change `system` bytes and bust the prompt cache. Empty means
+    /// the request body is forwarded without a guidance append.
     pub guidance: GuidanceSlot,
+    /// Late-filled nonblocking bridge from completed model-response tool calls to the
+    /// module-owned worker that persistently queues the requested context removals.
+    /// Empty until the transform implementation installs.
+    pub reduce_sink: ReduceSinkSlot,
+    /// Shared interception/enqueue counters surfaced on `proxy.status`.
+    pub reduce_stats: Arc<ReduceStats>,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -347,11 +362,19 @@ pub fn empty_pipeline_slot() -> PipelineSlot {
 
 /// A shared, late-filled holder for the guidance provider. Like [`PipelineSlot`],
 /// it is filled after the handshake (the guidance fetch needs the consumer). While
-/// empty — and always, when no transform is configured — no guidance is prepended.
+/// empty, and always when no transform is configured, no guidance is appended.
 pub type GuidanceSlot = Arc<std::sync::RwLock<Option<Arc<dyn GuidanceProvider>>>>;
 
 /// An empty guidance slot (no guidance provider installed yet / ever).
 pub fn empty_guidance_slot() -> GuidanceSlot {
+    Arc::new(std::sync::RwLock::new(None))
+}
+
+/// A shared, late-filled nonblocking sink for intercepted `ctx_reduce` calls.
+pub type ReduceSinkSlot = Arc<std::sync::RwLock<Option<Arc<dyn ReduceSink>>>>;
+
+/// An empty reduce sink slot (no transform implementation installed yet or ever).
+pub fn empty_reduce_sink_slot() -> ReduceSinkSlot {
     Arc::new(std::sync::RwLock::new(None))
 }
 
@@ -457,6 +480,16 @@ enum RequestBodyError {
     Read(String),
 }
 
+fn append_guidance_to_body(body: &[u8], guidance_block: Option<&[u8]>) -> Vec<u8> {
+    match guidance_block {
+        Some(block) => match append_system_block(body, block) {
+            AppendOutcome::Appended(bytes) => bytes,
+            AppendOutcome::Skipped => body.to_vec(),
+        },
+        None => body.to_vec(),
+    }
+}
+
 async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
@@ -508,10 +541,10 @@ async fn forward(
     // not compactable, the raw body is forwarded verbatim (P0/P1 byte-honesty).
     let mut forward_plan = None;
     let mut forward_bytes = body_bytes.clone();
-    // The frozen guidance block to prepend onto the outbound `system` field, resolved
-    // once below (a pure read of the provider's per-session freeze) and applied
-    // uniformly to whatever bytes go upstream — primary forward AND raw-retry alike.
-    let mut guidance_block: Option<Vec<u8>> = None;
+    // Resolve one coherent guidance hash-and-block pair for this request. The hash
+    // enters the transform identity; the block is appended uniformly to the primary
+    // forward and raw retry.
+    let mut guidance_material = GuidanceMaterial::none();
     let pipeline = state.pipeline.read().ok().and_then(|g| g.clone());
     if let Some(pipeline) = pipeline.as_ref() {
         if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
@@ -532,16 +565,50 @@ async fn forward(
                 {
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
                 }
+                // Resolve before planning even when this side request has no appendable
+                // system array. The wire append may skip that shape, but the session's
+                // render identity must not alternate between a hash and `g0`.
+                let guidance = state.guidance.read().ok().and_then(|slot| slot.clone());
+                if let Some(provider) = guidance {
+                    guidance_material = provider
+                        .resolve_guidance(&identity.session_id, identity.project_root.as_deref())
+                        .await;
+                }
+
                 if identity.project_root.is_some() && identity.agent.is_compactable() {
                     // The transform resolves the conversation lineage and reads the
                     // token-pressure signal under that key itself (a subagent and a
                     // post-`/clear` lineage each read their OWN fill), so usage is no
                     // longer looked up here.
                     let plan_start = std::time::Instant::now();
-                    let plan = pipeline
-                        .plan(&body_bytes, &identity, &body_json, now_ms() as i64)
+                    let mut plan = pipeline
+                        .plan(
+                            &body_bytes,
+                            &identity,
+                            &body_json,
+                            &guidance_material.hash16,
+                            now_ms() as i64,
+                        )
                         .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
+
+                    // The exact provider-bound body includes the frozen guidance
+                    // append. Validate rewritten output only after that mutation; a
+                    // late failure becomes RawOnlyFence before metrics, decision log,
+                    // and LKG eligibility are finalized.
+                    if plan.is_rewritten() {
+                        let candidate = append_guidance_to_body(
+                            &plan.bytes,
+                            guidance_material.block.as_deref(),
+                        );
+                        if let Err(error) = validate_anthropic_outbound(&candidate) {
+                            plan.fence_to_raw(
+                                &body_bytes,
+                                format!("final outbound gate after guidance: {error}"),
+                            );
+                        }
+                    }
+                    pipeline.record_final_plan(&plan);
 
                     // Durable per-turn decision row (off the hot path via a bounded
                     // channel; a full channel drops the row, never blocks the request).
@@ -564,8 +631,9 @@ async fn forward(
                             ),
                             None => (None, None, None),
                         };
-                        let consecutive_degrades =
-                            state.decision_log.bump_streak(&plan.scope_key, plan.degraded);
+                        let consecutive_degrades = state
+                            .decision_log
+                            .bump_streak(&plan.scope_key, plan.degraded);
                         state.decision_log.record(DecisionRow {
                             ts_ms: now_ms(),
                             exchange_id: exchange_id.unwrap_or(0),
@@ -599,7 +667,9 @@ async fn forward(
                                 req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                             );
                             if let Some(token) = token {
-                                map.upsert_parent(&token, &plan.scope_key, now_ms() as i64);
+                                if let Some(resolved_key) = plan.resolved_scope_key.as_deref() {
+                                    map.upsert_parent(&token, resolved_key, now_ms() as i64);
+                                }
                             }
                         }
                     }
@@ -607,31 +677,21 @@ async fn forward(
                     forward_bytes = Bytes::from(plan.bytes.clone());
                     forward_plan = Some(plan);
                 }
-
-                // Resolve the guidance block to append. This RESOLVES (fetches +
-                // freezes on the session's first touch) for EVERY identified request
-                // whose `system` is an appendable array — compactable or not — so a
-                // cold non-compactable request (e.g. a title-gen) that never runs the
-                // transform's `apply` still freezes guidance, and a session's `system`
-                // field never flips absent→present mid-lifetime. The gate is the SHARED
-                // predicate `has_appendable_system`, identical to the one gating the
-                // transform's render_config `g` member, so the two never disagree about
-                // whether this request carries guidance. A string / absent `system` is
-                // not appendable: no resolve, no `g` (see apply), append skips.
-                if has_appendable_system(&body_bytes) {
-                    let guidance = state.guidance.read().ok().and_then(|g| g.clone());
-                    if let Some(provider) = guidance {
-                        guidance_block = provider
-                            .system_guidance_block(
-                                &identity.session_id,
-                                identity.project_root.as_deref(),
-                            )
-                            .await;
-                    }
-                }
             }
         }
     }
+
+    // Finalize both primary and raw-retry bodies with the same frozen guidance
+    // append. The transformed primary was already validated with this exact append;
+    // the raw retry remains Claude Code's body plus the uniform session guidance.
+    forward_bytes = Bytes::from(append_guidance_to_body(
+        &forward_bytes,
+        guidance_material.block.as_deref(),
+    ));
+    let raw_retry_bytes = Bytes::from(append_guidance_to_body(
+        &body_bytes,
+        guidance_material.block.as_deref(),
+    ));
 
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
@@ -640,20 +700,6 @@ async fn forward(
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
     let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
-        // Append the frozen guidance block as the TRAILING `system` block, uniformly
-        // on whatever bytes go upstream (primary forward AND raw-retry). Trailing (not
-        // leading) so CC's own identity blocks stay at the head of the array — a leading
-        // block draws Anthropic's anti-spoofing 429 (see guidance.rs header). Fail-safe:
-        // a non-array/absent `system` (or no guidance) forwards the body untouched, so
-        // this never malforms the request. hyper restates Content-Length from the final
-        // bytes below.
-        let body = match guidance_block.as_deref() {
-            Some(block) => match append_system_block(&body, block) {
-                AppendOutcome::Appended(bytes) => Bytes::from(bytes),
-                AppendOutcome::Skipped => body,
-            },
-            None => body,
-        };
         // Capture the exact bytes going upstream (post-transform, post-guidance) when
         // capture is enabled — the only on-disk view of the outbound wire. On a
         // raw-retry this is called again with the original body, so the last write is
@@ -682,7 +728,12 @@ async fn forward(
     };
 
     let timeout = upstream_response_header_timeout();
-    let mut upstream_resp = match tokio::time::timeout(timeout, state.client.request(build_upstream(forward_bytes.clone())?)).await {
+    let mut upstream_resp = match tokio::time::timeout(
+        timeout,
+        state.client.request(build_upstream(forward_bytes.clone())?),
+    )
+    .await
+    {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             return Err(ForwardError::Upstream(format!(
@@ -712,7 +763,9 @@ async fn forward(
         }
         upstream_resp = match tokio::time::timeout(
             timeout,
-            state.client.request(build_upstream(body_bytes.clone())?),
+            state
+                .client
+                .request(build_upstream(raw_retry_bytes.clone())?),
         )
         .await
         {
@@ -766,14 +819,25 @@ async fn forward(
         state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
     }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        lkg_plan.map(|plan| {
-            (
-                store.clone(),
-                plan.scope_key.clone(),
-                request_context_limit,
-                store.allocate_sequence(),
-            )
+        lkg_plan.and_then(|plan| {
+            plan.resolved_scope_key.as_ref().map(|resolved_key| {
+                (
+                    store.clone(),
+                    resolved_key.clone(),
+                    request_context_limit,
+                    store.allocate_sequence(),
+                )
+            })
         })
+    });
+    let reduce_record = forward_plan.as_ref().and_then(|plan| {
+        let resolved_key = plan.resolved_scope_key.as_ref()?;
+        state
+            .reduce_sink
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|sink| (sink, Arc::clone(&state.reduce_stats), resolved_key.clone()))
     });
     let tee = TeeBody::new(
         resp_body,
@@ -782,6 +846,7 @@ async fn forward(
         resp_parts.status.as_u16(),
         resp_headers,
         usage_record,
+        reduce_record,
     );
 
     let mut response = Response::builder().status(resp_parts.status);
@@ -1006,7 +1071,8 @@ const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
 pub struct TeeBody<B = Incoming> {
     upstream: B,
     /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
-    /// only for the disk capture and usage parse — never for delivery.
+    /// for disk capture, usage parsing, and complete response-tool interception, never
+    /// for delivery.
     accumulated: Vec<u8>,
     /// The TRUE total body length streamed to the client, counted even past the cap
     /// so the capture metadata stays honest about the real size.
@@ -1022,6 +1088,9 @@ pub struct TeeBody<B = Incoming> {
     /// key (not the bare session-id) is what keeps a subagent's / a post-`/clear`
     /// lineage's fill separate from the parent's.
     usage_record: Option<(UsageStore, String, u64, u64)>,
+    /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
+    /// EOF. The module worker performs all daemon IPC asynchronously.
+    reduce_record: Option<(Arc<dyn ReduceSink>, Arc<ReduceStats>, String)>,
 }
 
 enum StreamOutcome {
@@ -1037,6 +1106,7 @@ impl<B> TeeBody<B> {
         status: u16,
         resp_headers: Vec<(String, String)>,
         usage_record: Option<(UsageStore, String, u64, u64)>,
+        reduce_record: Option<(Arc<dyn ReduceSink>, Arc<ReduceStats>, String)>,
     ) -> Self {
         Self {
             upstream,
@@ -1048,6 +1118,7 @@ impl<B> TeeBody<B> {
             resp_headers,
             flushed: false,
             usage_record,
+            reduce_record,
         }
     }
 
@@ -1064,6 +1135,57 @@ impl<B> TeeBody<B> {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
             .map(|(_, v)| v.as_str())
+    }
+
+    fn schedule_reduce_interception(&self) {
+        let Some((sink, stats, conversation_key)) = &self.reduce_record else {
+            return;
+        };
+        if self.body_len != self.accumulated.len() {
+            stats.record_parse_failure();
+            return;
+        }
+        let body = self.accumulated.clone();
+        let encoding = self.content_encoding().map(str::to_string);
+        let sink = Arc::clone(sink);
+        let stats = Arc::clone(stats);
+        let conversation_key = conversation_key.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            stats.record_parse_failure();
+            return;
+        };
+        runtime.spawn_blocking(move || {
+            let decoded = match decode_body(&body, encoding.as_deref()) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    stats.record_parse_failure();
+                    return;
+                }
+            };
+            let sse = match std::str::from_utf8(&decoded) {
+                Ok(sse) => sse,
+                Err(_) => {
+                    stats.record_parse_failure();
+                    return;
+                }
+            };
+            let calls = match parse_reduce_calls(sse) {
+                Ok(calls) => calls,
+                Err(_) => {
+                    stats.record_parse_failure();
+                    return;
+                }
+            };
+            if calls.is_empty() {
+                return;
+            }
+            let call_count = calls.len();
+            stats.record_intercepted(call_count);
+            match sink.try_enqueue(conversation_key, calls) {
+                Ok(()) => stats.record_queued(call_count),
+                Err(_) => stats.record_queue_drop(call_count),
+            }
+        });
     }
 
     fn flush_capture(&mut self, outcome: StreamOutcome) {
@@ -1099,6 +1221,7 @@ impl<B> TeeBody<B> {
                     *sequence,
                 );
             }
+            self.schedule_reduce_interception();
         }
     }
 }
@@ -1189,15 +1312,17 @@ mod tests {
     use tokio_stream::iter;
 
     fn hdr(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
     fn context_limit_uses_configured_default_without_1m_beta() {
         // A normal 200k session: the configured (167k) denominator, not 1M.
         let betas = "claude-code-20250219,oauth-2025-04-20,mid-conversation-system-2026-04-07";
-        let (limit, is_1m) =
-            context_limit_for_request(167_000, &hdr(&[("anthropic-beta", betas)]));
+        let (limit, is_1m) = context_limit_for_request(167_000, &hdr(&[("anthropic-beta", betas)]));
         assert_eq!(limit, 167_000);
         assert!(!is_1m);
         // No anthropic-beta header at all → still the configured default.
@@ -1210,13 +1335,14 @@ mod tests {
     fn context_1m_beta_switches_to_nominal_window() {
         // A context-1m session uses the full 1M window (no 0.835 haircut) → under-trigger.
         let betas = "oauth-2025-04-20,context-1m-2025-08-07,effort-2025-11-24";
-        let (limit, is_1m) =
-            context_limit_for_request(167_000, &hdr(&[("anthropic-beta", betas)]));
+        let (limit, is_1m) = context_limit_for_request(167_000, &hdr(&[("anthropic-beta", betas)]));
         assert_eq!(limit, CONTEXT_WINDOW_1M_NOMINAL);
         assert!(is_1m);
         // Header name match is case-insensitive; token detected among many.
-        let (limit, is_1m) =
-            context_limit_for_request(167_000, &hdr(&[("Anthropic-Beta", "context-1m-2025-08-07")]));
+        let (limit, is_1m) = context_limit_for_request(
+            167_000,
+            &hdr(&[("Anthropic-Beta", "context-1m-2025-08-07")]),
+        );
         assert_eq!(limit, CONTEXT_WINDOW_1M_NOMINAL);
         assert!(is_1m);
     }
@@ -1297,7 +1423,11 @@ mod tests {
             "Bearer sk-live-secret"
         );
         assert_eq!(
-            capture.iter().find(|(k, _)| k == "authorization").unwrap().1,
+            capture
+                .iter()
+                .find(|(k, _)| k == "authorization")
+                .unwrap()
+                .1,
             CAPTURE_REDACTED
         );
         assert_eq!(
@@ -1355,7 +1485,7 @@ mod tests {
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let state = ProxyState {
             upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(),
+            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: empty_pipeline_slot(),
@@ -1367,6 +1497,8 @@ mod tests {
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
             guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1434,7 +1566,7 @@ mod tests {
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let state = ProxyState {
             upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(),
+            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: empty_pipeline_slot(),
@@ -1446,6 +1578,8 @@ mod tests {
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
             guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1545,11 +1679,14 @@ mod tests {
         #[async_trait]
         impl Transform for RewriteOnce {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
-                let mut rewritten = input.body.clone();
-                rewritten.push(b'!');
+                let rewritten = String::from_utf8(input.body.clone())
+                    .unwrap()
+                    .replace(r#""content":"hi""#, r#""content":"rewritten""#)
+                    .into_bytes();
                 TransformResult {
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
+                    resolved_conversation_key: Some("sess-retry".to_string()),
                 }
             }
         }
@@ -1575,7 +1712,7 @@ mod tests {
         let raw_body = br#"{"model":"m","system":"Primary working directory: /w/p","messages":[{"role":"user","content":"hi"}]}"#;
         let state = ProxyState {
             upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(),
+            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: slot,
@@ -1587,6 +1724,8 @@ mod tests {
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
             guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
         };
 
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1619,7 +1758,11 @@ mod tests {
         let head = String::from_utf8_lossy(&buf);
         assert!(head.starts_with("HTTP/1.1 200"), "status: {head}");
         let bodies = calls.1.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 2, "expected rewritten then raw upstream calls");
+        assert_eq!(
+            bodies.len(),
+            2,
+            "expected rewritten then raw upstream calls"
+        );
         assert_ne!(bodies[0], raw_body.to_vec());
         assert_eq!(bodies[1], raw_body.to_vec());
         let hash = crate::lkg::identity_hash(raw_body);
@@ -1664,7 +1807,7 @@ mod tests {
         let capture_dir = temp_capture_dir("accept-retry");
         let state = ProxyState {
             upstream: Upstream::http_loopback(1),
-            client: build_upstream_client(),
+            client: build_upstream_client(&Upstream::http_loopback(1)),
             capture: CaptureSink::to_dir(&capture_dir),
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: empty_pipeline_slot(),
@@ -1676,6 +1819,8 @@ mod tests {
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
             guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
         };
         let flaky_run = Arc::clone(&flaky);
         let state_run = state.clone();
@@ -1716,14 +1861,178 @@ mod tests {
         std::env::set_var(MAX_CONCURRENT_CONNECTIONS_ENV, "1");
         let sem = default_connection_semaphore();
         let permit1 = sem.clone().acquire_owned().await.unwrap();
-        let wait = tokio::time::timeout(
-            Duration::from_millis(200),
-            sem.clone().acquire_owned(),
-        )
-        .await;
-        assert!(wait.is_err(), "second connection should wait on the semaphore");
+        let wait =
+            tokio::time::timeout(Duration::from_millis(200), sem.clone().acquire_owned()).await;
+        assert!(
+            wait.is_err(),
+            "second connection should wait on the semaphore"
+        );
         drop(permit1);
         std::env::remove_var(MAX_CONCURRENT_CONNECTIONS_ENV);
+    }
+
+    #[derive(Default)]
+    struct RecordingReduceSink(Mutex<Vec<(String, Vec<crate::reduce_intercept::ReduceCall>, u64)>>);
+
+    impl ReduceSink for RecordingReduceSink {
+        fn try_enqueue(
+            &self,
+            conversation_key: String,
+            calls: Vec<crate::reduce_intercept::ReduceCall>,
+        ) -> Result<(), crate::reduce_intercept::ReduceQueueError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((conversation_key, calls, now_ms()));
+            Ok(())
+        }
+    }
+
+    fn reduce_sse() -> Vec<u8> {
+        br#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_reduce","name":"mcp__subc__magic-context_ctx_reduce"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"drop\":\"3-5,9\"}"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_stop"}
+
+"#
+        .to_vec()
+    }
+
+    #[tokio::test]
+    async fn clean_gzip_response_queues_reduce_once_under_exact_scope() {
+        use flate2::{write::GzEncoder, Compression};
+        use http_body_util::BodyExt;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&reduce_sse()).unwrap();
+        let compressed = Bytes::from(encoder.finish().unwrap());
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            compressed,
+        ))]));
+        let sink = Arc::new(RecordingReduceSink::default());
+        let stats = Arc::new(ReduceStats::default());
+        let tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            vec![("content-encoding".to_string(), "gzip".to_string())],
+            None,
+            Some((
+                sink.clone(),
+                Arc::clone(&stats),
+                "parent␟agent␟7".to_string(),
+            )),
+        );
+        tee.collect().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while stats.snapshot().queued == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "off-hot-path reduce parser did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let queued = sink.0.lock().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, "parent␟agent␟7");
+        assert_eq!(queued[0].1.len(), 1);
+        assert_eq!(queued[0].1[0].tool_use_id, "toolu_reduce");
+        assert_eq!(queued[0].1[0].drop_ranges_raw, "3-5,9");
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.intercepted, 1);
+        assert_eq!(snapshot.queued, 1);
+        assert_eq!(snapshot.queue_dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn clean_http_eof_without_message_stop_never_queues_reduce() {
+        use http_body_util::BodyExt;
+
+        let mut incomplete = reduce_sse();
+        let terminal = b"data: {\"type\":\"message_stop\"}\n\n";
+        let position = incomplete
+            .windows(terminal.len())
+            .position(|window| window == terminal)
+            .expect("test SSE has message_stop");
+        incomplete.truncate(position);
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            Bytes::from(incomplete),
+        ))]));
+        let sink = Arc::new(RecordingReduceSink::default());
+        let stats = Arc::new(ReduceStats::default());
+        let tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            vec![("content-type".to_string(), "text/event-stream".to_string())],
+            None,
+            Some((sink.clone(), Arc::clone(&stats), "scope".to_string())),
+        );
+        tee.collect().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while stats.snapshot().parse_failed == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_response_never_queues_reduce_even_when_call_completed() {
+        use http_body_util::BodyExt;
+
+        let upstream = StreamBody::new(iter(vec![
+            Ok(Frame::data(Bytes::from(reduce_sse()))),
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated")),
+        ]));
+        let sink = Arc::new(RecordingReduceSink::default());
+        let stats = Arc::new(ReduceStats::default());
+        let tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            vec![("content-type".to_string(), "text/event-stream".to_string())],
+            None,
+            Some((sink.clone(), Arc::clone(&stats), "scope".to_string())),
+        );
+        assert!(tee.collect().await.is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
+        assert_eq!(stats.snapshot().intercepted, 0);
+    }
+
+    #[tokio::test]
+    async fn side_copy_overflow_never_enqueues_from_incomplete_response() {
+        use http_body_util::BodyExt;
+
+        let upstream = StreamBody::new(iter(vec![
+            Ok::<Frame<Bytes>, io::Error>(Frame::data(Bytes::from(reduce_sse()))),
+            Ok(Frame::data(Bytes::from(vec![b'x'; TEE_ACCUMULATE_CAP]))),
+        ]));
+        let sink = Arc::new(RecordingReduceSink::default());
+        let stats = Arc::new(ReduceStats::default());
+        let tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            vec![("content-type".to_string(), "text/event-stream".to_string())],
+            None,
+            Some((sink.clone(), Arc::clone(&stats), "scope".to_string())),
+        );
+        tee.collect().await.unwrap();
+
+        assert!(sink.0.lock().unwrap().is_empty());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.intercepted, 0);
+        assert_eq!(snapshot.parse_failed, 1);
     }
 
     #[tokio::test]
@@ -1743,6 +2052,7 @@ mod tests {
             Some(exchange_id),
             200,
             vec![("content-type".to_string(), "text/plain".to_string())],
+            None,
             None,
         );
         let _ = tee.frame().await.unwrap().unwrap();
@@ -1817,6 +2127,7 @@ mod tests {
                 DEFAULT_CONTEXT_LIMIT_TOKENS,
                 1,
             )),
+            None,
         );
 
         let first = tee.frame().await.unwrap().unwrap();

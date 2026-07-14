@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::conversation_key::conversation_key;
 use crate::mid::assign::{
-    assign_mids, content_fingerprint, AssignedMid, AssignError, HistoricalPin, MessageFps,
+    assign_mids, content_fingerprint, AssignError, AssignedMid, HistoricalPin, MessageFps,
     MidAssignment, PinnedMid,
 };
 
@@ -372,9 +372,8 @@ impl MidStore {
         self.store.with_conn(|conn| {
             let mut mid_deleted = 0usize;
             let mut epoch_deleted = 0usize;
-            let mut stmt = conn.prepare(
-                "SELECT session_id FROM mid_sidecar WHERE updated_at_ms < ?1",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT session_id FROM mid_sidecar WHERE updated_at_ms < ?1")?;
             let stale_keys: Vec<String> = stmt
                 .query_map([cutoff], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -382,9 +381,8 @@ impl MidStore {
                 conn.execute("DELETE FROM mid_sidecar WHERE session_id = ?1", (&key,))?;
                 mid_deleted += 1;
             }
-            let mut stmt = conn.prepare(
-                "SELECT session_id FROM lineage_epoch WHERE updated_at_ms < ?1",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT session_id FROM lineage_epoch WHERE updated_at_ms < ?1")?;
             let stale_sessions: Vec<String> = stmt
                 .query_map([cutoff], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -466,11 +464,7 @@ fn persist_pins(
 /// claimed by two identities, or an ordinal at/above the high-water mark (which
 /// was therefore never durably minted). A wrong recovery is the catastrophic
 /// direction; a missed one is the status quo.
-fn load_history(
-    conn: &rusqlite::Connection,
-    key: &str,
-    next_ordinal: u64,
-) -> Vec<HistoricalPin> {
+fn load_history(conn: &rusqlite::Connection, key: &str, next_ordinal: u64) -> Vec<HistoricalPin> {
     let json: Option<String> = conn
         .query_row(
             "SELECT history_json FROM mid_sidecar WHERE session_id = ?1",
@@ -750,21 +744,33 @@ mod tests {
         let spin = store
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "SPIN"]), 1001)
             .unwrap();
-        assert!(!spin.switched, "a spinner trailing-swap must not fork the lineage");
-        assert_eq!(spin.conversation_key, "sid", "key stays on the base lineage");
+        assert!(
+            !spin.switched,
+            "a spinner trailing-swap must not fork the lineage"
+        );
+        assert_eq!(
+            spin.conversation_key, "sid",
+            "key stays on the base lineage"
+        );
         // Next REAL turn: [a,b,c,REAL] — again a trailing swap vs the spinner's pins.
         // Must self-heal: no fork, and the real last message re-mints a fresh ordinal
         // (superseding the spinner's ephemeral pin), never reusing the SPIN mid.
         let real = store
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "REAL"]), 1002)
             .unwrap();
-        assert!(!real.switched, "the real turn after a spinner must not fork either");
+        assert!(
+            !real.switched,
+            "the real turn after a spinner must not fork either"
+        );
         assert_eq!(real.conversation_key, "sid");
         // Then a genuine APPEND continues cleanly on the same lineage.
         let cont = store
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "REAL", "e"]), 1003)
             .unwrap();
-        assert!(!cont.switched, "appending after the healed swap is a normal append");
+        assert!(
+            !cont.switched,
+            "appending after the healed swap is a normal append"
+        );
         assert_eq!(cont.conversation_key, "sid");
     }
 
@@ -820,7 +826,10 @@ mod tests {
         let r = store
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "X", "Y"]), 1001)
             .unwrap();
-        assert!(!r.switched, "swap+append side-request (match_len==prior_len-1) must not fork");
+        assert!(
+            !r.switched,
+            "swap+append side-request (match_len==prior_len-1) must not fork"
+        );
         assert_eq!(r.conversation_key, "sid");
     }
 
@@ -881,13 +890,19 @@ mod tests {
         let r2 = store
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e", "SPIN"]), 1001)
             .unwrap();
-        assert!(!r2.switched, "an append (even a spinner's) is an extend, not a switch");
+        assert!(
+            !r2.switched,
+            "an append (even a spinner's) is an extend, not a switch"
+        );
         assert_eq!(r2.conversation_key, "sid");
         // Real turn TRAILING-SWAPS the spinner's last (a,b,c,d,e preserved, SPIN→REAL).
         let r3 = store
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e", "REAL"]), 1002)
             .unwrap();
-        assert!(!r3.switched, "the trailing swap after the append must not fork");
+        assert!(
+            !r3.switched,
+            "the trailing swap after the append must not fork"
+        );
         assert_eq!(r3.conversation_key, "sid");
     }
 
@@ -1094,9 +1109,7 @@ mod tests {
         store
             .resolve_and_assign_fps("live-session", None, &fps(&["a"]), fresh_ms)
             .unwrap();
-        let (mid_del, epoch_del) = store
-            .evict_stale_rows(fresh_ms, &["live-session"])
-            .unwrap();
+        let (mid_del, epoch_del) = store.evict_stale_rows(fresh_ms, &["live-session"]).unwrap();
         assert_eq!(mid_del, 1);
         assert_eq!(epoch_del, 1, "only unprotected stale epoch rows go");
         let epoch = shared
@@ -1235,7 +1248,8 @@ mod tests {
         let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
         // Simulate a legacy row: pins_json WITHOUT identity_fp fields (the v2-era
         // shape) written directly.
-        let legacy_pins = r#"[{"ordinal":0,"content_fp":"CFP-a"},{"ordinal":1,"content_fp":"CFP-b"}]"#;
+        let legacy_pins =
+            r#"[{"ordinal":0,"content_fp":"CFP-a"},{"ordinal":1,"content_fp":"CFP-b"}]"#;
         shared
             .with_conn(|conn| {
                 conn.execute(
@@ -1247,9 +1261,18 @@ mod tests {
             })
             .unwrap();
         let current = vec![
-            MessageFps { content_fp: "CFP-a".into(), identity_fp: Some("id-a".into()) },
-            MessageFps { content_fp: "CFP-b".into(), identity_fp: Some("id-b".into()) },
-            MessageFps { content_fp: "CFP-c".into(), identity_fp: Some("id-c".into()) },
+            MessageFps {
+                content_fp: "CFP-a".into(),
+                identity_fp: Some("id-a".into()),
+            },
+            MessageFps {
+                content_fp: "CFP-b".into(),
+                identity_fp: Some("id-b".into()),
+            },
+            MessageFps {
+                content_fp: "CFP-c".into(),
+                identity_fp: Some("id-c".into()),
+            },
         ];
         let r = store
             .resolve_and_assign_fps("sid", None, &current, 1001)
@@ -1281,8 +1304,7 @@ mod tests {
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d", "e"]), 1002)
             .unwrap();
         assert_eq!(
-            returned.assigned[3].mid,
-            original_mid,
+            returned.assigned[3].mid, original_mid,
             "the archived pin survives the SQLite round-trip and store reopen"
         );
     }
@@ -1307,7 +1329,10 @@ mod tests {
                 Ok(load_history(conn, &parent.conversation_key, next))
             })
             .unwrap();
-        assert!(!parent_history.is_empty(), "the parent has archived state to protect");
+        assert!(
+            !parent_history.is_empty(),
+            "the parent has archived state to protect"
+        );
 
         let sub_first = store
             .resolve_and_assign_fps("sid", Some("abc123"), &fps(&["a", "b", "c", "d"]), 1002)
@@ -1316,14 +1341,18 @@ mod tests {
             .resolve_and_assign_fps("sid", Some("abc123"), &fps(&["a", "b", "c", "SPIN"]), 1003)
             .unwrap();
         let sub_return = store
-            .resolve_and_assign_fps("sid", Some("abc123"), &fps(&["a", "b", "c", "d", "e"]), 1004)
+            .resolve_and_assign_fps(
+                "sid",
+                Some("abc123"),
+                &fps(&["a", "b", "c", "d", "e"]),
+                1004,
+            )
             .unwrap();
 
         assert_ne!(sub_first.conversation_key, parent.conversation_key);
         assert_eq!(sub_return.conversation_key, sub_first.conversation_key);
         assert_eq!(
-            sub_return.assigned[3].mid,
-            sub_first.assigned[3].mid,
+            sub_return.assigned[3].mid, sub_first.assigned[3].mid,
             "the subagent's composite key recovers its own archived pin"
         );
         assert_eq!(
@@ -1338,8 +1367,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            parent_history_after,
-            parent_history,
+            parent_history_after, parent_history,
             "subagent persistence leaves the parent history unchanged"
         );
         assert!(!sub_spin.switched && !sub_return.switched);
@@ -1369,7 +1397,9 @@ mod tests {
             })
             .unwrap();
         assert!(
-            persisted_history.iter().any(|h| h.ordinal == archived_ordinal),
+            persisted_history
+                .iter()
+                .any(|h| h.ordinal == archived_ordinal),
             "the variant to return is present in history before eviction"
         );
 
@@ -1385,7 +1415,10 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(remaining_rows, 0, "eviction removes the row holding pins and history");
+        assert_eq!(
+            remaining_rows, 0,
+            "eviction removes the row holding pins and history"
+        );
 
         let returned = store
             .resolve_and_assign_fps(
@@ -1395,10 +1428,12 @@ mod tests {
                 eviction_time + 1,
             )
             .unwrap();
-        assert_eq!(returned.assigned[3].ordinal, 3, "empty state mints from zero");
+        assert_eq!(
+            returned.assigned[3].ordinal, 3,
+            "empty state mints from zero"
+        );
         assert_ne!(
-            returned.assigned[3].ordinal,
-            archived_ordinal,
+            returned.assigned[3].ordinal, archived_ordinal,
             "the evicted historical ordinal is not recovered"
         );
     }
@@ -1422,7 +1457,10 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_ne!(history_before, "[]", "the row contains history before re-migrating");
+        assert_ne!(
+            history_before, "[]",
+            "the row contains history before re-migrating"
+        );
 
         // A second attachment applies the already-recorded migrations without error.
         let second = MidStore::from_shared(Arc::clone(&shared)).unwrap();
@@ -1435,11 +1473,17 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(history_after, history_before, "the v3 history column keeps its data");
+        assert_eq!(
+            history_after, history_before,
+            "the v3 history column keeps its data"
+        );
         let returned = second
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1002)
             .unwrap();
-        assert_eq!(returned.assigned[1].ordinal, 1, "preserved history still recovers");
+        assert_eq!(
+            returned.assigned[1].ordinal, 1,
+            "preserved history still recovers"
+        );
     }
 
     #[test]
@@ -1478,13 +1522,20 @@ mod tests {
             })
             .unwrap();
         let history: Vec<HistoryRow> = serde_json::from_str(&history_json).unwrap();
-        assert!(history.is_empty(), "the v2-style row gets an empty v3 history value");
+        assert!(
+            history.is_empty(),
+            "the v2-style row gets an empty v3 history value"
+        );
 
         let continued = reopened
             .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1001)
             .unwrap();
         assert_eq!(
-            continued.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
+            continued
+                .assigned
+                .iter()
+                .map(|a| a.ordinal)
+                .collect::<Vec<_>>(),
             vec![0, 1],
             "the existing pin is preserved and the next message can be assigned"
         );

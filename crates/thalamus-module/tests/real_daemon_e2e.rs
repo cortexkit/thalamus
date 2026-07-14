@@ -65,6 +65,7 @@ const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 /// A real `ck-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
     child: Child,
+    process_group: u32,
     rig: PathBuf,
     connection_file: PathBuf,
     capture_dir: PathBuf,
@@ -73,7 +74,24 @@ struct RealDaemon {
 
 impl Drop for RealDaemon {
     fn drop(&mut self) {
+        let process_group = format!("-{}", self.process_group);
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-TERM", "--", &process_group])
+            .status();
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &process_group])
+                .status();
+        }
         let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
         let _ = std::fs::remove_dir_all(&self.rig);
     }
 }
@@ -94,11 +112,7 @@ fn build_ck_subc() -> PathBuf {
         .expect("run cargo build for ck-subc");
     assert!(status.success(), "building ck-subc failed");
     let bin = root.join("target/debug/ck-subc");
-    assert!(
-        bin.exists(),
-        "ck-subc binary missing at {}",
-        bin.display()
-    );
+    assert!(bin.exists(), "ck-subc binary missing at {}", bin.display());
     bin
 }
 
@@ -112,6 +126,13 @@ async fn spawn_mock_upstream() -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
 /// `content-encoding: gzip` header (the exact shape real Anthropic sends). The path
 /// that records usage from a response and reads it back on the next turn must decode it.
 async fn spawn_mock_upstream_encoded(gzip: bool) -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
+    spawn_mock_upstream_with_sse(gzip, MOCK_SSE).await
+}
+
+async fn spawn_mock_upstream_with_sse(
+    gzip: bool,
+    sse: &'static [u8],
+) -> (u16, Arc<Mutex<Option<Vec<u8>>>>) {
     let record: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -126,7 +147,7 @@ async fn spawn_mock_upstream_encoded(gzip: bool) -> (u16, Arc<Mutex<Option<Vec<u
                 let io = TokioIo::new(stream);
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                     let rec = Arc::clone(&rec);
-                    async move { Ok::<_, Infallible>(mock_respond(req, rec, gzip).await) }
+                    async move { Ok::<_, Infallible>(mock_respond(req, rec, gzip, sse).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(io, service)
@@ -141,10 +162,13 @@ async fn spawn_mock_upstream_encoded(gzip: bool) -> (u16, Arc<Mutex<Option<Vec<u
 /// input=100 + cache_read=35000 + cache_creation=120 → total_input 35220.
 const MOCK_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\nevent: message_stop\ndata: {}\n\n";
 
+const REDUCE_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":0,\"output_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_reduce_e2e\",\"name\":\"mcp__subc__magic-context_ctx_reduce\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"drop\\\":\\\"3-5,9\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
 async fn mock_respond(
     req: Request<Incoming>,
     rec: Arc<Mutex<Option<Vec<u8>>>>,
     gzip: bool,
+    sse: &'static [u8],
 ) -> Response<BoxBody<Bytes, Infallible>> {
     let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
     *rec.lock().unwrap() = Some(body);
@@ -155,21 +179,18 @@ async fn mock_respond(
             use flate2::{write::GzEncoder, Compression};
             use std::io::Write;
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(MOCK_SSE).unwrap();
+            enc.write_all(sse).unwrap();
             let gz = enc.finish().unwrap();
             let _ = tx.send(Ok(Frame::data(Bytes::from(gz)))).await;
         } else {
-            // Plain SSE, split across two frames (the streaming shape).
+            // Plain SSE split across two frames to exercise streaming accumulation.
+            let split = sse.len() / 2;
             let _ = tx
-                .send(Ok(Frame::data(Bytes::from_static(
-                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\n",
-                ))))
+                .send(Ok(Frame::data(Bytes::from_static(&sse[..split]))))
                 .await;
             tokio::time::sleep(Duration::from_millis(40)).await;
             let _ = tx
-                .send(Ok(Frame::data(Bytes::from_static(
-                    b"event: message_stop\ndata: {}\n\n",
-                ))))
+                .send(Ok(Frame::data(Bytes::from_static(&sse[split..]))))
                 .await;
         }
     });
@@ -231,6 +252,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
     .unwrap();
 
     let child = Command::new(&ck_subc)
+        .process_group(0)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_DATA_HOME", &data_home)
@@ -241,6 +263,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
         .spawn()
         .expect("spawn real ck-subc daemon");
 
+    let process_group = child.id().expect("spawned daemon must have a process id");
     let connection_file = runtime_dir.join("subc-connection.json");
     let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
     while !connection_file.exists() {
@@ -253,6 +276,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
 
     RealDaemon {
         child,
+        process_group,
         rig,
         connection_file,
         capture_dir,
@@ -446,6 +470,7 @@ struct MockTransform {
     /// Every request's `usage` field, in call order, so a test can assert the usage
     /// values the proxy actually sends to the transform across turns.
     usage_seen: UsageCapture,
+    reduce_seen: ReduceCapture,
 }
 
 #[async_trait]
@@ -468,6 +493,12 @@ impl ModuleHandler for MockTransform {
                 }
             }
         };
+        if req.get("method").and_then(|method| method.as_str()) == Some("agent_drops.append") {
+            self.reduce_seen.lock().unwrap().push(req);
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&serde_json::json!({ "ok": true, "queued": 1 })).unwrap(),
+            );
+        }
         // Dispatch on the op kind. The proxy makes three kinds of call on this route:
         // an attach-time `status` (epoch compatibility read), a `guidance.get` (per
         // variant, for the freeze + deploy-gate smoke), and the `transform` itself.
@@ -494,11 +525,17 @@ impl ModuleHandler for MockTransform {
                 // Return distinct content per variant so the guidance smoke passes: the
                 // variants must differ, and the `no_reduce` response must contain neither
                 // `ctx_reduce` nor the section-sign (`§`) marker.
-                let variant = req.get("variant").and_then(|v| v.as_str()).unwrap_or("full");
+                let variant = req
+                    .get("variant")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("full");
                 let (text, hash) = if variant == "no_reduce" {
                     ("REDUCE-LESS GUIDANCE\n[date: 2026-07-10]", "b".repeat(64))
                 } else {
-                    ("FULL GUIDANCE ctx_reduce\n[date: 2026-07-10]", "a".repeat(64))
+                    (
+                        "FULL GUIDANCE ctx_reduce\n[date: 2026-07-10]",
+                        "a".repeat(64),
+                    )
                 };
                 return HandlerOutcome::Response(
                     serde_json::to_vec(&serde_json::json!({
@@ -518,11 +555,13 @@ impl ModuleHandler for MockTransform {
             .push(req.get("usage").cloned());
         let echo = req.get("full_array_fingerprint").cloned();
         let msgs = req["messages"].as_array().cloned().unwrap_or_default();
-        // Fewer than 2 messages → nothing to fold with a tail; report no coverage
-        // (the proxy treats coverage_ordinal absent as passthrough).
+        // Fewer than 2 messages means no fold, but the full-array contract still
+        // returns every CK message. The full-array path applies healthy output on every pass because
+        // tags and queued reductions can change bytes without a new fold.
         if msgs.len() < 2 {
+            let ck_out = msgs.iter().map(|message| message["ck"].clone()).collect();
             return HandlerOutcome::Response(
-                serde_json::to_vec(&transform_response(echo, None, None)).unwrap(),
+                serde_json::to_vec(&transform_response(echo, None, Some(ck_out))).unwrap(),
             );
         }
         // Fold message[0]; keep [1..] as the verbatim tail (echo their ck).
@@ -566,15 +605,18 @@ fn transform_response(
     coverage_ordinal: Option<u64>,
     ck_messages: Option<Vec<serde_json::Value>>,
 ) -> serde_json::Value {
+    let boundary_id = coverage_ordinal
+        .map(|ordinal| format!("ccm-{ordinal}#0"))
+        .unwrap_or_default();
     let mut resp = serde_json::json!({
         "status": "ok",
         "served_from": "transform",
-        "action": "FOLD",
-        "boundary_id": "ccm-0#0",
+        "action": if coverage_ordinal.is_some() { "FOLD" } else { "PASSTHROUGH" },
+        "boundary_id": boundary_id,
         "reconcile_pending": false,
         "version": 1,
         "row_version": 1,
-        "committed": true,
+        "committed": coverage_ordinal.is_some(),
     });
     if let Some(fp) = full_array_fingerprint {
         resp["full_array_fingerprint"] = fp;
@@ -626,27 +668,37 @@ fn mock_transform_manifest() -> ModuleManifest {
 /// Spawn the in-process mock transform: it self-connects to the daemon and
 /// HELLO-registers as `mock-transform`. Returns its shared unavailable flag.
 fn spawn_mock_transform(connection_file: &Path) -> Arc<AtomicBool> {
-    let (unavailable, _usage) = spawn_mock_transform_capturing(connection_file);
+    let (unavailable, _usage, _reduce) = spawn_mock_transform_full(connection_file);
     unavailable
 }
 
 /// The per-call `usage` capture: every request's `usage` field, in call order.
 type UsageCapture = Arc<Mutex<Vec<Option<serde_json::Value>>>>;
+type ReduceCapture = Arc<Mutex<Vec<serde_json::Value>>>;
 
 /// Like [`spawn_mock_transform`] but also returns the per-call `usage` capture, so
 /// a test can assert the usage values the proxy sends across turns.
 fn spawn_mock_transform_capturing(connection_file: &Path) -> (Arc<AtomicBool>, UsageCapture) {
+    let (unavailable, usage, _reduce) = spawn_mock_transform_full(connection_file);
+    (unavailable, usage)
+}
+
+fn spawn_mock_transform_full(
+    connection_file: &Path,
+) -> (Arc<AtomicBool>, UsageCapture, ReduceCapture) {
     let unavailable = Arc::new(AtomicBool::new(false));
     let usage_seen = Arc::new(Mutex::new(Vec::new()));
+    let reduce_seen = Arc::new(Mutex::new(Vec::new()));
     let handler = MockTransform {
         unavailable: Arc::clone(&unavailable),
         usage_seen: Arc::clone(&usage_seen),
+        reduce_seen: Arc::clone(&reduce_seen),
     };
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
         let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
     });
-    (unavailable, usage_seen)
+    (unavailable, usage_seen, reduce_seen)
 }
 
 /// A CC-shaped request body: the transform-relevant fields, a system block with
@@ -758,10 +810,9 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     let body = cc_request_body(&project_root_s, "turn-1");
 
     // The consumer route to the transform opens lazily on first request; retry the
-    // healthy drive until the upstream sees the byte-spliced body (route-open has a
-    // retry deadline in the consumer, so this converges quickly). The spliced body
-    // carries the synthetic "SUMMARY" in place of message 0 and message 1 verbatim.
-    let is_spliced = |bytes: &[u8]| -> bool {
+    // healthy drive until the upstream sees Magic Context's complete output rendered through the
+    // shared Anthropic encoder. Both m0 and the newest tail receive message markers.
+    let is_full_array = |bytes: &[u8]| -> bool {
         serde_json::from_slice::<serde_json::Value>(bytes)
             .ok()
             .and_then(|v| {
@@ -769,7 +820,9 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
                 Some(
                     msgs.len() == 2
                         && msgs[0]["content"][0]["text"] == "SUMMARY"
-                        && msgs[1]["content"] == "second-turn-1",
+                        && msgs[0]["content"][0]["cache_control"]["type"] == "ephemeral"
+                        && msgs[1]["content"][0]["text"] == "second-turn-1"
+                        && msgs[1]["content"][0]["cache_control"]["type"] == "ephemeral",
                 )
             })
             .unwrap_or(false)
@@ -779,7 +832,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
         let got = upstream_record.lock().unwrap().clone();
         if let Some(got) = got {
-            if is_spliced(&got) {
+            if is_full_array(&got) {
                 healthy_ok = true;
                 break;
             }
@@ -788,18 +841,22 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     }
     assert!(
         healthy_ok,
-        "healthy transform must forward the byte-spliced (summary + verbatim tail) body"
+        "healthy transform must forward MC's complete encoded output array"
     );
-    // The spliced body the upstream saw: summary replaced message 0, message 1 and
-    // the top-level (system) are byte-verbatim.
+    // The upstream sees Magic Context's full output array, while the raw top-level system keeps
+    // its authored first block and receives frozen guidance only at the end.
     let transformed = upstream_record.lock().unwrap().clone().unwrap();
     let tv: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
     assert_eq!(tv["messages"][0]["content"][0]["text"], "SUMMARY");
-    assert_eq!(tv["messages"][1]["content"], "second-turn-1");
+    assert_eq!(tv["messages"][1]["content"][0]["text"], "second-turn-1");
     assert!(tv["system"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Primary working directory"));
+    assert!(tv["system"].as_array().unwrap().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .contains("REDUCE-LESS GUIDANCE"));
 
     // proxy.status telemetry proves the transform was REACHED and rewrote (not a
     // degrade that happened to look identical): exactly one rewritten, no
@@ -815,7 +872,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     );
 
     // Now flip the transform UNAVAILABLE. The exact same request must degrade to
-    // the LKG replay: the upstream receives the SAME spliced bytes (last-known-good),
+    // the LKG replay: the upstream receives the SAME full-array bytes (last-known-good),
     // NOT the raw request.
     unavailable.store(true, Ordering::SeqCst);
     *upstream_record.lock().unwrap() = None;
@@ -827,7 +884,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         .expect("upstream received the degraded forward");
     assert_eq!(
         degraded, transformed,
-        "degrade must replay the exact LKG (spliced) bytes, not raw"
+        "degrade must replay the exact LKG full-array bytes, not raw"
     );
 
     // A DIFFERENT request under the same session, with the transform still down and
@@ -866,9 +923,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         "exactly one guidance block appended"
     );
     assert!(
-        fwd_system
-            .last()
-            .unwrap()["text"]
+        fwd_system.last().unwrap()["text"]
             .as_str()
             .unwrap()
             .contains("GUIDANCE"),
@@ -890,12 +945,67 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-/// The usage signal must reach the transform across turns: turn 1 carries no usage
-/// (no prior response has been observed yet), but turn 2+ must carry the usage
-/// recorded from the prior turn's `message_start`. The transform needs this value to
-/// decide when to compact. The mock upstream emits a real usage block, the mock
-/// transform records the `usage` field of every request it receives, and the test
-/// asserts that the recorded values progress from absent to present.
+/// The first response queues under the bare parent key. A same-session non-prefix
+/// rewrite then mints a parent epoch, and the second response must queue under that
+/// exact composite key rather than the stale bare session id.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
+    let (upstream_port, _upstream_record) = spawn_mock_upstream_with_sse(true, REDUCE_SSE).await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let (_unavailable, _usage, reduce_seen) = spawn_mock_transform_full(&daemon.connection_file);
+
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let project_root = unique_temp_dir("thalamus-reduce-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route_channel = route_open(&mut consumer, &project_root, "sess-reduce", 1).await;
+    let status = proxy_status(&mut consumer, route_channel, 2).await;
+    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
+    for text in ["reduce-first", "reduce-second"] {
+        let body = cc_request_body(&project_root.to_string_lossy(), text);
+        let response = drive_cc_request(&bound_addr, "sess-reduce", &body).await;
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+            "mock upstream response must complete cleanly"
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if reduce_seen.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ctx_reduce management call did not reach mock MC"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let calls = reduce_seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "each response tool_use yields one enqueue");
+    assert_eq!(calls[0]["method"], "agent_drops.append");
+    assert_eq!(calls[0]["v"], 1);
+    assert_eq!(calls[0]["session_id"], "sess-reduce");
+    let switched_key = calls[1]["session_id"].as_str().unwrap();
+    assert_ne!(switched_key, "sess-reduce");
+    assert!(switched_key.starts_with("sess-reduce␟"));
+    assert_eq!(calls[0]["command_id"], "toolu_reduce_e2e");
+    assert_eq!(calls[1]["command_id"], "toolu_reduce_e2e");
+    assert_eq!(calls[0]["drop"], "3-5,9");
+    assert_eq!(calls[1]["drop"], "3-5,9");
+
+    let status = proxy_status(&mut consumer, route_channel, 3).await;
+    assert_eq!(status["ctx_reduce"]["intercepted"], 2);
+    assert_eq!(status["ctx_reduce"]["queued"], 2);
+    assert_eq!(status["ctx_reduce"]["queue_dropped"], 0);
+    assert_eq!(status["ctx_reduce"]["server_queued"], 2);
+    assert_eq!(status["ctx_reduce"]["server_duplicate"], 0);
+    assert_eq!(status["ctx_reduce"]["enqueue_failed"], 0);
+    let _ = std::fs::remove_dir_all(project_root);
+}
+
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn usage_signal_reaches_transform_across_turns() {

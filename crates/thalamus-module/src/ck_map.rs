@@ -1,66 +1,109 @@
-//! CkMessage ↔ value-leg-primitive mapping (module-side, keeps thalamus-core pure).
+//! Claude Code CK normalization and full-array provider projection helpers.
 //!
-//! thalamus-core's byte-splice primitives are CkMessage-free by design (they take
-//! `SummaryMessage`, fingerprint strings, and serde `Value`). This module is the
-//! one place that knows `llmr_ck::CkMessage`, mapping between it and those
-//! primitives:
-//!   - [`is_synthetic`] / [`summary_message`]: detect an MC synthetic prefix
-//!     message and render its text into an thalamus-core [`SummaryMessage`], failing
-//!     loud if it is not the constrained text-only shape (the local renderer only
-//!     handles text).
-//!   - [`content_fingerprint_ck`]: a marker-insensitive content fingerprint of a
-//!     CkMessage, used for the verbatim-tail tripwire — MC's returned tail CK vs
-//!     the decoded original tail CK must fingerprint identically.
+//! This module is the only Thalamus layer that knows `llmr_ck::CkMessage`. It
+//! strips transport cache directives before Magic Context submission, computes
+//! structural and exact identity fingerprints, and places provider cache markers on its complete
+//! output before the shared Anthropic encoder renders it.
 
-use thalamus_core::byte_splice::{SummaryMessage, SummaryRole};
-use thalamus_core::{ArcKind, ArcRef, ArcRole, SpliceElement};
-use llmr_ck::{
-    CkMessage, ContentBlock, ContentKind, OpaqueArcKind, OpaqueArcRole, Role, ToolResultOutputKind,
-};
+use llmr_ck::{CkMessage, ContentBlock, ContentKind, Role, ToolResultOutputKind};
+use llmr_provider::cache_markers::{plan_markers, MarkerViewMessage};
 use sha2::{Digest, Sha256};
 
-/// A summary message from MC was not the text-only shape the local renderer supports.
+/// A full-array marker plan cannot be applied within Anthropic's global budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnsupportedSummary(pub String);
+pub struct MarkerPlanError(pub String);
 
-/// True when a CK message is an MC-synthesized summary (carries `meta.synthetic`).
-pub fn is_synthetic(msg: &CkMessage) -> bool {
-    msg.meta.synthetic
+/// Apply Claude Code full-array message markers within the budget left by the raw
+/// provider-bound request.
+///
+/// Magic Context output is marker-free after submit normalization. The provider-facing
+/// projection receives at most two message anchors, in priority order: newest
+/// non-synthetic tail message first, then m0 (the synthetic message at index 0).
+/// Reasoning, media, and raw Opaque blocks are never selected. The shared provider
+/// planner owns bounded anchor selection over this ranked candidate view.
+pub fn apply_cc_cache_markers(
+    messages: &mut [CkMessage],
+    existing_markers: usize,
+) -> Result<Vec<(usize, usize)>, MarkerPlanError> {
+    const PROVIDER_MARKER_LIMIT: usize = 4;
+    const MESSAGE_MARKER_LIMIT: usize = 2;
+    const LOOKBACK_BLOCKS: u32 = 20;
+
+    if existing_markers > PROVIDER_MARKER_LIMIT {
+        return Err(MarkerPlanError(format!(
+            "provider-bound request already carries {existing_markers} cache markers (provider limit {PROVIDER_MARKER_LIMIT})"
+        )));
+    }
+    let budget = (PROVIDER_MARKER_LIMIT - existing_markers).min(MESSAGE_MARKER_LIMIT);
+    if budget == 0 {
+        return Ok(Vec::new());
+    }
+
+    let newest_tail = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            (!message.meta.synthetic)
+                .then(|| last_cacheable_ck_block(message).map(|block| (index, block)))
+                .flatten()
+        });
+    let m0 = messages.first().and_then(|message| {
+        message
+            .meta
+            .synthetic
+            .then(|| last_cacheable_ck_block(message).map(|block| (0, block)))
+            .flatten()
+    });
+
+    let candidates: Vec<(usize, usize)> =
+        [newest_tail, m0]
+            .into_iter()
+            .flatten()
+            .fold(Vec::new(), |mut ranked, candidate| {
+                if !ranked.iter().any(|(index, _)| *index == candidate.0) {
+                    ranked.push(candidate);
+                }
+                ranked
+            });
+    let views: Vec<MarkerViewMessage> = candidates
+        .iter()
+        .map(|(message_index, _)| MarkerViewMessage {
+            role: messages[*message_index].role,
+            block_count: messages[*message_index].content.len(),
+            has_cacheable: true,
+        })
+        .collect();
+    let plan = plan_markers(LOOKBACK_BLOCKS, budget as u32, 0, &views);
+
+    let mut applied = Vec::new();
+    for candidate_index in plan.message_anchors {
+        let (message_index, block_index) = candidates[candidate_index];
+        messages[message_index].content[block_index]
+            .provider_extras
+            .entry("anthropic".to_string())
+            .or_default()
+            .insert(
+                "cache_control".to_string(),
+                serde_json::json!({ "type": "ephemeral" }),
+            );
+        applied.push((message_index, block_index));
+    }
+    Ok(applied)
 }
 
-/// Map an MC synthetic summary message to an thalamus-core [`SummaryMessage`].
-/// Fails loud if the message is not user/assistant text-only (the constrained
-/// shape the deterministic local renderer supports) — a non-text summary block
-/// means MC produced a shape this leg cannot byte-stably render, so the caller
-/// degrades rather than emit drift.
-pub fn summary_message(msg: &CkMessage) -> Result<SummaryMessage, UnsupportedSummary> {
-    let role = match msg.role {
-        Role::User => SummaryRole::User,
-        Role::Assistant => SummaryRole::Assistant,
-        other => {
-            return Err(UnsupportedSummary(format!(
-                "summary message role {other:?} is not user/assistant"
-            )))
-        }
-    };
-    let mut text_blocks = Vec::with_capacity(msg.content.len());
-    for block in &msg.content {
-        match &block.kind {
-            ContentKind::Text { text } => text_blocks.push(text.clone()),
-            other => {
-                return Err(UnsupportedSummary(format!(
-                    "summary block is not plain text: {}",
-                    kind_label(other)
-                )))
-            }
-        }
-    }
-    if text_blocks.is_empty() {
-        return Err(UnsupportedSummary(
-            "summary message has no text blocks".into(),
-        ));
-    }
-    Ok(SummaryMessage { role, text_blocks })
+/// Mirror the shared provider cacheability rule on CK blocks. The shared planner
+/// consumes only a compact view; this mapper identifies the concrete CK block that
+/// receives the marker. Opaque bytes are atomic and therefore never mutated.
+fn last_cacheable_ck_block(message: &CkMessage) -> Option<usize> {
+    message.content.iter().rposition(|block| match &block.kind {
+        ContentKind::Text { text } => !text.is_empty(),
+        ContentKind::ToolCall { .. } | ContentKind::ToolResult { .. } => true,
+        ContentKind::Reasoning { .. }
+        | ContentKind::RedactedReasoning { .. }
+        | ContentKind::Media(_)
+        | ContentKind::Opaque(_) => false,
+    })
 }
 
 /// Provider-extras entries that are transport-layer cache DIRECTIVES the harness may
@@ -84,11 +127,11 @@ const TRANSPORT_CACHE_DIRECTIVES: &[(&str, &str)] = &[(ANTHROPIC_PROVIDER, "cach
 /// later turn where the same id's bytes changed. This proxy's ids are deliberately
 /// insensitive to such directives (a message keeps its id as the directive moves), so
 /// leaving one in would make an unchanged message look like it changed bytes and be
-/// rejected as identity drift. The directives are not content: the transform never
-/// needs them, and the request this proxy actually forwards is spliced from the
-/// ORIGINAL bytes (directive intact), so normalizing them out of the SUBMITTED copy is
-/// invisible on the wire. Concretely, Claude Code stamps `cache_control` on the last
-/// message of every request, so it moves to a different message each turn.
+/// rejected as identity drift. The directives are not content: Magic Context never
+/// needs them. Its complete returned array is normalized again, then Thalamus places a
+/// fresh bounded provider-marker plan on the render-only copy. Concretely, Claude Code
+/// stamps `cache_control` on the last message of every request, so it moves to a
+/// different message each turn.
 pub fn strip_transport_cache_directives(msg: &mut CkMessage) {
     for block in &mut msg.content {
         strip_extras(&mut block.provider_extras);
@@ -131,80 +174,10 @@ fn strip_extras(extras: &mut llmr_ck::ProviderExtras) {
 /// directives (e.g. `cache_control`).
 const ANTHROPIC_PROVIDER: &str = "anthropic";
 
-/// Map one submitted CK message to its splice-validity metadata (one message =
-/// one provider array element). This is what lets `thalamus_core::check_splice`
-/// verify that magic-context's fold boundary does not cut a structure that spans
-/// it, BEFORE the byte-splice runs.
-///
-/// What is derived, and from where — nothing is inferred from raw bytes:
-///   - `id` = the message's assigned mid (the stable boundary descriptor).
-///   - arcs: a standard `ToolCall`/`ToolResult` block contributes a `Tool` arc
-///     keyed by its tool-call id; an `Opaque` block contributes whatever arc the
-///     CK codec already derived (`OpaqueArc{Tool|Approval}`), read straight
-///     through — never synthesized. On the Anthropic wire-decode leg the codec
-///     only ever produces `Tool` arcs, so the `Approval` arm is structurally
-///     present but unused here (approval flows originate from harness-model
-///     codecs, never the `/v1/messages` wire).
-///   - `assembly_group` = `None`: the Anthropic decoder exposes no cross-message
-///     render-assembly id, so `check_no_assembly_split` is vacuous on this leg.
-///     That is correct (Anthropic has no cross-message assembly unit), noted
-///     explicitly rather than left as a silent empty.
-///   - `has_signed_thinking`: true if the message carries a `Reasoning` block with
-///     a signature or a `RedactedReasoning` block — both are next-turn-validated by
-///     Anthropic, so summarizing either out of the last prefix element strands the
-///     signature the tail reaches for. Erring toward degrade.
-pub fn splice_element(mid: &str, msg: &CkMessage) -> SpliceElement {
-    let mut arcs: Vec<ArcRef> = Vec::new();
-    let mut has_signed_thinking = false;
-    for block in &msg.content {
-        match &block.kind {
-            ContentKind::ToolCall { id, .. } => arcs.push(ArcRef {
-                kind: ArcKind::Tool,
-                id: id.clone(),
-                role: ArcRole::Request,
-            }),
-            ContentKind::ToolResult { id, .. } => arcs.push(ArcRef {
-                kind: ArcKind::Tool,
-                id: id.clone(),
-                role: ArcRole::Response,
-            }),
-            ContentKind::Opaque(op) => {
-                if let Some(arc) = &op.arc {
-                    arcs.push(ArcRef {
-                        kind: match arc.kind {
-                            OpaqueArcKind::Tool => ArcKind::Tool,
-                            OpaqueArcKind::Approval => ArcKind::Approval,
-                            OpaqueArcKind::Reasoning => ArcKind::Reasoning,
-                        },
-                        id: arc.id.clone(),
-                        role: match arc.role {
-                            OpaqueArcRole::Request => ArcRole::Request,
-                            OpaqueArcRole::Response => ArcRole::Response,
-                        },
-                    });
-                }
-            }
-            ContentKind::Reasoning { signature, .. } => {
-                if signature.is_some() {
-                    has_signed_thinking = true;
-                }
-            }
-            ContentKind::RedactedReasoning { .. } => has_signed_thinking = true,
-            ContentKind::Text { .. } | ContentKind::Media(_) => {}
-        }
-    }
-    SpliceElement {
-        id: mid.to_string(),
-        arcs,
-        assembly_group: None,
-        has_signed_thinking,
-    }
-}
-
 /// A marker-insensitive content fingerprint of a CkMessage: hash the role + the
 /// semantic content, EXCLUDING `provider_extras` (where decode puts `cache_control`)
-/// and `meta`. This mirrors the mid sidecar's marker-insensitive fingerprint so the
-/// verbatim-tail tripwire is not tripped by CC's relocating cache_control marker.
+/// and `meta`. The mid sidecar uses this stable basis so Claude Code's relocating
+/// transport marker does not remint message identity.
 pub fn content_fingerprint_ck(msg: &CkMessage) -> String {
     let mut h = Sha256::new();
     h.update(role_tag(msg.role).as_bytes());
@@ -262,18 +235,6 @@ fn role_tag(role: Role) -> &'static str {
     }
 }
 
-fn kind_label(kind: &ContentKind) -> &'static str {
-    match kind {
-        ContentKind::Text { .. } => "text",
-        ContentKind::Reasoning { .. } => "reasoning",
-        ContentKind::RedactedReasoning { .. } => "redacted_reasoning",
-        ContentKind::ToolCall { .. } => "tool_call",
-        ContentKind::ToolResult { .. } => "tool_result",
-        ContentKind::Media(_) => "media",
-        ContentKind::Opaque(_) => "opaque",
-    }
-}
-
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -303,34 +264,124 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn synthetic_detection() {
-        assert!(is_synthetic(&text_msg(Role::User, "m0", true)));
-        assert!(!is_synthetic(&text_msg(Role::User, "hi", false)));
+    fn has_cache_marker(message: &CkMessage, block_index: usize) -> bool {
+        message.content[block_index]
+            .provider_extras
+            .get("anthropic")
+            .is_some_and(|extras| extras.contains_key("cache_control"))
     }
 
     #[test]
-    fn summary_text_maps() {
-        let s = summary_message(&text_msg(Role::User, "SUMMARY", true)).unwrap();
-        assert_eq!(s.role, SummaryRole::User);
-        assert_eq!(s.text_blocks, vec!["SUMMARY".to_string()]);
+    fn full_array_markers_prioritize_newest_tail_then_m0() {
+        let mut messages = vec![
+            text_msg(Role::User, "m0", true),
+            text_msg(Role::User, "m1", true),
+            text_msg(Role::User, "older tail", false),
+            text_msg(Role::Assistant, "newest tail", false),
+        ];
+        let applied = apply_cc_cache_markers(&mut messages, 2).unwrap();
+        assert_eq!(applied, vec![(3, 0), (0, 0)]);
+        assert!(has_cache_marker(&messages[3], 0));
+        assert!(has_cache_marker(&messages[0], 0));
+        assert!(!has_cache_marker(&messages[1], 0));
+        assert!(!has_cache_marker(&messages[2], 0));
+
+        let encoded = llmr_provider::families::anthropic_encode::encode_messages(&messages)
+            .expect("marked CK encodes");
+        assert!(encoded[3].get().contains("cache_control"));
+        assert!(encoded[0].get().contains("cache_control"));
     }
 
     #[test]
-    fn non_text_summary_fails_loud() {
-        let mut msg = text_msg(Role::User, "x", true);
-        msg.content[0].kind = ContentKind::ToolCall {
-            id: "t".into(),
-            name: "n".into(),
-            input: serde_json::json!({}),
-            provider_executed: false,
+    fn reduced_marker_budget_keeps_newest_tail_not_m0() {
+        let mut messages = vec![
+            text_msg(Role::User, "m0", true),
+            text_msg(Role::User, "m1", true),
+            text_msg(Role::Assistant, "tail", false),
+        ];
+        let applied = apply_cc_cache_markers(&mut messages, 3).unwrap();
+        assert_eq!(applied, vec![(2, 0)]);
+        assert!(has_cache_marker(&messages[2], 0));
+        assert!(!has_cache_marker(&messages[0], 0));
+    }
+
+    #[test]
+    fn full_system_budget_adds_no_message_markers() {
+        let mut messages = vec![
+            text_msg(Role::User, "m0", true),
+            text_msg(Role::Assistant, "tail", false),
+        ];
+        assert!(apply_cc_cache_markers(&mut messages, 4).unwrap().is_empty());
+        assert!(!has_cache_marker(&messages[0], 0));
+        assert!(!has_cache_marker(&messages[1], 0));
+    }
+
+    #[test]
+    fn newest_reasoning_only_tail_is_skipped() {
+        let mut messages = vec![
+            text_msg(Role::User, "m0", true),
+            text_msg(Role::User, "cacheable tail", false),
+            msg_with(
+                Role::Assistant,
+                ContentKind::Reasoning {
+                    text: "private".to_string(),
+                    signature: Some("sig".to_string()),
+                },
+            ),
+        ];
+        let applied = apply_cc_cache_markers(&mut messages, 3).unwrap();
+        assert_eq!(applied, vec![(1, 0)]);
+        assert!(!has_cache_marker(&messages[2], 0));
+    }
+
+    #[test]
+    fn raw_conversation_without_m0_anchors_only_newest_tail() {
+        let mut messages = vec![
+            text_msg(Role::User, "first", false),
+            text_msg(Role::Assistant, "last", false),
+        ];
+        let applied = apply_cc_cache_markers(&mut messages, 2).unwrap();
+        assert_eq!(applied, vec![(1, 0)]);
+        assert!(!has_cache_marker(&messages[0], 0));
+    }
+
+    #[test]
+    fn system_marker_overflow_fails_closed() {
+        let mut messages = vec![text_msg(Role::User, "tail", false)];
+        let error = apply_cc_cache_markers(&mut messages, 5).unwrap_err();
+        assert!(error.0.contains("provider limit 4"));
+    }
+
+    #[test]
+    fn opaque_inherited_markers_are_charged_before_planning() {
+        use llmr_ck::{OpaqueBlock, OpaqueSource};
+
+        let opaque = || CkMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock {
+                kind: ContentKind::Opaque(OpaqueBlock {
+                    source: OpaqueSource::Wire {
+                        wire: "anthropic".into(),
+                    },
+                    kind: "server_tool_use".into(),
+                    raw: br#"{"type":"server_tool_use","cache_control":{"type":"ephemeral"}}"#
+                        .to_vec(),
+                    arc: None,
+                }),
+                provider_extras: Default::default(),
+            }],
+            origin: None,
+            provider_extras: Default::default(),
+            meta: Default::default(),
         };
-        assert!(summary_message(&msg).is_err());
-    }
+        let mut messages = vec![opaque(), opaque(), opaque()];
+        let encoded = llmr_provider::families::anthropic_encode::encode_messages(&messages)
+            .expect("opaque messages encode");
+        let inherited = thalamus_core::encoded_messages_cache_control_count(&encoded).unwrap();
+        assert_eq!(inherited, 3);
 
-    #[test]
-    fn tool_role_summary_fails_loud() {
-        assert!(summary_message(&text_msg(Role::Tool, "x", true)).is_err());
+        let error = apply_cc_cache_markers(&mut messages, 2 + inherited).unwrap_err();
+        assert!(error.0.contains("provider limit 4"));
     }
 
     #[test]
@@ -611,14 +662,11 @@ pub(crate) mod tests {
         }
     }
 
-    // The verbatim-tail tripwire compares content_fingerprint_ck of magic-context's
-    // returned tail message against the original tail message. Because the transform
-    // sees the STRIPPED copy and echoes it back stripped, the tripwire compares an
-    // original that still carries the relocating directive against a returned copy that
-    // does not. This guards that the fingerprint's directive-insensitivity holds, so a
-    // faithfully-echoed tail is NOT falsely flagged as modified when the directive moved.
+    // Message identity must remain stable when the raw request carries a transport
+    // marker and the normalized submission does not. Exact identity is checked
+    // separately when historical mids are recovered.
     #[test]
-    fn tripwire_not_tripped_when_directive_relocates_off_original() {
+    fn content_fingerprint_ignores_relocated_transport_directive() {
         // Original tail message as decoded from the wire: carries the cache directive.
         let original = with_cache_control(text_msg(Role::User, "tail", false));
         // What magic-context echoes back: the same message it received (stripped).
@@ -640,74 +688,5 @@ pub(crate) mod tests {
             provider_extras: Default::default(),
             meta: Default::default(),
         }
-    }
-
-    #[test]
-    fn splice_element_derives_tool_arc_from_toolcall_and_toolresult() {
-        let call = msg_with(
-            Role::Assistant,
-            ContentKind::ToolCall {
-                id: "tc-1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-                provider_executed: false,
-            },
-        );
-        let result = msg_with(
-            Role::Tool,
-            ContentKind::ToolResult {
-                id: "tc-1".into(),
-                tool_name: "read".into(),
-                output: llmr_ck::ToolResultOutput::bare(llmr_ck::ToolResultOutputKind::Text {
-                    text: "ok".into(),
-                }),
-                provider_executed: false,
-            },
-        );
-        let ec = splice_element("ccm-0", &call);
-        let er = splice_element("ccm-1", &result);
-        assert_eq!(ec.arcs.len(), 1);
-        assert_eq!(ec.arcs[0].kind, ArcKind::Tool);
-        assert_eq!(ec.arcs[0].id, "tc-1");
-        assert_eq!(ec.arcs[0].role, ArcRole::Request);
-        assert_eq!(er.arcs[0].role, ArcRole::Response);
-        // Cutting between the call (prefix) and result (tail) severs the arc.
-        assert!(thalamus_core::check_splice(&[ec.clone(), er.clone()], 1).is_err());
-        // Cutting after both (whole arc in prefix) is safe.
-        assert!(thalamus_core::check_splice(&[ec, er], 2).is_ok());
-    }
-
-    #[test]
-    fn splice_element_flags_signed_and_redacted_reasoning() {
-        let signed = msg_with(
-            Role::Assistant,
-            ContentKind::Reasoning {
-                text: "think".into(),
-                signature: Some("sig".into()),
-            },
-        );
-        let unsigned = msg_with(
-            Role::Assistant,
-            ContentKind::Reasoning {
-                text: "think".into(),
-                signature: None,
-            },
-        );
-        let redacted = msg_with(
-            Role::Assistant,
-            ContentKind::RedactedReasoning { data: "enc".into() },
-        );
-        assert!(splice_element("m", &signed).has_signed_thinking);
-        assert!(!splice_element("m", &unsigned).has_signed_thinking);
-        assert!(splice_element("m", &redacted).has_signed_thinking);
-    }
-
-    #[test]
-    fn splice_element_text_has_no_arcs_or_thinking() {
-        let el = splice_element("m", &text_msg(Role::User, "hi", false));
-        assert!(el.arcs.is_empty());
-        assert!(!el.has_signed_thinking);
-        assert_eq!(el.assembly_group, None);
-        assert_eq!(el.id, "m");
     }
 }

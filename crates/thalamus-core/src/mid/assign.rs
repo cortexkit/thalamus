@@ -128,11 +128,10 @@ pub struct MidAssignment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignError {
     OrdinalOverflow,
-    /// The assigned ordinal sequence came out non-strictly-increasing. Downstream
-    /// consumers (the coverage-boundary count, the verbatim-tail split) assume
-    /// in-array ordinals are strictly increasing; violating that silently would
-    /// splice at a wrong boundary. Only reachable with corrupted persisted state —
-    /// the recovery path enforces ordering by construction.
+    /// The assigned ordinal sequence came out non-strictly-increasing. Magic Context
+    /// and the response coverage-anchor fence require array order to agree with ordinal
+    /// order. Only corrupted persisted state can reach this error; historical recovery
+    /// enforces the ordering by construction.
     NonMonotonic,
 }
 
@@ -143,7 +142,10 @@ impl std::fmt::Display for AssignError {
                 write!(f, "mid assignment exhausted the ordinal space")
             }
             AssignError::NonMonotonic => {
-                write!(f, "mid assignment produced a non-increasing ordinal sequence")
+                write!(
+                    f,
+                    "mid assignment produced a non-increasing ordinal sequence"
+                )
             }
         }
     }
@@ -241,7 +243,11 @@ pub fn assign_mids(
     // point is the safe direction. `match_len` above deliberately ignores this:
     // lineage classification stays structural.
     let mut reuse_len = match_len;
-    for (i, (entry, fps)) in prior[..match_len].iter().zip(&current[..match_len]).enumerate() {
+    for (i, (entry, fps)) in prior[..match_len]
+        .iter()
+        .zip(&current[..match_len])
+        .enumerate()
+    {
         if let (Some(pinned_id), Some(current_id)) = (&entry.identity_fp, &fps.identity_fp) {
             if pinned_id != current_id {
                 reuse_len = i;
@@ -263,7 +269,10 @@ pub fn assign_mids(
         pinned.push(PinnedMid {
             ordinal: entry.ordinal,
             content_fp: entry.content_fp.clone(),
-            identity_fp: entry.identity_fp.clone().or_else(|| fps.identity_fp.clone()),
+            identity_fp: entry
+                .identity_fp
+                .clone()
+                .or_else(|| fps.identity_fp.clone()),
         });
     }
 
@@ -303,16 +312,14 @@ pub fn assign_mids(
                     identity_fp: fps.identity_fp.clone(),
                 });
                 prev_ordinal = Some(ordinal);
-                ordinal = ordinal
-                    .checked_add(1)
-                    .ok_or(AssignError::OrdinalOverflow)?;
+                ordinal = ordinal.checked_add(1).ok_or(AssignError::OrdinalOverflow)?;
             }
         }
     }
 
     // Defense-in-depth: the construction above guarantees strict in-array ordinal
     // ordering; verify it anyway so corrupted persisted state can never leak a
-    // wrong-boundary splice downstream.
+    // invalid ordinal-to-array mapping downstream.
     if assigned.windows(2).any(|w| w[0].ordinal >= w[1].ordinal) {
         return Err(AssignError::NonMonotonic);
     }
@@ -517,7 +524,13 @@ mod tests {
     fn append_keeps_prefix_mids_and_mints_the_tail() {
         let first = assign_mids(&[], &[], &fps(&["a", "b"]), 0).unwrap();
         // Next turn appends "c"; a/b persist.
-        let second = assign_mids(&first.pinned, &first.history, &fps(&["a", "b", "c"]), first.next_ordinal).unwrap();
+        let second = assign_mids(
+            &first.pinned,
+            &first.history,
+            &fps(&["a", "b", "c"]),
+            first.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             second
                 .assigned
@@ -537,7 +550,13 @@ mod tests {
         // prior last message keeps its mid.
         let t1 = assign_mids(&[], &[], &fps(&["u0", "t1"]), 0).unwrap();
         // "t1" fingerprint is identical whether or not it now carries the marker.
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["u0", "t1", "u2"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["u0", "t1", "u2"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t2.assigned[1].ordinal, 1,
             "prior last message keeps its mid"
@@ -549,7 +568,13 @@ mod tests {
     fn revert_truncate_diverge_remints_the_suffix_never_reuses() {
         let t1 = assign_mids(&[], &[], &fps(&["a", "b", "c", "d"]), 0).unwrap();
         // Revert to length 2, then continue with new content "x".
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "b", "x"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "b", "x"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(t2.assigned[0].ordinal, 0);
         assert_eq!(t2.assigned[1].ordinal, 1);
         // "x" gets a FRESH ordinal (4), never reusing c(2)/d(3).
@@ -571,7 +596,13 @@ mod tests {
     fn mid_change_in_middle_remints_from_that_point() {
         let t1 = assign_mids(&[], &[], &fps(&["a", "b", "c"]), 0).unwrap();
         // b changes to b'; b' and everything after re-mint.
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "b2", "c"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "b2", "c"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(t2.assigned[0].ordinal, 0, "a persists");
         assert_eq!(t2.assigned[1].ordinal, 3, "b' fresh");
         assert_eq!(
@@ -594,20 +625,35 @@ mod tests {
         // Real: [a,b,c,d] -> [0,1,2,3]
         let t1 = assign_mids(&[], &[], &fps(&["a", "b", "c", "d"]), 0).unwrap();
         // Spinner: [a,b,c,SPIN] — d's pin (ordinal 3) is superseded into history.
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "b", "c", "SPIN"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "b", "c", "SPIN"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(t2.assigned[3].ordinal, 4, "SPIN mints fresh");
         assert!(
             t2.history.iter().any(|h| h.index == 3 && h.ordinal == 3),
             "d's displaced pin is archived at its position"
         );
         // Real: [a,b,c,d,e] — d RECOVERS ordinal 3; e mints fresh at the high-water mark.
-        let t3 = assign_mids(&t2.pinned, &t2.history, &fps(&["a", "b", "c", "d", "e"]), t2.next_ordinal).unwrap();
+        let t3 = assign_mids(
+            &t2.pinned,
+            &t2.history,
+            &fps(&["a", "b", "c", "d", "e"]),
+            t2.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t3.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 5],
             "d recovers 3 (not a re-mint), e mints 5"
         );
-        assert_eq!(t3.assigned[3].mid, "ccm-3", "the original mid string returns");
+        assert_eq!(
+            t3.assigned[3].mid, "ccm-3",
+            "the original mid string returns"
+        );
         assert_eq!(t3.next_ordinal, 6);
         assert!(
             !t3.history.iter().any(|h| h.ordinal == 3),
@@ -621,12 +667,24 @@ mod tests {
     #[test]
     fn truncate_then_exact_return_recovers_and_does_not_advance_the_mark() {
         let t1 = assign_mids(&[], &[], &fps(&["a", "b", "c", "d"]), 0).unwrap();
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "b", "c"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "b", "c"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert!(
             t2.history.iter().any(|h| h.index == 3 && h.ordinal == 3),
             "the truncated d is archived"
         );
-        let t3 = assign_mids(&t2.pinned, &t2.history, &fps(&["a", "b", "c", "d"]), t2.next_ordinal).unwrap();
+        let t3 = assign_mids(
+            &t2.pinned,
+            &t2.history,
+            &fps(&["a", "b", "c", "d"]),
+            t2.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t3.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
             vec![0, 1, 2, 3]
@@ -643,14 +701,26 @@ mod tests {
         // [a,b,c,d] -> [0,1,2,3]
         let t1 = assign_mids(&[], &[], &fps(&["a", "b", "c", "d"]), 0).unwrap();
         // [a,b,x,y] — c,d superseded; x=4, y=5.
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "b", "x", "y"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "b", "x", "y"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t2.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
             vec![0, 1, 4, 5]
         );
         // [a,b,x,d] — x recovers 4; d's history candidate (3) is BELOW 4 and must be
         // rejected by the ordering guard; d re-mints 6.
-        let t3 = assign_mids(&t2.pinned, &t2.history, &fps(&["a", "b", "x", "d"]), t2.next_ordinal).unwrap();
+        let t3 = assign_mids(
+            &t2.pinned,
+            &t2.history,
+            &fps(&["a", "b", "x", "d"]),
+            t2.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t3.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
             vec![0, 1, 4, 6],
@@ -664,9 +734,21 @@ mod tests {
     fn same_content_at_a_different_index_never_recovers() {
         // [a,b] -> b displaced by SPIN -> b's pin archived at index 1.
         let t1 = assign_mids(&[], &[], &fps(&["a", "b"]), 0).unwrap();
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "SPIN"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "SPIN"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         // b returns at index 2 (after a new message at index 1): no recovery.
-        let t3 = assign_mids(&t2.pinned, &t2.history, &fps(&["a", "n", "b"]), t2.next_ordinal).unwrap();
+        let t3 = assign_mids(
+            &t2.pinned,
+            &t2.history,
+            &fps(&["a", "n", "b"]),
+            t2.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t3.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
             vec![0, 3, 4],
@@ -680,7 +762,13 @@ mod tests {
     #[test]
     fn structural_match_with_identity_mismatch_mints_fresh() {
         let t1 = assign_mids(&[], &[], &fps(&["a", "b", "c"]), 0).unwrap();
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "b", "SPIN"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "b", "SPIN"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         // c "returns" structurally, but with different exact bytes.
         let mut ret = fps(&["a", "b", "c"]);
         ret[2].identity_fp = Some("id-c-CHANGED".to_string());
@@ -697,11 +785,23 @@ mod tests {
     #[test]
     fn identical_spinner_reappearance_recovers_the_spinner_ordinal() {
         let t1 = assign_mids(&[], &[], &fps(&["a", "b"]), 0).unwrap();
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "SPIN"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "SPIN"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(t2.assigned[1].ordinal, 2, "first spinner mints");
         let t3 = assign_mids(&t2.pinned, &t2.history, &fps(&["a", "b"]), t2.next_ordinal).unwrap();
         assert_eq!(t3.assigned[1].ordinal, 1, "b recovers");
-        let t4 = assign_mids(&t3.pinned, &t3.history, &fps(&["a", "SPIN"]), t3.next_ordinal).unwrap();
+        let t4 = assign_mids(
+            &t3.pinned,
+            &t3.history,
+            &fps(&["a", "SPIN"]),
+            t3.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t4.assigned[1].ordinal, 2,
             "the identical spinner recovers its own prior ordinal"
@@ -721,7 +821,13 @@ mod tests {
                 .collect()
         };
         let t1 = assign_mids(&[], &[], &bare(&["a", "b"]), 0).unwrap();
-        let t2 = assign_mids(&t1.pinned, &t1.history, &bare(&["a", "SPIN"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &bare(&["a", "SPIN"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         let t3 = assign_mids(&t2.pinned, &t2.history, &bare(&["a", "b"]), t2.next_ordinal).unwrap();
         assert_eq!(
             t3.assigned[1].ordinal, 3,
@@ -734,7 +840,13 @@ mod tests {
     #[test]
     fn ambiguous_history_mints_fresh() {
         let t1 = assign_mids(&[], &[], &fps(&["a", "b"]), 0).unwrap();
-        let t2 = assign_mids(&t1.pinned, &t1.history, &fps(&["a", "SPIN"]), t1.next_ordinal).unwrap();
+        let t2 = assign_mids(
+            &t1.pinned,
+            &t1.history,
+            &fps(&["a", "SPIN"]),
+            t1.next_ordinal,
+        )
+        .unwrap();
         // Corrupt: a second history entry claims the same (index, fps) with a
         // different ordinal.
         let mut history = t2.history.clone();
@@ -758,12 +870,21 @@ mod tests {
         let mut current = fps(&["a", "b", "c"]);
         current[1].identity_fp = Some("id-b-CHANGED".to_string());
         let t2 = assign_mids(&t1.pinned, &t1.history, &current, t1.next_ordinal).unwrap();
-        assert_eq!(t2.match_len, 3, "structural match_len unaffected (no lineage fork)");
+        assert_eq!(
+            t2.match_len, 3,
+            "structural match_len unaffected (no lineage fork)"
+        );
         assert_eq!(t2.assigned[0].ordinal, 0, "a reuses");
         assert_eq!(t2.assigned[1].ordinal, 3, "b re-mints on identity change");
         assert_eq!(t2.assigned[2].ordinal, 4, "c re-mints after the cut");
         // b's ORIGINAL bytes return: it recovers its original ordinal from history.
-        let t3 = assign_mids(&t2.pinned, &t2.history, &fps(&["a", "b", "c"]), t2.next_ordinal).unwrap();
+        let t3 = assign_mids(
+            &t2.pinned,
+            &t2.history,
+            &fps(&["a", "b", "c"]),
+            t2.next_ordinal,
+        )
+        .unwrap();
         assert_eq!(
             t3.assigned[1].ordinal, 1,
             "the original b recovers its first-observation ordinal"
@@ -779,7 +900,8 @@ mod tests {
         for i in 1..=(MAX_HISTORY_PER_INDEX + 2) {
             let label = format!("v{i}");
             let current = fps(&["a", &label]);
-            prior = assign_mids(&prior.pinned, &prior.history, &current, prior.next_ordinal).unwrap();
+            prior =
+                assign_mids(&prior.pinned, &prior.history, &current, prior.next_ordinal).unwrap();
         }
         let at_index_1 = prior.history.iter().filter(|h| h.index == 1).count();
         assert!(
@@ -805,7 +927,11 @@ mod tests {
         assert_eq!(t2.history.len(), MAX_HISTORY_TOTAL);
         let t3 = assign_mids(&t2.pinned, &t2.history, &third_fps(), t2.next_ordinal).unwrap();
 
-        assert_eq!(t3.history.len(), MAX_HISTORY_TOTAL, "global history is capped");
+        assert_eq!(
+            t3.history.len(),
+            MAX_HISTORY_TOTAL,
+            "global history is capped"
+        );
         assert!(
             t3.history.iter().all(|h| h.content_fp.starts_with("v1-")),
             "the newest archived suffix replaces older retained history"
@@ -816,16 +942,17 @@ mod tests {
         );
 
         // A retained recent variant at the first position can recover its original mid.
-        let recent_return = assign_mids(&t3.pinned, &t3.history, &second_fps(), t3.next_ordinal).unwrap();
+        let recent_return =
+            assign_mids(&t3.pinned, &t3.history, &second_fps(), t3.next_ordinal).unwrap();
         assert_eq!(
-            recent_return.assigned[0].ordinal,
-            t2.assigned[0].ordinal,
+            recent_return.assigned[0].ordinal, t2.assigned[0].ordinal,
             "a recently archived variant recovers"
         );
 
         // The old v0 variant was evicted, so returning it has no recovery candidate and
         // must mint at the high-water mark rather than reusing its original ordinal.
-        let old_return = assign_mids(&t3.pinned, &t3.history, &first_fps(), t3.next_ordinal).unwrap();
+        let old_return =
+            assign_mids(&t3.pinned, &t3.history, &first_fps(), t3.next_ordinal).unwrap();
         assert_eq!(old_return.assigned[0].ordinal, t3.next_ordinal);
         assert_ne!(old_return.assigned[0].ordinal, t1.assigned[0].ordinal);
     }
@@ -848,7 +975,10 @@ mod tests {
         }
 
         assert!(
-            !current.history.iter().any(|h| h.index == 1 && h.content_fp == "v0"),
+            !current
+                .history
+                .iter()
+                .any(|h| h.index == 1 && h.content_fp == "v0"),
             "the oldest per-index variant is evicted"
         );
         let returned = assign_mids(
@@ -859,6 +989,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(returned.assigned[1].ordinal, current.next_ordinal);
-        assert_ne!(returned.assigned[1].ordinal, 1, "the evicted v0 mid is not recovered");
+        assert_ne!(
+            returned.assigned[1].ordinal, 1,
+            "the evicted v0 mid is not recovered"
+        );
     }
 }

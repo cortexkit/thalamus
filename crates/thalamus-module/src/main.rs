@@ -36,22 +36,29 @@ use std::{
     },
 };
 
-use thalamus_core::{DecisionLog};
-use thalamus_core::{
-    build_upstream_client, empty_guidance_slot, empty_pipeline_slot, parse_listen_addr,
-    proxy::{GuidanceSlot, ProxyState},
-    run_listener, CaptureSink, FailureSink, GuidanceProvider, InstanceMap, LkgStats, LkgStore,
-    MidStore, PipelineSlot, TransformPipeline, TransformStats, Upstream, UsageStore,
-};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::json;
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
+use thalamus_core::DecisionLog;
+use thalamus_core::{
+    build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
+    parse_listen_addr,
+    proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
+    run_listener, CaptureSink, FailureSink, GuidanceProvider, InstanceMap, LkgStats, LkgStore,
+    MidStore, PipelineSlot, ReduceSink, ReduceStats, TransformPipeline, TransformStats, Upstream,
+    UsageStore,
+};
 
 mod attach_check;
 mod ck_map;
 mod guidance_client;
+mod reduce_client;
 mod subc_transform;
+use attach_check::AttachCheck;
+use guidance_client::{GuidanceCache, GuidanceSmoke};
+use reduce_client::{spawn_reduce_sink, ReduceEnqueueSink};
+use subc_client_rs::CallOptions;
 use subc_protocol::{
     manifest::{
         Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
@@ -61,10 +68,7 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
-use attach_check::AttachCheck;
-use guidance_client::{GuidanceCache, GuidanceSmoke};
 use subc_protocol::{BindIdentity, RouteTarget};
-use subc_client_rs::CallOptions;
 use subc_transform::{DeadlineStats, SubcTransform, HARNESS_CLAUDE_CODE};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
@@ -99,8 +103,17 @@ const EGRESS_BUFFER: usize = 64;
 
 #[tokio::main]
 async fn main() -> Result<(), ModuleError> {
+    if version_requested(std::env::args_os().skip(1)) {
+        println!("ck-thalamus {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let config = ModuleConfig::from_env()?;
     run(config).await
+}
+
+fn version_requested(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter()
+        .any(|arg| arg == "--version" || arg == "-V")
 }
 
 struct ModuleConfig {
@@ -191,8 +204,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // the opt-in capture_dir) so the diagnostic trail is on by default. A per-launch
     // file id keeps a restart from truncating a prior launch's rows.
     let launch_id = now_ms_i64().to_string();
-    let decision_log =
-        DecisionLog::to_dir(config.state_dir.join("decisions"), &launch_id);
+    let decision_log = DecisionLog::to_dir(config.state_dir.join("decisions"), &launch_id);
     let failure = Arc::new(Mutex::new(FailureSink::open(config.failure_state_path())));
     let listen_addr = parse_listen_addr(&config.listen)
         .map_err(|e| record_and_wrap(&failure, format!("parse listen addr: {e}")))?;
@@ -218,6 +230,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // guidance fetch needs the consumer). Shared with the listener's ProxyState so the
     // core forward path can read the per-session frozen block.
     let guidance_slot = empty_guidance_slot();
+    let reduce_sink_slot = empty_reduce_sink_slot();
+    let reduce_stats = Arc::new(ReduceStats::default());
     // The usage tracker feeds the transform's fold pressure signal, and the instance
     // map backs `session.resolve`; both are only relevant when a transform is
     // configured. The instance map is shared between the serve loop (which upserts on
@@ -232,8 +246,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // is empirically derived).
     let context_1m_seen = Arc::new(AtomicU64::new(0));
     let proxy_state = ProxyState {
+        client: build_upstream_client(&upstream),
         upstream,
-        client: build_upstream_client(),
         capture: capture.clone(),
         failure: Arc::clone(&failure),
         pipeline: Arc::clone(&pipeline_slot),
@@ -245,6 +259,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         context_1m_seen: Arc::clone(&context_1m_seen),
         connection_semaphore: thalamus_core::default_connection_semaphore(),
         guidance: Arc::clone(&guidance_slot),
+        reduce_sink: Arc::clone(&reduce_sink_slot),
+        reduce_stats: Arc::clone(&reduce_stats),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -289,6 +305,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         context_1m_seen: Arc::clone(&context_1m_seen),
+        reduce_stats: Arc::clone(&reduce_stats),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -311,6 +328,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         &failure,
         &pipeline_slot,
         &guidance_slot,
+        &reduce_sink_slot,
         usage_store.clone(),
     )
     .await;
@@ -435,6 +453,8 @@ struct StatusView {
     /// Non-zero means a 1M-window session appeared and is running on the conservative
     /// nominal-window denominator (the cue to derive its true ceiling from live data).
     context_1m_seen: Arc<AtomicU64>,
+    /// End-to-end response-tee and Magic Context enqueue counters.
+    reduce_stats: Arc<ReduceStats>,
 }
 
 impl StatusView {
@@ -507,6 +527,7 @@ impl StatusView {
             .map(|sink| sink.state().clone())
             .unwrap_or_default();
         let lkg = self.lkg.lock().ok().and_then(|g| g.clone());
+        let reduce = self.reduce_stats.snapshot();
         json!({
             "listen": self.listen,
             "bound_addr": self.bound_addr,
@@ -529,16 +550,14 @@ impl StatusView {
                 .map(|v| v == ValueLeg::Installed),
             "value_leg": self.value_leg.lock().ok().and_then(|g| *g).map(|v| v.token()),
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
-                let (rewritten, passthrough, unavailable, raw_only_fence, splice_unsafe) = s.snapshot();
+                let (rewritten, passthrough, unavailable, raw_only_fence) = s.snapshot();
                 json!({
                     "rewritten": rewritten,
                     "passthrough": passthrough,
                     "unavailable": unavailable,
                     "raw_only_fence": raw_only_fence,
-                    "splice_unsafe": splice_unsafe,
                     "last_unavailable_reason": s.last_unavailable_reason(),
                     "last_raw_only_fence_reason": s.last_raw_only_fence_reason(),
-                    "last_splice_unsafe_reason": s.last_splice_unsafe_reason(),
                 })
             }),
             "lkg_ops": self.lkg_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
@@ -559,6 +578,16 @@ impl StatusView {
             }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
             "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
+            "ctx_reduce": {
+                "intercepted": reduce.intercepted,
+                "queued": reduce.queued,
+                "queue_dropped": reduce.queue_dropped,
+                "parse_failed": reduce.parse_failed,
+                "server_queued": reduce.server_queued,
+                "server_noop": reduce.server_noop,
+                "server_duplicate": reduce.server_duplicate,
+                "enqueue_failed": reduce.enqueue_failed,
+            },
         })
     }
 }
@@ -597,6 +626,7 @@ async fn module_loop<R>(
     failure: &Arc<Mutex<FailureSink>>,
     pipeline_slot: &PipelineSlot,
     guidance_slot: &GuidanceSlot,
+    reduce_sink_slot: &ReduceSinkSlot,
     usage_store: Option<UsageStore>,
 ) -> Result<(), ModuleError>
 where
@@ -663,10 +693,16 @@ where
                 // are gated on transform_target), so the transform and the proxy share
                 // the one instance.
                 let usage_for_transform = usage_store.as_ref().cloned().unwrap_or_default();
-                match install_pipeline(config, target, Arc::clone(&store), usage_for_transform)
-                    .await
+                match install_pipeline(
+                    config,
+                    target,
+                    Arc::clone(&store),
+                    usage_for_transform,
+                    Arc::clone(&status.reduce_stats),
+                )
+                .await
                 {
-                    Ok((pipeline, deadline_stats, guidance, attach)) => {
+                    Ok((pipeline, deadline_stats, guidance, reduce_sink, attach)) => {
                         // A pure value skew installed the transform (magic-context
                         // self-folds the content transition), but it means this build's
                         // epoch expectations are stale — surface it loudly so a rebuild
@@ -701,6 +737,9 @@ where
                             if let Ok(mut slot) = guidance_slot.write() {
                                 *slot = Some(g as Arc<dyn GuidanceProvider>);
                             }
+                        }
+                        if let Ok(mut slot) = reduce_sink_slot.write() {
+                            *slot = Some(reduce_sink as Arc<dyn ReduceSink>);
                         }
                         if let Ok(mut slot) = pipeline_slot.write() {
                             *slot = Some(Arc::new(pipeline));
@@ -874,11 +913,13 @@ async fn install_pipeline(
     target: &str,
     lkg: Arc<LkgStore>,
     usage_store: UsageStore,
+    reduce_stats: Arc<ReduceStats>,
 ) -> Result<
     (
         TransformPipeline,
         Arc<DeadlineStats>,
         Option<Arc<GuidanceCache>>,
+        Arc<ReduceEnqueueSink>,
         AttachCheck,
     ),
     InstallFailure,
@@ -915,7 +956,9 @@ async fn install_pipeline(
         AttachCheck::Structural(reason) => {
             return Err(InstallFailure {
                 leg: ValueLeg::AttachEpochMismatch,
-                message: format!("attach epoch check structural mismatch (transform disabled): {reason}"),
+                message: format!(
+                    "attach epoch check structural mismatch (transform disabled): {reason}"
+                ),
             });
         }
         // UNREACHABLE: the status op could not be read (magic-context not up yet /
@@ -936,8 +979,8 @@ async fn install_pipeline(
     })?;
     // One guidance cache, shared: the transform reads its frozen `g` member when it
     // builds the render_config, and the proxy forward path reads the SAME frozen block
-    // to prepend — one freeze per session drives both, or the render_config and the
-    // prepended bytes would disagree and bust the cache.
+    // to append. One request-local resolve supplies both, or the render identity and
+    // provider-bound bytes could disagree and bust the cache.
     // The guidance cache binds every guidance.get to a STABLE existing root (the
     // module's state_dir) rather than the wire request's transient project_root — see
     // GuidanceCache::bind_root. magic-context confirmed guidance.get is purely
@@ -949,34 +992,39 @@ async fn install_pipeline(
         HARNESS_CLAUDE_CODE,
         config.state_dir.to_string_lossy().to_string(),
     ));
-        // Deploy-gate smoke: guidance-prepend activates ONLY when magic-context honors the
-        // `variant` field (the two variants differ) AND the reduce-less variant is coherent
-        // (contains neither `ctx_reduce` nor the section-sign `§` marker). On a smoke
-        // failure, guidance stays OFF — both the render_config `g` member (frozen `"0"`)
-        // AND the wire prepend, together — so the two never disagree. The transform itself
-        // still runs (guidance is an additive system-prompt prepend; its absence is safe).
-        // A smoke that cannot fetch is treated as fail-safe OFF.
+    // Deploy-gate smoke: guidance append activates only when magic-context honors the
+    // `variant` field (the two variants differ) AND the reduce-less variant is coherent
+    // (contains neither `ctx_reduce` nor the section-sign `§` marker). On a smoke
+    // failure, guidance stays OFF — both the render_config `g` member (frozen `"0"`)
+    // and the wire append together, so the two never disagree. The transform itself
+    // still runs because guidance is additive and its absence is safe.
+    // A smoke that cannot fetch is treated as fail-safe OFF.
     let guidance = match run_guidance_smoke(&guidance_cache).await {
         GuidanceSmoke::Pass => Some(Arc::clone(&guidance_cache)),
         GuidanceSmoke::Fail(reason) => {
-            eprintln!("thalamus guidance smoke FAILED (guidance-prepend OFF, value leg intact): {reason}");
+            eprintln!(
+                "thalamus guidance smoke FAILED (guidance append OFF, value leg intact): {reason}"
+            );
             None
         }
     };
-    // The transform reads token-pressure under the RESOLVED conversation key, so it
-    // shares the SAME usage store the proxy records responses into (the proxy records
-    // by the plan's scope key, the transform reads by the resolved key — one store,
-    // one keying). Guidance is wired into the transform ONLY when the smoke passed, so
-    // the render_config `g` member and the wire prepend activate together or not at all.
+    let reduce_sink = spawn_reduce_sink(
+        Arc::clone(&consumer),
+        target.to_string(),
+        HARNESS_CLAUDE_CODE.to_string(),
+        config.state_dir.clone(),
+        reduce_stats,
+    );
+
+    // The transform reads token-pressure under the resolved conversation key, so it
+    // shares the same usage store the proxy records responses into. The proxy resolves
+    // one guidance hash-and-block pair and passes the hash through TransformInput.
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
         Arc::new(mids),
         usage_store,
     );
-    if let Some(g) = &guidance {
-        transform = transform.with_guidance(Arc::clone(g));
-    }
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
     // diagnostic drive can capture responses without turning on full wire capture.
@@ -990,6 +1038,7 @@ async fn install_pipeline(
         TransformPipeline::new(Box::new(transform), Some(lkg)),
         deadline_stats,
         guidance,
+        reduce_sink,
         attach,
     ))
 }
@@ -1046,7 +1095,12 @@ async fn fetch_and_classify_status(
             session: "thalamus-attach-probe".to_string(),
         };
         match consumer
-            .call(route_target.clone(), identity, body.clone(), CallOptions::default())
+            .call(
+                route_target.clone(),
+                identity,
+                body.clone(),
+                CallOptions::default(),
+            )
             .await
         {
             // magic-context ANSWERED → classify the epochs (Ok / ValueSkew / Structural).
@@ -1286,8 +1340,16 @@ async fn handle_status_request(
         SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
             Ok(v) => v,
             Err(msg) => {
-                return send_route_error(writer, ver, channel, epoch, corr, "invalid_request", &msg)
-                    .await;
+                return send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    "invalid_request",
+                    &msg,
+                )
+                .await;
             }
         },
         other => {
@@ -1492,14 +1554,13 @@ mod tests {
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
+            reduce_stats: Arc::new(ReduceStats::default()),
         }
     }
 
     fn test_config(label: &str) -> ModuleConfig {
-        let state_dir = std::env::temp_dir().join(format!(
-            "ck-thalamus-test-{label}-{}",
-            std::process::id()
-        ));
+        let state_dir =
+            std::env::temp_dir().join(format!("ck-thalamus-test-{label}-{}", std::process::id()));
         ModuleConfig {
             connection_file_path: PathBuf::from("/tmp/subc.json"),
             module_id: "thalamus".into(),
@@ -1528,6 +1589,13 @@ mod tests {
             descriptor_source: "test",
             error: error.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn version_probe_accepts_long_and_short_flags_only() {
+        assert!(version_requested([OsString::from("--version")]));
+        assert!(version_requested([OsString::from("-V")]));
+        assert!(!version_requested([OsString::from("--subc")]));
     }
 
     #[test]
@@ -1578,8 +1646,8 @@ mod tests {
                 storage: None,
             })
             .unwrap();
-            let frame = Frame::build(FrameType::HelloAck, control_flags(), 0, 0, HELLO_CORR, body)
-                .unwrap();
+            let frame =
+                Frame::build(FrameType::HelloAck, control_flags(), 0, 0, HELLO_CORR, body).unwrap();
             write_frame(&mut server, &frame).await.unwrap();
         });
 
@@ -1637,9 +1705,9 @@ mod tests {
 
     #[test]
     fn control_error_still_aborts_proxy_listener() {
-        assert!(should_abort_proxy_on_control_exit(&Err(ModuleError::Message(
-            "read error".into()
-        ))));
+        assert!(should_abort_proxy_on_control_exit(&Err(
+            ModuleError::Message("read error".into())
+        )));
     }
 
     #[test]

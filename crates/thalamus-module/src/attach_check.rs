@@ -91,7 +91,9 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
     // disable), because magic-context self-coordinates the content fold for the bump.
     let mut diffs = Vec::new();
     if profile != PROFILE_EPOCH {
-        diffs.push(format!("profile_epoch mine={PROFILE_EPOCH} theirs={profile}"));
+        diffs.push(format!(
+            "profile_epoch mine={PROFILE_EPOCH} theirs={profile}"
+        ));
     }
     if tagger != TAGGER_EPOCH {
         diffs.push(format!("tagger_epoch mine={TAGGER_EPOCH} theirs={tagger}"));
@@ -189,7 +191,8 @@ mod tests {
     #[test]
     fn unparseable_epoch_type_is_structural() {
         // A string where a u32 is required → serde fails the field → structural.
-        let resp = br#"{"epochs":{"profile_epoch":"one","tagger_epoch":0,"memory_render_epoch":1}}"#;
+        let resp =
+            br#"{"epochs":{"profile_epoch":"one","tagger_epoch":0,"memory_render_epoch":1}}"#;
         match classify_status(resp) {
             AttachCheck::Structural(msg) => assert!(msg.contains("unparseable")),
             other => panic!("expected Structural, got {other:?}"),

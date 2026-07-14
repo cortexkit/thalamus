@@ -1,0 +1,261 @@
+//! Final Anthropic request validation for transformed provider-bound bytes.
+//!
+//! This gate runs after all wire mutations, including the frozen guidance append.
+//! A transformed request that fails here is never sent upstream; the proxy falls
+//! back to Claude Code's original request bytes instead.
+
+/// Validate the exact final Anthropic request body that would leave the proxy.
+pub fn validate_anthropic_outbound(bytes: &[u8]) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("outbound body is not valid JSON: {error}"))?;
+    let messages = value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("outbound body has no messages array")?;
+    let first = messages
+        .first()
+        .ok_or("outbound body has an empty messages array")?;
+
+    fn role_at(message: &serde_json::Value) -> Option<&str> {
+        message.get("role").and_then(serde_json::Value::as_str)
+    }
+
+    if role_at(first) == Some("system") {
+        return Err("messages[0].role == system".to_string());
+    }
+    for (index, message) in messages.iter().enumerate() {
+        let role =
+            role_at(message).ok_or_else(|| format!("messages[{index}] has no string role"))?;
+        if !matches!(role, "user" | "assistant" | "system") {
+            return Err(format!("messages[{index}] has unsupported role '{role}'"));
+        }
+        if role != "system" {
+            continue;
+        }
+        match messages.get(index + 1).and_then(role_at) {
+            None | Some("assistant") => {}
+            Some(next) => {
+                return Err(format!(
+                    "messages[{index}] system is followed by '{next}' (must be 'assistant' or end the array)"
+                ));
+            }
+        }
+    }
+
+    let markers = anthropic_cache_control_count_value(&value);
+    if markers > 4 {
+        return Err(format!(
+            "{markers} cache_control markers exceed the cap of 4"
+        ));
+    }
+    Ok(())
+}
+
+/// Count provider cache breakpoints in top-level fields U0 preserves byte-for-byte.
+///
+/// The raw `system` array and tool definitions survive complete message replacement,
+/// so their markers consume the global budget before message anchors are planned.
+pub fn preserved_cache_control_count(bytes: &[u8]) -> Result<usize, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("request body is not valid JSON: {error}"))?;
+    Ok(value
+        .get("system")
+        .map(count_content_value_markers)
+        .unwrap_or(0)
+        + value
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .map(|tools| tools.iter().map(count_block_markers).sum())
+            .unwrap_or(0))
+}
+
+/// Count provider markers already present in encoded message objects.
+///
+/// Standard CK blocks are normalized before encoding, but raw Opaque blocks are
+/// intentionally untouched and may carry a marker that must consume the same budget.
+pub fn encoded_messages_cache_control_count(
+    messages: &[Box<serde_json::value::RawValue>],
+) -> Result<usize, String> {
+    messages.iter().try_fold(0usize, |total, message| {
+        let value: serde_json::Value = serde_json::from_str(message.get())
+            .map_err(|error| format!("encoded message is not valid JSON: {error}"))?;
+        Ok(total + count_message_markers(&value))
+    })
+}
+
+fn anthropic_cache_control_count_value(value: &serde_json::Value) -> usize {
+    let system = value
+        .get("system")
+        .map(count_content_value_markers)
+        .unwrap_or(0);
+    let tools = value
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .map(|tools| tools.iter().map(count_block_markers).sum())
+        .unwrap_or(0);
+    let messages = value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .map(|messages| messages.iter().map(count_message_markers).sum())
+        .unwrap_or(0);
+    system + tools + messages
+}
+
+fn count_message_markers(message: &serde_json::Value) -> usize {
+    message
+        .get("content")
+        .map(count_content_value_markers)
+        .unwrap_or(0)
+}
+
+fn count_content_value_markers(content: &serde_json::Value) -> usize {
+    match content {
+        serde_json::Value::Array(blocks) => blocks.iter().map(count_block_markers).sum(),
+        serde_json::Value::Object(_) => count_block_markers(content),
+        _ => 0,
+    }
+}
+
+/// Count marker fields only where Anthropic interprets a content block. Arbitrary
+/// nested tool input and JSON-schema keys named `cache_control` are user data.
+fn count_block_markers(block: &serde_json::Value) -> usize {
+    let Some(object) = block.as_object() else {
+        return 0;
+    };
+    usize::from(object.contains_key("cache_control"))
+        + object
+            .get("content")
+            .map(count_content_value_markers)
+            .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_valid_messages_and_four_markers() {
+        let body = json!({
+            "system": [
+                {"type":"text","text":"a","cache_control":{"type":"ephemeral"}},
+                {"type":"text","text":"b","cache_control":{"type":"ephemeral"}}
+            ],
+            "messages": [
+                {"role":"user","content":[{"type":"text","text":"m0","cache_control":{"type":"ephemeral"}}]},
+                {"role":"system","content":"reminder"},
+                {"role":"assistant","content":[{"type":"text","text":"tail","cache_control":{"type":"ephemeral"}}]}
+            ]
+        });
+        validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_empty_or_leading_system_messages() {
+        for body in [
+            json!({}),
+            json!({"messages": []}),
+            json!({"messages": [{"role":"system","content":"x"}]}),
+        ] {
+            assert!(validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_system_placement_and_roles() {
+        for body in [
+            json!({"messages":[
+                {"role":"user","content":"x"},
+                {"role":"system","content":"s"},
+                {"role":"user","content":"y"}
+            ]}),
+            json!({"messages":[{"role":"tool","content":"x"}]}),
+            json!({"messages":[{"content":"x"}]}),
+        ] {
+            assert!(validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_five_markers_including_nested_tool_result_marker() {
+        let body = json!({
+            "system": [
+                {"cache_control":{}},
+                {"cache_control":{}}
+            ],
+            "messages": [{
+                "role":"user",
+                "content":[{
+                    "type":"tool_result",
+                    "cache_control":{},
+                    "content":[
+                        {"type":"text","text":"a","cache_control":{}},
+                        {"type":"text","text":"b","cache_control":{}}
+                    ]
+                }]
+            }]
+        });
+        let error = validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert!(error.contains("5 cache_control markers"));
+    }
+
+    #[test]
+    fn preserved_marker_count_includes_system_and_tools_but_not_messages_or_user_data() {
+        let body = json!({
+            "system":[
+                {"text":"cache_control is only text"},
+                {"cache_control":{}},
+                {"nested":{"cache_control":{}}}
+            ],
+            "tools":[{
+                "name":"x",
+                "cache_control":{},
+                "input_schema":{"type":"object","properties":{"cache_control":{"type":"string"}}}
+            }],
+            "messages":[{"role":"user","content":[{"cache_control":{}}]}]
+        });
+        assert_eq!(
+            preserved_cache_control_count(&serde_json::to_vec(&body).unwrap()).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn final_marker_gate_ignores_arbitrary_tool_input_and_schema_keys() {
+        let body = json!({
+            "system":[{"type":"text","text":"s","cache_control":{}}],
+            "tools":[{
+                "name":"x",
+                "input_schema":{"properties":{"cache_control":{"type":"string"}}}
+            }],
+            "messages":[{
+                "role":"user",
+                "content":[{
+                    "type":"tool_use",
+                    "id":"t",
+                    "name":"x",
+                    "input":{"cache_control":{},"nested":{"cache_control":{}}},
+                    "cache_control":{}
+                }]
+            }]
+        });
+        validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn encoded_message_count_includes_raw_block_marker_not_nested_input_data() {
+        let message = serde_json::value::RawValue::from_string(
+            serde_json::to_string(&json!({
+                "role":"assistant",
+                "content":[{
+                    "type":"server_tool_use",
+                    "cache_control":{},
+                    "input":{"cache_control":{}}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(encoded_messages_cache_control_count(&[message]).unwrap(), 1);
+    }
+}

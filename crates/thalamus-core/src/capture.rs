@@ -114,7 +114,7 @@ impl CaptureSink {
     }
 
     /// Persist the exact bytes FORWARDED upstream for an exchange (post-transform,
-    /// post-guidance-prepend) — i.e. what actually reached the provider, distinct from
+    /// post-guidance-append), meaning what actually reached the provider, distinct from
     /// the `-req-body` which is what the harness SENT. This is the only on-disk view of
     /// the outbound wire, so a reviewer can prove the forwarded bytes byte-for-byte
     /// (e.g. that the guidance block is present as the leading system block, or that a
@@ -200,19 +200,37 @@ mod tests {
         let s1 = CaptureSink::to_dir(&dir);
         let id0 = s1.next_exchange().unwrap();
         s1.write_request(
-            &RequestMeta { exchange_id: id0, method: "POST", path: "/", headers: &[], body_len: 0, received_at_ms: 0 },
+            &RequestMeta {
+                exchange_id: id0,
+                method: "POST",
+                path: "/",
+                headers: &[],
+                body_len: 0,
+                received_at_ms: 0,
+            },
             b"",
         );
         let id1 = s1.next_exchange().unwrap();
         s1.write_request(
-            &RequestMeta { exchange_id: id1, method: "POST", path: "/", headers: &[], body_len: 0, received_at_ms: 0 },
+            &RequestMeta {
+                exchange_id: id1,
+                method: "POST",
+                path: "/",
+                headers: &[],
+                body_len: 0,
+                received_at_ms: 0,
+            },
             b"",
         );
         assert_eq!((id0, id1), (0, 1));
         // A restart opens the SAME dir: the next id must continue at 2, not reset to 0
         // (which would overwrite 000-req-meta.json).
         let s2 = CaptureSink::to_dir(&dir);
-        assert_eq!(s2.next_exchange(), Some(2), "restart must not overwrite prior captures");
+        assert_eq!(
+            s2.next_exchange(),
+            Some(2),
+            "restart must not overwrite prior captures"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -291,7 +309,10 @@ mod tests {
         );
         sink.write_forwarded(id, b"forwarded-with-guidance");
         // Both exist and differ — the forwarded view is not the received view.
-        assert_eq!(std::fs::read(dir.join("000-req-body")).unwrap(), b"received");
+        assert_eq!(
+            std::fs::read(dir.join("000-req-body")).unwrap(),
+            b"received"
+        );
         assert_eq!(
             std::fs::read(dir.join("000-fwd-body")).unwrap(),
             b"forwarded-with-guidance"

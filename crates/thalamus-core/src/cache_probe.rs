@@ -54,20 +54,41 @@ impl Usage {
     }
 }
 
-/// Undo a response body's transport `Content-Encoding` to recover the raw bytes.
+/// Maximum decompressed response bytes retained by diagnostic consumers.
+pub const MAX_DECODED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Undo a response body's transport `Content-Encoding` to recover bounded raw bytes.
 /// `gzip` is decompressed; an empty/absent/`identity` encoding is passed through.
-/// An unrecognized encoding is an error (the probe must not silently misread).
+/// An unrecognized encoding or a decoded body over the cap is an error.
 pub fn decode_body(body: &[u8], content_encoding: Option<&str>) -> Result<Vec<u8>, String> {
+    decode_body_with_limit(body, content_encoding, MAX_DECODED_BODY_BYTES)
+}
+
+fn decode_body_with_limit(
+    body: &[u8],
+    content_encoding: Option<&str>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     match content_encoding
-        .map(|e| e.trim().to_ascii_lowercase())
+        .map(|encoding| encoding.trim().to_ascii_lowercase())
         .as_deref()
     {
-        None | Some("") | Some("identity") => Ok(body.to_vec()),
+        None | Some("") | Some("identity") => {
+            if body.len() > limit {
+                return Err(format!("decoded body exceeds {limit} byte diagnostic cap"));
+            }
+            Ok(body.to_vec())
+        }
         Some("gzip") => {
+            let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+            let mut decoder = flate2::read::GzDecoder::new(body).take(take_limit);
             let mut out = Vec::new();
-            flate2::read::GzDecoder::new(body)
+            decoder
                 .read_to_end(&mut out)
-                .map_err(|e| format!("gzip decode: {e}"))?;
+                .map_err(|error| format!("gzip decode: {error}"))?;
+            if out.len() > limit {
+                return Err(format!("decoded body exceeds {limit} byte diagnostic cap"));
+            }
             Ok(out)
         }
         Some(other) => Err(format!("unsupported content-encoding '{other}'")),
@@ -242,6 +263,14 @@ mod tests {
     #[test]
     fn decode_body_rejects_unknown_encoding() {
         assert!(decode_body(b"x", Some("br")).is_err());
+    }
+
+    #[test]
+    fn bounded_decode_rejects_plain_and_gzip_expansion_over_limit() {
+        let oversized = vec![b'x'; 33];
+        assert!(decode_body_with_limit(&oversized, None, 32).is_err());
+        let compressed = gzip(&oversized);
+        assert!(decode_body_with_limit(&compressed, Some("gzip"), 32).is_err());
     }
 
     #[test]

@@ -51,10 +51,10 @@ pub struct DecisionRow {
     pub fill_limit: Option<u64>,
     pub fill_pct: Option<f64>,
     /// "rewritten" | "passthrough" | "unavailable" | "raw_only_fence" |
-    /// "splice_unsafe" | "not_compactable".
+    /// "not_compactable".
     pub outcome: &'static str,
     /// The degrade reason (encodes the step reached: `decode:` / `lineage:` /
-    /// `deadline exceeded` / `summary shape:` …). `None` on a healthy outcome.
+    /// `deadline exceeded` / `fingerprint echo mismatch`). `None` on a healthy outcome.
     pub reason: Option<String>,
     /// Wall time of the transform+plan call.
     pub wall_ms: u64,
@@ -174,7 +174,11 @@ impl DecisionLog {
 
 /// Drain rows to the append file, rotating at the size cap (one prior segment kept).
 fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>) {
-    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -188,7 +192,11 @@ fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>) {
             // Rotate: current -> .1 (overwriting an older .1), then reopen fresh.
             let rotated = path.with_extension("jsonl.1");
             let _ = std::fs::rename(&path, &rotated);
-            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
                 Ok(f) => {
                     file = f;
                     written = 0;
@@ -208,8 +216,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_dir(label: &str) -> PathBuf {
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("thalamus-declog-{label}-{}-{n}", std::process::id()))
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "thalamus-declog-{label}-{}-{n}",
+            std::process::id()
+        ))
     }
 
     fn row(key: &str, outcome: &'static str, degrades: u32) -> DecisionRow {

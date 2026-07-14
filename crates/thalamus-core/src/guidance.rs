@@ -1,4 +1,4 @@
-//! Guidance system-block prepend (cutover 1).
+//! Guidance system-block append.
 //!
 //! magic-context serves a foundational context-management guidance block (the
 //! OpenCode five-tool primary guidance, or a reduce-less variant). The gateway
@@ -41,46 +41,54 @@
 //!     `system` array and insert a block as its LAST element, byte-preserving every
 //!     other byte (so Claude Code's own system blocks + their markers stay verbatim).
 //!
-//! NOTE (tracked cleanup): the escape-aware JSON scanning below is a focused
-//! re-derivation of the same primitive in `byte_splice.rs`. byte_splice retires at
-//! cutover 2 (full-array apply); when it does, the escape-aware scanner should be
-//! unified into one shared primitive here rather than left duplicated. It is
-//! deliberately NOT shared now to avoid refactoring the live splice path during a
-//! coordinated deploy window.
+//! The escape-aware scanner below is intentionally scoped to the top-level `system`
+//! array and fails safe to `Skipped`. Complete `messages` replacement uses the stricter
+//! scanner in `message_array`; neither path parses and reserializes unrelated request
+//! fields.
 
 use async_trait::async_trait;
 
-/// The guidance seam. The module implementation fetches `guidance.get` once per
-/// session, freezes the rendered block for the session's lifetime, and returns it
-/// here; a first-turn fetch failure yields `None` for the session's lifetime
-/// (deterministic, logged — never oscillates presence within a session).
+/// One request-local view of the session's frozen guidance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidanceMaterial {
+    /// Render-config identity member, or `"0"` when guidance is unavailable.
+    pub hash16: String,
+    /// Complete Anthropic system content block, without surrounding comma or whitespace.
+    pub block: Option<Vec<u8>>,
+}
+
+impl GuidanceMaterial {
+    pub fn none() -> Self {
+        Self {
+            hash16: "0".to_string(),
+            block: None,
+        }
+    }
+}
+
+/// The guidance seam. The module implementation fetches and freezes a rendered block
+/// once per session. Transient failures serve [`GuidanceMaterial::none`] without
+/// freezing, so a later request can retry.
 #[async_trait]
 pub trait GuidanceProvider: Send + Sync {
-    /// The guidance block (a single Anthropic `system` content block, already
-    /// serialized as a JSON object like `{"type":"text","text":"…"}`) to prepend for
-    /// this session, or `None` when no guidance applies (unavailable this session, or
-    /// not configured). The returned bytes MUST be a complete JSON object with no
-    /// surrounding whitespace or comma.
+    /// Resolve one coherent hash-and-block pair for this request.
     ///
-    /// This RESOLVES (fetches + freezes on the session's first touch) so that a cold
-    /// non-compactable request — one that never runs the transform's `apply` — still
-    /// freezes and appends guidance, keeping the `system` field byte-stable across a
-    /// session's whole lifetime (no absent→present mid-session flip). The freeze is
-    /// idempotent and keyed on the bare wire `session_id`; the transform's `apply`
-    /// resolves the SAME frozen value for its render_config `g` member. `project_root`
-    /// only shapes the fetch's bind identity (guidance content is profile-level).
-    async fn system_guidance_block(
+    /// Resolution runs even for identified non-compactable or non-appendable side
+    /// requests. This keeps the session freeze stable while allowing the wire append to
+    /// remain request-shape-dependent. `project_root` is advisory; the current module
+    /// binds guidance fetches to its stable state directory.
+    async fn resolve_guidance(
         &self,
         session_id: &str,
         project_root: Option<&str>,
-    ) -> Option<Vec<u8>>;
+    ) -> GuidanceMaterial;
 }
 
-/// Whether `body`'s top-level `system` is an array guidance can be appended to (the
-/// shared predicate that gates BOTH the transform's render_config `g` member and the
-/// proxy's wire append, so the two can never disagree about whether a session carries
-/// guidance). A string / absent / unparseable `system` is not appendable — guidance is
-/// off for that request, and the `g` member must be `"0"` to match.
+/// Whether `body`'s top-level `system` is an array guidance can be appended to.
+/// This gates only the per-request wire append. The transform's render-config `g`
+/// member follows the session-sticky guidance freeze independently, so side requests
+/// with non-array systems cannot alternate the fold identity. A string, absent, or
+/// unparseable `system` is simply not appendable on that request.
 pub fn has_appendable_system(body: &[u8]) -> bool {
     locate_system_array_open(body).is_some()
 }
@@ -139,7 +147,10 @@ pub fn append_system_block(body: &[u8], block: &[u8]) -> AppendOutcome {
 /// Locate the byte offset of the `[` opening the top-level `system` array, or `None`
 /// when `system` is absent / not an array / the body is not a top-level object.
 fn locate_system_array_open(body: &[u8]) -> Option<usize> {
-    let mut s = Scan { bytes: body, pos: 0 };
+    let mut s = Scan {
+        bytes: body,
+        pos: 0,
+    };
     s.skip_ws();
     if s.byte()? != b'{' {
         return None;
@@ -182,7 +193,10 @@ fn locate_system_array_open(body: &[u8]) -> Option<usize> {
 /// close `]`, scanning as a balanced container that respects strings/escapes so
 /// brackets inside string values never affect depth. `None` if unbalanced.
 fn locate_array_close(body: &[u8], open: usize) -> Option<usize> {
-    let mut s = Scan { bytes: body, pos: open };
+    let mut s = Scan {
+        bytes: body,
+        pos: open,
+    };
     // skip_container consumes the whole `[…]` and leaves pos just past the close `]`,
     // so the close offset is pos - 1.
     s.skip_container()?;
@@ -310,7 +324,8 @@ mod tests {
 
     #[test]
     fn appends_after_a_block_array_system() {
-        let out = appended(r#"{"model":"m","system":[{"type":"text","text":"cc0"}],"messages":[]}"#);
+        let out =
+            appended(r#"{"model":"m","system":[{"type":"text","text":"cc0"}],"messages":[]}"#);
         // Guidance block is LAST, original block preserved before it (byte- and
         // position-identical), valid JSON.
         assert_eq!(
@@ -337,14 +352,19 @@ mod tests {
     #[test]
     fn appends_when_system_is_last_key() {
         let out = appended(r#"{"messages":[],"system":[{"type":"text","text":"cc0"}]}"#);
-        assert!(out.contains(r#""system":[{"type":"text","text":"cc0"},{"type":"text","text":"GUIDANCE"}]"#));
+        assert!(out.contains(
+            r#""system":[{"type":"text","text":"cc0"},{"type":"text","text":"GUIDANCE"}]"#
+        ));
         serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
     }
 
     #[test]
     fn empty_system_array_gets_block_without_leading_comma() {
         let out = appended(r#"{"system":[],"messages":[]}"#);
-        assert_eq!(out, r#"{"system":[{"type":"text","text":"GUIDANCE"}],"messages":[]}"#);
+        assert_eq!(
+            out,
+            r#"{"system":[{"type":"text","text":"GUIDANCE"}],"messages":[]}"#
+        );
         serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
     }
 
@@ -353,7 +373,10 @@ mod tests {
         // A `[  ]` with interior whitespace must not get a leading comma (the interior
         // whitespace is preserved before the inserted block — still valid JSON).
         let out = appended("{\"system\":[  ],\"messages\":[]}");
-        assert_eq!(out, "{\"system\":[  {\"type\":\"text\",\"text\":\"GUIDANCE\"}],\"messages\":[]}");
+        assert_eq!(
+            out,
+            "{\"system\":[  {\"type\":\"text\",\"text\":\"GUIDANCE\"}],\"messages\":[]}"
+        );
         serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
     }
 
@@ -380,7 +403,10 @@ mod tests {
         // for the real key. The real system here is a STRING → must Skip, proving the
         // scanner did not latch onto the decoy inside the messages string.
         let body = r#"{"messages":[{"role":"user","content":"look: \"system\":[fake]"}],"system":"real-string"}"#;
-        assert!(is_skipped(body), "must not match a system-looking key inside a string");
+        assert!(
+            is_skipped(body),
+            "must not match a system-looking key inside a string"
+        );
     }
 
     #[test]
@@ -416,10 +442,10 @@ mod tests {
         let cases = [
             r#"{"system":[{"type":"text","text":"cc0"}],"messages":[]}"#, // array → both on
             r#"{"system":[],"messages":[]}"#,                             // empty array → both on
-            r#"{"system":"you are helpful","messages":[]}"#,             // string → both off
-            r#"{"model":"m","messages":[]}"#,                            // absent → both off
-            r#"[1,2,3]"#,                                                // non-object → both off
-            r#"{"sys\u0074em":[{"type":"text"}]}"#,                     // escaped key → both off
+            r#"{"system":"you are helpful","messages":[]}"#,              // string → both off
+            r#"{"model":"m","messages":[]}"#,                             // absent → both off
+            r#"[1,2,3]"#,                                                 // non-object → both off
+            r#"{"sys\u0074em":[{"type":"text"}]}"#,                       // escaped key → both off
         ];
         for body in cases {
             let predicate = has_appendable_system(body.as_bytes());

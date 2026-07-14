@@ -4,8 +4,8 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 
 # thalamus — Magic Context for harnesses we do not own. A subc-supervised local
 # context gateway that manages a harness's provider conversations (Claude Code
-# first): it applies MC's compaction transform to the older conversation prefix and
-# keeps the prompt cache stable, then relays the request. See docs/charter.md.
+# first): it renders MC's complete provider-bound conversation projection, preserves
+# prompt-cache stability, then relays the request. See docs/charter.md.
 #
 # Two-crate split per the canonical module template (ai-provider-quota):
 #   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
@@ -35,14 +35,15 @@ subc-transport = { git = "https://github.com/cortexkit/subconscious.git", rev = 
 subc-core = { git = "https://github.com/cortexkit/subconscious.git", rev = "f4c66051" }
 subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = "f4c66051" }
 
-# The Anthropic /v1/messages codec (the value leg's decode side) lives in
-# llm-runner: llmr-ck carries the CK message types (a golden-pinned wire contract
-# shared with magic-context's transform), llmr-provider carries the feature-free
-# anthropic decode(). Default features only — the `live` feature (reqwest/SSE) is
-# OFF, so the decode path drags no transport into thalamus's build. Both pinned to
-# one llm-runner rev; they are not yet publishable (unversioned internal path deps).
-llmr-ck = { git = "https://github.com/cortexkit/llm-runner.git", rev = "afb0d575733afeec3070999113bf8570176e590d" }
-llmr-provider = { git = "https://github.com/cortexkit/llm-runner.git", rev = "afb0d575733afeec3070999113bf8570176e590d" }
+# The Anthropic /v1/messages codec lives in llm-runner. llmr-ck carries the CK
+# message types shared with magic-context's transform; llmr-provider carries the
+# feature-free decode plus the deterministic full-array encoder used by U0. Exact
+# pre-rename revision 16268e3 is the reviewed encoder landing. Default features
+# only, so the `live` transport feature remains OFF. Migrating this pair to the
+# renamed broca-* crates is an explicit post-U0 follow-up owned by Thalamus; U0 does
+# not combine a codec-type migration with the cache-path cutover.
+llmr-ck = { git = "https://github.com/cortexkit/llm-runner.git", rev = "16268e3af6095985a3eb7ea6f278d74c6b5ec11c" }
+llmr-provider = { git = "https://github.com/cortexkit/llm-runner.git", rev = "16268e3af6095985a3eb7ea6f278d74c6b5ec11c" }
 
 # Managed storage crates from commons, pinned to one commons rev (the whole group
 # together — cortexkit-store's internal deps on -types/-lease are path deps within
@@ -78,4 +79,5 @@ bytes = "1"
 # Upstream TLS (api.anthropic.com): rustls, no native-tls, consistent with the
 # rest of the CortexKit workspace.
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "ring", "http1", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-stream = "0.1"

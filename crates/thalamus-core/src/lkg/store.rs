@@ -210,11 +210,10 @@ impl LkgStore {
 }
 
 fn next_recency_seq(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
-    let current_max: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(recency_seq), 0) FROM lkg",
-        [],
-        |r| r.get(0),
-    )?;
+    let current_max: i64 =
+        conn.query_row("SELECT COALESCE(MAX(recency_seq), 0) FROM lkg", [], |r| {
+            r.get(0)
+        })?;
     current_max.checked_add(1).ok_or_else(|| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
             "lkg recency sequence overflowed",
@@ -372,7 +371,9 @@ mod tests {
         let (dir, store) = open("recency-tie");
         let now = 1000_i64;
         for i in 0..PER_SESSION_CAP {
-            store.put("s1", &format!("hash-{i}"), b"v", 200, now).unwrap();
+            store
+                .put("s1", &format!("hash-{i}"), b"v", 200, now)
+                .unwrap();
         }
 
         store.put("s1", "hash-new", b"v", 200, now).unwrap();
@@ -429,9 +430,15 @@ mod tests {
 
         // Boot 1: fresh per-boot key, immediate read-back passes.
         let key1 = format!("__self_check__:{first_boot}");
-        store.put("__boot__", &key1, b"ok", 200, first_boot).unwrap();
+        store
+            .put("__boot__", &key1, b"ok", 200, first_boot)
+            .unwrap();
         assert_eq!(
-            store.get("__boot__", &key1, first_boot).unwrap().unwrap().transformed,
+            store
+                .get("__boot__", &key1, first_boot)
+                .unwrap()
+                .unwrap()
+                .transformed,
             b"ok"
         );
 
@@ -440,7 +447,11 @@ mod tests {
         let key2 = format!("__self_check__:{later}");
         store.put("__boot__", &key2, b"ok", 200, later).unwrap();
         assert_eq!(
-            store.get("__boot__", &key2, later).unwrap().unwrap().transformed,
+            store
+                .get("__boot__", &key2, later)
+                .unwrap()
+                .unwrap()
+                .transformed,
             b"ok",
             "a fresh per-boot sentinel must read back clean no matter the uptime"
         );
@@ -470,7 +481,11 @@ mod tests {
             store.get("s1", "h2", past).unwrap().is_none(),
             "created_at past the serve bound must not replay"
         );
-        assert_eq!(store.session_row_count("s1").unwrap(), 1, "stale row deleted on reject");
+        assert_eq!(
+            store.session_row_count("s1").unwrap(),
+            1,
+            "stale row deleted on reject"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

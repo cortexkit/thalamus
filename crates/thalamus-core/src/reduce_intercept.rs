@@ -12,11 +12,11 @@
 //! harness verbatim and the harness still runs the inert shim tool; interception is a
 //! pure read of the streamed bytes, off the hot path.
 //!
-//! Idempotency: the harness echoes the `tool_use`/`tool_result` pair back on the next
-//! request as ordinary conversation content. Interception lives STRICTLY on the response
-//! tee, never on request parsing, so an echoed pair is never re-read. The enqueue op is
-//! additionally deduped server-side on `(conversation_key, canonicalized ranges)` as a
-//! structural backstop.
+//! The harness echoes the `tool_use`/`tool_result` pair back on the next request as
+//! ordinary conversation content. Interception lives strictly on the response tee, never
+//! on request parsing, so an echoed pair is never re-read. Delivery uses the tool-use id
+//! as a durable command identity; the server records it atomically with the append, making
+//! outcome-unknown retries safe even after the original drop has been consumed.
 //!
 //! Name matching is by STABLE SUFFIX (`magic-context_ctx_reduce`), tolerating any
 //! `mcp__<server-key>__` prefix: the suffix is layer-1 of the subc-mcp name
@@ -25,6 +25,8 @@
 //! to `subc`. Suffix-matching means a hand-renamed MCP server entry still reduces instead
 //! of silently no-opping.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::Deserialize;
 
 /// The stable, module-owned suffix of the registered `ctx_reduce` tool name. The full
@@ -32,6 +34,10 @@ use serde::Deserialize;
 /// this suffix is guaranteed stable (the `mcp__<server-key>__` prefix can drift if the
 /// user renames the MCP server entry).
 pub const REDUCE_TOOL_SUFFIX: &str = "magic-context_ctx_reduce";
+const MAX_REDUCE_CALLS_PER_RESPONSE: usize = 16;
+const MAX_COMMAND_ID_BYTES: usize = 128;
+const MAX_DROP_ARGUMENT_BYTES: usize = 4 * 1024;
+const MAX_TOTAL_DROP_BYTES: usize = 16 * 1024;
 
 /// The `ctx_reduce` input argument that carries the drop ranges, e.g. `{"drop":"3-5,9"}`.
 /// This is the canonical `ctx_reduce` tool contract; the raw string is forwarded to
@@ -49,6 +55,106 @@ pub struct ReduceCall {
     /// The raw value of the `drop` argument, verbatim (e.g. `"3-5,9"`). Empty when the
     /// model emitted the tool with no/empty `drop` — the caller may skip enqueuing those.
     pub drop_ranges_raw: String,
+}
+
+/// A bounded response-tee queue rejected work without blocking the stream path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceQueueError {
+    Full,
+    Closed,
+}
+
+impl std::fmt::Display for ReduceQueueError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => formatter.write_str("reduce enqueue queue is full"),
+            Self::Closed => formatter.write_str("reduce enqueue queue is closed"),
+        }
+    }
+}
+
+impl std::error::Error for ReduceQueueError {}
+
+/// Nonblocking bridge from the response tee to the module-owned async enqueue worker.
+/// Implementations must return immediately and must never perform network or storage I/O.
+pub trait ReduceSink: Send + Sync {
+    fn try_enqueue(
+        &self,
+        conversation_key: String,
+        calls: Vec<ReduceCall>,
+    ) -> Result<(), ReduceQueueError>;
+}
+
+/// Bounded counters for the complete interception and enqueue path.
+#[derive(Debug, Default)]
+pub struct ReduceStats {
+    intercepted: AtomicU64,
+    queued: AtomicU64,
+    queue_dropped: AtomicU64,
+    parse_failed: AtomicU64,
+    server_queued: AtomicU64,
+    server_noop: AtomicU64,
+    server_duplicate: AtomicU64,
+    enqueue_failed: AtomicU64,
+}
+
+/// A point-in-time `proxy.status` view of [`ReduceStats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReduceStatsSnapshot {
+    pub intercepted: u64,
+    pub queued: u64,
+    pub queue_dropped: u64,
+    pub parse_failed: u64,
+    pub server_queued: u64,
+    pub server_noop: u64,
+    pub server_duplicate: u64,
+    pub enqueue_failed: u64,
+}
+
+impl ReduceStats {
+    pub fn record_intercepted(&self, count: usize) {
+        self.intercepted.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_queued(&self, count: usize) {
+        self.queued.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_queue_drop(&self, count: usize) {
+        self.queue_dropped
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_parse_failure(&self) {
+        self.parse_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_enqueue_result(&self, queued: u64, duplicate: bool) {
+        self.server_queued.fetch_add(queued, Ordering::Relaxed);
+        if duplicate {
+            self.server_duplicate.fetch_add(1, Ordering::Relaxed);
+        } else if queued == 0 {
+            self.server_noop.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_enqueue_failure(&self, count: usize) {
+        self.enqueue_failed
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> ReduceStatsSnapshot {
+        ReduceStatsSnapshot {
+            intercepted: self.intercepted.load(Ordering::Relaxed),
+            queued: self.queued.load(Ordering::Relaxed),
+            queue_dropped: self.queue_dropped.load(Ordering::Relaxed),
+            parse_failed: self.parse_failed.load(Ordering::Relaxed),
+            server_queued: self.server_queued.load(Ordering::Relaxed),
+            server_noop: self.server_noop.load(Ordering::Relaxed),
+            server_duplicate: self.server_duplicate.load(Ordering::Relaxed),
+            enqueue_failed: self.enqueue_failed.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Whether `name` is the `ctx_reduce` tool, tolerating any `mcp__<server-key>__` prefix.
@@ -110,29 +216,22 @@ struct ReduceInput {
     drop: Option<String>,
 }
 
-/// Parse all `ctx_reduce` calls out of a decoded response SSE stream.
+/// Parse all `ctx_reduce` calls out of a complete decoded Anthropic SSE stream.
 ///
-/// The stream carries one or more `tool_use` content blocks, each streamed as a
-/// `content_block_start` (with the block id + name), a run of
-/// `content_block_delta`/`input_json_delta` fragments (the input JSON, split arbitrarily),
-/// and a `content_block_stop`. Blocks are keyed by `index` because several stream
-/// concurrently (a single response commonly emits multiple tool calls). Only blocks whose
-/// tool name suffix-matches `ctx_reduce` are tracked; on their stop the assembled input is
-/// parsed and the `drop` argument recovered.
-///
-/// Input MUST be already decompressed (the caller decodes gzip/deflate first, mirroring
-/// the usage parse). Malformed events are skipped rather than aborting the scan, so a
-/// truncated tail (e.g. a body clipped at the tee cap) still yields every complete call
-/// ahead of the truncation.
-pub fn parse_reduce_calls(sse: &str) -> Vec<ReduceCall> {
+/// A destructive call is returned only when the stream is structurally sound and
+/// terminates with `message_stop`. Any malformed event, unfinished tracked block,
+/// invalid tool input, or unknown event kind rejects the entire interception. The
+/// provider response is still forwarded unchanged; only the side effect is skipped.
+/// Input must already be decompressed.
+pub fn parse_reduce_calls(sse: &str) -> Result<Vec<ReduceCall>, String> {
     use std::collections::HashMap;
 
     let mut pending: HashMap<u64, PendingBlock> = HashMap::new();
     let mut out: Vec<ReduceCall> = Vec::new();
+    let mut total_drop_bytes = 0usize;
+    let mut message_stopped = false;
 
-    for line in sse.lines() {
-        // SSE payloads live on `data:` lines; `event:` lines are redundant (the JSON
-        // carries its own `type`). Tolerate optional whitespace after the colon.
+    for (line_index, line) in sse.lines().enumerate() {
         let Some(payload) = line.strip_prefix("data:") else {
             continue;
         };
@@ -140,67 +239,148 @@ pub fn parse_reduce_calls(sse: &str) -> Vec<ReduceCall> {
         if payload.is_empty() || payload == "[DONE]" {
             continue;
         }
-        let Ok(ev) = serde_json::from_str::<SseEvent>(payload) else {
-            continue;
-        };
+        let event: SseEvent = serde_json::from_str(payload)
+            .map_err(|error| format!("invalid SSE JSON at line {}: {error}", line_index + 1))?;
+        if message_stopped {
+            return Err(format!(
+                "event '{}' appears after message_stop at line {}",
+                event.kind,
+                line_index + 1
+            ));
+        }
 
-        match ev.kind.as_str() {
+        match event.kind.as_str() {
+            "message_start" | "message_delta" | "ping" => {}
+            "message_stop" => message_stopped = true,
+            "error" => return Err("Anthropic stream contains an error event".to_string()),
             "content_block_start" => {
-                if let Some(cb) = ev.content_block {
-                    if cb.kind == "tool_use"
-                        && cb.name.as_deref().is_some_and(is_reduce_tool)
-                    {
-                        pending.insert(
-                            ev.index,
+                let Some(block) = event.content_block else {
+                    return Err(format!(
+                        "content_block_start at line {} has no content_block",
+                        line_index + 1
+                    ));
+                };
+                if block.kind == "tool_use" && block.name.as_deref().is_some_and(is_reduce_tool) {
+                    let tool_use_id = block.id.filter(|id| !id.is_empty()).ok_or_else(|| {
+                        format!(
+                            "ctx_reduce content_block_start at line {} has no tool id",
+                            line_index + 1
+                        )
+                    })?;
+                    if tool_use_id.len() > MAX_COMMAND_ID_BYTES {
+                        return Err(format!(
+                            "ctx_reduce tool id exceeds the {MAX_COMMAND_ID_BYTES} byte command-id limit"
+                        ));
+                    }
+                    if pending
+                        .insert(
+                            event.index,
                             PendingBlock {
-                                tool_use_id: cb.id.unwrap_or_default(),
+                                tool_use_id,
                                 input_json: String::new(),
                             },
-                        );
+                        )
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "duplicate ctx_reduce block index {} at line {}",
+                            event.index,
+                            line_index + 1
+                        ));
                     }
                 }
             }
             "content_block_delta" => {
-                if let Some(block) = pending.get_mut(&ev.index) {
-                    if let Some(delta) = ev.delta {
-                        if delta.kind == "input_json_delta" {
-                            if let Some(frag) = delta.partial_json {
-                                block.input_json.push_str(&frag);
-                            }
-                        }
+                if let Some(block) = pending.get_mut(&event.index) {
+                    let delta = event.delta.ok_or_else(|| {
+                        format!(
+                            "ctx_reduce delta at line {} has no delta body",
+                            line_index + 1
+                        )
+                    })?;
+                    if delta.kind != "input_json_delta" {
+                        return Err(format!(
+                            "ctx_reduce block {} received unsupported delta '{}'",
+                            event.index, delta.kind
+                        ));
                     }
+                    let fragment = delta.partial_json.ok_or_else(|| {
+                        format!(
+                            "ctx_reduce input_json_delta at line {} has no partial_json",
+                            line_index + 1
+                        )
+                    })?;
+                    block.input_json.push_str(&fragment);
                 }
             }
             "content_block_stop" => {
-                if let Some(block) = pending.remove(&ev.index) {
-                    // An empty input streams as no deltas at all; treat as empty `drop`.
-                    let drop_ranges_raw = if block.input_json.trim().is_empty() {
-                        String::new()
-                    } else {
-                        match serde_json::from_str::<ReduceInput>(&block.input_json) {
-                            Ok(parsed) => parsed.drop.unwrap_or_default(),
-                            // Unparseable input (e.g. clipped at the cap): record the call
-                            // with an empty range so the caller can surface it rather than
-                            // silently dropping the whole interception.
-                            Err(_) => String::new(),
-                        }
-                    };
+                if let Some(block) = pending.remove(&event.index) {
+                    let input: ReduceInput =
+                        serde_json::from_str(&block.input_json).map_err(|error| {
+                            format!(
+                                "ctx_reduce block {} has invalid input JSON: {error}",
+                                event.index
+                            )
+                        })?;
+                    let drop_ranges_raw = input.drop.ok_or_else(|| {
+                        format!("ctx_reduce block {} has no drop argument", event.index)
+                    })?;
+                    if drop_ranges_raw.len() > MAX_DROP_ARGUMENT_BYTES {
+                        return Err(format!(
+                            "ctx_reduce block {} exceeds the {} byte drop limit",
+                            event.index, MAX_DROP_ARGUMENT_BYTES
+                        ));
+                    }
+                    if out.len() >= MAX_REDUCE_CALLS_PER_RESPONSE {
+                        return Err(format!(
+                            "Anthropic SSE exceeds the {MAX_REDUCE_CALLS_PER_RESPONSE} ctx_reduce call limit"
+                        ));
+                    }
+                    total_drop_bytes = total_drop_bytes.saturating_add(drop_ranges_raw.len());
+                    if total_drop_bytes > MAX_TOTAL_DROP_BYTES {
+                        return Err(format!(
+                            "Anthropic SSE exceeds the {MAX_TOTAL_DROP_BYTES} byte aggregate drop limit"
+                        ));
+                    }
                     out.push(ReduceCall {
                         tool_use_id: block.tool_use_id,
                         drop_ranges_raw,
                     });
                 }
             }
-            _ => {}
+            other => {
+                return Err(format!(
+                    "unsupported Anthropic SSE event '{other}' at line {}",
+                    line_index + 1
+                ))
+            }
         }
     }
 
-    out
+    if !message_stopped {
+        return Err("Anthropic SSE ended without message_stop".to_string());
+    }
+    if !pending.is_empty() {
+        return Err("Anthropic SSE ended with unfinished ctx_reduce blocks".to_string());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enqueue_stats_distinguish_durable_duplicates_from_noops() {
+        let stats = ReduceStats::default();
+        stats.record_enqueue_result(0, true);
+        stats.record_enqueue_result(0, false);
+        stats.record_enqueue_result(2, false);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.server_duplicate, 1);
+        assert_eq!(snapshot.server_noop, 1);
+        assert_eq!(snapshot.server_queued, 2);
+    }
 
     #[test]
     fn matcher_accepts_canonical_and_renamed_prefixes() {
@@ -241,6 +421,7 @@ mod tests {
         s.push_str(&format!(
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n"
         ));
+        s.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         s
     }
 
@@ -253,7 +434,7 @@ mod tests {
             "mcp__subc__magic-context_ctx_reduce",
             &["{\"", "drop", "\":", " \"3-5", ",9\"}"],
         );
-        let calls = parse_reduce_calls(&sse);
+        let calls = parse_reduce_calls(&sse).unwrap();
         assert_eq!(
             calls,
             vec![ReduceCall {
@@ -266,13 +447,8 @@ mod tests {
     #[test]
     fn ignores_non_reduce_tool_uses() {
         // A `Read` tool call must not be mistaken for a reduce call.
-        let sse = stream_tool_use(
-            1,
-            "toolu_read",
-            "Read",
-            &["{\"file_path\":\"/x\"}"],
-        );
-        assert!(parse_reduce_calls(&sse).is_empty());
+        let sse = stream_tool_use(1, "toolu_read", "Read", &["{\"file_path\":\"/x\"}"]);
+        assert!(parse_reduce_calls(&sse).unwrap().is_empty());
     }
 
     #[test]
@@ -280,7 +456,7 @@ mod tests {
         // A `Read` at index 1 and a reduce at index 2, deltas interleaved by index —
         // the parser must key accumulation on index and only emit the reduce.
         let sse = concat_interleaved();
-        let calls = parse_reduce_calls(&sse);
+        let calls = parse_reduce_calls(&sse).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].drop_ranges_raw, "1,2-4");
     }
@@ -296,48 +472,68 @@ mod tests {
             let esc = serde_json::to_string(frag).unwrap();
             format!("data: {{\"type\":\"content_block_delta\",\"index\":{idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{esc}}}}}\n")
         };
-        let stop = |idx: u64| format!("data: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n");
+        let stop =
+            |idx: u64| format!("data: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n");
         s.push_str(&start(1, "toolu_read", "Read"));
-        s.push_str(&start(2, "toolu_red", "mcp__subc__magic-context_ctx_reduce"));
+        s.push_str(&start(
+            2,
+            "toolu_red",
+            "mcp__subc__magic-context_ctx_reduce",
+        ));
         s.push_str(&delta(1, "{\"file_path\":"));
         s.push_str(&delta(2, "{\"drop\":\"1,"));
         s.push_str(&delta(1, "\"/a\"}"));
         s.push_str(&delta(2, "2-4\"}"));
         s.push_str(&stop(1));
         s.push_str(&stop(2));
+        s.push_str("data: {\"type\":\"message_stop\"}\n");
         s
     }
 
     #[test]
-    fn empty_drop_input_yields_empty_ranges_not_a_skip() {
-        // The model emitted the tool with no `drop` (or an empty object): recorded with
-        // empty ranges so the caller can observe/skip, not silently vanished.
+    fn missing_drop_argument_rejects_the_interception() {
         let sse = stream_tool_use(
             1,
             "toolu_empty",
             "mcp__subc__magic-context_ctx_reduce",
             &["{}"],
         );
-        let calls = parse_reduce_calls(&sse);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].drop_ranges_raw, "");
+        let error = parse_reduce_calls(&sse).unwrap_err();
+        assert!(error.contains("no drop argument"), "{error}");
     }
 
     #[test]
-    fn truncated_tail_still_yields_completed_calls() {
-        // A reduce completes, then a second block is clipped mid-stream (no stop) — the
-        // completed one is still returned; the truncated one is dropped without aborting.
+    fn oversized_drop_argument_rejects_the_entire_interception() {
+        let input = format!(
+            r#"{{"drop":"{}"}}"#,
+            "1".repeat(MAX_DROP_ARGUMENT_BYTES + 1)
+        );
+        let sse = stream_tool_use(0, "toolu_big", REDUCE_TOOL_SUFFIX, &[&input]);
+        assert!(parse_reduce_calls(&sse).unwrap_err().contains("drop limit"));
+    }
+
+    #[test]
+    fn unknown_event_rejects_the_entire_interception() {
+        let sse = "data: {\"type\":\"future_destructive_event\"}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        assert!(parse_reduce_calls(sse)
+            .unwrap_err()
+            .contains("unsupported Anthropic SSE event"));
+    }
+
+    #[test]
+    fn incomplete_stream_rejects_all_completed_calls() {
         let mut sse = stream_tool_use(
             1,
             "toolu_done",
             "mcp__subc__magic-context_ctx_reduce",
             &["{\"drop\":\"7\"}"],
         );
+        let terminal = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let position = sse.rfind(terminal).expect("helper has terminal event");
+        sse.truncate(position);
         sse.push_str("data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_cut\",\"name\":\"mcp__subc__magic-context_ctx_reduce\"}}\n");
         sse.push_str("data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"drop\"}\n");
-        let calls = parse_reduce_calls(&sse);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].tool_use_id, "toolu_done");
-        assert_eq!(calls[0].drop_ranges_raw, "7");
+
+        assert!(parse_reduce_calls(&sse).is_err());
     }
 }

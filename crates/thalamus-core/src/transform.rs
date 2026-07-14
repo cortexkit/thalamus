@@ -40,18 +40,21 @@ pub struct TransformInput {
     pub agent_id: Option<String>,
     /// The project root scope (the working directory), when present.
     pub project_root: Option<String>,
+    /// Request-local frozen guidance hash resolved by the proxy, or `"0"`.
+    /// The proxy appends the block from the same resolution result.
+    pub guidance_hash16: String,
 }
 
-/// The transform's result: its forwarding decision plus the conversation key it
-/// resolved the request under. The key flows back to the pipeline so LKG, usage, and
-/// the post-forward record all key on the SAME lineage the transform bound to MC.
-/// `conversation_key` is `None` for a transform that resolves no lineage (the
-/// identity transform / no store), in which case the pipeline falls back to the bare
-/// session-id (backward-compatible).
+/// The transform's forwarding decision and scope resolution. `conversation_key` is
+/// the best-effort scope used only for LKG lookup, with the bare session id as pipeline
+/// fallback. `resolved_conversation_key` is present only after this request completed
+/// atomic lineage resolution; usage, instance mapping, and destructive response effects
+/// must use that exact key and skip work when it is absent.
 #[derive(Debug, Clone)]
 pub struct TransformResult {
     pub outcome: TransformOutcome,
     pub conversation_key: Option<String>,
+    pub resolved_conversation_key: Option<String>,
 }
 
 /// The transform's decision for one request.
@@ -66,22 +69,12 @@ pub enum TransformOutcome {
     /// reason for the durable failure state. The proxy must degrade by replaying
     /// last-known-good if present, else forwarding raw — never fail.
     Unavailable(String),
-    /// The transform service answered, but its response failed a structural or
-    /// response-integrity fence before the proxy could safely splice it. This is not
-    /// a route outage: the only safe answer is to forward the CURRENT RAW request and
-    /// bypass last-known-good entirely, because a stored transform for the same
-    /// request identity may be stale relative to the service's durable boundary.
+    /// The transform service answered, but its response failed a structural,
+    /// encoding, or response-integrity fence. This is not a route outage: the only
+    /// safe answer is to forward the CURRENT RAW request and bypass last-known-good
+    /// entirely, because a stored transform for the same request identity may be stale
+    /// relative to the service's durable state.
     RawOnlyFence(String),
-    /// The transform folded, but the returned boundary is NOT splice-safe (it would
-    /// cut a tool/approval arc, split an assembly group, or strand signed thinking).
-    /// This is a CORRECTNESS-FENCE trip, not an outage: it means either the
-    /// transform's own boundary fencing failed or this proxy's CK→SpliceElement
-    /// mapping is wrong — a bug that must surface, not self-heal. The proxy forwards
-    /// the CURRENT RAW request and NEVER consults the last-known-good store (a stored
-    /// entry could be a prior transform of the same body, now stale relative to the
-    /// transform's moved durable boundary — replaying it would fork the transform's
-    /// frozen view of the session). Carries the failed check + offending message id.
-    SpliceUnsafe(String),
 }
 
 impl TransformOutcome {
@@ -99,7 +92,6 @@ impl TransformOutcome {
             Self::Passthrough => "passthrough",
             Self::Unavailable(_) => "unavailable",
             Self::RawOnlyFence(_) => "raw_only_fence",
-            Self::SpliceUnsafe(_) => "splice_unsafe",
         }
     }
 
@@ -109,7 +101,7 @@ impl TransformOutcome {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Rewritten(_) | Self::Passthrough => None,
-            Self::Unavailable(r) | Self::RawOnlyFence(r) | Self::SpliceUnsafe(r) => Some(r),
+            Self::Unavailable(reason) | Self::RawOnlyFence(reason) => Some(reason),
         }
     }
 }
@@ -135,6 +127,7 @@ impl Transform for IdentityTransform {
         TransformResult {
             outcome: TransformOutcome::Passthrough,
             conversation_key: None,
+            resolved_conversation_key: None,
         }
     }
 }
@@ -152,6 +145,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 agent_id: None,
                 project_root: Some("/w/p".to_string()),
+                guidance_hash16: "0".to_string(),
             })
             .await;
         assert_eq!(result.outcome, TransformOutcome::Passthrough);

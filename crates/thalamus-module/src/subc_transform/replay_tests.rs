@@ -1,0 +1,517 @@
+use super::*;
+
+use llmr_provider::families::anthropic_encode::encode_messages;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use thalamus_core::{
+    encoded_messages_cache_control_count, extract_identity, preserved_cache_control_count,
+    replace_messages_array, validate_anthropic_outbound, MessageFps, MidStore,
+};
+
+fn replay_store() -> (PathBuf, MidStore) {
+    let directory = std::env::temp_dir().join(format!(
+        "thalamus-replay-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let descriptor = cortexkit_store::StorageDescriptor {
+        module_id: "thalamus".to_string(),
+        storage_namespace: "thalamus".to_string(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: directory.join("store.db").to_string_lossy().into_owned(),
+        },
+    };
+    let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
+    (directory, MidStore::from_shared(shared).unwrap())
+}
+
+fn header_pairs(metadata: &serde_json::Value) -> Vec<(String, String)> {
+    metadata
+        .get("headers")
+        .and_then(|headers| headers.as_array())
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|pair| {
+                    let pair = pair.as_array()?;
+                    Some((
+                        pair.first()?.as_str()?.to_string(),
+                        pair.get(1)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn encoded_bytes(messages: &[CkMessage]) -> Vec<Vec<u8>> {
+    encode_messages(messages)
+        .expect("real capture CK must encode through the shared Anthropic encoder")
+        .into_iter()
+        .map(|message| message.get().as_bytes().to_vec())
+        .collect()
+}
+
+fn encoded_raw_values(messages: &[CkMessage]) -> Vec<Box<serde_json::value::RawValue>> {
+    encode_messages(messages)
+        .expect("real capture CK must encode through the shared Anthropic encoder")
+}
+
+fn encode_with_marker_budget(
+    body: &[u8],
+    messages: &[CkMessage],
+) -> (Vec<(usize, usize)>, Vec<Box<serde_json::value::RawValue>>) {
+    let marker_free = encode_messages(messages).expect("marker-free CK output must encode");
+    let existing = preserved_cache_control_count(body).unwrap()
+        + encoded_messages_cache_control_count(&marker_free).unwrap();
+    let mut planned = messages.to_vec();
+    let applied = apply_cc_cache_markers(&mut planned, existing).unwrap();
+    let encoded = if applied.is_empty() {
+        marker_free
+    } else {
+        encode_messages(&planned).expect("planned CK output must encode")
+    };
+    (applied, encoded)
+}
+
+/// Replay real Claude Code captures through decode, submit normalization, mid
+/// assignment, and the U0 full-array encoder. This retains the historical mid-drift
+/// proofs and adds two U0 gates:
+///
+/// 1. identical normalized CK arrays encode to identical message bytes;
+/// 2. when one normalized CK array is a strict prefix of the next, every encoded
+///    prefix message remains byte-identical.
+///
+/// It also emits each real module-bound request for Magic Context replay.
+///
+/// Run against the production capture dump:
+///
+/// ```text
+/// AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/thalamus/aiproxy-dump \
+/// cargo test -p thalamus-module replay_real_captures -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn replay_real_captures_emit_module_reqs_and_verify_u0_determinism() {
+    use sha2::{Digest, Sha256};
+
+    let directory = PathBuf::from(
+        std::env::var("AIPROXY_REPLAY_DIR")
+            .expect("set AIPROXY_REPLAY_DIR to the capture dump directory"),
+    );
+    let (store_directory, mids) = replay_store();
+    let session_filter = std::env::var("AIPROXY_REPLAY_SESSION_PREFIX").ok();
+    let minimum_compactable = std::env::var("AIPROXY_REPLAY_MIN_COMPACTABLE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100);
+    let minimum_codec_verified = std::env::var("AIPROXY_REPLAY_MIN_CODEC_VERIFIED")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(minimum_compactable);
+    let maximum_orphans = std::env::var("AIPROXY_REPLAY_MAX_ORPHANS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let mc_basis = |message: &CkMessage| -> String {
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(message).unwrap());
+        format!("{:x}", hash.finalize())
+    };
+
+    let mut seen_mid_basis: HashMap<(String, String), (String, u32)> = HashMap::new();
+    let mut seen_identity_mid: HashMap<(String, usize, String), (String, u32)> = HashMap::new();
+    let mut previous_encoded: HashMap<String, (Vec<String>, Vec<Vec<u8>>)> = HashMap::new();
+    let mut drift_hits = Vec::new();
+    let mut reverse_churn_hits = Vec::new();
+    let mut determinism_hits = Vec::new();
+    let mut prefix_hits = Vec::new();
+    let mut now = 1_000_000i64;
+    let mut body_files = 0usize;
+    let mut orphaned_captures = Vec::new();
+    let mut metadata_less_encoded = 0usize;
+    let mut non_message_requests = 0usize;
+    let mut invalid_json_hits = Vec::new();
+    let mut identity_absent = 0usize;
+    let mut non_compactable = 0usize;
+    let mut decode_failures = 0usize;
+    let mut prefix_comparisons = 0usize;
+    let mut emitted = 0usize;
+
+    for capture in 0..=999u32 {
+        let body_path = directory.join(format!("{capture:03}-req-body"));
+        let metadata_path = directory.join(format!("{capture:03}-req-meta.json"));
+        if !body_path.exists() {
+            continue;
+        }
+        body_files += 1;
+        let body = std::fs::read(&body_path).unwrap();
+        let metadata_bytes = match std::fs::read(&metadata_path) {
+            Ok(bytes) => bytes,
+            Err(error) if body.is_empty() => {
+                orphaned_captures.push(format!("capture {capture:03}: {error}"));
+                continue;
+            }
+            Err(_) => {
+                let body_json = match serde_json::from_slice::<serde_json::Value>(&body) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        invalid_json_hits.push(format!("capture {capture:03}: {error}"));
+                        continue;
+                    }
+                };
+                let decoded = match anthropic_decode::decode(&body) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        decode_failures += 1;
+                        println!("capture {capture:03}: decode failed: {error}");
+                        continue;
+                    }
+                };
+                let mut conversation: Vec<CkMessage> = decoded
+                    .messages
+                    .into_iter()
+                    .skip_while(|message| message.role == Role::System)
+                    .collect();
+                for message in &mut conversation {
+                    strip_transport_cache_directives(message);
+                }
+                let first = encoded_bytes(&conversation);
+                if first != encoded_bytes(&conversation) {
+                    determinism_hits.push(format!(
+                        "capture {capture:03}: identical metadata-less CK encoded to different bytes"
+                    ));
+                }
+                let raw_messages = encoded_raw_values(&conversation);
+                let rendered = replace_messages_array(&body, &raw_messages)
+                    .expect("metadata-less capture must accept complete messages replacement");
+                validate_anthropic_outbound(&rendered).unwrap_or_else(|validation| {
+                    panic!("capture {capture:03} rendered invalid: {validation}")
+                });
+                let _ = body_json;
+                metadata_less_encoded += 1;
+                continue;
+            }
+        };
+        let metadata: serde_json::Value = serde_json::from_slice(&metadata_bytes)
+            .unwrap_or_else(|error| panic!("capture {capture:03} metadata is invalid: {error}"));
+        let is_messages_request = metadata["method"] == "POST"
+            && metadata["path"]
+                .as_str()
+                .is_some_and(|path| path == "/v1/messages" || path.starts_with("/v1/messages?"));
+        if !is_messages_request {
+            non_message_requests += 1;
+            continue;
+        }
+        let headers = header_pairs(&metadata);
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let body_json = match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(value) => value,
+            Err(error) => {
+                invalid_json_hits.push(format!("capture {capture:03}: {error}"));
+                continue;
+            }
+        };
+        let Some(identity) = extract_identity(header_refs, &body_json) else {
+            identity_absent += 1;
+            continue;
+        };
+        if session_filter
+            .as_ref()
+            .is_some_and(|prefix| !identity.session_id.starts_with(prefix))
+        {
+            continue;
+        }
+        if identity.project_root.is_none() || !identity.agent.is_compactable() {
+            non_compactable += 1;
+            continue;
+        }
+
+        let decoded = match anthropic_decode::decode(&body) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                decode_failures += 1;
+                println!("capture {capture:03}: decode failed: {error}");
+                continue;
+            }
+        };
+        let mut conversation: Vec<CkMessage> = decoded
+            .messages
+            .into_iter()
+            .skip_while(|message| message.role == Role::System)
+            .collect();
+        for message in &mut conversation {
+            strip_transport_cache_directives(message);
+        }
+        let fingerprints: Vec<MessageFps> = conversation
+            .iter()
+            .map(|message| MessageFps {
+                content_fp: content_fingerprint_ck(message),
+                identity_fp: Some(identity_fingerprint_ck(message)),
+            })
+            .collect();
+        now += 1;
+        let resolved = mids
+            .resolve_and_assign_fps(
+                &identity.session_id,
+                identity.agent.agent_id(),
+                &fingerprints,
+                now,
+            )
+            .expect("resolve and assign capture mids");
+
+        for (array_index, (fingerprint, assigned)) in
+            fingerprints.iter().zip(&resolved.assigned).enumerate()
+        {
+            let exact_identity = fingerprint
+                .identity_fp
+                .as_ref()
+                .expect("capture replay always computes exact identity");
+            let identity_key = (
+                resolved.conversation_key.clone(),
+                array_index,
+                exact_identity.clone(),
+            );
+            if let Some((first_mid, first_capture)) = seen_identity_mid.get(&identity_key) {
+                if first_mid != &assigned.mid {
+                    reverse_churn_hits.push(format!(
+                        "capture {capture:03}: key {} index {array_index} identity {} changed mid from {first_mid} (capture {first_capture:03}) to {}",
+                        resolved.conversation_key,
+                        &exact_identity[..exact_identity.len().min(16)],
+                        assigned.mid
+                    ));
+                }
+            } else {
+                seen_identity_mid.insert(identity_key, (assigned.mid.clone(), capture));
+            }
+        }
+
+        for (message, assigned) in conversation.iter().zip(&resolved.assigned) {
+            let basis = mc_basis(message);
+            let key = (resolved.conversation_key.clone(), assigned.mid.clone());
+            if let Some((first_basis, first_capture)) = seen_mid_basis.get(&key) {
+                if first_basis != &basis {
+                    drift_hits.push(format!(
+                        "capture {capture:03}: key {} mid {} changed MC identity basis from capture {first_capture:03}",
+                        resolved.conversation_key, assigned.mid
+                    ));
+                }
+            } else {
+                seen_mid_basis.insert(key, (basis, capture));
+            }
+        }
+
+        let first_encoding = encoded_bytes(&conversation);
+        let second_encoding = encoded_bytes(&conversation);
+        if first_encoding != second_encoding {
+            determinism_hits.push(format!(
+                "capture {capture:03}: identical CK encoded to different bytes"
+            ));
+        }
+        let exact_identities: Vec<String> = fingerprints
+            .iter()
+            .map(|fingerprint| fingerprint.identity_fp.clone().unwrap())
+            .collect();
+        if let Some((previous_identities, previous_bytes)) =
+            previous_encoded.get(&resolved.conversation_key)
+        {
+            if exact_identities.starts_with(previous_identities) {
+                prefix_comparisons += 1;
+                if !first_encoding.starts_with(previous_bytes) {
+                    prefix_hits.push(format!(
+                        "capture {capture:03}: key {} extended the prior CK array but changed encoded prefix bytes",
+                        resolved.conversation_key
+                    ));
+                }
+            }
+        }
+        previous_encoded.insert(
+            resolved.conversation_key.clone(),
+            (exact_identities, first_encoding),
+        );
+
+        let raw_messages = encoded_raw_values(&conversation);
+        let rendered = replace_messages_array(&body, &raw_messages)
+            .expect("real capture body must accept complete messages replacement");
+        validate_anthropic_outbound(&rendered)
+            .expect("marker-free full-array rendering of a valid capture must remain valid");
+
+        let messages: Vec<WireMessage> = conversation
+            .iter()
+            .zip(&resolved.assigned)
+            .map(|(ck, assigned)| WireMessage {
+                mid: assigned.mid.clone(),
+                ordinal: assigned.ordinal,
+                ck,
+            })
+            .collect();
+        let request = TransformRequest {
+            kind: "transform",
+            v: 2,
+            serializer_profile: SERIALIZER_PROFILE,
+            session_id: &resolved.conversation_key,
+            render_config: build_render_config("0"),
+            full_array_fingerprint: Some(array_fingerprint(&conversation)),
+            messages,
+            usage: None,
+        };
+        std::fs::write(
+            directory.join(format!("{capture:03}-module-req.json")),
+            serde_json::to_vec_pretty(&request).unwrap(),
+        )
+        .unwrap();
+        emitted += 1;
+    }
+
+    let _ = std::fs::remove_dir_all(store_directory);
+    assert!(
+        body_files > 0,
+        "replay directory contained no request bodies"
+    );
+    assert!(
+        orphaned_captures.len() <= maximum_orphans,
+        "replay found {} orphan request bodies but the allowed maximum is {maximum_orphans}:\n{}",
+        orphaned_captures.len(),
+        orphaned_captures.join("\n")
+    );
+    assert!(
+        invalid_json_hits.is_empty(),
+        "captured request bodies must all remain valid JSON:\n{}",
+        invalid_json_hits.join("\n")
+    );
+    assert_eq!(
+        decode_failures, 0,
+        "every compactable captured request must decode"
+    );
+    assert!(
+        emitted > 0,
+        "replay directory contained no compactable captures"
+    );
+    assert!(
+        emitted >= minimum_compactable,
+        "retained corpus gate handled only {emitted} identity-capable captures; expected at least {minimum_compactable}"
+    );
+    let codec_verified = emitted + metadata_less_encoded;
+    assert!(
+        codec_verified >= minimum_codec_verified,
+        "retained corpus gate codec-verified only {codec_verified} captures; expected at least {minimum_codec_verified}"
+    );
+    assert!(
+        prefix_comparisons > 0,
+        "capture corpus exercised no append-only prefix comparison"
+    );
+    assert!(
+        drift_hits.is_empty(),
+        "MC identity-basis drift detected:\n{}",
+        drift_hits.join("\n")
+    );
+    assert!(
+        reverse_churn_hits.is_empty(),
+        "returning exact identities changed mids:\n{}",
+        reverse_churn_hits.join("\n")
+    );
+    assert!(
+        determinism_hits.is_empty(),
+        "full-array encoder was nondeterministic:\n{}",
+        determinism_hits.join("\n")
+    );
+    assert!(
+        prefix_hits.is_empty(),
+        "full-array encoder changed an unchanged prefix:\n{}",
+        prefix_hits.join("\n")
+    );
+    println!(
+        "replayed {emitted}/{body_files} identity-capable captures ({} metadata-less bodies still codec-verified, {} empty historical orphans, {non_message_requests} non-message probes, {identity_absent} without identity, {non_compactable} non-compactable, {prefix_comparisons} prefix comparisons): zero message JSON/decode failure, identity drift, reverse mid churn, encoder nondeterminism, or unchanged-prefix drift",
+        metadata_less_encoded,
+        orphaned_captures.len()
+    );
+}
+
+fn response_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".response.json"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Verify full-array rendering over captured Magic Context responses, including
+/// synthetic prefixes, covered-system absorption, and any Opaque blocks preserved by
+/// the shared encoder. Two raw CC system markers are modeled because that is the
+/// current production authoring shape.
+#[test]
+#[ignore]
+fn replay_real_transform_responses_verify_u0_rendering() {
+    let directory = PathBuf::from(
+        std::env::var("AIPROXY_RESPONSE_REPLAY_DIR")
+            .expect("set AIPROXY_RESPONSE_REPLAY_DIR to the response dump directory"),
+    );
+    let files = response_files(&directory);
+    assert!(
+        files.len() >= 20,
+        "retained response gate found only {} response files",
+        files.len()
+    );
+    let mut non_ok = 0usize;
+    let mut rendered_count = 0usize;
+    for path in files {
+        let response: TransformResponse =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if response.status != "ok" {
+            non_ok += 1;
+            continue;
+        }
+        let mut messages = response
+            .ck_messages
+            .expect("healthy full-array response must carry ck_messages");
+        for message in &mut messages {
+            strip_transport_cache_directives(message);
+        }
+        let request = br#"{"model":"claude","system":[{"type":"text","text":"cc-a","cache_control":{"type":"ephemeral"}},{"type":"text","text":"cc-b","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"placeholder"}]}"#;
+        let (first_plan, first) = encode_with_marker_budget(request, &messages);
+        let (second_plan, second) = encode_with_marker_budget(request, &messages);
+        assert_eq!(
+            first_plan,
+            second_plan,
+            "marker plan changed for {}",
+            path.display()
+        );
+        let first_bytes: Vec<&str> = first.iter().map(|message| message.get()).collect();
+        let second_bytes: Vec<&str> = second.iter().map(|message| message.get()).collect();
+        assert_eq!(
+            first_bytes,
+            second_bytes,
+            "encoder changed bytes for {}",
+            path.display()
+        );
+
+        let rendered = replace_messages_array(request, &first).unwrap();
+        validate_anthropic_outbound(&rendered)
+            .unwrap_or_else(|error| panic!("{} rendered invalid: {error}", path.display()));
+        rendered_count += 1;
+    }
+    assert_eq!(
+        non_ok, 0,
+        "retained response corpus contains non-ok envelopes"
+    );
+    assert!(
+        rendered_count >= 20,
+        "response replay validated only {rendered_count} healthy full arrays"
+    );
+    println!("validated {rendered_count} captured full-array responses");
+}

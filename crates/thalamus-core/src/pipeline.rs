@@ -34,12 +34,15 @@ pub struct ForwardPlan {
     /// The identity hash for this request (the per-request LKG row key within a
     /// scope), computed once and reused for the post-forward record.
     pub identity_hash: String,
-    /// The conversation scope key the transform resolved this request under (the
-    /// composite `(session_id, agent_id?, epoch)`, or the bare session-id when no
-    /// lineage was resolved). Every per-conversation store keys on it, and it is
-    /// carried on the plan so the post-forward LKG record and the response usage
-    /// recording land under the SAME key the lookup used.
+    /// The LKG scope key for this request: the exact composite lineage when resolved,
+    /// otherwise a best-effort current key or bare session id. Only LKG lookup and
+    /// recording may use this fallback; mutable conversation effects require
+    /// `resolved_scope_key`.
     pub scope_key: String,
+    /// Exact lineage resolved by this request. Effects that can mutate conversation
+    /// state must use this key and skip when it is absent; `scope_key` may be only an
+    /// LKG fallback from before switch detection.
+    pub resolved_scope_key: Option<String>,
     /// True when a successful forward of `bytes` should be recorded as LKG (the
     /// bytes came from a healthy transform decision).
     pub record_lkg: bool,
@@ -47,11 +50,30 @@ pub struct ForwardPlan {
     /// state / observability). The plan still forwards (degrade), never fails.
     pub degraded: bool,
     /// The outcome's stable label (`rewritten` / `passthrough` / `unavailable` /
-    /// `raw_only_fence` / `splice_unsafe`) for the durable decision log.
+    /// `raw_only_fence`) for the durable decision log.
     pub outcome_label: &'static str,
     /// The degrade reason (the step reached is encoded in it), for the decision log.
     /// `None` on a healthy outcome.
     pub outcome_reason: Option<String>,
+}
+
+impl ForwardPlan {
+    /// Whether this plan carries transformed bytes that require final outbound
+    /// validation after guidance append.
+    pub fn is_rewritten(&self) -> bool {
+        self.outcome_label == "rewritten"
+    }
+
+    /// Downgrade a late-failing rewrite to the current raw request. This preserves
+    /// the resolved scope/hash for decision logging while structurally disabling LKG
+    /// record and replay for the correctness-fence pass.
+    pub fn fence_to_raw(&mut self, raw: &[u8], reason: String) {
+        self.bytes = raw.to_vec();
+        self.record_lkg = false;
+        self.degraded = true;
+        self.outcome_label = "raw_only_fence";
+        self.outcome_reason = Some(reason);
+    }
 }
 
 /// Per-outcome counters for observability — so a live drive can PROVE the
@@ -71,14 +93,6 @@ pub struct TransformStats {
     /// Transform response failed a structural or response-integrity fence → forward
     /// raw without consulting LKG.
     pub raw_only_fence: AtomicU64,
-    /// Transform folded but the returned boundary was NOT splice-safe → forward raw.
-    /// Counted SEPARATELY from `unavailable` on purpose: `unavailable` means
-    /// infrastructure is down and self-heals (expected, sometimes noisy), whereas
-    /// `splice_unsafe` means a correctness fence fired — the transform's boundary
-    /// fencing failed or this proxy's mapping is wrong. A nonzero value is a bug
-    /// signal that must be independently visible (greppable/alertable) even when
-    /// `unavailable` is noisy, never folded into the outage bucket.
-    pub splice_unsafe: AtomicU64,
     /// The reason string from the most recent `RawOnlyFence` outcome. Kept separate
     /// from outages so a malformed transform response cannot hide in transport noise.
     last_raw_only_fence_reason: Mutex<Option<String>>,
@@ -88,47 +102,41 @@ pub struct TransformStats {
     /// live operator needs. Kept as the latest reason (not a log) so `proxy.status`
     /// stays a bounded snapshot. `None` until the first degrade.
     last_unavailable_reason: Mutex<Option<String>>,
-    /// The detail (failed check + offending message id) from the most recent
-    /// `SpliceUnsafe` outcome. `None` until the fence has tripped at least once.
-    last_splice_unsafe_reason: Mutex<Option<String>>,
 }
 
 impl TransformStats {
-    fn record(&self, outcome: &TransformOutcome) {
-        let counter = match outcome {
-            TransformOutcome::Rewritten(_) => &self.rewritten,
-            TransformOutcome::Passthrough => &self.passthrough,
-            TransformOutcome::Unavailable(reason) => {
+    fn record_plan(&self, plan: &ForwardPlan) {
+        let counter = match plan.outcome_label {
+            "rewritten" => &self.rewritten,
+            "passthrough" => &self.passthrough,
+            "unavailable" => {
                 if let Ok(mut slot) = self.last_unavailable_reason.lock() {
-                    *slot = Some(reason.clone());
+                    *slot = plan.outcome_reason.clone();
                 }
                 &self.unavailable
             }
-            TransformOutcome::RawOnlyFence(reason) => {
+            "raw_only_fence" => {
                 if let Ok(mut slot) = self.last_raw_only_fence_reason.lock() {
-                    *slot = Some(reason.clone());
+                    *slot = plan.outcome_reason.clone();
                 }
                 &self.raw_only_fence
             }
-            TransformOutcome::SpliceUnsafe(reason) => {
-                if let Ok(mut slot) = self.last_splice_unsafe_reason.lock() {
-                    *slot = Some(reason.clone());
-                }
-                &self.splice_unsafe
+            other => {
+                debug_assert!(false, "unknown transform outcome label: {other}");
+                &self.raw_only_fence
             }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A snapshot `(rewritten, passthrough, unavailable, raw_only_fence,
-    /// splice_unsafe)` for `proxy.status`.
-    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
+    /// A snapshot `(rewritten, passthrough, unavailable, raw_only_fence)` for
+    /// `proxy.status`.
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
         (
             self.rewritten.load(Ordering::Relaxed),
             self.passthrough.load(Ordering::Relaxed),
             self.unavailable.load(Ordering::Relaxed),
             self.raw_only_fence.load(Ordering::Relaxed),
-            self.splice_unsafe.load(Ordering::Relaxed),
         )
     }
 
@@ -145,15 +153,6 @@ impl TransformStats {
     /// `None` until the fence has tripped at least once.
     pub fn last_raw_only_fence_reason(&self) -> Option<String> {
         self.last_raw_only_fence_reason
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-    }
-
-    /// The most recent splice-unsafe fence detail, for `proxy.status`. `None` until
-    /// the fence has tripped at least once.
-    pub fn last_splice_unsafe_reason(&self) -> Option<String> {
-        self.last_splice_unsafe_reason
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
@@ -214,6 +213,11 @@ impl TransformPipeline {
         }
     }
 
+    /// Record the FINAL plan after all proxy-side wire mutations and validity gates.
+    pub fn record_final_plan(&self, plan: &ForwardPlan) {
+        self.stats.record_plan(plan);
+    }
+
     /// The shared outcome counters (for `proxy.status` observability).
     pub fn stats(&self) -> Arc<TransformStats> {
         Arc::clone(&self.stats)
@@ -235,12 +239,14 @@ impl TransformPipeline {
         raw: &[u8],
         identity: &RequestIdentity,
         _body_json: &serde_json::Value,
+        guidance_hash16: &str,
         now_ms: i64,
     ) -> ForwardPlan {
         let hash = identity_hash(raw);
         let TransformResult {
             outcome,
             conversation_key,
+            resolved_conversation_key,
         } = self
             .transform
             .apply(&TransformInput {
@@ -248,16 +254,14 @@ impl TransformPipeline {
                 session_id: identity.session_id.clone(),
                 agent_id: identity.agent.agent_id().map(str::to_string),
                 project_root: identity.project_root.clone(),
+                guidance_hash16: guidance_hash16.to_string(),
             })
             .await;
-        self.stats.record(&outcome);
         // Both non-healthy outcomes forward something other than the transform's
         // intended fold, so both are degrades for the durable failure state.
         let degraded = matches!(
             outcome,
-            TransformOutcome::Unavailable(_)
-                | TransformOutcome::RawOnlyFence(_)
-                | TransformOutcome::SpliceUnsafe(_)
+            TransformOutcome::Unavailable(_) | TransformOutcome::RawOnlyFence(_)
         );
         let outcome_label = outcome.label();
         let outcome_reason = outcome.reason().map(str::to_string);
@@ -296,6 +300,7 @@ impl TransformPipeline {
             bytes,
             identity_hash: hash,
             scope_key,
+            resolved_scope_key: resolved_conversation_key,
             record_lkg,
             degraded,
             outcome_label,
@@ -309,7 +314,7 @@ impl TransformPipeline {
     /// forward is never recorded, and a body the upstream rejected (4xx/5xx) must
     /// never become last-known-good: replaying a known-bad body under transform-down
     /// would turn a transient outage into a persistent failure for that identity.
-    /// Keys on the plan's own `scope_key` (the resolved lineage), so a record can
+    /// Keys on the plan's own `scope_key` (the exact or best-effort LKG scope), so a record can
     /// never land under a different key than the lookup used.
     pub fn record(&self, plan: &ForwardPlan, upstream_status: u16, now_ms: i64) {
         if !plan.record_lkg {
@@ -353,11 +358,25 @@ mod tests {
             TransformResult {
                 outcome: self.0.clone(),
                 conversation_key: None,
+                resolved_conversation_key: None,
             }
         }
     }
 
-    fn identity() -> RequestIdentity {
+    pub(super) struct UnresolvedFallbackTransform;
+
+    #[async_trait]
+    impl Transform for UnresolvedFallbackTransform {
+        async fn apply(&self, _input: &TransformInput) -> TransformResult {
+            TransformResult {
+                outcome: TransformOutcome::Unavailable("decode failed before lineage".to_string()),
+                conversation_key: Some("s1␟old".to_string()),
+                resolved_conversation_key: None,
+            }
+        }
+    }
+
+    pub(super) fn identity() -> RequestIdentity {
         RequestIdentity {
             session_id: "s1".to_string(),
             agent: crate::identity::AgentClass::Parent,
@@ -365,7 +384,7 @@ mod tests {
         }
     }
 
-    fn body() -> serde_json::Value {
+    pub(super) fn body() -> serde_json::Value {
         json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
     }
 
@@ -401,12 +420,13 @@ mod tests {
             Some(store),
         );
         let raw = b"raw-bytes";
-        let plan = pipe.plan(raw, &identity(), &body(), 1000).await;
+        let plan = pipe.plan(raw, &identity(), &body(), "0", 1000).await;
         assert_eq!(plan.bytes, raw);
         assert!(plan.record_lkg);
         assert!(!plan.degraded);
         // A parent at epoch 0 keys on the bare session-id (backward-compat).
         assert_eq!(plan.scope_key, "s1");
+        assert_eq!(plan.resolved_scope_key, None);
 
         // After a successful forward, the bytes are recorded as LKG.
         pipe.record(&plan, 200, 1000);
@@ -430,7 +450,7 @@ mod tests {
             Some(store),
         );
         let raw = b"raw-bytes";
-        let plan = pipe.plan(raw, &identity(), &body(), 1000).await;
+        let plan = pipe.plan(raw, &identity(), &body(), "0", 1000).await;
         assert!(plan.record_lkg);
 
         // 4xx/5xx forwards are LKG-eligible by plan but must not be stored.
@@ -459,7 +479,7 @@ mod tests {
             Some(Arc::clone(&store)),
         );
         let raw = body_bytes();
-        let plan = healthy.plan(&raw, &identity(), &body(), 1000).await;
+        let plan = healthy.plan(&raw, &identity(), &body(), "0", 1000).await;
         healthy.record(&plan, 200, 1000);
 
         // Now a pipeline whose transform is down, sharing the same store.
@@ -468,11 +488,13 @@ mod tests {
             Some(store),
         );
         // Degrade on the SEEDED identity → hit.
-        let _ = degrading.plan(&raw, &identity(), &body(), 1001).await;
+        let _ = degrading.plan(&raw, &identity(), &body(), "0", 1001).await;
         // Degrade on a DIFFERENT body → miss.
         let other = json!({"model": "m", "messages": [{"role": "user", "content": "different"}]});
         let other_raw = serde_json::to_vec(&other).unwrap();
-        let _ = degrading.plan(&other_raw, &identity(), &other, 1002).await;
+        let _ = degrading
+            .plan(&other_raw, &identity(), &other, "0", 1002)
+            .await;
 
         let (hit, miss, get_fail, put_fail) = degrading.lkg_stats().snapshot();
         assert_eq!(hit, 1, "the seeded identity is a hit");
@@ -492,8 +514,9 @@ mod tests {
             None,
         );
         assert_eq!(pipe.stats().last_unavailable_reason(), None);
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), "0", 1000).await;
         assert!(plan.degraded);
+        pipe.record_final_plan(&plan);
         assert_eq!(
             pipe.stats().last_unavailable_reason().as_deref(),
             Some("transform error: transform_failed — block identity drift")
@@ -509,14 +532,14 @@ mod tests {
             None,
         );
         assert_eq!(pipe.stats().last_raw_only_fence_reason(), None);
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), "0", 1000).await;
         assert_eq!(plan.bytes, b"raw");
         assert!(!plan.record_lkg);
         assert!(plan.degraded);
-        let (_, _, unavailable, raw_only_fence, splice_unsafe) = pipe.stats().snapshot();
+        pipe.record_final_plan(&plan);
+        let (_, _, unavailable, raw_only_fence) = pipe.stats().snapshot();
         assert_eq!(unavailable, 0);
         assert_eq!(raw_only_fence, 1);
-        assert_eq!(splice_unsafe, 0);
         assert_eq!(
             pipe.stats().last_raw_only_fence_reason().as_deref(),
             Some("fingerprint echo mismatch")
@@ -532,7 +555,7 @@ mod tests {
             ))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), "0", 1000).await;
         assert_eq!(plan.bytes, b"compacted");
         assert!(plan.record_lkg);
         pipe.record(&plan, 200, 1000);
@@ -558,7 +581,7 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe.plan(&raw, &identity(), &body(), 1000).await;
+        let plan = pipe.plan(&raw, &identity(), &body(), "0", 1000).await;
         assert_eq!(plan.bytes, b"last-good-compacted", "should replay LKG");
         assert!(!plan.record_lkg, "degrade path must not record");
         assert!(plan.degraded);
@@ -571,7 +594,9 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Unavailable("down".into()))),
             Some(store),
         );
-        let plan = pipe.plan(b"raw-fallback", &identity(), &body(), 1000).await;
+        let plan = pipe
+            .plan(b"raw-fallback", &identity(), &body(), "0", 1000)
+            .await;
         assert_eq!(plan.bytes, b"raw-fallback", "should pass through raw");
         assert!(!plan.record_lkg);
         assert!(plan.degraded);
@@ -593,9 +618,24 @@ mod tests {
             Box::new(FixedTransform(TransformOutcome::Passthrough)),
             None,
         );
-        let plan = pipe.plan(b"raw", &identity(), &body(), 1000).await;
+        let plan = pipe.plan(b"raw", &identity(), &body(), "0", 1000).await;
         assert_eq!(plan.bytes, b"raw");
         assert!(plan.record_lkg);
         pipe.record(&plan, 200, 1000); // no panic, no store
+    }
+}
+
+#[cfg(test)]
+mod exact_scope_tests {
+    use super::tests::{body, identity, UnresolvedFallbackTransform};
+    use super::*;
+
+    #[tokio::test]
+    async fn pre_lineage_failure_keeps_lkg_fallback_but_exposes_no_effect_scope() {
+        let pipeline = TransformPipeline::new(Box::new(UnresolvedFallbackTransform), None);
+        let plan = pipeline.plan(b"raw", &identity(), &body(), "0", 1).await;
+
+        assert_eq!(plan.scope_key, "s1␟old");
+        assert_eq!(plan.resolved_scope_key, None);
     }
 }

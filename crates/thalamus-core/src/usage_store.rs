@@ -88,8 +88,9 @@ impl UsageStore {
             }
             let mut usage = usage;
             if let Some(prev) = m.get(key) {
-                usage.context_limit_tokens =
-                    usage.context_limit_tokens.max(prev.usage.context_limit_tokens);
+                usage.context_limit_tokens = usage
+                    .context_limit_tokens
+                    .max(prev.usage.context_limit_tokens);
             }
             m.insert(
                 key.to_string(),
@@ -248,24 +249,39 @@ mod tests {
         let s = UsageStore::new();
         s.record(
             "k",
-            TransformUsage { current_total_input_tokens: 300_000, context_limit_tokens: 1_000_000 },
+            TransformUsage {
+                current_total_input_tokens: 300_000,
+                context_limit_tokens: 1_000_000,
+            },
             1,
             1,
         );
         // A later request with the small (167k) denominator must NOT shrink the latch.
         s.record(
             "k",
-            TransformUsage { current_total_input_tokens: 310_000, context_limit_tokens: 167_000 },
+            TransformUsage {
+                current_total_input_tokens: 310_000,
+                context_limit_tokens: 167_000,
+            },
             2,
             2,
         );
         let u = s.latest("k").unwrap();
-        assert_eq!(u.context_limit_tokens, 1_000_000, "denominator latched to the max");
-        assert_eq!(u.current_total_input_tokens, 310_000, "token count takes the fresh value");
+        assert_eq!(
+            u.context_limit_tokens, 1_000_000,
+            "denominator latched to the max"
+        );
+        assert_eq!(
+            u.current_total_input_tokens, 310_000,
+            "token count takes the fresh value"
+        );
         // Growing the denominator IS allowed (safe, under-trigger direction).
         s.record(
             "k",
-            TransformUsage { current_total_input_tokens: 320_000, context_limit_tokens: 1_000_000 },
+            TransformUsage {
+                current_total_input_tokens: 320_000,
+                context_limit_tokens: 1_000_000,
+            },
             3,
             3,
         );

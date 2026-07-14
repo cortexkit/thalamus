@@ -18,12 +18,6 @@ use std::{
     time::Duration,
 };
 
-use thalamus_core::{
-    build_upstream_client, default_connection_semaphore,
-    capture::CaptureSink,
-    failure::FailureSink,
-    proxy::{run_listener, ProxyState, Upstream},
-};
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::{
@@ -31,6 +25,13 @@ use hyper::{
     Request, Response,
 };
 use hyper_util::rt::TokioIo;
+use thalamus_core::{
+    build_upstream_client,
+    capture::CaptureSink,
+    default_connection_semaphore,
+    failure::FailureSink,
+    proxy::{run_listener, ProxyState, Upstream},
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -133,7 +134,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         std::env::temp_dir().join(format!("thalamus-bh-{}-{}", std::process::id(), port));
     let state = ProxyState {
         upstream: Upstream::http_loopback(upstream_port),
-        client: build_upstream_client(),
+        client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
         capture: CaptureSink::to_dir(&capture_dir),
         failure: Arc::new(Mutex::new(FailureSink::open(
             capture_dir.join("failure.json"),
@@ -147,8 +148,10 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         decision_log: thalamus_core::DecisionLog::disabled(),
         context_1m_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         connection_semaphore: default_connection_semaphore(),
-        // No guidance provider: this test asserts the pure byte-honest pass-through.
+        // No guidance or reduce provider: this test asserts pure byte-honest pass-through.
         guidance: thalamus_core::empty_guidance_slot(),
+        reduce_sink: thalamus_core::empty_reduce_sink_slot(),
+        reduce_stats: Arc::new(thalamus_core::ReduceStats::default()),
     };
     tokio::spawn(async move {
         let _ = run_listener(listener, state).await;

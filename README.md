@@ -2,13 +2,13 @@
 
 Magic Context for harnesses we do not own. A local, subc-supervised module that
 manages conversation context and prompt-cache stability for AI coding harnesses
-(Claude Code first, Codex later) — giving their users the same compartment-based
+(Claude Code first, Codex later), giving their users the same compartment-based
 context management our own harness gets, without modifying the harness.
 
 It runs as a loopback gateway the harness talks to instead of the provider
-directly: it reads each outbound conversation, applies Magic Context's compaction
-transform to the older prefix, keeps the prompt cache stable across turns, and
-relays the result to the provider. When the transform is unavailable it forwards
+directly: it reads each outbound conversation, applies Magic Context's complete
+returned message array, plans bounded prompt-cache anchors, and relays the result
+to the provider. When the transform is unavailable it forwards
 the conversation unchanged, so the harness never stalls.
 
 See [docs/charter.md](docs/charter.md) for the full design and its frozen inputs.
@@ -17,13 +17,13 @@ See [docs/charter.md](docs/charter.md) for the full design and its frozen inputs
 
 A standalone cargo workspace, subc module per the 2-crate template:
 
-- **`thalamus-core`** — pure logic, no subc dependency: the byte-honest gateway
+- **`thalamus-core`**: pure logic, no subc dependency. The byte-honest gateway
   spine (loopback HTTP listener → verbatim relay over TLS → streamed SSE
   passthrough), the request/response capture seam, durable failure-state
   reporting, conversation-identity extraction, the transform boundary, and the
   last-known-good store + degrade decision. Unit-testable in isolation.
-- **`thalamus-module`** — the subc wire binary `ck-thalamus`: HELLO-registers a
-  ManagementSurface exposing `proxy.status`, launches the gateway listener, opens
+- **`thalamus-module`**: the subc wire binary `ck-thalamus`. HELLO-registers a
+  ManagementSurface exposing `proxy.status` and `session.resolve`, launches the gateway listener, opens
   its managed last-known-good store from the daemon-delivered storage descriptor
   under a single-writer lease, and is spawned + supervised by a real `ck-subc`
   daemon.
@@ -44,18 +44,22 @@ auth passed through untouched, SSE streamed intact.)
 
 ## What it manages
 
-- **Context compaction.** The older conversation prefix is replaced with a Magic
-  Context summary once a session grows large, so long sessions keep working
-  instead of hitting the context ceiling. Newer turns are relayed verbatim.
+- **Context compaction.** Magic Context returns the complete canonical message array
+  on every healthy pass. Thalamus renders that array through the shared Anthropic
+  encoder, while preserving the request's non-message top-level bytes. This supports
+  folds, durable tags, and queued reductions without a second mutation path.
 - **Prompt-cache stability.** Message identities are kept stable turn-over-turn so
   the provider's prompt cache keeps hitting (continuation turns stay ~99% cached),
   which is where most of the cost and latency savings come from.
 - **Never-stall degrade.** If the transform is down or a response fails an
-  integrity check, the original conversation is relayed unchanged. The harness
-  keeps running; correctness is never traded for a fold.
+  integrity check, the current raw conversation is relayed with the session's frozen
+  guidance. The harness keeps running; correctness is never traded for a fold.
 - **Session lineage.** Parent sessions, subagents, and post-`/clear` restarts are
   tracked as separate conversations so one never overwrites another's compaction
   history.
+- **Agent-directed reduction.** Completed `ctx_reduce` calls are read from the
+  response stream and queued asynchronously under the exact conversation lineage.
+  Magic Context owns range parsing, deduplication, and next-pass application.
 
 ## Development
 
@@ -65,7 +69,7 @@ cargo clippy --all-targets
 ```
 
 The end-to-end gate (a real `ck-subc` supervising the module, real HTTP traffic
-relayed through it) is `#[ignore]` by default — it builds the sibling `ck-subc`
+relayed through it) is `#[ignore]` by default because it builds the sibling `ck-subc`
 and binds loopback ports:
 
 ```
