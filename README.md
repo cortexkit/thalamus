@@ -46,7 +46,7 @@ auth passed through untouched, SSE streamed intact.)
 - **Context compaction.** Magic Context returns the complete canonical message array
   on every healthy pass. Thalamus renders that array through the shared Anthropic
   encoder, while preserving the request's non-message top-level bytes. This supports
-  folds, durable tags, and queued reductions without a second mutation path.
+  folds, durable tags, tail reclaim, and queued reductions without a second mutation path.
 - **Prompt-cache stability.** Message identities are kept stable turn-over-turn so
   the provider's prompt cache keeps hitting (continuation turns stay ~99% cached),
   which is where most of the cost and latency savings come from.
@@ -58,10 +58,12 @@ auth passed through untouched, SSE streamed intact.)
 - **Session lineage.** Parent sessions, subagents, and post-`/clear` restarts are
   tracked as separate conversations so one never overwrites another's compaction
   history.
-- **Agent-directed reduction.** When the authorized `ctx_reduce` tool is exposed,
-  completed calls are read from the response stream and queued asynchronously under
-  the exact conversation lineage. Magic Context owns range parsing, deduplication,
-  and application on an eligible pass.
+- **Agent-directed reduction.** When the exact authorized `ctx_reduce` tool is present
+  on a request, full guidance, tags, tail reclaim, and response interception activate
+  together after one untagged transition pass. Completed calls are read from the
+  response stream and queued asynchronously under the exact conversation lineage.
+  Magic Context owns range parsing, command idempotency, newest-20 protection, and
+  application on a later eligible producer pass.
 
 ## Development
 
