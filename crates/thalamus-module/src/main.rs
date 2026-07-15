@@ -45,8 +45,8 @@ use thalamus_core::{
     build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
     parse_listen_addr,
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
-    run_listener, CaptureSink, FailureSink, GuidanceProvider, InstanceMap, LkgStats, LkgStore,
-    MidStore, PipelineSlot, ReduceSink, ReduceStats, TransformPipeline, TransformStats, Upstream,
+    run_listener, CaptureSink, FailureSink, GuidanceProvider, InstanceMap, MidStore, PipelineSlot,
+    ReduceSink, ReduceStats, RowVersionTracker, TransformPipeline, TransformStats, Upstream,
     UsageStore,
 };
 
@@ -82,7 +82,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8378";
 const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
 
-/// How often the in-memory maps (usage + instance) are swept for idle entries.
+/// How often the in-memory usage and instance maps are swept.
 const MAP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Evict a usage entry after this long with no new response recorded under its key.
 const USAGE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
@@ -203,9 +203,14 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // The durable per-turn decision log lives under the always-present state_dir (not
     // the opt-in capture_dir) so the diagnostic trail is on by default. A per-launch
     // file id keeps a restart from truncating a prior launch's rows.
-    let launch_id = now_ms_i64().to_string();
+    let boot_started_at_ms = now_ms_i64().max(0) as u64;
+    let launch_id = boot_started_at_ms.to_string();
     let decision_log = DecisionLog::to_dir(config.state_dir.join("decisions"), &launch_id);
     let failure = Arc::new(Mutex::new(FailureSink::open(config.failure_state_path())));
+    let failure_count_at_boot = failure
+        .lock()
+        .map(|sink| sink.state().failure_count)
+        .unwrap_or_default();
     let listen_addr = parse_listen_addr(&config.listen)
         .map_err(|e| record_and_wrap(&failure, format!("parse listen addr: {e}")))?;
     let listener = TcpListener::bind(listen_addr)
@@ -245,6 +250,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // (its fill denominator uses the conservative nominal window until its true ceiling
     // is empirically derived).
     let context_1m_seen = Arc::new(AtomicU64::new(0));
+    let row_versions = thalamus_core::RowVersionTracker::default();
     let proxy_state = ProxyState {
         client: build_upstream_client(&upstream),
         upstream,
@@ -269,9 +275,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         }
     });
 
-    // Periodic idle sweep of the two in-memory maps. They SHARE this one loop but
-    // evict on INDEPENDENT clocks (usage on last-record, instance on last-traffic), so
-    // a future change to one TTL/policy cannot silently move the other.
+    // These maps share one timer but retain independent activity clocks and TTLs.
     let sweep_usage = usage_store.clone();
     let sweep_instances = instance_map.clone();
     let sweep_task = tokio::spawn(async move {
@@ -295,13 +299,15 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         capture_dir: config.capture_dir.as_ref().map(|d| d.display().to_string()),
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
+        boot_started_at_ms,
+        failure_count_at_boot,
         transform_configured: config.transform_target.is_some(),
         value_leg: Mutex::new(None),
         value_leg_detail: Mutex::new(None),
         attach_epoch_check: Mutex::new(None),
-        lkg: Mutex::new(None),
+        storage: Mutex::new(None),
+        store_guard: Mutex::new(None),
         transform_stats: Mutex::new(None),
-        lkg_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
@@ -325,12 +331,13 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         tx.clone(),
         &mut writer_done_rx,
         &config,
-        status,
+        Arc::clone(&status),
         &failure,
         &pipeline_slot,
         &guidance_slot,
         &reduce_sink_slot,
         usage_store.clone(),
+        row_versions.clone(),
     )
     .await;
     drop(tx);
@@ -356,12 +363,11 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     }
 }
 
-/// The result of the LKG store boot: whether the managed store opened under the
-/// single-writer lease and the self-check round-trip passed. Reported via
-/// `proxy.status` so a consumer can independently verify managed storage is live.
+/// Whether the managed MID state store opened and migrated under its single-writer
+/// lease. Reported via `proxy.status` so storage liveness is independently observable.
 #[derive(Debug, Clone)]
-struct LkgBootReport {
-    /// True when the store opened + migrated + a write/read self-check round-tripped.
+struct StoreBootReport {
+    /// True when the store opened and MID migrations completed.
     ok: bool,
     /// The resolved sqlite path (so a gate can inspect the real database on disk).
     store_path: String,
@@ -379,9 +385,8 @@ struct LkgBootReport {
 enum ValueLeg {
     /// The transform pipeline is installed and serving.
     Installed,
-    /// The LKG store boot self-check failed → no store → no pipeline (the transform's
-    /// mid sidecar shares the leased store, so a dead store means no compaction).
-    LkgBootFailed,
+    /// The MID state store failed to open or migrate, so no transform can be installed.
+    StoreBootFailed,
     /// The transform consumer connection (or its mid-store handle) could not be stood
     /// up — the route to magic-context is not established.
     ConsumerConnectFailed,
@@ -403,7 +408,7 @@ impl ValueLeg {
     fn token(&self) -> &'static str {
         match self {
             ValueLeg::Installed => "installed",
-            ValueLeg::LkgBootFailed => "lkg_boot_failed",
+            ValueLeg::StoreBootFailed => "store_boot_failed",
             ValueLeg::ConsumerConnectFailed => "consumer_connect_failed",
             ValueLeg::AttachEpochMismatch => "attach_epoch_mismatch",
         }
@@ -416,6 +421,13 @@ struct StatusView {
     capture_dir: Option<String>,
     state_path: String,
     failure: Arc<Mutex<FailureSink>>,
+    /// Process-start timestamp used to distinguish this boot from the sink's durable
+    /// lifetime history without resetting or rewriting that history.
+    boot_started_at_ms: u64,
+    /// Durable failure count observed immediately after opening the sink. Subtracting
+    /// this baseline from the current count gives an exact boot-local count even when
+    /// the prior failure timestamp is several boots old.
+    failure_count_at_boot: u64,
     /// Whether a transform is configured at all (transform_target set). When false,
     /// there is no value leg to be off — raw passthrough is the whole contract, so a
     /// missing pipeline is NOT degraded.
@@ -423,7 +435,7 @@ struct StatusView {
     /// The value-leg (transform plane) liveness, set once the install path resolves.
     /// `Installed` when the pipeline is live; a non-`Installed` value (with a transform
     /// configured) is a DEGRADED condition surfaced with its class token, so a silently
-    /// off value leg (LKG boot fail, consumer connect fail, structural attach mismatch)
+    /// off value leg (store boot fail, consumer connect fail, structural attach mismatch)
     /// is a first-class health signal, not an inference from empty decision logs. `None`
     /// until the install path runs (the brief pre-install window).
     value_leg: Mutex<Option<ValueLeg>>,
@@ -434,16 +446,15 @@ struct StatusView {
     /// Result of the attach-time epoch probe for an installed pipeline. This makes a
     /// clean match distinguishable from a value skew without scraping supervised stderr.
     attach_epoch_check: Mutex<Option<AttachCheck>>,
-    /// Filled after HELLO_ACK when the LKG store boot completes.
-    lkg: Mutex<Option<LkgBootReport>>,
+    /// Filled after HELLO_ACK when the MID state store boot completes.
+    storage: Mutex<Option<StoreBootReport>>,
+    /// Holds the lease-owning store for the module lifetime, even without a transform.
+    store_guard: Mutex<Option<Arc<MidStore>>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
     /// per-outcome counters (rewritten / passthrough / unavailable / raw-only fence)
     /// that let a live drive prove the transform was reached. `None` when no
     /// transform is configured.
     transform_stats: Mutex<Option<Arc<TransformStats>>>,
-    /// Filled alongside `transform_stats`: the LKG store hit/miss/get-fail/put-fail
-    /// counters (the degrade-health monitor). `None` when no transform is configured.
-    lkg_stats: Mutex<Option<Arc<LkgStats>>>,
     /// Filled alongside `transform_stats`: the per-tier transform deadline-trip
     /// counters. `None` when no transform is configured.
     deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
@@ -465,10 +476,9 @@ struct StatusView {
 impl StatusView {
     /// Health verdict for the daemon's `health.check` supervision poll.
     ///
-    /// The proxy's contract is to never fail the harness: every request path
-    /// degrades safely to raw passthrough, and the LKG store is consulted only on
-    /// that degrade path. So a failed LKG boot reduces capability (no replay) but
-    /// the proxy still serves every request. It is therefore reported as `Degraded`
+    /// The proxy's contract is to never fail the harness: every transform failure
+    /// degrades safely to raw passthrough. A state-store failure disables compaction,
+    /// but the proxy still serves every request. It is therefore reported as `Degraded`
     /// (whose default supervision action is Report), never `Failing` — a `Failing`
     /// verdict can drive the `on_failing` policy to restart or disable the module,
     /// which would take the listener down and cut the harness off from a proxy that
@@ -494,11 +504,9 @@ impl StatusView {
 
     fn health(&self) -> (HealthStatus, Option<String>) {
         // The value leg (transform plane) is the primary health axis when a transform is
-        // configured: it can be OFF while the LKG store is fine (a consumer-connect
-        // failure or a structural attach-epoch mismatch), and the old health() reflected
-        // only the store, so those cases surfaced as OK while the value leg was silently
-        // dead. Report Degraded (never Failing — the listener still serves raw, and an
-        // auto-restart would kill in-flight streams to heal an off-wire plane) with the
+        // configured. Report Degraded (never Failing, because the listener still serves
+        // raw and an auto-restart would kill in-flight streams to heal an off-wire plane)
+        // with the
         // class token FIRST so fleet tooling keys on it without parsing prose.
         if self.transform_configured {
             match self.value_leg.lock().ok().and_then(|g| *g) {
@@ -520,11 +528,15 @@ impl StatusView {
             }
         }
         // No transform configured (raw passthrough is the whole contract), or the value
-        // leg is not yet resolved: a dead LKG store is still Degraded on its own.
-        match self.lkg.lock().ok().and_then(|g| g.clone()) {
+        // leg is not yet resolved: a dead managed state store is still Degraded.
+        match self.storage.lock().ok().and_then(|g| g.clone()) {
             Some(report) if !report.ok => (
                 HealthStatus::Degraded,
-                Some(report.error.unwrap_or_else(|| "LKG store unhealthy".into())),
+                Some(
+                    report
+                        .error
+                        .unwrap_or_else(|| "state store unhealthy".into()),
+                ),
             ),
             _ => (HealthStatus::Ok, None),
         }
@@ -537,7 +549,20 @@ impl StatusView {
             .ok()
             .map(|sink| sink.state().clone())
             .unwrap_or_default();
-        let lkg = self.lkg.lock().ok().and_then(|g| g.clone());
+        let current_boot_failure_count = failure
+            .failure_count
+            .saturating_sub(self.failure_count_at_boot);
+        // The count baseline, not wall-clock ordering, proves that the latest failure
+        // belongs to this boot. System clocks may move backwards after process start.
+        let current_boot_last_failure_at_ms = (current_boot_failure_count > 0)
+            .then_some(failure.last_failure_at_ms)
+            .flatten();
+        let current_boot_last_error =
+            current_boot_last_failure_at_ms.and_then(|_| failure.last_error.clone());
+        let current_boot_last_ok_at_ms = failure
+            .last_ok_at_ms
+            .filter(|timestamp| *timestamp >= self.boot_started_at_ms);
+        let storage = self.storage.lock().ok().and_then(|g| g.clone());
         let reduce = self.reduce_stats.snapshot();
         let attach_epoch_check = self
             .attach_epoch_check
@@ -561,18 +586,33 @@ impl StatusView {
             "bound_addr": self.bound_addr,
             "capture_dir": self.capture_dir,
             "state_path": self.state_path,
+            // Legacy lifetime fields remain for compatibility. The structured blocks
+            // below make their persistence scope explicit and expose exact boot-local state.
             "failure_count": failure.failure_count,
-            "last_error": failure.last_error,
+            "last_error": failure.last_error.clone(),
             "last_failure_at_ms": failure.last_failure_at_ms,
             "last_ok_at_ms": failure.last_ok_at_ms,
-            "lkg": lkg.map(|r| json!({
+            "failure_history": {
+                "scope": "lifetime_persisted",
+                "failure_count": failure.failure_count,
+                "last_error": failure.last_error,
+                "last_failure_at_ms": failure.last_failure_at_ms,
+                "last_ok_at_ms": failure.last_ok_at_ms,
+            },
+            "current_boot": {
+                "started_at_ms": self.boot_started_at_ms,
+                "failure_count": current_boot_failure_count,
+                "last_error": current_boot_last_error,
+                "last_failure_at_ms": current_boot_last_failure_at_ms,
+                "last_ok_at_ms": current_boot_last_ok_at_ms,
+            },
+            "storage": storage.map(|r| json!({
                 "ok": r.ok,
                 "store_path": r.store_path,
                 "descriptor_source": r.descriptor_source,
                 "error": r.error,
             })),
-            // First-class value-leg (transform plane) liveness — a transform can be OFF
-            // while lkg.ok=true, so this is not inferable from the lkg block alone.
+            // First-class value-leg (transform plane) liveness.
             "transform_configured": self.transform_configured,
             "transform_installed": self.value_leg.lock().ok().and_then(|g| *g)
                 .map(|v| v == ValueLeg::Installed),
@@ -587,15 +627,6 @@ impl StatusView {
                     "raw_only_fence": raw_only_fence,
                     "last_unavailable_reason": s.last_unavailable_reason(),
                     "last_raw_only_fence_reason": s.last_raw_only_fence_reason(),
-                })
-            }),
-            "lkg_ops": self.lkg_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
-                let (hit, miss, get_fail, put_fail) = s.snapshot();
-                json!({
-                    "hit": hit,
-                    "miss": miss,
-                    "get_fail": get_fail,
-                    "put_fail": put_fail,
                 })
             }),
             "deadline_trips": self.deadline_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
@@ -658,6 +689,7 @@ async fn module_loop<R>(
     guidance_slot: &GuidanceSlot,
     reduce_sink_slot: &ReduceSinkSlot,
     usage_store: Option<UsageStore>,
+    row_versions: RowVersionTracker,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
@@ -669,138 +701,82 @@ where
         .await
         .map_err(|e| record_and_wrap(failure, format!("HELLO_ACK handshake: {e}")))?;
 
-    // The HELLO_ACK carries the resolved storage descriptor (when the daemon
-    // configures managed storage). Open the LKG store under the single-writer
-    // lease and self-check it; record the outcome in the durable failure state
-    // and the status surface. A store failure is a startup failure — the proxy
-    // cannot degrade correctly without its last-known-good store.
-    //
-    // The opened store is HELD in `_lkg_store` for the whole serve loop: it owns
-    // the single-writer lease, which must stay held for the module's lifetime (a
-    // dropped store releases the lease and would let a second writer in).
-    let (boot, lkg_store) = boot_lkg_store(&ack, config);
+    // The HELLO_ACK carries the managed storage descriptor. Open and migrate the MID
+    // sidecar under the daemon-issued single-writer lease. A failure disables only the
+    // transform plane; the loopback listener remains a raw fail-open gateway.
+    let (boot, mid_store) = boot_mid_store(&ack, config);
     if !boot.ok {
-        if let Some(err) = &boot.error {
+        if let Some(error) = &boot.error {
             if let Ok(mut sink) = failure.lock() {
-                sink.fail(format!("lkg store boot: {err}"));
+                sink.fail(format!("state store boot: {error}"));
             }
         }
     }
-    if let Ok(mut slot) = status.lkg.lock() {
+    if let Ok(mut slot) = status.storage.lock() {
         *slot = Some(boot.clone());
     }
-    // A failed LKG boot means no store → no transform pipeline (the mid sidecar shares
-    // the leased store). Mark the value leg off with its class so health surfaces it,
-    // rather than only the lkg block reflecting it. Only meaningful when a transform is
-    // configured (else raw passthrough is the whole contract).
     if !boot.ok && config.transform_target.is_some() {
-        status.set_value_leg(ValueLeg::LkgBootFailed, boot.error.clone());
+        status.set_value_leg(ValueLeg::StoreBootFailed, boot.error.clone());
+    }
+    if let Ok(mut slot) = status.store_guard.lock() {
+        *slot = mid_store.clone();
     }
 
-    // LKG boot failure is NOT fatal. The proxy's core function is forwarding, and
-    // raw passthrough still serves it; aborting here would cut the harness off from
-    // a proxy that can still forward every request (the never-fail-harness contract,
-    // and why StatusView::health reports Degraded — not Failing — for a dead store).
-    // The transform's mid sidecar shares this same store, so a dead store means no
-    // compaction either: on failure we keep the listener alive with NO transform
-    // pipeline installed (pure raw passthrough), already reported Degraded above.
-    //
-    // The opened store is HELD in `_lkg_store` for the whole serve loop: it owns the
-    // single-writer lease, which must stay held for the module's lifetime (a dropped
-    // store releases the lease and would let a second writer in). It is `None` when
-    // boot failed — there is no lease to hold in that case.
-    let _lkg_store = match lkg_store {
-        Some(store) => {
-            // Install the transform pipeline into the running proxy: open a SECOND
-            // subc connection as a CONSUMER, build a SubcTransform routing to the
-            // configured transform target, and wire it with the (shared) leased
-            // store. When no transform target is configured, the proxy stays a pure
-            // pass-through. A consumer-connect failure is NOT fatal — the proxy
-            // degrades to pass-through (better an uncompacted turn than a dead
-            // proxy), recorded in the failure state.
-            if let Some(target) = config.transform_target.as_deref() {
-                // usage_store is Some whenever a transform target is configured (both
-                // are gated on transform_target), so the transform and the proxy share
-                // the one instance.
-                let usage_for_transform = usage_store.as_ref().cloned().unwrap_or_default();
-                match install_pipeline(
-                    config,
-                    target,
-                    Arc::clone(&store),
-                    usage_for_transform,
-                    Arc::clone(&status.reduce_stats),
-                )
-                .await
-                {
-                    Ok((pipeline, deadline_stats, guidance, reduce_sink, attach)) => {
-                        status.set_attach_epoch_check(attach.clone());
-                        // A pure value skew installed the transform (magic-context
-                        // self-folds the content transition), but it means this build's
-                        // epoch expectations are stale — surface it loudly so a rebuild
-                        // is scheduled. Not a failure_count bump: the leg is healthy.
-                        if let AttachCheck::ValueSkew(diffs) = &attach {
-                            // Loud, but NOT a failure_count bump: the leg is healthy
-                            // (magic-context self-folds the content transition), the
-                            // skew only means this build's expectations are stale.
-                            // stderr is captured by subc supervision.
-                            eprintln!(
-                                "thalamus attach epoch value-skew (transform ENABLED, rebuild due): {diffs}"
-                            );
-                        }
-                        if let Ok(mut slot) = status.transform_stats.lock() {
-                            *slot = Some(pipeline.stats());
-                        }
-                        if let Ok(mut slot) = status.lkg_stats.lock() {
-                            *slot = Some(pipeline.lkg_stats());
-                        }
-                        if let Ok(mut slot) = status.deadline_stats.lock() {
-                            *slot = Some(deadline_stats);
-                        }
-                        // Fill the guidance slot BEFORE the pipeline slot. The pipeline
-                        // slot is the activation commit: once a request sees the
-                        // pipeline it can submit `g<hash>` to MC, so the guidance
-                        // provider it reads for the wire append must already be
-                        // published, or a request could submit `g<hash>` while the
-                        // append finds an empty slot (a desync). Only filled when the
-                        // smoke passed (else the transform was built without guidance
-                        // too, so `g` stays `"0"` and this stays empty — both off).
-                        if let Some(g) = guidance {
-                            if let Ok(mut slot) = guidance_slot.write() {
-                                *slot = Some(g as Arc<dyn GuidanceProvider>);
-                            }
-                        }
-                        if let Ok(mut slot) = reduce_sink_slot.write() {
-                            *slot = Some(reduce_sink as Arc<dyn ReduceSink>);
-                        }
-                        if let Ok(mut slot) = pipeline_slot.write() {
-                            *slot = Some(Arc::new(pipeline));
-                        }
-                        // The value leg is live — record it so health() reports Ok on the
-                        // transform axis (a ValueSkew still installs, so it is Installed).
-                        status.set_value_leg(ValueLeg::Installed, None);
-                    }
-                    Err(InstallFailure {
-                        leg,
-                        message,
-                        attach_check,
-                    }) => {
-                        // The transform did not install — record the CLASS so health()
-                        // surfaces the value leg as Degraded with a machine-keyable token,
-                        // instead of it being silently off with health reading Ok.
-                        if let Some(check) = attach_check {
-                            status.set_attach_epoch_check(check);
-                        }
-                        if let Ok(mut sink) = failure.lock() {
-                            sink.fail(format!("transform install failed: {message}"));
-                        }
-                        status.set_value_leg(leg, Some(message));
+    if let (Some(mids), Some(target)) = (mid_store, config.transform_target.as_deref()) {
+        let usage_for_transform = usage_store.as_ref().cloned().unwrap_or_default();
+        match install_pipeline(
+            config,
+            target,
+            mids,
+            usage_for_transform,
+            Arc::clone(&status.reduce_stats),
+            row_versions.clone(),
+        )
+        .await
+        {
+            Ok((pipeline, deadline_stats, guidance, reduce_sink, attach)) => {
+                status.set_attach_epoch_check(attach.clone());
+                if let AttachCheck::ValueSkew(diffs) = &attach {
+                    eprintln!(
+                        "thalamus attach epoch value-skew (transform ENABLED, rebuild due): {diffs}"
+                    );
+                }
+                if let Ok(mut slot) = status.transform_stats.lock() {
+                    *slot = Some(pipeline.stats());
+                }
+                if let Ok(mut slot) = status.deadline_stats.lock() {
+                    *slot = Some(deadline_stats);
+                }
+                // Guidance and the response-effect sink are published before the pipeline.
+                // The pipeline slot is the activation commit for request handling.
+                if let Some(guidance) = guidance {
+                    if let Ok(mut slot) = guidance_slot.write() {
+                        *slot = Some(guidance as Arc<dyn GuidanceProvider>);
                     }
                 }
+                if let Ok(mut slot) = reduce_sink_slot.write() {
+                    *slot = Some(reduce_sink as Arc<dyn ReduceSink>);
+                }
+                if let Ok(mut slot) = pipeline_slot.write() {
+                    *slot = Some(Arc::new(pipeline));
+                }
+                status.set_value_leg(ValueLeg::Installed, None);
             }
-            Some(store)
+            Err(InstallFailure {
+                leg,
+                message,
+                attach_check,
+            }) => {
+                if let Some(check) = attach_check {
+                    status.set_attach_epoch_check(check);
+                }
+                if let Ok(mut sink) = failure.lock() {
+                    sink.fail(format!("transform install failed: {message}"));
+                }
+                status.set_value_leg(leg, Some(message));
+            }
         }
-        None => None,
-    };
+    }
 
     loop {
         let Some(frame) = read_frame(read_half)
@@ -815,97 +791,54 @@ where
     }
 }
 
-/// Resolve the storage descriptor (daemon-provided, else a local dev fallback),
-/// open the LKG store under the single-writer lease, migrate it, and run a
-/// write/read self-check round-trip. Returns the boot report AND the opened store
-/// (which the caller must HOLD to keep the single-writer lease). On failure the
-/// store handle is `None`. Never panics.
-fn boot_lkg_store(
+/// Resolve the managed storage descriptor, open the durable MID sidecar under the
+/// single-writer lease, and apply its migrations. The returned `MidStore` owns the
+/// lease handle and must be retained for the module lifetime.
+fn boot_mid_store(
     ack: &ModuleHelloAckBody,
     config: &ModuleConfig,
-) -> (LkgBootReport, Option<Arc<LkgStore>>) {
+) -> (StoreBootReport, Option<Arc<MidStore>>) {
     let (descriptor, source) = match resolve_descriptor(ack, config) {
         Ok(resolved) => resolved,
-        Err(e) => {
+        Err(error) => {
             return (
-                LkgBootReport {
+                StoreBootReport {
                     ok: false,
                     store_path: "<invalid daemon descriptor>".into(),
                     descriptor_source: "daemon",
-                    error: Some(e),
+                    error: Some(error),
                 },
                 None,
             );
         }
     };
-    // The proxy's LKG store is sqlite (the module opens a bundled-sqlite store);
-    // a non-sqlite descriptor is reported as such and LkgStore::open rejects it.
     let store_path = match &descriptor.backend {
         StorageBackend::Sqlite { path } => path.clone(),
         other => format!("<non-sqlite backend: {}>", other.label()),
     };
-    match LkgStore::open(&descriptor) {
-        Ok(store) => {
-            // Self-check: write then read a sentinel under a reserved boot session,
-            // proving the migrated table + single-writer lease are live end-to-end.
-            //
-            // The sentinel key is UNIQUE PER BOOT (`__self_check__:<now_ms>`), NOT a
-            // fixed key. A fixed key persists across restarts, and `put`'s upsert does
-            // NOT refresh `created_at_ms`, so on any restart >SERVE_RETRY_TTL_MS after
-            // the first boot the immediate read-back would hit the serve-age bound in
-            // `get` (which deletes + returns None for an aged entry) and fail the
-            // self-check spuriously — a liveness probe must not be subject to the
-            // serve-retry TTL. A fresh per-boot key is always inserted with
-            // `created_at_ms == now`, so the read-back is always age ~0. Old per-boot
-            // sentinels are bounded by the existing per-session LRU cap + 24h TTL.
-            let now = now_ms_i64();
-            let check_key = format!("__self_check__:{now}");
-            let check = store
-                .put("__thalamus_boot__", &check_key, b"ok", 200, now)
-                .and_then(|_| store.get("__thalamus_boot__", &check_key, now));
-            match check {
-                Ok(Some(entry)) if entry.transformed == b"ok" => (
-                    LkgBootReport {
-                        ok: true,
-                        store_path,
-                        descriptor_source: source,
-                        error: None,
-                    },
-                    Some(Arc::new(store)),
-                ),
-                Ok(_) => (
-                    LkgBootReport {
-                        ok: false,
-                        store_path,
-                        descriptor_source: source,
-                        error: Some("lkg self-check read did not match write".into()),
-                    },
-                    None,
-                ),
-                Err(e) => (
-                    LkgBootReport {
-                        ok: false,
-                        store_path,
-                        descriptor_source: source,
-                        error: Some(format!("lkg self-check: {e:?}")),
-                    },
-                    None,
-                ),
-            }
-        }
-        Err(e) => (
-            LkgBootReport {
+    match MidStore::open(&descriptor) {
+        Ok(mids) => (
+            StoreBootReport {
+                ok: true,
+                store_path,
+                descriptor_source: source,
+                error: None,
+            },
+            Some(Arc::new(mids)),
+        ),
+        Err(error) => (
+            StoreBootReport {
                 ok: false,
                 store_path,
                 descriptor_source: source,
-                error: Some(format!("open store: {e:?}")),
+                error: Some(format!("open MID store: {error:?}")),
             },
             None,
         ),
     }
 }
 
-/// Resolve the LKG store descriptor. A genuinely absent daemon descriptor uses the
+/// Resolve the durable state descriptor. A genuinely absent daemon descriptor uses the
 /// local dev fallback, but a present descriptor must deserialize successfully; an
 /// invalid managed descriptor is a boot failure, not permission to open a different
 /// storage namespace.
@@ -942,16 +875,15 @@ fn now_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// Open the consumer connection to the daemon and build the transform pipeline
-/// routing to `target` (a ToolProvider module id). The mid sidecar and the LKG
-/// table SHARE the one leased sqlite store (via the LKG store's Arc), so a second
-/// open never contends the single-writer lease.
+/// Open the consumer connection and build the transform pipeline for `target`. The
+/// supplied MID sidecar owns the module's leased SQLite handle.
 async fn install_pipeline(
     config: &ModuleConfig,
     target: &str,
-    lkg: Arc<LkgStore>,
+    mids: Arc<MidStore>,
     usage_store: UsageStore,
     reduce_stats: Arc<ReduceStats>,
+    row_versions: RowVersionTracker,
 ) -> Result<
     (
         TransformPipeline,
@@ -1013,11 +945,6 @@ async fn install_pipeline(
         }
         AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
     }
-    let mids = MidStore::from_shared(lkg.shared_store()).map_err(|e| InstallFailure {
-        leg: ValueLeg::ConsumerConnectFailed,
-        message: format!("mid store open: {e:?}"),
-        attach_check: None,
-    })?;
     // One guidance cache, shared: the transform reads its frozen `g` member when it
     // builds the render_config, and the proxy forward path reads the SAME frozen block
     // to append. One request-local resolve supplies both, or the render identity and
@@ -1063,8 +990,9 @@ async fn install_pipeline(
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
-        Arc::new(mids),
+        mids,
         usage_store,
+        row_versions,
     );
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
@@ -1076,7 +1004,7 @@ async fn install_pipeline(
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
     let deadline_stats = transform.deadline_stats();
     Ok((
-        TransformPipeline::new(Box::new(transform), Some(lkg)),
+        TransformPipeline::new(Box::new(transform)),
         deadline_stats,
         guidance,
         reduce_sink,
@@ -1212,7 +1140,7 @@ async fn send_hello(
         manifest: manifest(&config.module_id),
         protocol_ver: PROTOCOL_VERSION,
         // Advertise the health.check op so the daemon supervises this module's
-        // liveness; the handler reports LKG-store health (see StatusView::health).
+        // liveness; the handler reports durable state health (see StatusView::health).
         control_ops: Some(vec![
             subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.to_string()
         ]),
@@ -1333,7 +1261,7 @@ async fn handle_control_request(
         }
         ModuleControlRequest::HealthCheck {} => {
             // The daemon polls this to supervise liveness. StatusView::health maps a
-            // dead LKG store to Degraded (never Failing, so supervision never takes
+            // dead MID store to Degraded (never Failing, so supervision never takes
             // the still-serving proxy down); the full snapshot rides `metrics`.
             let (health, detail) = status.health();
             serde_json::to_vec(&ModuleControlResponse::HealthCheck {
@@ -1511,10 +1439,8 @@ fn control_flags() -> Flags {
 
 /// The module's capability manifest: a ManagementSurface exposing `proxy.status`.
 ///
-/// Scoped per project + per session because the proxy's compaction identity is
-/// `{project_root, harness, session}` (the session-id key model). Storage
-/// `owns_schema: true` — the module owns the LKG table schema in its managed
-/// sqlite store (opened from the daemon-delivered descriptor).
+/// Scoped per project and session for route identity. Storage `owns_schema: true`
+/// because the module owns its MID and lineage tables in the managed SQLite store.
 fn manifest(module_id: &str) -> ModuleManifest {
     ModuleManifest {
         module_id: module_id.to_string(),
@@ -1595,7 +1521,7 @@ impl Error for ModuleError {}
 mod tests {
     use super::*;
 
-    fn status_with_lkg(lkg: Option<LkgBootReport>) -> StatusView {
+    fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
         let dir = std::env::temp_dir().join(format!("thalamus-health-{}", std::process::id()));
         StatusView {
             listen: "127.0.0.1:0".into(),
@@ -1603,13 +1529,15 @@ mod tests {
             capture_dir: None,
             state_path: dir.join("failure.json").display().to_string(),
             failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
+            boot_started_at_ms: 0,
+            failure_count_at_boot: 0,
             transform_configured: false,
             value_leg: Mutex::new(None),
             value_leg_detail: Mutex::new(None),
             attach_epoch_check: Mutex::new(None),
-            lkg: Mutex::new(lkg),
+            storage: Mutex::new(storage),
+            store_guard: Mutex::new(None),
             transform_stats: Mutex::new(None),
-            lkg_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -1642,10 +1570,10 @@ mod tests {
         }
     }
 
-    fn boot(ok: bool, error: Option<&str>) -> LkgBootReport {
-        LkgBootReport {
+    fn boot(ok: bool, error: Option<&str>) -> StoreBootReport {
+        StoreBootReport {
             ok,
-            store_path: "/tmp/lkg.db".into(),
+            store_path: "/tmp/state.db".into(),
             descriptor_source: "test",
             error: error.map(str::to_string),
         }
@@ -1771,44 +1699,45 @@ mod tests {
     }
 
     #[test]
-    fn health_ok_when_lkg_healthy() {
-        let (status, detail) = status_with_lkg(Some(boot(true, None))).health();
+    fn health_ok_when_store_healthy() {
+        let (status, detail) = status_with_storage(Some(boot(true, None))).health();
         assert_eq!(status, HealthStatus::Ok);
         assert!(detail.is_none());
     }
 
     #[test]
-    fn health_ok_when_lkg_not_yet_booted() {
+    fn health_ok_when_store_not_yet_booted() {
         // Before HELLO_ACK the store boot has not run; the proxy still serves, so
-        // an unfilled LKG report is Ok, not Unknown/Failing.
-        let (status, _) = status_with_lkg(None).health();
+        // an unfilled storage report is Ok, not Unknown/Failing.
+        let (status, _) = status_with_storage(None).health();
         assert_eq!(status, HealthStatus::Ok);
     }
 
     #[test]
-    fn health_degraded_never_failing_when_lkg_down() {
-        // The load-bearing invariant: a dead LKG store is Degraded (Report action),
+    fn health_degraded_never_failing_when_store_down() {
+        // The load-bearing invariant: a dead MID store is Degraded (Report action),
         // never Failing — a Failing verdict can drive the daemon's on_failing policy
         // to restart or disable the module, cutting the harness off from a proxy that
         // still serves every request via raw passthrough.
-        let (status, detail) = status_with_lkg(Some(boot(false, Some("lease contended")))).health();
+        let (status, detail) =
+            status_with_storage(Some(boot(false, Some("lease contended")))).health();
         assert_eq!(status, HealthStatus::Degraded);
         assert_eq!(detail.as_deref(), Some("lease contended"));
     }
 
     #[test]
-    fn health_degraded_when_value_leg_off_despite_lkg_ok() {
-        // The gap this fix closes: the transform plane can be OFF while the LKG store is
-        // fine (a consumer-connect failure or a structural attach-epoch mismatch), and
+    fn health_degraded_when_value_leg_off_despite_store_ok() {
+        // The transform plane can be off while durable state is healthy (for example,
+        // a consumer-connect failure or a structural attach-epoch mismatch), and
         // the old health() reflected only the store → OK while the value leg was silently
         // dead. Now a configured-but-not-installed transform is Degraded with the class
         // token FIRST (machine-keyable), never Failing.
         for (leg, tok) in [
             (ValueLeg::ConsumerConnectFailed, "consumer_connect_failed"),
             (ValueLeg::AttachEpochMismatch, "attach_epoch_mismatch"),
-            (ValueLeg::LkgBootFailed, "lkg_boot_failed"),
+            (ValueLeg::StoreBootFailed, "store_boot_failed"),
         ] {
-            let mut s = status_with_lkg(Some(boot(true, None))); // LKG healthy
+            let mut s = status_with_storage(Some(boot(true, None)));
             s.transform_configured = true;
             s.set_value_leg(leg, Some("why".into()));
             let (status, detail) = s.health();
@@ -1823,7 +1752,7 @@ mod tests {
 
     #[test]
     fn health_ok_when_value_leg_installed() {
-        let mut s = status_with_lkg(Some(boot(true, None)));
+        let mut s = status_with_storage(Some(boot(true, None)));
         s.transform_configured = true;
         s.set_value_leg(ValueLeg::Installed, None);
         let (status, detail) = s.health();
@@ -1835,7 +1764,7 @@ mod tests {
     fn health_ok_when_no_transform_configured_and_pipeline_absent() {
         // A pure passthrough deployment (no transform_target) has no value leg to be
         // off — a missing pipeline is the whole contract, not degraded.
-        let s = status_with_lkg(Some(boot(true, None))); // transform_configured = false
+        let s = status_with_storage(Some(boot(true, None))); // transform_configured = false
         let (status, _) = s.health();
         assert_eq!(status, HealthStatus::Ok);
     }
@@ -1855,8 +1784,50 @@ mod tests {
     }
 
     #[test]
+    fn status_snapshot_separates_lifetime_history_from_current_boot() {
+        let dir = std::env::temp_dir().join(format!(
+            "thalamus-failure-scope-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        let path = dir.join("failure.json");
+        let mut sink = FailureSink::open(&path);
+        sink.fail("failure from a prior boot");
+        let persisted_count = sink.state().failure_count;
+
+        let mut status = status_with_storage(None);
+        status.state_path = path.display().to_string();
+        status.failure = Arc::new(Mutex::new(sink));
+        status.boot_started_at_ms = now_ms_i64().max(0) as u64;
+        status.failure_count_at_boot = persisted_count;
+
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot["failure_history"]["scope"], "lifetime_persisted");
+        assert_eq!(snapshot["failure_history"]["failure_count"], 1);
+        assert_eq!(snapshot["current_boot"]["failure_count"], 0);
+        assert!(snapshot["current_boot"]["last_error"].is_null());
+        assert_eq!(
+            snapshot["failure_count"], 1,
+            "legacy field remains lifetime-scoped"
+        );
+
+        status
+            .failure
+            .lock()
+            .unwrap()
+            .fail("failure from this boot");
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot["failure_history"]["failure_count"], 2);
+        assert_eq!(snapshot["current_boot"]["failure_count"], 1);
+        assert_eq!(
+            snapshot["current_boot"]["last_error"],
+            "failure from this boot"
+        );
+    }
+
+    #[test]
     fn status_snapshot_exposes_attach_epoch_result() {
-        let s = status_with_lkg(Some(boot(true, None)));
+        let s = status_with_storage(Some(boot(true, None)));
         s.set_attach_epoch_check(AttachCheck::Ok);
         assert_eq!(s.snapshot()["attach_epoch_check"]["status"], "ok");
 
@@ -1878,7 +1849,7 @@ mod tests {
     }
 
     fn status_with_instances(map: Option<InstanceMap>) -> StatusView {
-        let mut s = status_with_lkg(None);
+        let mut s = status_with_storage(None);
         s.instance_map = map;
         s
     }

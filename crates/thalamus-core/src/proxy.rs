@@ -53,8 +53,9 @@ use crate::{
     identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
     instance_map::InstanceMap,
     outbound::validate_anthropic_outbound,
-    pipeline::TransformPipeline,
+    pipeline::{ForwardPlan, TransformPipeline},
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
+    tool_surface::authorized_ctx_reduce_tool,
     usage_store::UsageStore,
 };
 
@@ -294,7 +295,7 @@ pub struct ProxyState {
     pub client: UpstreamClient,
     pub capture: CaptureSink,
     pub failure: Arc<Mutex<FailureSink>>,
-    /// The transform pipeline (transform → degrade decision → LKG), behind a
+    /// The transform-or-current-raw pipeline, behind a
     /// shared slot filled AFTER the module's HELLO_ACK (the pipeline needs the
     /// leased store + the consumer connection, both available only post-handshake).
     /// While empty — and always, when no transform is configured — the proxy is a
@@ -533,18 +534,16 @@ async fn forward(
         );
     }
 
-    // Transform pipeline (opt-in): when a pipeline is configured AND the request
-    // is a compactable Anthropic request (decodable JSON carrying a session-id and
-    // a project_root), route it through the transform → degrade decision. The
-    // resulting bytes are what we forward; a successful forward is recorded as
-    // last-known-good afterward. When no pipeline is configured, or the request is
-    // not compactable, the raw body is forwarded verbatim (P0/P1 byte-honesty).
+    // Compactable Anthropic requests use the configured transform. Every unavailable,
+    // fenced, unconfigured, or non-compactable request forwards the current raw body.
     let mut forward_plan = None;
     let mut forward_bytes = body_bytes.clone();
-    // Resolve one coherent guidance hash-and-block pair for this request. The hash
-    // enters the transform identity; the block is appended uniformly to the primary
-    // forward and raw retry.
-    let mut guidance_material = GuidanceMaterial::none();
+    // `no_reduce` is the safe wire fallback for every raw, degraded, fenced, or
+    // provider-retried path. `full` is request-local and can be selected only after a
+    // healthy active transform response authorizes the destructive surface.
+    let mut no_reduce_guidance = GuidanceMaterial::none();
+    let mut requested_full_guidance = GuidanceMaterial::none();
+    let mut primary_guidance = GuidanceMaterial::none();
     let pipeline = state.pipeline.read().ok().and_then(|g| g.clone());
     if let Some(pipeline) = pipeline.as_ref() {
         if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
@@ -553,6 +552,7 @@ async fn forward(
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             if let Some(identity) = extract_identity(header_refs, &body_json) {
+                let request_reduce_tool_name = authorized_ctx_reduce_tool(&body_json);
                 // Forward raw (no compaction) when the request is not a compaction
                 // candidate: a sub-request without a project_root (e.g. title-gen), or
                 // an `Untrusted` agent classification (a subagent-marked turn whose id
@@ -565,17 +565,45 @@ async fn forward(
                 {
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
                 }
-                // Resolve before planning even when this side request has no appendable
-                // system array. The wire append may skip that shape, but the session's
-                // render identity must not alternate between a hash and `g0`.
+                // Tool presence is immutable wire evidence. If this request exposes the
+                // canonical tool but cannot carry usable full guidance, it must bypass
+                // the transform rather than report a contradictory inactive state.
+                let can_append_guidance = crate::guidance::has_appendable_system(&body_bytes);
                 let guidance = state.guidance.read().ok().and_then(|slot| slot.clone());
                 if let Some(provider) = guidance {
-                    guidance_material = provider
-                        .resolve_guidance(&identity.session_id, identity.project_root.as_deref())
+                    no_reduce_guidance = provider
+                        .resolve_guidance(
+                            &identity.session_id,
+                            identity.project_root.as_deref(),
+                            crate::GuidanceVariant::NoReduce,
+                        )
                         .await;
+                    if request_reduce_tool_name.is_some() && can_append_guidance {
+                        requested_full_guidance = provider
+                            .resolve_guidance(
+                                &identity.session_id,
+                                identity.project_root.as_deref(),
+                                crate::GuidanceVariant::Full,
+                            )
+                            .await;
+                    }
                 }
+                primary_guidance = no_reduce_guidance.clone();
+                let transform_surface_ready = reduce_surface_transform_ready(
+                    request_reduce_tool_name.is_some(),
+                    can_append_guidance,
+                    &requested_full_guidance,
+                );
+                let requested_guidance = if request_reduce_tool_name.is_some() {
+                    &requested_full_guidance
+                } else {
+                    &no_reduce_guidance
+                };
 
-                if identity.project_root.is_some() && identity.agent.is_compactable() {
+                if identity.project_root.is_some()
+                    && identity.agent.is_compactable()
+                    && transform_surface_ready
+                {
                     // The transform resolves the conversation lineage and reads the
                     // token-pressure signal under that key itself (a subagent and a
                     // post-`/clear` lineage each read their OWN fill), so usage is no
@@ -585,27 +613,29 @@ async fn forward(
                         .plan(
                             &body_bytes,
                             &identity,
-                            &body_json,
-                            &guidance_material.hash16,
-                            now_ms() as i64,
+                            &requested_guidance.hash16,
+                            request_reduce_tool_name,
                         )
                         .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
 
-                    // The exact provider-bound body includes the frozen guidance
-                    // append. Validate rewritten output only after that mutation; a
-                    // late failure becomes RawOnlyFence before metrics, decision log,
-                    // and LKG eligibility are finalized.
+                    // The exact provider-bound body includes the guidance variant selected
+                    // by the accepted surface state. A late failure becomes RawOnlyFence
+                    // before metrics, decision log, or response effects are finalized.
+                    primary_guidance = if plan.uses_full_guidance() {
+                        requested_full_guidance.clone()
+                    } else {
+                        no_reduce_guidance.clone()
+                    };
                     if plan.is_rewritten() {
-                        let candidate = append_guidance_to_body(
-                            &plan.bytes,
-                            guidance_material.block.as_deref(),
-                        );
+                        let candidate =
+                            append_guidance_to_body(&plan.bytes, primary_guidance.block.as_deref());
                         if let Err(error) = validate_anthropic_outbound(&candidate) {
                             plan.fence_to_raw(
                                 &body_bytes,
                                 format!("final outbound gate after guidance: {error}"),
                             );
+                            primary_guidance = no_reduce_guidance.clone();
                         }
                     }
                     pipeline.record_final_plan(&plan);
@@ -681,16 +711,16 @@ async fn forward(
         }
     }
 
-    // Finalize both primary and raw-retry bodies with the same frozen guidance
-    // append. The transformed primary was already validated with this exact append;
-    // the raw retry remains Claude Code's body plus the uniform session guidance.
+    // Finalize the primary with its accepted request-local surface. Raw retry always
+    // returns to no-reduce guidance, so a rejected rewrite cannot ask the model to call
+    // a destructive tool whose response will not be intercepted.
     forward_bytes = Bytes::from(append_guidance_to_body(
         &forward_bytes,
-        guidance_material.block.as_deref(),
+        primary_guidance.block.as_deref(),
     ));
     let raw_retry_bytes = Bytes::from(append_guidance_to_body(
         &body_bytes,
-        guidance_material.block.as_deref(),
+        no_reduce_guidance.block.as_deref(),
     ));
 
     // Build the upstream request: forward body (raw or transformed), headers minus
@@ -727,6 +757,11 @@ async fn forward(
             .map_err(|e| ForwardError::Upstream(format!("build upstream request: {e}")))
     };
 
+    // Local rendering and final outbound validation completed while the permit remained
+    // inside the plan. Hold it separately through response headers and any raw retry.
+    let lineage_send_permit = forward_plan
+        .as_mut()
+        .and_then(ForwardPlan::take_send_permit);
     let timeout = upstream_response_header_timeout();
     let mut upstream_resp = match tokio::time::timeout(
         timeout,
@@ -750,7 +785,7 @@ async fn forward(
         }
     };
 
-    let mut lkg_plan = forward_plan.as_ref();
+    let mut accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
     let should_raw_retry = forward_plan
         .as_ref()
@@ -784,9 +819,13 @@ async fn forward(
                 )));
             }
         };
-        // LKG and usage attribution must reflect the bytes actually forwarded.
-        lkg_plan = None;
+        // Usage and destructive effects must reflect the bytes actually accepted.
+        accepted_plan = None;
     }
+
+    // The provider has accepted request headers (and any required raw retry) in the
+    // same order as row-version admission. Response bodies stream without the gate.
+    drop(lineage_send_permit);
 
     let (resp_parts, resp_body) = upstream_resp.into_parts();
     let resp_headers = header_pairs(&resp_parts.headers);
@@ -795,13 +834,6 @@ async fn forward(
     // hand; the body streams afterward.
     if let Ok(mut sink) = state.failure.lock() {
         sink.ok();
-    }
-
-    // Record last-known-good after any raw-retry: keyed on `lkg_plan` so a rejected
-    // rewrite retried with original bytes does not store the rewritten plan (2xx gate
-    // is inside `TransformPipeline::record`).
-    if let (Some(pipeline), Some(plan)) = (pipeline.as_ref(), lkg_plan) {
-        pipeline.record(plan, resp_parts.status.as_u16(), now_ms() as i64);
     }
 
     // Stream the response back through a tee that captures the verbatim bytes and
@@ -819,7 +851,7 @@ async fn forward(
         state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
     }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        lkg_plan.and_then(|plan| {
+        accepted_plan.and_then(|plan| {
             plan.resolved_scope_key.as_ref().map(|resolved_key| {
                 (
                     store.clone(),
@@ -830,14 +862,25 @@ async fn forward(
             })
         })
     });
-    let reduce_record = forward_plan.as_ref().and_then(|plan| {
+    let reduce_record = accepted_plan.and_then(|plan| {
+        if !plan.is_active_rewrite() {
+            return None;
+        }
         let resolved_key = plan.resolved_scope_key.as_ref()?;
+        let expected_tool_name = plan.authorized_reduce_tool_name.as_ref()?;
         state
             .reduce_sink
             .read()
             .ok()
             .and_then(|slot| slot.clone())
-            .map(|sink| (sink, Arc::clone(&state.reduce_stats), resolved_key.clone()))
+            .map(|sink| {
+                (
+                    sink,
+                    Arc::clone(&state.reduce_stats),
+                    resolved_key.clone(),
+                    expected_tool_name.clone(),
+                )
+            })
     });
     let tee = TeeBody::new(
         resp_body,
@@ -863,8 +906,17 @@ async fn forward(
         response = response.header(name, value);
     }
     response
-        .body(ProxyBody::Tee(tee))
+        .body(ProxyBody::Tee(Box::new(tee)))
         .map_err(|e| ForwardError::Upstream(format!("build client response: {e}")))
+}
+
+fn reduce_surface_transform_ready(
+    tool_present: bool,
+    can_append_guidance: bool,
+    full_guidance: &GuidanceMaterial,
+) -> bool {
+    !tool_present
+        || (can_append_guidance && full_guidance.block.is_some() && full_guidance.hash16 != "0")
 }
 
 fn request_body_limit_bytes() -> usize {
@@ -1033,7 +1085,7 @@ fn bad_gateway(reason: &str) -> Response<ProxyBody> {
 /// The response body type the proxy returns: either a streaming tee of the
 /// upstream body, or a fixed error body.
 pub enum ProxyBody {
-    Tee(TeeBody<Incoming>),
+    Tee(Box<TeeBody<Incoming>>),
     Fixed(Full<Bytes>),
 }
 
@@ -1048,7 +1100,7 @@ impl Body for ProxyBody {
         // Safety-free projection: both variants are Unpin (Incoming and Full are
         // Unpin), so we can match on the mutable reference directly.
         match self.get_mut() {
-            ProxyBody::Tee(tee) => Pin::new(tee).poll_frame(cx),
+            ProxyBody::Tee(tee) => Pin::new(tee.as_mut()).poll_frame(cx),
             ProxyBody::Fixed(full) => Pin::new(full)
                 .poll_frame(cx)
                 .map_err(|never| match never {}),
@@ -1068,6 +1120,8 @@ const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
 /// A response body that passes upstream frames through to the client while
 /// accumulating a bounded verbatim copy, flushing the response capture on
 /// end-of-stream.
+type ReduceRecord = (Arc<dyn ReduceSink>, Arc<ReduceStats>, String, String);
+
 pub struct TeeBody<B = Incoming> {
     upstream: B,
     /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
@@ -1090,7 +1144,7 @@ pub struct TeeBody<B = Incoming> {
     usage_record: Option<(UsageStore, String, u64, u64)>,
     /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
     /// EOF. The module worker performs all daemon IPC asynchronously.
-    reduce_record: Option<(Arc<dyn ReduceSink>, Arc<ReduceStats>, String)>,
+    reduce_record: Option<ReduceRecord>,
 }
 
 enum StreamOutcome {
@@ -1106,7 +1160,7 @@ impl<B> TeeBody<B> {
         status: u16,
         resp_headers: Vec<(String, String)>,
         usage_record: Option<(UsageStore, String, u64, u64)>,
-        reduce_record: Option<(Arc<dyn ReduceSink>, Arc<ReduceStats>, String)>,
+        reduce_record: Option<ReduceRecord>,
     ) -> Self {
         Self {
             upstream,
@@ -1138,7 +1192,7 @@ impl<B> TeeBody<B> {
     }
 
     fn schedule_reduce_interception(&self) {
-        let Some((sink, stats, conversation_key)) = &self.reduce_record else {
+        let Some((sink, stats, conversation_key, expected_tool_name)) = &self.reduce_record else {
             return;
         };
         if self.body_len != self.accumulated.len() {
@@ -1154,6 +1208,7 @@ impl<B> TeeBody<B> {
         let sink = Arc::clone(sink);
         let stats = Arc::clone(stats);
         let conversation_key = conversation_key.clone();
+        let expected_tool_name = expected_tool_name.clone();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             stats.record_parse_failure("Tokio runtime unavailable at response EOF");
             return;
@@ -1173,7 +1228,7 @@ impl<B> TeeBody<B> {
                     return;
                 }
             };
-            let calls = match parse_reduce_calls(sse) {
+            let calls = match parse_reduce_calls(sse, &expected_tool_name) {
                 Ok(calls) => calls,
                 Err(error) => {
                     stats.record_parse_failure(format!("Anthropic SSE parse: {error}"));
@@ -1320,6 +1375,20 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn advertised_reduce_tool_bypasses_transform_until_full_guidance_is_usable() {
+        let absent = GuidanceMaterial::none();
+        let full = GuidanceMaterial {
+            hash16: "0123456789abcdef".to_string(),
+            block: Some(br#"{"type":"text","text":"full"}"#.to_vec()),
+        };
+
+        assert!(reduce_surface_transform_ready(false, false, &absent));
+        assert!(!reduce_surface_transform_ready(true, true, &absent));
+        assert!(!reduce_surface_transform_ready(true, false, &full));
+        assert!(reduce_surface_transform_ready(true, true, &full));
     }
 
     #[test]
@@ -1633,7 +1702,6 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
         use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1645,23 +1713,35 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(StdMutex::new(Vec::new())),
         );
+        let row_versions = crate::RowVersionTracker::default();
+        let gate_was_held = Arc::new(StdMutex::new(Vec::new()));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_port = listener.local_addr().unwrap().port();
         let calls_server = calls.clone();
+        let rows_server = row_versions.clone();
+        let gate_checks_server = Arc::clone(&gate_was_held);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let calls = calls_server.clone();
+                let rows = rows_server.clone();
+                let gate_checks = Arc::clone(&gate_checks_server);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                         let calls = calls.clone();
+                        let rows = rows.clone();
+                        let gate_checks = Arc::clone(&gate_checks);
                         async move {
                             let n = calls.0.fetch_add(1, Ordering::Relaxed);
                             let body = req.into_body().collect().await.unwrap().to_bytes();
                             calls.1.lock().unwrap().push(body.to_vec());
+                            gate_checks
+                                .lock()
+                                .unwrap()
+                                .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
                             let status = if n == 0 { 400 } else { 200 };
                             Ok::<_, Infallible>(
                                 Response::builder()
@@ -1679,10 +1759,11 @@ mod tests {
             }
         });
 
-        struct RewriteOnce;
+        struct RewriteOnce(crate::RowVersionTracker);
         #[async_trait]
         impl Transform for RewriteOnce {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
+                let (_, send_permit) = self.0.admit("sess-retry", 1).await;
                 let rewritten = String::from_utf8(input.body.clone())
                     .unwrap()
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
@@ -1691,24 +1772,16 @@ mod tests {
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
                     resolved_conversation_key: Some("sess-retry".to_string()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: Some(1),
+                    send_permit: Some(send_permit),
                 }
             }
         }
 
-        let store_dir = temp_capture_dir("lkg-retry");
-        let descriptor = StorageDescriptor {
-            module_id: "thalamus".to_string(),
-            storage_namespace: "thalamus".to_string(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: store_dir.join("store.db").to_string_lossy().into_owned(),
-            },
-        };
-        let lkg = Arc::new(crate::lkg::LkgStore::open(&descriptor).unwrap());
-        let pipeline = Arc::new(TransformPipeline::new(
-            Box::new(RewriteOnce),
-            Some(Arc::clone(&lkg)),
-        ));
+        let pipeline = Arc::new(TransformPipeline::new(Box::new(RewriteOnce(
+            row_versions.clone(),
+        ))));
         let slot = empty_pipeline_slot();
         *slot.write().unwrap() = Some(pipeline);
 
@@ -1769,15 +1842,12 @@ mod tests {
         );
         assert_ne!(bodies[0], raw_body.to_vec());
         assert_eq!(bodies[1], raw_body.to_vec());
-        let hash = crate::lkg::identity_hash(raw_body);
-        assert!(
-            lkg.get("sess-retry", &hash, now_ms() as i64)
-                .unwrap()
-                .is_none(),
-            "rejected rewrite must not be recorded as LKG"
+        assert_eq!(
+            *gate_was_held.lock().unwrap(),
+            vec![true, true],
+            "the exact-lineage gate must cover both the rejected rewrite and raw retry"
         );
         let _ = fs::remove_dir_all(capture_dir);
-        let _ = fs::remove_dir_all(store_dir);
     }
 
     #[tokio::test]
@@ -1932,6 +2002,7 @@ data: {"type":"message_stop"}
                 sink.clone(),
                 Arc::clone(&stats),
                 "parent␟agent␟7".to_string(),
+                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
             )),
         );
         tee.collect().await.unwrap();
@@ -1979,7 +2050,12 @@ data: {"type":"message_stop"}
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             None,
-            Some((sink.clone(), Arc::clone(&stats), "scope".to_string())),
+            Some((
+                sink.clone(),
+                Arc::clone(&stats),
+                "scope".to_string(),
+                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+            )),
         );
         tee.collect().await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -2007,7 +2083,12 @@ data: {"type":"message_stop"}
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             None,
-            Some((sink.clone(), Arc::clone(&stats), "scope".to_string())),
+            Some((
+                sink.clone(),
+                Arc::clone(&stats),
+                "scope".to_string(),
+                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+            )),
         );
         assert!(tee.collect().await.is_err());
         assert!(sink.0.lock().unwrap().is_empty());
@@ -2031,7 +2112,12 @@ data: {"type":"message_stop"}
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             None,
-            Some((sink.clone(), Arc::clone(&stats), "scope".to_string())),
+            Some((
+                sink.clone(),
+                Arc::clone(&stats),
+                "scope".to_string(),
+                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+            )),
         );
         tee.collect().await.unwrap();
 

@@ -1,12 +1,8 @@
-//! The transform boundary — the seam the compaction transform wires into.
+//! The transport-neutral boundary for an external context transform.
 //!
-//! The proxy forwards a request either verbatim or rewritten. This trait is where
-//! that decision is made. In this milestone the only implementation is the
-//! IDENTITY transform (always declines to rewrite); later work replaces it with a
-//! real route to an external compaction transform over the module's downstream
-//! connection. Isolating it as a trait means the degrade logic (last-known-good
-//! replay) can be built and tested against a controllable transform now, without
-//! waiting on the external transform or its codec.
+//! The gateway forwards either the transform's complete output or the current raw
+//! request. Keeping this trait in the core crate makes transform outages and integrity
+//! fences testable without any daemon or wire dependency.
 
 use async_trait::async_trait;
 
@@ -43,18 +39,44 @@ pub struct TransformInput {
     /// Request-local frozen guidance hash resolved by the proxy, or `"0"`.
     /// The proxy appends the block from the same resolution result.
     pub guidance_hash16: String,
+    /// Whether this exact provider request advertises one canonical `ctx_reduce`
+    /// definition. Missing or malformed tool surfaces fail closed to false.
+    pub tool_present: bool,
 }
 
 /// The transform's forwarding decision and scope resolution. `conversation_key` is
-/// the best-effort scope used only for LKG lookup, with the bare session id as pipeline
-/// fallback. `resolved_conversation_key` is present only after this request completed
-/// atomic lineage resolution; usage, instance mapping, and destructive response effects
-/// must use that exact key and skip work when it is absent.
-#[derive(Debug, Clone)]
+/// best-effort diagnostic scope, with the bare session id as pipeline fallback.
+/// `resolved_conversation_key` is present only after this request completed atomic
+/// lineage resolution; usage, instance mapping, and destructive response effects must
+/// use that exact key and skip work when it is absent.
+#[derive(Debug)]
 pub struct TransformResult {
     pub outcome: TransformOutcome,
     pub conversation_key: Option<String>,
     pub resolved_conversation_key: Option<String>,
+    /// Request-local reduce-surface state returned by the transform. Old binaries may
+    /// omit it and are treated as inactive only while the reduce tool is absent.
+    pub surface_state: TransformSurfaceState,
+    /// Durable transform row generation. Required with an explicit reduce-surface
+    /// state; old inactive responses may omit it.
+    pub row_version: Option<u64>,
+    /// Exact-lineage admission acquired before local rendering for this generation.
+    /// Public because the subc-backed transform is implemented in the sibling module
+    /// crate; [`TransformPipeline`](crate::TransformPipeline) validates its coherence
+    /// with the reported row version and resolved key before forwarding.
+    #[doc(hidden)]
+    pub send_permit: Option<crate::LineageSendPermit>,
+}
+
+/// The transform's exact request-local reduce-surface output state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformSurfaceState {
+    /// The request did not expose the reduce tool; no tags or reduce effects are active.
+    Inactive,
+    /// Coordinated hard transition. The output is deliberately untagged.
+    Transition,
+    /// Steady-state tagged output with the authorized reduce surface active.
+    Active,
 }
 
 /// The transform's decision for one request.
@@ -62,25 +84,18 @@ pub struct TransformResult {
 pub enum TransformOutcome {
     /// Forward these (transformed) bytes instead of the raw request.
     Rewritten(Vec<u8>),
-    /// The transform is healthy but declined to change this request; forward it
-    /// verbatim. (Under the identity transform this is always the outcome.)
+    /// The transform is healthy but declined to change this request; forward it verbatim.
     Passthrough,
-    /// The transform is unavailable (route down / errored). Carries a readable
-    /// reason for the durable failure state. The proxy must degrade by replaying
-    /// last-known-good if present, else forwarding raw — never fail.
+    /// The transform is unavailable (route down / errored). Carries a readable reason
+    /// for diagnostics. The gateway forwards the current raw request.
     Unavailable(String),
-    /// The transform service answered, but its response failed a structural,
-    /// encoding, or response-integrity fence. This is not a route outage: the only
-    /// safe answer is to forward the CURRENT RAW request and bypass last-known-good
-    /// entirely, because a stored transform for the same request identity may be stale
-    /// relative to the service's durable state.
+    /// The transform service answered, but its response failed a structural, encoding,
+    /// or response-integrity fence. The only safe answer is the current raw request.
     RawOnlyFence(String),
 }
 
 impl TransformOutcome {
-    /// True when the outcome came from a HEALTHY transform (a real decision about
-    /// what to forward), as opposed to the degrade signal. Only healthy outcomes
-    /// are eligible to be written to the last-known-good store.
+    /// True when the outcome came from a healthy transform rather than a degrade signal.
     pub fn is_healthy(&self) -> bool {
         matches!(self, Self::Rewritten(_) | Self::Passthrough)
     }
@@ -128,6 +143,9 @@ impl Transform for IdentityTransform {
             outcome: TransformOutcome::Passthrough,
             conversation_key: None,
             resolved_conversation_key: None,
+            surface_state: TransformSurfaceState::Inactive,
+            row_version: None,
+            send_permit: None,
         }
     }
 }
@@ -146,6 +164,7 @@ mod tests {
                 agent_id: None,
                 project_root: Some("/w/p".to_string()),
                 guidance_hash16: "0".to_string(),
+                tool_present: false,
             })
             .await;
         assert_eq!(result.outcome, TransformOutcome::Passthrough);

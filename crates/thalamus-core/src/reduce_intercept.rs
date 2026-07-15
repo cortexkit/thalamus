@@ -1,7 +1,7 @@
 //! Response-stream interception for the agent-directed `ctx_reduce` tool.
 //!
-//! `ctx_reduce` lets the model mark spent, tagged context discardable so the next
-//! compaction pass drops it. On the Claude Code leg it is a REGISTERED-BUT-INERT MCP
+//! `ctx_reduce` lets the model mark spent, tagged context discardable for a later
+//! eligible transform pass. On the Claude Code leg it is a registered-but-inert MCP
 //! tool: the subc shim answers every call with a fixed constant ack (it cannot know the
 //! calling lineage, so it must not carry the destructive effect), and the real effect
 //! rides HERE. The gateway already tees every response body; this module reads the
@@ -18,25 +18,16 @@
 //! as a durable command identity; the server records it atomically with the append, making
 //! outcome-unknown retries safe even after the original drop has been consumed.
 //!
-//! Name matching is by STABLE SUFFIX (`magic-context_ctx_reduce`), tolerating any
-//! `mcp__<server-key>__` prefix: the suffix is layer-1 of the subc-mcp name
-//! (`{module_id}_{tool}`, module-owned, never user-editable), while the middle
-//! server-key segment lives in the user's `~/.claude.json` and is only convention-pinned
-//! to `subc`. Suffix-matching means a hand-renamed MCP server entry still reduces instead
-//! of silently no-opping.
+//! The parser accepts only the exact tool name authorized from this request's canonical
+//! `tools` entry. A renamed, stale, or schema-drifted surface cannot trigger an effect.
 
+use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
 };
 
-use serde::Deserialize;
-
-/// The stable, module-owned suffix of the registered `ctx_reduce` tool name. The full
-/// canonical name on a standard install is `mcp__subc__magic-context_ctx_reduce`; only
-/// this suffix is guaranteed stable (the `mcp__<server-key>__` prefix can drift if the
-/// user renames the MCP server entry).
-pub const REDUCE_TOOL_SUFFIX: &str = "magic-context_ctx_reduce";
+/// Parsing limits for one semantically complete response stream.
 const MAX_REDUCE_CALLS_PER_RESPONSE: usize = 16;
 const MAX_COMMAND_ID_BYTES: usize = 128;
 const MAX_DROP_ARGUMENT_BYTES: usize = 4 * 1024;
@@ -52,8 +43,8 @@ pub const REDUCE_DROP_ARG: &str = "drop";
 /// diagnostics/correlation) and the raw drop-range string exactly as the model emitted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReduceCall {
-    /// The `tool_use` block id (e.g. `toolu_01...`). Kept for decision-log correlation;
-    /// NOT used for dedup (dedup is on conversation_key + canonicalized ranges).
+    /// The `tool_use` block id (e.g. `toolu_01...`), used as the durable command id
+    /// for idempotent delivery under one exact conversation lineage.
     pub tool_use_id: String,
     /// The raw value of the `drop` argument, verbatim (e.g. `"3-5,9"`). Empty when the
     /// model emitted the tool with no/empty `drop` — the caller may skip enqueuing those.
@@ -182,17 +173,10 @@ impl ReduceStats {
     }
 }
 
-/// Whether `name` is the `ctx_reduce` tool, tolerating any `mcp__<server-key>__` prefix.
-///
-/// Matches on the module-owned suffix so a renamed MCP server entry still resolves. The
-/// suffix is required to sit at a name boundary (start of string or right after a `_`
-/// separator) so an unrelated tool that merely ends in the same characters cannot match.
-pub fn is_reduce_tool(name: &str) -> bool {
-    match name.strip_suffix(REDUCE_TOOL_SUFFIX) {
-        // Exact match (no prefix) or the suffix follows the `__` namespace separator.
-        Some(prefix) => prefix.is_empty() || prefix.ends_with("__"),
-        None => false,
-    }
+/// Whether a response tool name exactly matches the definition authorized by the
+/// corresponding provider request.
+pub fn is_reduce_tool(name: &str, expected_name: &str) -> bool {
+    name == expected_name
 }
 
 // ---- Anthropic streaming SSE event shapes (only the fields we read) --------------------
@@ -236,6 +220,7 @@ struct PendingBlock {
 
 /// The `drop` argument shape once the assembled tool input JSON is parsed.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReduceInput {
     #[serde(default)]
     drop: Option<String>,
@@ -248,7 +233,7 @@ struct ReduceInput {
 /// invalid tool input, or unknown event kind rejects the entire interception. The
 /// provider response is still forwarded unchanged; only the side effect is skipped.
 /// Input must already be decompressed.
-pub fn parse_reduce_calls(sse: &str) -> Result<Vec<ReduceCall>, String> {
+pub fn parse_reduce_calls(sse: &str, expected_tool_name: &str) -> Result<Vec<ReduceCall>, String> {
     use std::collections::HashMap;
 
     let mut pending: HashMap<u64, PendingBlock> = HashMap::new();
@@ -285,7 +270,12 @@ pub fn parse_reduce_calls(sse: &str) -> Result<Vec<ReduceCall>, String> {
                         line_index + 1
                     ));
                 };
-                if block.kind == "tool_use" && block.name.as_deref().is_some_and(is_reduce_tool) {
+                if block.kind == "tool_use"
+                    && block
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| is_reduce_tool(name, expected_tool_name))
+                {
                     let tool_use_id = block.id.filter(|id| !id.is_empty()).ok_or_else(|| {
                         format!(
                             "ctx_reduce content_block_start at line {} has no tool id",
@@ -431,28 +421,26 @@ mod tests {
         let decoded = crate::cache_probe::decode_body(&body, encoding.as_deref())
             .expect("decode captured response body");
         let sse = std::str::from_utf8(&decoded).expect("decoded response must be UTF-8");
-        parse_reduce_calls(sse).expect("captured response must be a complete Anthropic stream");
+        parse_reduce_calls(sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+            .expect("captured response must be a complete Anthropic stream");
     }
 
     #[test]
-    fn matcher_accepts_canonical_and_renamed_prefixes() {
-        // Canonical standard-install name.
-        assert!(is_reduce_tool("mcp__subc__magic-context_ctx_reduce"));
-        // Hand-renamed MCP server entry: prefix differs, suffix holds.
-        assert!(is_reduce_tool("mcp__myserver__magic-context_ctx_reduce"));
-        // Bare suffix (defensive; no MCP prefix).
-        assert!(is_reduce_tool("magic-context_ctx_reduce"));
-    }
-
-    #[test]
-    fn matcher_rejects_other_tools_and_near_misses() {
-        assert!(!is_reduce_tool("mcp__subc__magic-context_ctx_search"));
-        assert!(!is_reduce_tool("mcp__subc__magic-context_ctx_memory"));
-        assert!(!is_reduce_tool("Read"));
-        // A tool whose name merely ENDS in the characters but not at a `_` boundary must
-        // not match (guards against `..._notreallymagic-context_ctx_reduce` collisions —
-        // the char right before the suffix is not part of a `__` separator).
-        assert!(!is_reduce_tool("xmagic-context_ctx_reduce"));
+    fn matcher_accepts_only_the_request_authorized_exact_name() {
+        let expected = crate::tool_surface::CTX_REDUCE_TOOL_NAME;
+        assert!(is_reduce_tool(expected, expected));
+        for other in [
+            "mcp__myserver__magic-context_ctx_reduce",
+            "magic-context_ctx_reduce",
+            "mcp__subc__magic-context_ctx_search",
+            "Read",
+            "xmagic-context_ctx_reduce",
+        ] {
+            assert!(
+                !is_reduce_tool(other, expected),
+                "unexpected match for {other}"
+            );
+        }
     }
 
     /// Build a streamed tool_use block the way Anthropic emits it: a start event, the
@@ -486,7 +474,7 @@ mod tests {
             "mcp__subc__magic-context_ctx_reduce",
             &["{\"", "drop", "\":", " \"3-5", ",9\"}"],
         );
-        let calls = parse_reduce_calls(&sse).unwrap();
+        let calls = parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME).unwrap();
         assert_eq!(
             calls,
             vec![ReduceCall {
@@ -500,7 +488,11 @@ mod tests {
     fn ignores_non_reduce_tool_uses() {
         // A `Read` tool call must not be mistaken for a reduce call.
         let sse = stream_tool_use(1, "toolu_read", "Read", &["{\"file_path\":\"/x\"}"]);
-        assert!(parse_reduce_calls(&sse).unwrap().is_empty());
+        assert!(
+            parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -513,7 +505,11 @@ mod tests {
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}}\n\n",
             "data: {\"type\":\"message_stop\"}\n\n",
         );
-        assert!(parse_reduce_calls(sse).unwrap().is_empty());
+        assert!(
+            parse_reduce_calls(sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -521,7 +517,7 @@ mod tests {
         // A `Read` at index 1 and a reduce at index 2, deltas interleaved by index —
         // the parser must key accumulation on index and only emit the reduce.
         let sse = concat_interleaved();
-        let calls = parse_reduce_calls(&sse).unwrap();
+        let calls = parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].drop_ranges_raw, "1,2-4");
     }
@@ -563,7 +559,8 @@ mod tests {
             "mcp__subc__magic-context_ctx_reduce",
             &["{}"],
         );
-        let error = parse_reduce_calls(&sse).unwrap_err();
+        let error =
+            parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME).unwrap_err();
         assert!(error.contains("no drop argument"), "{error}");
     }
 
@@ -573,16 +570,27 @@ mod tests {
             r#"{{"drop":"{}"}}"#,
             "1".repeat(MAX_DROP_ARGUMENT_BYTES + 1)
         );
-        let sse = stream_tool_use(0, "toolu_big", REDUCE_TOOL_SUFFIX, &[&input]);
-        assert!(parse_reduce_calls(&sse).unwrap_err().contains("drop limit"));
+        let sse = stream_tool_use(
+            0,
+            "toolu_big",
+            crate::tool_surface::CTX_REDUCE_TOOL_NAME,
+            &[&input],
+        );
+        assert!(
+            parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+                .unwrap_err()
+                .contains("drop limit")
+        );
     }
 
     #[test]
     fn unknown_event_rejects_the_entire_interception() {
         let sse = "data: {\"type\":\"future_destructive_event\"}\n\ndata: {\"type\":\"message_stop\"}\n\n";
-        assert!(parse_reduce_calls(sse)
-            .unwrap_err()
-            .contains("unsupported Anthropic SSE event"));
+        assert!(
+            parse_reduce_calls(sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+                .unwrap_err()
+                .contains("unsupported Anthropic SSE event")
+        );
     }
 
     #[test]
@@ -599,6 +607,6 @@ mod tests {
         sse.push_str("data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_cut\",\"name\":\"mcp__subc__magic-context_ctx_reduce\"}}\n");
         sse.push_str("data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"drop\"}\n");
 
-        assert!(parse_reduce_calls(&sse).is_err());
+        assert!(parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME).is_err());
     }
 }

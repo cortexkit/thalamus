@@ -1,9 +1,8 @@
 //! Durable persistence for the per-session mid sidecar.
 //!
 //! Holds one row per session: the pinned per-message identities (as JSON) and the
-//! next free monotonic ordinal. Shares the module's single leased
-//! [`SqliteStore`] with the LKG table (an Arc) — opening a second store would
-//! contend the single-writer lease.
+//! next free monotonic ordinal. Owns the module's leased [`SqliteStore`], retaining
+//! the writer lease for its lifetime.
 //!
 //! The pin is first-seen-authoritative: [`MidStore::assign_and_persist`] loads
 //! the prior pins, runs the pure [`assign_mids`] common-prefix match, and writes
@@ -13,7 +12,7 @@
 
 use std::sync::Arc;
 
-use cortexkit_store::{Migration, SqliteStore, StoreError};
+use cortexkit_store::{Migration, SqliteStore, StorageDescriptor, StoreError};
 use rusqlite::{types::Type, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,7 +24,7 @@ use crate::mid::assign::{
 };
 
 /// The outcome of resolving a request's lineage: the composite conversation key to
-/// use for EVERY per-conversation store (LKG, mids, usage) and the MC bind, the
+/// use for durable message identity, usage, and the MC bind, the
 /// assigned mids for this pass, the resolved epoch, and whether this request was a
 /// lineage switch (a `/clear` / native-compaction that minted a new epoch).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,10 +37,10 @@ pub struct ResolvedLineage {
 
 const MID_NAMESPACE: &str = "mid";
 
-/// Rows in `mid_sidecar` / `lineage_epoch` whose `updated_at_ms` is older than this
-/// may be evicted by [`MidStore::evict_stale_rows`]. Active sessions refresh on every
-/// assign; only long-idle keys are removed.
-pub const MID_STALE_ROW_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+// MID high-water marks and lineage epochs are durable identity state. They must not
+// be deleted independently: a missing row defaults to zero, which could reuse an old
+// conversation key or message ordinal. Any future retention policy must retire the
+// complete bare-session group atomically behind a new epoch.
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -79,10 +78,18 @@ const MIGRATIONS: &[Migration] = &[
         // displaced from its position (spinner side-request swap, prefix truncation)
         // keeps its retired pin here so byte-identical content returning at the SAME
         // position recovers its original ordinal instead of re-minting. Rides the
-        // sidecar row so eviction/restart behavior is inherited. Existing rows get
-        // an empty history.
+        // sidecar row so restart behavior is inherited. Existing rows get an empty
+        // history.
         statements: "
         ALTER TABLE mid_sidecar ADD COLUMN history_json TEXT NOT NULL DEFAULT '[]';
+    ",
+    },
+    Migration {
+        version: 4,
+        // Transform output depends on durable Magic Context state that is not encoded
+        // in the raw request. Cached output can therefore resurrect removed context.
+        statements: "
+        DROP TABLE IF EXISTS lkg;
     ",
     },
 ];
@@ -155,6 +162,12 @@ pub struct MidStore {
 }
 
 impl MidStore {
+    /// Open the module's leased store and apply the MID migrations. The returned sidecar
+    /// owns the store handle and therefore retains the single-writer lease.
+    pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
+        Self::from_shared(Arc::new(cortexkit_store::open_sqlite(descriptor)?))
+    }
+
     /// Attach the mid sidecar to an already-open shared store, applying its
     /// migration. The store's single-writer lease is held by whoever opened it.
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
@@ -267,8 +280,8 @@ impl MidStore {
             // ~0, nowhere near `prior_len - 1`). No same-key event drops ONLY prior's last
             // message while preserving all the rest — except a side-request over a live
             // conversation (or a genuine edit of the last message, which is also safe to
-            // keep on-lineage: the edited message gets a fresh mid, prefix identity is
-            // preserved, and exact LKG hashing prevents any wrong replay). So do NOT bump.
+            // keep on-lineage: the edited message gets a fresh mid while prefix identity remains
+            // preserved). So do NOT bump.
             //
             // The `prior_len >= 2` floor is load-bearing: at `prior_len == 1`,
             // `match_len == prior_len - 1` is `match_len == 0` = TOTAL divergence (`[A]` to
@@ -337,12 +350,8 @@ impl MidStore {
     /// The current conversation key WITHOUT switch-detection — a read-only lookup of
     /// the session's current epoch composed into the key.
     ///
-    /// Used on the degrade path where the body could NOT be decoded (so there are no
-    /// fingerprints to run `match_len` against, and thus no switch to detect): the
-    /// request still needs a stable key to look up its last-known-good under, and the
-    /// CURRENT lineage's key is exactly right — a decode failure is a same-turn retry
-    /// or a malformed body, never a lineage switch (a switch requires a valid array to
-    /// compare). Never mutates the epoch.
+    /// Used for best-effort diagnostics on pre-lineage failures where no fingerprints
+    /// exist for switch detection. Never mutates the epoch.
     pub fn current_conversation_key(
         &self,
         session_id: &str,
@@ -357,47 +366,6 @@ impl MidStore {
     /// The pinned entries for a conversation key (for tests / observability).
     pub fn pins(&self, key: &str) -> Result<Vec<PinnedMid>, StoreError> {
         self.store.with_conn(|conn| load_pins(conn, key))
-    }
-
-    /// Delete `mid_sidecar` and `lineage_epoch` rows untouched longer than
-    /// [`MID_STALE_ROW_TTL_MS`]. Callers pass `protect_session_ids` so a session's
-    /// current epoch row is never removed while that session is still live on this
-    /// proxy (the epoch row is keyed by bare `session_id`).
-    pub fn evict_stale_rows(
-        &self,
-        now_ms: i64,
-        protect_session_ids: &[&str],
-    ) -> Result<(usize, usize), StoreError> {
-        let cutoff = now_ms.saturating_sub(MID_STALE_ROW_TTL_MS);
-        self.store.with_conn(|conn| {
-            let mut mid_deleted = 0usize;
-            let mut epoch_deleted = 0usize;
-            let mut stmt =
-                conn.prepare("SELECT session_id FROM mid_sidecar WHERE updated_at_ms < ?1")?;
-            let stale_keys: Vec<String> = stmt
-                .query_map([cutoff], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for key in stale_keys {
-                conn.execute("DELETE FROM mid_sidecar WHERE session_id = ?1", (&key,))?;
-                mid_deleted += 1;
-            }
-            let mut stmt =
-                conn.prepare("SELECT session_id FROM lineage_epoch WHERE updated_at_ms < ?1")?;
-            let stale_sessions: Vec<String> = stmt
-                .query_map([cutoff], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for session_id in stale_sessions {
-                if protect_session_ids.contains(&session_id.as_str()) {
-                    continue;
-                }
-                conn.execute(
-                    "DELETE FROM lineage_epoch WHERE session_id = ?1",
-                    (&session_id,),
-                )?;
-                epoch_deleted += 1;
-            }
-            Ok((mid_deleted, epoch_deleted))
-        })
     }
 }
 
@@ -592,6 +560,35 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn migration_removes_retired_transform_output_cache() {
+        let db = temp_store("retired-transform-cache");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE lkg (
+                    session_id TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    body BLOB NOT NULL
+                );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        MidStore::from_shared(Arc::clone(&db)).unwrap();
+
+        let remains: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'lkg'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(remains, 0, "retired transform output cache must be deleted");
     }
 
     #[test]
@@ -1080,46 +1077,6 @@ mod tests {
     }
 
     #[test]
-    fn evict_stale_rows_drops_idle_keys_but_keeps_protected_epoch() {
-        let shared = temp_store("evict-stale");
-        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
-        let stale_ms = 1_000_i64;
-        let fresh_ms = stale_ms + MID_STALE_ROW_TTL_MS + 1;
-        shared
-            .with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, updated_at_ms) \
-                     VALUES (?1, 0, '[]', ?2)",
-                    ("dead-key", stale_ms),
-                )?;
-                conn.execute(
-                    "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
-                     VALUES ('dead-session', 0, ?1)",
-                    (stale_ms,),
-                )?;
-                conn.execute(
-                    "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
-                     VALUES ('live-session', 3, ?1)",
-                    (stale_ms,),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-
-        store
-            .resolve_and_assign_fps("live-session", None, &fps(&["a"]), fresh_ms)
-            .unwrap();
-        let (mid_del, epoch_del) = store.evict_stale_rows(fresh_ms, &["live-session"]).unwrap();
-        assert_eq!(mid_del, 1);
-        assert_eq!(epoch_del, 1, "only unprotected stale epoch rows go");
-        let epoch = shared
-            .with_conn(|conn| load_epoch(conn, "live-session"))
-            .unwrap();
-        assert_eq!(epoch, 3);
-        assert!(store.pins("dead-key").unwrap().is_empty());
-    }
-
-    #[test]
     fn assigns_and_persists_across_passes() {
         let store = MidStore::from_shared(temp_store("persist")).unwrap();
         let t1 = store
@@ -1371,71 +1328,6 @@ mod tests {
             "subagent persistence leaves the parent history unchanged"
         );
         assert!(!sub_spin.switched && !sub_return.switched);
-    }
-
-    #[test]
-    fn eviction_removes_history_and_forces_a_fresh_assignment() {
-        let shared = temp_store("evict-history");
-        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
-        store
-            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
-            .unwrap();
-        store
-            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "SPIN"]), 1001)
-            .unwrap();
-        let archived_variant = store
-            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "RETURNING"]), 1002)
-            .unwrap();
-        store
-            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "OTHER"]), 1003)
-            .unwrap();
-        let archived_ordinal = archived_variant.assigned[3].ordinal;
-        let persisted_history = shared
-            .with_conn(|conn| {
-                let next = load_next_ordinal(conn, "sid")?;
-                Ok(load_history(conn, "sid", next))
-            })
-            .unwrap();
-        assert!(
-            persisted_history
-                .iter()
-                .any(|h| h.ordinal == archived_ordinal),
-            "the variant to return is present in history before eviction"
-        );
-
-        let eviction_time = 1003 + MID_STALE_ROW_TTL_MS + 1;
-        let (mid_deleted, _) = store.evict_stale_rows(eviction_time, &[]).unwrap();
-        assert_eq!(mid_deleted, 1);
-        let remaining_rows: i64 = shared
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM mid_sidecar WHERE session_id = 'sid'",
-                    (),
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
-        assert_eq!(
-            remaining_rows, 0,
-            "eviction removes the row holding pins and history"
-        );
-
-        let returned = store
-            .resolve_and_assign_fps(
-                "sid",
-                None,
-                &fps(&["a", "b", "c", "RETURNING"]),
-                eviction_time + 1,
-            )
-            .unwrap();
-        assert_eq!(
-            returned.assigned[3].ordinal, 3,
-            "empty state mints from zero"
-        );
-        assert_ne!(
-            returned.assigned[3].ordinal, archived_ordinal,
-            "the evicted historical ordinal is not recovered"
-        );
     }
 
     #[test]

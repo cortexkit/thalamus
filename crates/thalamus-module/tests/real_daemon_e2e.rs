@@ -225,7 +225,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
 
     // A top-level storage section makes the daemon resolve a MANAGED sqlite
     // descriptor to <data_home>/cortexkit/<module_id>/store.db and deliver it in
-    // the HELLO_ACK — the managed-storage path the module's LKG store opens.
+    // the HELLO_ACK, which the module uses for durable MID and lineage state.
     // Port 0 → the module binds an ephemeral port and reports it via proxy.status.
     // AIPROXY_TRANSFORM_TARGET="" disables the transform; a target id enables it.
     let subc_jsonc = serde_json::json!({
@@ -333,20 +333,20 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     );
     assert_eq!(status["failure_count"], 0, "proxy should start healthy");
 
-    // The module opened its managed LKG store from the daemon-delivered descriptor,
-    // under the single-writer lease, and its write/read self-check round-tripped.
-    let lkg = &status["lkg"];
+    // The module opened and migrated its managed MID store from the daemon-delivered
+    // descriptor under the single-writer lease.
+    let storage = &status["storage"];
     assert_eq!(
-        lkg["ok"], true,
-        "LKG store must boot ok under supervision: {lkg}"
+        storage["ok"], true,
+        "MID store must boot under supervision: {storage}"
     );
     assert_eq!(
-        lkg["descriptor_source"], "daemon",
-        "the descriptor must come from the daemon (managed storage), not the dev fallback: {lkg}"
+        storage["descriptor_source"], "daemon",
+        "the descriptor must come from the daemon, not the dev fallback: {storage}"
     );
-    let store_path = lkg["store_path"]
+    let store_path = storage["store_path"]
         .as_str()
-        .expect("lkg.store_path must be reported");
+        .expect("storage.store_path must be reported");
     // The store lives under the daemon's data_home (managed path), proving the
     // HELLO_ACK descriptor drove the open — not a local dev dir.
     assert!(
@@ -358,7 +358,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     // the single-writer lease — a second open from THIS test process is rejected.
     assert!(
         std::path::Path::new(store_path).exists(),
-        "the LKG store db must exist on disk at {store_path}"
+        "the MID store db must exist on disk at {store_path}"
     );
     // Reconstruct the EXACT descriptor the daemon delivered (module_id +
     // storage_namespace "default" + sqlite path) so the lease key matches; a
@@ -477,8 +477,8 @@ struct MockTransform {
 impl ModuleHandler for MockTransform {
     async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         if self.unavailable.load(Ordering::SeqCst) {
-            // `store_unavailable` is magic-context's real outage-class code (storage
-            // handle absent) — the one code the proxy treats as LKG-replay-eligible.
+            // `store_unavailable` is Magic Context's real outage-class code. It maps
+            // to a loud unavailable outcome and current-raw fail-open.
             return HandlerOutcome::Error {
                 code: "store_unavailable".to_string(),
                 message: "mock transform is down".to_string(),
@@ -513,7 +513,7 @@ impl ModuleHandler for MockTransform {
                         "row_version": 1,
                         "epochs": {
                             "profile_epoch": 1,
-                            "tagger_epoch": 0,
+                            "tagger_epoch": 1,
                             "memory_render_epoch": 2,
                             "compartment_render_epoch": 2,
                         },
@@ -529,6 +529,17 @@ impl ModuleHandler for MockTransform {
                     .get("variant")
                     .and_then(|v| v.as_str())
                     .unwrap_or("full");
+                let expected_tool_present = variant == "full";
+                if req.get("serializer_profile").and_then(|v| v.as_str())
+                    != Some("claude-code-anthropic")
+                    || req.get("tool_present").and_then(|v| v.as_bool())
+                        != Some(expected_tool_present)
+                {
+                    return HandlerOutcome::Error {
+                        code: "bad_request".to_string(),
+                        message: "guidance variant contradicts request-local surface".to_string(),
+                    };
+                }
                 let (text, hash) = if variant == "no_reduce" {
                     ("REDUCE-LESS GUIDANCE\n[date: 2026-07-10]", "b".repeat(64))
                 } else {
@@ -561,7 +572,13 @@ impl ModuleHandler for MockTransform {
         if msgs.len() < 2 {
             let ck_out = msgs.iter().map(|message| message["ck"].clone()).collect();
             return HandlerOutcome::Response(
-                serde_json::to_vec(&transform_response(echo, None, Some(ck_out))).unwrap(),
+                serde_json::to_vec(&transform_response(
+                    echo,
+                    None,
+                    Some(ck_out),
+                    req["tool_present"].as_bool().unwrap_or(false),
+                ))
+                .unwrap(),
             );
         }
         // Fold message[0]; keep [1..] as the verbatim tail (echo their ck).
@@ -571,7 +588,13 @@ impl ModuleHandler for MockTransform {
             ck_out.push(m["ck"].clone());
         }
         HandlerOutcome::Response(
-            serde_json::to_vec(&transform_response(echo, coverage, Some(ck_out))).unwrap(),
+            serde_json::to_vec(&transform_response(
+                echo,
+                coverage,
+                Some(ck_out),
+                req["tool_present"].as_bool().unwrap_or(false),
+            ))
+            .unwrap(),
         )
     }
 }
@@ -604,6 +627,7 @@ fn transform_response(
     full_array_fingerprint: Option<serde_json::Value>,
     coverage_ordinal: Option<u64>,
     ck_messages: Option<Vec<serde_json::Value>>,
+    tool_present: bool,
 ) -> serde_json::Value {
     let boundary_id = coverage_ordinal
         .map(|ordinal| format!("ccm-{ordinal}#0"))
@@ -616,6 +640,7 @@ fn transform_response(
         "reconcile_pending": false,
         "version": 1,
         "row_version": 1,
+        "surface_state": if tool_present { "active" } else { "inactive" },
         "committed": coverage_ordinal.is_some(),
     });
     if let Some(fp) = full_array_fingerprint {
@@ -724,6 +749,22 @@ fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
 /// contains turns `0..=N` as user messages, so each turn is a prefix-extension of the
 /// prior (the append semantics real CC uses). This keeps the lineage stable across
 /// turns (no epoch switch), isolating usage-threading from lineage-switch behavior.
+fn cc_request_body_with_reduce(project_root: &str, marker: &str) -> Vec<u8> {
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&cc_request_body(project_root, marker)).unwrap();
+    body["tools"] = serde_json::json!([{
+        "name": "mcp__subc__magic-context_ctx_reduce",
+        "description": "Queue context removal",
+        "input_schema": {
+            "type": "object",
+            "properties": { "drop": { "type": "string" } },
+            "required": ["drop"],
+            "additionalProperties": false
+        }
+    }]);
+    serde_json::to_vec(&body).unwrap()
+}
+
 fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
     let messages: Vec<serde_json::Value> = (0..=turn)
         .map(|t| serde_json::json!({ "role": "user", "content": format!("message-{t}") }))
@@ -782,13 +823,11 @@ async fn drive_cc_request_hdrs(
     buf
 }
 
-/// The module's consumer routes to a real (mock) transform over subc, the healthy
-/// path forwards the transformed bytes and records them as LKG, and the degrade
-/// path (transform flipped unavailable) replays the exact LKG entry — all verified
-/// against the UPSTREAM's view of what the proxy actually forwarded.
+/// The module's consumer routes to a real transform over subc. Healthy output is
+/// forwarded, while transform unavailability always fails open to the current raw request.
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
+async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
 
@@ -871,9 +910,8 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         "no degrade has happened yet"
     );
 
-    // Now flip the transform UNAVAILABLE. The exact same request must degrade to
-    // the LKG replay: the upstream receives the SAME full-array bytes (last-known-good),
-    // NOT the raw request.
+    // Now flip the transform UNAVAILABLE. Even this previously rewritten request must
+    // forward the current raw messages, never cached transform output.
     unavailable.store(true, Ordering::SeqCst);
     *upstream_record.lock().unwrap() = None;
     let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
@@ -882,13 +920,14 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         .unwrap()
         .clone()
         .expect("upstream received the degraded forward");
+    let degraded_json: serde_json::Value = serde_json::from_slice(&degraded).unwrap();
+    let raw_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        degraded, transformed,
-        "degrade must replay the exact LKG full-array bytes, not raw"
+        degraded_json["messages"], raw_json["messages"],
+        "transform-down must forward current raw messages, not an earlier rewrite"
     );
 
-    // A DIFFERENT request under the same session, with the transform still down and
-    // NO LKG entry for its identity, degrades to RAW passthrough (never fails). The
+    // A different request under the same session also degrades to raw passthrough. The
     // raw request bytes are forwarded verbatim EXCEPT that guidance rides as a trailing
     // system block on every forward uniformly (fold / passthrough / degrade alike), so
     // the transform-down path carries the same appended guidance as a healthy one — the
@@ -906,7 +945,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
     // Every non-system field is byte-identical to the raw request (messages verbatim).
     assert_eq!(
         pv["messages"], b2v["messages"],
-        "a no-LKG-match degrade must pass through the RAW messages verbatim"
+        "transform-down must pass through the raw messages verbatim"
     );
     // CC's own system blocks stay at the head, byte- and position-identical...
     let orig_system = b2v["system"].as_array().unwrap();
@@ -930,8 +969,7 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_lkg() {
         "the trailing system block is the appended guidance"
     );
 
-    // Telemetry now shows the two degrades (LKG replay + raw passthrough) as
-    // unavailable, distinct from the earlier rewrite — the counts tell the arms apart.
+    // Telemetry shows both raw fail-open passes as unavailable, distinct from the rewrite.
     let status_deg = proxy_status(&mut consumer, route_channel, 6).await;
     assert_eq!(
         status_deg["transform"]["rewritten"], 1,
@@ -964,7 +1002,7 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
     for text in ["reduce-first", "reduce-second"] {
-        let body = cc_request_body(&project_root.to_string_lossy(), text);
+        let body = cc_request_body_with_reduce(&project_root.to_string_lossy(), text);
         let response = drive_cc_request(&bound_addr, "sess-reduce", &body).await;
         assert!(
             String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),

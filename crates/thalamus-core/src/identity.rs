@@ -98,7 +98,7 @@ const MAX_SESSION_ID_LEN: usize = 128;
 /// Extract the session-id from request headers. Header names are matched
 /// case-insensitively (hyper lowercases, but callers may pass raw pairs).
 ///
-/// The value becomes the LKG/mid store key, so it is VALIDATED, not trusted: a
+/// The value becomes a durable MID/lineage key, so it is validated, not trusted: a
 /// well-formed id is a bounded run of `[A-Za-z0-9._-]` (covers CC's UUID and any
 /// reasonable id). A value that is empty, over [`MAX_SESSION_ID_LEN`], or carries
 /// other characters is rejected (`None`) rather than used as a key — an unvalidated

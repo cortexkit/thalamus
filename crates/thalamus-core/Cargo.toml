@@ -16,12 +16,9 @@ bytes = { workspace = true }
 hyper-rustls = { workspace = true }
 rustls = { workspace = true }
 
-# Managed LKG storage (P1): the lease-guarded, migrated sqlite store the module
-# opens from the daemon-delivered descriptor. Lives in core (pure logic, bundled
-# sqlite, no daemon) so the LKG table stays unit-testable — the credentials-core
-# pattern. sha2 hashes the canonical request bytes into the identity key.
+# Lease-guarded SQLite state for durable message identity and lineage epochs. The
+# module opens it from the daemon-delivered descriptor; core owns the schema logic.
 cortexkit-store = { workspace = true }
-cortexkit-store-types = { workspace = true }
 # Same bundled rusqlite cortexkit-store uses (version-unified), so the mid sidecar
 # can name Connection/Error types directly in its with_conn closures.
 rusqlite = { workspace = true }

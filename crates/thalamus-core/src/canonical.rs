@@ -1,13 +1,8 @@
-//! Deterministic JSON serialization — the determinism primitive under the LKG
-//! identity hash.
+//! Deterministic JSON serialization for structural message fingerprints.
 //!
-//! The LKG store keys on a SHA-256 of the request's transform-relevant fields.
-//! For that hash to be stable, the bytes fed to it must be byte-identical for
-//! semantically-identical requests. `serde_json`'s object-key order is NOT
-//! guaranteed for arbitrary `Value` data (and `preserve_order` may be enabled
-//! transitively in the dependency graph), which is exactly where tool input
-//! schemas and params live. So we serialize with EXPLICITLY sorted object keys
-//! rather than trusting `Map` iteration order.
+//! Message identity must remain stable for semantically identical JSON values.
+//! `serde_json` object-key order is not guaranteed for arbitrary `Value` data, so
+//! object keys are sorted explicitly rather than trusting `Map` iteration order.
 //!
 //! Numbers use `serde_json`'s formatter (deterministic). The output is compact
 //! (no insignificant whitespace). This mirrors Broca's `canonical_json_bytes`

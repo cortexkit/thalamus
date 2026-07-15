@@ -2,20 +2,20 @@
 //!
 //! magic-context serves a foundational context-management guidance block through the
 //! bound ToolProvider route. The proxy resolves one [`GuidanceMaterial`] per identified
-//! request before planning. That single value supplies both the session-sticky `g` hash
+//! request before planning. That single value supplies both the request-local `g` hash
 //! submitted to the transform and the block appended to the provider-bound `system`
 //! array, so one request cannot observe mismatched guidance states.
 //!
-//! The freeze is keyed on the bare wire `session_id`, which is available before composite
-//! lineage resolution. The first usable response freezes the rendered block and content
-//! hash for the session lifetime. An explicit unusable response freezes no guidance.
-//! Transport, route, and other transient failures do not freeze a value, allowing a later
-//! request to retry without making the current request internally inconsistent.
+//! Each variant freezes independently under the bare wire `session_id`, which is available
+//! before composite lineage resolution. The first usable response freezes that variant's
+//! rendered block and content hash for the session lifetime. A definitive absence freezes
+//! only that variant to none. Transport, route, and other transient failures do not freeze
+//! a value, allowing a later request to retry without making the current request internally
+//! inconsistent.
 //!
 //! Fetching is the only guidance path that talks to subc, so it remains in this module
-//! while core stays subc-free. Resolution happens even when the current request has no
-//! appendable system array. This keeps `g` session-sticky across side-request shapes;
-//! wire appendability only decides whether the already-resolved block is appended.
+//! while core stays subc-free. Request wire evidence selects the variant before resolution;
+//! appendability also prevents an unusable full-guidance selection.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,13 +24,33 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
-use thalamus_core::{GuidanceMaterial, GuidanceProvider};
+use thalamus_core::{GuidanceMaterial, GuidanceProvider, GuidanceVariant};
 
-/// The guidance variant to request. `no_reduce` = the four-tool block
-/// (memory/search/expand/note) with `ctx_reduce` and the §N§ tagging omitted — the
-/// coherent Claude Code gateway surface before the U1 tail-reclaim flip. At U1 this
-/// switches to `full` and the resulting content_hash flip forces one coordinated fold.
-const GUIDANCE_VARIANT: &str = "no_reduce";
+const NO_REDUCE_VARIANT: &str = "no_reduce";
+const FULL_VARIANT: &str = "full";
+
+fn guidance_request_body(session_id: &str, variant: &str) -> Option<Vec<u8>> {
+    let tool_present = match variant {
+        FULL_VARIANT => true,
+        NO_REDUCE_VARIANT => false,
+        _ => return None,
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "kind": "guidance.get",
+        "session_id": session_id,
+        "serializer_profile": "claude-code-anthropic",
+        "tool_present": tool_present,
+        "variant": variant,
+    }))
+    .ok()
+}
+
+fn variant_name(variant: GuidanceVariant) -> &'static str {
+    match variant {
+        GuidanceVariant::NoReduce => NO_REDUCE_VARIANT,
+        GuidanceVariant::Full => FULL_VARIANT,
+    }
+}
 
 /// A resolved-and-frozen guidance record for one session.
 #[derive(Debug, Clone)]
@@ -94,7 +114,7 @@ pub struct GuidanceCache {
     /// writer wins, so a rare concurrent first-turn still yields ONE frozen value). A
     /// key is inserted ONLY for a positive block or a definitive-none; a transient
     /// failure leaves the key ABSENT so the next touch re-attempts.
-    frozen: Mutex<HashMap<String, Arc<Frozen>>>,
+    frozen: Mutex<HashMap<(String, GuidanceVariant), Arc<Frozen>>>,
 }
 
 impl GuidanceCache {
@@ -119,22 +139,31 @@ impl GuidanceCache {
     /// two values never diverge.
     /// Idempotent per session; insert-if-absent so concurrent first-turns converge on
     /// one value.
-    async fn resolve_frozen_record(&self, session_id: &str) -> Arc<Frozen> {
-        if let Some(hit) = self.get_cached(session_id) {
+    async fn resolve_frozen_record(
+        &self,
+        session_id: &str,
+        variant: GuidanceVariant,
+    ) -> Arc<Frozen> {
+        if let Some(hit) = self.get_cached(session_id, variant) {
             return hit;
         }
         // Fetch outside the lock, then settle against the map again. The second lookup
         // is load-bearing: a concurrent successful fetch may have frozen guidance while
         // this request was awaiting a transient result.
-        settle_resolution(&self.frozen, session_id, self.fetch(session_id).await)
+        settle_resolution(
+            &self.frozen,
+            session_id,
+            variant,
+            self.fetch(session_id, variant).await,
+        )
     }
 
-    fn get_cached(&self, session_id: &str) -> Option<Arc<Frozen>> {
+    fn get_cached(&self, session_id: &str, variant: GuidanceVariant) -> Option<Arc<Frozen>> {
         let map = match self.frozen.lock() {
             Ok(m) => m,
             Err(p) => p.into_inner(),
         };
-        map.get(session_id).map(Arc::clone)
+        map.get(&(session_id.to_string(), variant)).map(Arc::clone)
     }
 
     /// Fetch guidance.get for one session and CLASSIFY the outcome (block /
@@ -143,8 +172,11 @@ impl GuidanceCache {
     /// (retry next touch); only an explicit well-formed empty-guidance response is a
     /// definitive-none. This is what makes guidance self-heal after an mc bounce rather
     /// than silently freezing lifetime-none on the first turn that lands during it.
-    async fn fetch(&self, session_id: &str) -> FetchOutcome {
-        let resp = match self.fetch_variant_raw(session_id, GUIDANCE_VARIANT).await {
+    async fn fetch(&self, session_id: &str, variant: GuidanceVariant) -> FetchOutcome {
+        let resp = match self
+            .fetch_variant_raw(session_id, variant_name(variant))
+            .await
+        {
             Some(r) => r,
             None => {
                 // The call itself failed (route error / MC warming / timeout / not-sent /
@@ -179,12 +211,7 @@ impl GuidanceCache {
     /// deploy-gate smoke. Binds to the cache's STABLE `bind_root` (not the request's
     /// transient project_root) so route.open always succeeds.
     pub async fn fetch_variant_raw(&self, session_id: &str, variant: &str) -> Option<Vec<u8>> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "kind": "guidance.get",
-            "session_id": session_id,
-            "variant": variant,
-        }))
-        .ok()?;
+        let body = guidance_request_body(session_id, variant)?;
         let identity = BindIdentity {
             project_root: std::path::PathBuf::from(&self.bind_root),
             harness: self.harness.clone(),
@@ -232,8 +259,9 @@ fn freeze_decision(outcome: FetchOutcome) -> (Arc<Frozen>, bool) {
 }
 
 fn settle_resolution(
-    frozen: &Mutex<HashMap<String, Arc<Frozen>>>,
+    frozen: &Mutex<HashMap<(String, GuidanceVariant), Arc<Frozen>>>,
     session_id: &str,
+    variant: GuidanceVariant,
     outcome: FetchOutcome,
 ) -> Arc<Frozen> {
     let (serve, should_freeze) = freeze_decision(outcome);
@@ -241,10 +269,11 @@ fn settle_resolution(
         Ok(map) => map,
         Err(poisoned) => poisoned.into_inner(),
     };
+    let key = (session_id.to_string(), variant);
     if !should_freeze {
-        return map.get(session_id).cloned().unwrap_or(serve);
+        return map.get(&key).cloned().unwrap_or(serve);
     }
-    Arc::clone(map.entry(session_id.to_string()).or_insert(serve))
+    Arc::clone(map.entry(key).or_insert(serve))
 }
 
 /// Whether a well-formed guidance.get response is an explicit "no guidance for this
@@ -263,7 +292,7 @@ fn is_definitive_no_guidance(resp: &[u8]) -> bool {
 }
 
 /// The default guidance variant (the reduce-less Claude Code gateway surface pre-U1).
-pub const DEFAULT_VARIANT: &str = GUIDANCE_VARIANT;
+pub const DEFAULT_VARIANT: &str = NO_REDUCE_VARIANT;
 
 #[async_trait]
 impl GuidanceProvider for GuidanceCache {
@@ -278,10 +307,11 @@ impl GuidanceProvider for GuidanceCache {
         &self,
         session_id: &str,
         _project_root: Option<&str>,
+        variant: GuidanceVariant,
     ) -> GuidanceMaterial {
         // project_root is intentionally ignored: guidance binds to the cache's stable
         // `bind_root`, not the request's transient root (see `bind_root`).
-        let frozen = self.resolve_frozen_record(session_id).await;
+        let frozen = self.resolve_frozen_record(session_id, variant).await;
         GuidanceMaterial {
             hash16: frozen.hash16.clone(),
             block: frozen.block.clone(),
@@ -361,6 +391,13 @@ pub fn classify_guidance_smoke(full: &[u8], no_reduce: &[u8]) -> GuidanceSmoke {
                 .to_string(),
         );
     }
+    if parse_guidance_response(full).is_none() {
+        return GuidanceSmoke::Fail(
+            "full variant does not parse into a usable guidance block (active requests would \
+             fail closed)"
+                .to_string(),
+        );
+    }
     GuidanceSmoke::Pass
 }
 
@@ -386,12 +423,11 @@ fn variant_identity(v: &serde_json::Value) -> Option<String> {
 ///   - `hash` is sha256 of the full served bytes (date line included) — NOT used for
 ///     `g` (it would rotate at midnight).
 ///
-/// Fail-safe: returns `None` (→ lifetime-none for the session) on empty `bytes` or an
-/// absent/short `content_hash`. There is no `ok:false` shape — failures come back as
-/// typed CallErrors (handled at the fetch site), so a malformed body here is treated as
-/// no-guidance. `content_hash` CANNOT be missing in the real shape, so its absence is a
-/// structural surprise → no guidance (never a date-folding fallback derivation, which
-/// would rotate `g` nightly).
+/// Fail-safe: returns `None` on empty `bytes` or an absent/short `content_hash`. The
+/// fetch classifier distinguishes an explicit definitive-none response from malformed
+/// output, which stays transient and retries. `content_hash` cannot be missing in the
+/// healthy shape, so its absence never falls back to a date-bearing derivation that would
+/// rotate `g` nightly.
 fn parse_guidance_response(resp: &[u8]) -> Option<Frozen> {
     let v: serde_json::Value = serde_json::from_slice(resp).ok()?;
     // Absent `ok` is tolerated (treated ok-implied); the load-bearing gate is a
@@ -569,6 +605,23 @@ mod tests {
     }
 
     #[test]
+    fn guidance_request_carries_surface_signal_coherent_with_variant() {
+        let full: serde_json::Value =
+            serde_json::from_slice(&guidance_request_body("s", FULL_VARIANT).unwrap()).unwrap();
+        assert_eq!(full["serializer_profile"], "claude-code-anthropic");
+        assert_eq!(full["tool_present"], true);
+        assert_eq!(full["variant"], FULL_VARIANT);
+
+        let no_reduce: serde_json::Value =
+            serde_json::from_slice(&guidance_request_body("s", NO_REDUCE_VARIANT).unwrap())
+                .unwrap();
+        assert_eq!(no_reduce["serializer_profile"], "claude-code-anthropic");
+        assert_eq!(no_reduce["tool_present"], false);
+        assert_eq!(no_reduce["variant"], NO_REDUCE_VARIANT);
+        assert!(guidance_request_body("s", "unknown").is_none());
+    }
+
+    #[test]
     fn smoke_fails_when_variants_identical() {
         // Stale magic-context ignores `variant` → identical content_hash.
         let same = format!(r#"{{"ok":true,"bytes":"same","content_hash":"{HASH_A}"}}"#);
@@ -602,6 +655,17 @@ mod tests {
     }
 
     #[test]
+    fn smoke_fails_when_full_lacks_content_hash_the_freeze_would_reject() {
+        let full = br#"{"ok":true,"bytes":"full variant text"}"#;
+        let no_reduce =
+            format!(r#"{{"ok":true,"bytes":"reduce-less text","content_hash":"{HASH_B}"}}"#);
+        match classify_guidance_smoke(full, no_reduce.as_bytes()) {
+            GuidanceSmoke::Fail(msg) => assert!(msg.contains("full variant")),
+            other => panic!("expected Fail (full freeze would reject), got {other:?}"),
+        }
+    }
+
+    #[test]
     fn smoke_fails_when_no_reduce_lacks_content_hash_the_freeze_would_reject() {
         // THE FALSE-PASS BUG (found live on the rig): variants that DIFFER by bytes but
         // carry NO content_hash pass the differ/coherence checks, yet the freeze
@@ -629,14 +693,46 @@ mod concurrency_tests {
         let expected = settle_resolution(
             &frozen,
             "session",
+            GuidanceVariant::NoReduce,
             FetchOutcome::Block(Frozen {
                 block: Some(br#"{"type":"text","text":"guidance"}"#.to_vec()),
                 hash16: "0123456789abcdef".to_string(),
             }),
         );
-        let late_transient = settle_resolution(&frozen, "session", FetchOutcome::Transient);
+        let late_transient = settle_resolution(
+            &frozen,
+            "session",
+            GuidanceVariant::NoReduce,
+            FetchOutcome::Transient,
+        );
 
         assert_eq!(late_transient.hash16, expected.hash16);
         assert_eq!(late_transient.block, expected.block);
+    }
+
+    #[test]
+    fn variants_freeze_independently_for_one_session() {
+        let frozen = Mutex::new(HashMap::new());
+        let no_reduce = settle_resolution(
+            &frozen,
+            "session",
+            GuidanceVariant::NoReduce,
+            FetchOutcome::Block(Frozen {
+                block: Some(b"no-reduce".to_vec()),
+                hash16: "0000000000000001".to_string(),
+            }),
+        );
+        let full = settle_resolution(
+            &frozen,
+            "session",
+            GuidanceVariant::Full,
+            FetchOutcome::Block(Frozen {
+                block: Some(b"full".to_vec()),
+                hash16: "0000000000000002".to_string(),
+            }),
+        );
+
+        assert_ne!(no_reduce.hash16, full.hash16);
+        assert_eq!(frozen.lock().unwrap().len(), 2);
     }
 }

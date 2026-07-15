@@ -1,8 +1,8 @@
 //! Durable per-turn transform-decision log.
 //!
 //! One JSONL row per compaction-candidate turn, written to a per-launch file that
-//! survives a module restart — the diagnostic trail that turns "reconstruct what the
-//! proxy decided from LKG + MC state across 30 tool calls" into a single `grep`.
+//! survives a module restart and records the forwarding outcome alongside transform
+//! state without reconstructing the request path from transient logs.
 //!
 //! Design constraints (reviewed): the write must never add request latency, and a
 //! long-lived module on a chatty session must not grow the log unbounded.

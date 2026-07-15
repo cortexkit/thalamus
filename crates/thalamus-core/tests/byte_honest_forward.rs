@@ -50,10 +50,12 @@ struct UpstreamRecord {
 /// Spawn a loopback mock upstream. It records the inbound request into `sink` and
 /// responds with a chunked SSE stream that emits two events with a delay between
 /// them (so a buffering proxy would be detectable). Returns the bound port.
-async fn spawn_mock_upstream(sink: Arc<Mutex<Option<UpstreamRecord>>>) -> u16 {
+async fn spawn_mock_upstream(
+    sink: Arc<Mutex<Option<UpstreamRecord>>>,
+) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
@@ -71,7 +73,7 @@ async fn spawn_mock_upstream(sink: Arc<Mutex<Option<UpstreamRecord>>>) -> u16 {
             });
         }
     });
-    port
+    (port, task)
 }
 
 async fn mock_respond(
@@ -127,7 +129,7 @@ async fn mock_respond(
 
 /// Spawn the real proxy pointed at the mock upstream. Returns the proxy's port
 /// and the capture dir.
-async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
+async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let capture_dir =
@@ -153,10 +155,10 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf) {
         reduce_sink: thalamus_core::empty_reduce_sink_slot(),
         reduce_stats: Arc::new(thalamus_core::ReduceStats::default()),
     };
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _ = run_listener(listener, state).await;
     });
-    (port, capture_dir)
+    (port, capture_dir, task)
 }
 
 /// Send a raw HTTP/1.1 POST through the proxy and return (status line + headers,
@@ -242,8 +244,8 @@ fn find_crlf(data: &[u8]) -> Option<usize> {
 #[tokio::test]
 async fn forwards_request_verbatim_and_streams_sse_back() {
     let record = Arc::new(Mutex::new(None));
-    let upstream_port = spawn_mock_upstream(Arc::clone(&record)).await;
-    let (proxy_port, capture_dir) = spawn_proxy(upstream_port).await;
+    let (upstream_port, upstream_task) = spawn_mock_upstream(Arc::clone(&record)).await;
+    let (proxy_port, capture_dir, proxy_task) = spawn_proxy(upstream_port).await;
 
     let request_body = br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
     let (head, resp_body, both_events, first_frame_before_second) =
@@ -291,4 +293,8 @@ async fn forwards_request_verbatim_and_streams_sse_back() {
     );
 
     let _ = std::fs::remove_dir_all(&capture_dir);
+    proxy_task.abort();
+    upstream_task.abort();
+    let _ = proxy_task.await;
+    let _ = upstream_task.await;
 }

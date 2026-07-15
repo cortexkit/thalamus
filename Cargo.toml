@@ -13,8 +13,8 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 #
 # subc wire contract crates are PATH dependencies on the sibling subconscious
 # monorepo; subc-core is a dev-only dep for the real-daemon e2e test. Managed
-# storage (the LKG store) path-deps the sibling commons monorepo, exactly like
-# cortexkit-credentials: cortexkit-store (lease-guarded, migrated sqlite),
+# durable MID/lineage storage path-deps the sibling commons monorepo, exactly like
+# cortexkit-credentials: cortexkit-store (lease-guarded, migrated SQLite),
 # cortexkit-store-types (the StorageDescriptor wire shape), cortexkit-lease.
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
@@ -51,8 +51,8 @@ cortexkit-store = { git = "https://github.com/cortexkit/commons.git", rev = "f6d
 cortexkit-store-types = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
 cortexkit-lease = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
 
-# The LKG identity hash (SHA-256 over canonical request bytes) and the sqlite
-# backend cortexkit-store uses (bundled, version-aligned with commons).
+# Message-identity hashing and the SQLite backend cortexkit-store uses (bundled,
+# version-aligned with commons).
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 

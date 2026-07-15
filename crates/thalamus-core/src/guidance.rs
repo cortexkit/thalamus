@@ -48,7 +48,14 @@
 
 use async_trait::async_trait;
 
-/// One request-local view of the session's frozen guidance.
+/// The guidance policy selected for one provider request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuidanceVariant {
+    NoReduce,
+    Full,
+}
+
+/// One request-local view of a session-and-variant frozen guidance block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuidanceMaterial {
     /// Render-config identity member, or `"0"` when guidance is unavailable.
@@ -66,9 +73,9 @@ impl GuidanceMaterial {
     }
 }
 
-/// The guidance seam. The module implementation fetches and freezes a rendered block
-/// once per session. Transient failures serve [`GuidanceMaterial::none`] without
-/// freezing, so a later request can retry.
+/// The guidance seam. The module implementation fetches and freezes rendered blocks
+/// once per session and variant. Transient failures serve [`GuidanceMaterial::none`]
+/// without freezing, so a later request can retry.
 #[async_trait]
 pub trait GuidanceProvider: Send + Sync {
     /// Resolve one coherent hash-and-block pair for this request.
@@ -81,6 +88,7 @@ pub trait GuidanceProvider: Send + Sync {
         &self,
         session_id: &str,
         project_root: Option<&str>,
+        variant: GuidanceVariant,
     ) -> GuidanceMaterial;
 }
 

@@ -7,8 +7,8 @@
 //! collide with the old one's durable state. This function composes the three
 //! discriminating components — `session_id`, the subagent `agent_id` (absent for a
 //! parent), and the lineage `epoch` — into one opaque string used identically at
-//! every key site (LKG, mid-sidecar, usage, the magic-context bind) and returned by
-//! `session.resolve`. Because it is one function, those sites cannot drift.
+//! every key site (mid-sidecar, usage, effects, and the Magic Context bind) and
+//! returned by `session.resolve`. Because it is one function, those sites cannot drift.
 //!
 //! Encoding (the invariants are load-bearing, not cosmetic):
 //!   - `session_id` is ALWAYS the leftmost component and the delimiter is a SUFFIX

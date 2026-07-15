@@ -2,8 +2,7 @@
 //!
 //! [`assign`] is the pure identity logic (content-anchored, monotonic,
 //! marker-insensitive fingerprint); [`store`] is the durable per-session sidecar
-//! that pins first-seen identities across passes, sharing the module's leased
-//! sqlite store with the LKG table.
+//! that pins first-seen identities across passes in the module's leased SQLite store.
 
 pub mod assign;
 pub mod store;

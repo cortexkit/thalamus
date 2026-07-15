@@ -20,13 +20,12 @@ A standalone cargo workspace, subc module per the 2-crate template:
 - **`thalamus-core`**: pure logic, no subc dependency. The byte-honest gateway
   spine (loopback HTTP listener → verbatim relay over TLS → streamed SSE
   passthrough), the request/response capture seam, durable failure-state
-  reporting, conversation-identity extraction, the transform boundary, and the
-  last-known-good store + degrade decision. Unit-testable in isolation.
+  reporting, conversation-identity extraction, durable message identity, and the
+  transform-or-current-raw decision. Unit-testable in isolation.
 - **`thalamus-module`**: the subc wire binary `ck-thalamus`. HELLO-registers a
   ManagementSurface exposing `proxy.status` and `session.resolve`, launches the gateway listener, opens
-  its managed last-known-good store from the daemon-delivered storage descriptor
-  under a single-writer lease, and is spawned + supervised by a real `ck-subc`
-  daemon.
+  its managed MID/lineage store from the daemon-delivered storage descriptor under
+  a single-writer lease, and is spawned + supervised by a real `ck-subc` daemon.
 
 ## How Claude Code reaches the gateway
 
@@ -52,14 +51,17 @@ auth passed through untouched, SSE streamed intact.)
   the provider's prompt cache keeps hitting (continuation turns stay ~99% cached),
   which is where most of the cost and latency savings come from.
 - **Never-stall degrade.** If the transform is down or a response fails an
-  integrity check, the current raw conversation is relayed with the session's frozen
-  guidance. The harness keeps running; correctness is never traded for a fold.
+  integrity check, the current raw conversation is relayed with non-reduction
+  guidance. Transformed requests are never cached or replayed because their bytes
+  depend on durable Magic Context state. The harness keeps running; correctness is
+  never traded for a fold.
 - **Session lineage.** Parent sessions, subagents, and post-`/clear` restarts are
   tracked as separate conversations so one never overwrites another's compaction
   history.
-- **Agent-directed reduction.** Completed `ctx_reduce` calls are read from the
-  response stream and queued asynchronously under the exact conversation lineage.
-  Magic Context owns range parsing, deduplication, and next-pass application.
+- **Agent-directed reduction.** When the authorized `ctx_reduce` tool is exposed,
+  completed calls are read from the response stream and queued asynchronously under
+  the exact conversation lineage. Magic Context owns range parsing, deduplication,
+  and application on an eligible pass.
 
 ## Development
 

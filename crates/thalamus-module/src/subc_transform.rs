@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use thalamus_core::{
-    MidStore, Transform, TransformInput, TransformOutcome, TransformResult, TransformUsage,
-    UsageStore,
+    MidStore, RowVersionObservation, RowVersionTracker, Transform, TransformInput,
+    TransformOutcome, TransformResult, TransformUsage, UsageStore,
 };
 
 use crate::ck_map::{
@@ -60,7 +60,7 @@ const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 /// and a difference only means this build's expectations are stale and it should be
 /// rebuilt. Change these ONLY in a deploy coordinated with magic-context.
 pub const PROFILE_EPOCH: u32 = 1;
-pub const TAGGER_EPOCH: u32 = 0;
+pub const TAGGER_EPOCH: u32 = 1;
 pub const MEMORY_RENDER_EPOCH: u32 = 2;
 pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 
@@ -68,13 +68,13 @@ pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 /// U+241F-joined, no spaces. This string is an input to MC's fold discipline (stored
 /// per session as `last_render_config`): any member changing forces one coordinated
 /// HARD fold, so every byte-affecting knob on this side rides in it. `g16` is the
-/// session's frozen guidance content-hash prefix, or `"0"` when the session has no
-/// guidance — it MUST be the same value for every submit of a session's lifetime (the
-/// guidance cache freezes it at first consult), or a mid-session change would force a
-/// spurious fold.
-pub fn build_render_config(guidance_hash16: &str) -> String {
+/// selected guidance variant's frozen content-hash prefix, or `"0"` when that variant
+/// has no guidance. It remains stable within a variant. A request-local false/true surface
+/// transition intentionally changes both `tf` and `g`, forcing the coordinated hard pass.
+pub fn build_render_config(guidance_hash16: &str, tool_present: bool) -> String {
+    let effective_tagger_epoch = if tool_present { TAGGER_EPOCH } else { 0 };
     format!(
-        "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{PROFILE_EPOCH}\u{241f}tf{TAGGER_EPOCH}\u{241f}g{guidance_hash16}"
+        "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{PROFILE_EPOCH}\u{241f}tf{effective_tagger_epoch}\u{241f}g{guidance_hash16}"
     )
 }
 
@@ -89,7 +89,7 @@ struct WireMessage<'a> {
 
 /// The v2 transform request (mirrors MC's TransformRequest — the fields thalamus
 /// sends; MC-owned fields it ignores are omitted). `usage` and
-/// `full_array_fingerprint` ARE sent (this leg is the LKG consumer).
+/// `full_array_fingerprint` are sent for request/response correlation.
 #[derive(Debug, Clone, Serialize)]
 struct TransformRequest<'a> {
     kind: &'static str,
@@ -97,6 +97,7 @@ struct TransformRequest<'a> {
     serializer_profile: &'static str,
     session_id: &'a str,
     render_config: String,
+    tool_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     full_array_fingerprint: Option<String>,
     messages: Vec<WireMessage<'a>>,
@@ -123,6 +124,41 @@ struct TransformResponse {
     boundary_id: Option<String>,
     #[serde(default)]
     ck_messages: Option<Vec<CkMessage>>,
+    #[serde(default)]
+    surface_state: FieldPresence<WireSurfaceState>,
+    #[serde(default)]
+    row_version: FieldPresence<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum WireSurfaceState {
+    Inactive,
+    Transition,
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FieldPresence<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<'de, T> Deserialize<'de> for FieldPresence<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match Option::<T>::deserialize(deserializer)? {
+            Some(value) => Self::Value(value),
+            None => Self::Null,
+        })
+    }
 }
 
 /// Fill-tiered request deadlines for the compaction transform, keyed on the
@@ -213,12 +249,9 @@ where
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
         // A module Error frame can mean either a handler-signaled outage or a
-        // correctness rejection. Only the explicit outage code may replay LKG:
-        // `store_unavailable` is magic-context's storage-down signal (the module
-        // answered but cannot serve state). `transform_failed` is a correctness
-        // rejection, and unknown future codes take the raw-only side too, because
-        // losing replay is safe while replaying LKG on a correctness rejection can
-        // silently fork the transform's durable view. A module that is down entirely
+        // correctness rejection. `store_unavailable` is Magic Context's storage-down
+        // signal. `transform_failed` is a correctness rejection, and unknown future
+        // codes take the raw-only side. A module that is down entirely
         // never produces a Module frame — that arrives transport-tier (NotSent /
         // OutcomeUnknown) and stays Unavailable below.
         Ok(Err(CallError::Module(err))) => {
@@ -264,11 +297,8 @@ pub struct SubcTransform {
     /// carries its context-limit denominator (baked in at record time), so no
     /// separate limit is needed here.
     usage_store: UsageStore,
+    row_versions: RowVersionTracker,
     deadline_stats: Arc<DeadlineStats>,
-    /// The per-session guidance cache. `apply` resolves (fetches + freezes on the
-    /// first turn) the guidance here BEFORE building the render_config, so the `g`
-    /// member and the block the proxy later appends come from one frozen value. `None`
-    /// when guidance is not wired (the render_config `g` member is then `"0"`).
     /// Opt-in diagnostic: when set, the RAW magic-context TransformResponse bytes are
     /// written here per pass (keyed by the array fingerprint so a response file
     /// correlates 1:1 with the submitted module-request). This is the instrument that
@@ -284,6 +314,7 @@ impl SubcTransform {
         module_id: impl Into<String>,
         mids: Arc<MidStore>,
         usage_store: UsageStore,
+        row_versions: RowVersionTracker,
     ) -> Self {
         Self {
             consumer,
@@ -294,6 +325,7 @@ impl SubcTransform {
             call_opts: CallOptions::default(),
             mids,
             usage_store,
+            row_versions,
             deadline_stats: Arc::new(DeadlineStats::default()),
             response_dump_dir: None,
         }
@@ -383,17 +415,17 @@ impl Transform for SubcTransform {
         // appendable.
         let guidance_hash16 = &input.guidance_hash16;
 
-        // A degrade before the lineage is resolved still needs a scope key for the
-        // LKG lookup: use the CURRENT lineage key (a read-only epoch lookup, no switch
-        // detection — a pre-decode failure is never a lineage switch). `None` only if
-        // even that store read fails, in which case the pipeline falls back to the
-        // bare session-id.
+        // A pre-lineage failure reports the current key when it can be read without
+        // mutating lineage. Exact effect scope remains absent until atomic resolution.
         let degrade = |outcome: TransformOutcome| TransformResult {
             conversation_key: self
                 .mids
                 .current_conversation_key(&input.session_id, agent_id)
                 .ok(),
             resolved_conversation_key: None,
+            surface_state: thalamus_core::TransformSurfaceState::Inactive,
+            row_version: None,
+            send_permit: None,
             outcome,
         };
 
@@ -424,7 +456,7 @@ impl Transform for SubcTransform {
         // 3. Resolve the conversation lineage AND assign mids in one atomic step. For
         //    a parent this runs switch-detection (a `/clear` bumps the epoch and forks
         //    the key BEFORE the bind below); a subagent reads the parent's epoch. The
-        //    resolved key is THE scope key for the MC bind, usage, and LKG.
+        //    resolved key is the scope key for the MC bind, usage, and effects.
         //
         //    Each message carries a fingerprint PAIR: the structural fp (prefix match +
         //    switch classification) and the exact identity fp of the normalized bytes
@@ -467,7 +499,8 @@ impl Transform for SubcTransform {
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
             session_id: &key,
-            render_config: build_render_config(guidance_hash16),
+            render_config: build_render_config(guidance_hash16, input.tool_present),
+            tool_present: input.tool_present,
             full_array_fingerprint: Some(fingerprint.clone()),
             messages,
             usage: usage.map(|u| WireUsage {
@@ -484,6 +517,9 @@ impl Transform for SubcTransform {
                     )),
                     conversation_key: Some(key.clone()),
                     resolved_conversation_key: Some(key),
+                    surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
                 }
             }
         };
@@ -512,6 +548,9 @@ impl Transform for SubcTransform {
                         outcome,
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
+                        surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                        row_version: None,
+                        send_permit: None,
                     }
                 }
             };
@@ -525,16 +564,106 @@ impl Transform for SubcTransform {
                     outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
                     conversation_key: Some(key.clone()),
                     resolved_conversation_key: Some(key),
+                    surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
                 }
             }
         };
 
-        // 5. validate and render the complete response array (pure).
+        // 5. Admit the durable generation before any local rendering. The owned permit
+        // remains attached to the result through provider response headers, preventing an
+        // older concurrent response from overtaking a committed newer row.
+        let (surface_state, row_version) = if resp.status == "ok" {
+            match validate_surface_metadata(input.tool_present, &resp) {
+                Ok(metadata) => metadata,
+                Err(reason) => {
+                    return TransformResult {
+                        outcome: TransformOutcome::RawOnlyFence(reason),
+                        conversation_key: Some(key.clone()),
+                        resolved_conversation_key: Some(key),
+                        surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                        row_version: None,
+                        send_permit: None,
+                    }
+                }
+            }
+        } else {
+            (thalamus_core::TransformSurfaceState::Inactive, None)
+        };
+        let send_permit = if let Some(version) = row_version {
+            let (observation, permit) = self.row_versions.admit(&key, version).await;
+            if let RowVersionObservation::Stale { max_seen } = observation {
+                return TransformResult {
+                    outcome: TransformOutcome::RawOnlyFence(format!(
+                        "stale transform row_version {version} below process max {max_seen}"
+                    )),
+                    conversation_key: Some(key.clone()),
+                    resolved_conversation_key: Some(key),
+                    surface_state,
+                    row_version: Some(version),
+                    send_permit: Some(permit),
+                };
+            }
+            Some(permit)
+        } else {
+            None
+        };
+
         let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp);
         TransformResult {
             outcome,
             conversation_key: Some(key.clone()),
             resolved_conversation_key: Some(key),
+            surface_state,
+            row_version,
+            send_permit,
+        }
+    }
+}
+
+fn validate_surface_metadata(
+    tool_present: bool,
+    response: &TransformResponse,
+) -> Result<(thalamus_core::TransformSurfaceState, Option<u64>), String> {
+    use thalamus_core::TransformSurfaceState;
+
+    match (response.surface_state, response.row_version) {
+        // Compatibility with an old transform is safe only when both keys are absent
+        // and this exact request does not expose the reduce tool.
+        (FieldPresence::Missing, FieldPresence::Missing) if !tool_present => {
+            Ok((TransformSurfaceState::Inactive, None))
+        }
+        (FieldPresence::Missing, FieldPresence::Missing) => {
+            Err("reduce-active response missing surface_state and row_version".to_string())
+        }
+        (FieldPresence::Value(WireSurfaceState::Inactive), FieldPresence::Value(version))
+            if !tool_present =>
+        {
+            Ok((TransformSurfaceState::Inactive, Some(version)))
+        }
+        (FieldPresence::Value(WireSurfaceState::Inactive), FieldPresence::Value(_)) => {
+            Err("tool-present request returned inactive surface_state".to_string())
+        }
+        (FieldPresence::Value(WireSurfaceState::Transition), FieldPresence::Value(version)) => {
+            Ok((TransformSurfaceState::Transition, Some(version)))
+        }
+        (FieldPresence::Value(WireSurfaceState::Active), FieldPresence::Value(version))
+            if tool_present =>
+        {
+            Ok((TransformSurfaceState::Active, Some(version)))
+        }
+        (FieldPresence::Value(WireSurfaceState::Active), FieldPresence::Value(_)) => {
+            Err("tool-absent request returned active surface_state".to_string())
+        }
+        (FieldPresence::Null, _) | (_, FieldPresence::Null) => {
+            Err("surface metadata keys must not be null".to_string())
+        }
+        (FieldPresence::Missing, FieldPresence::Value(_)) => {
+            Err("ok response has row_version without surface_state".to_string())
+        }
+        (FieldPresence::Value(_), FieldPresence::Missing) => {
+            Err("ok response has surface_state without row_version".to_string())
         }
     }
 }
@@ -793,6 +922,110 @@ mod tests {
         format!(r#"{{"messages":[{}],"system":"s"}}"#, msgs.join(",")).into_bytes()
     }
 
+    fn surface_response(
+        surface_state: Option<WireSurfaceState>,
+        row_version: Option<u64>,
+    ) -> TransformResponse {
+        TransformResponse {
+            status: "ok".to_string(),
+            full_array_fingerprint: None,
+            coverage_ordinal: None,
+            boundary_id: None,
+            ck_messages: None,
+            surface_state: surface_state.map_or(FieldPresence::Missing, FieldPresence::Value),
+            row_version: row_version.map_or(FieldPresence::Missing, FieldPresence::Value),
+        }
+    }
+
+    #[test]
+    fn render_config_uses_request_local_effective_tagger_epoch() {
+        assert_eq!(
+            build_render_config("abc", false),
+            "claude-code-anthropic␟claude-code␟pe1␟tf0␟gabc"
+        );
+        assert_eq!(
+            build_render_config("abc", true),
+            "claude-code-anthropic␟claude-code␟pe1␟tf1␟gabc"
+        );
+    }
+
+    #[test]
+    fn surface_metadata_is_fail_closed_and_request_coherent() {
+        use thalamus_core::TransformSurfaceState;
+
+        assert_eq!(
+            validate_surface_metadata(false, &surface_response(None, None)),
+            Ok((TransformSurfaceState::Inactive, None))
+        );
+        assert!(validate_surface_metadata(true, &surface_response(None, None)).is_err());
+        assert_eq!(
+            validate_surface_metadata(
+                false,
+                &surface_response(Some(WireSurfaceState::Inactive), Some(7))
+            ),
+            Ok((TransformSurfaceState::Inactive, Some(7)))
+        );
+        assert!(validate_surface_metadata(
+            true,
+            &surface_response(Some(WireSurfaceState::Inactive), Some(7))
+        )
+        .is_err());
+        for tool_present in [false, true] {
+            assert_eq!(
+                validate_surface_metadata(
+                    tool_present,
+                    &surface_response(Some(WireSurfaceState::Transition), Some(8))
+                ),
+                Ok((TransformSurfaceState::Transition, Some(8)))
+            );
+        }
+        assert_eq!(
+            validate_surface_metadata(
+                true,
+                &surface_response(Some(WireSurfaceState::Active), Some(9))
+            ),
+            Ok((TransformSurfaceState::Active, Some(9)))
+        );
+        assert!(validate_surface_metadata(
+            false,
+            &surface_response(Some(WireSurfaceState::Active), Some(9))
+        )
+        .is_err());
+        assert!(validate_surface_metadata(
+            false,
+            &surface_response(Some(WireSurfaceState::Inactive), None)
+        )
+        .is_err());
+        assert!(validate_surface_metadata(false, &surface_response(None, Some(1))).is_err());
+    }
+
+    #[test]
+    fn unknown_surface_state_is_rejected_during_decode() {
+        assert!(
+            serde_json::from_value::<TransformResponse>(serde_json::json!({
+                "status": "ok",
+                "surface_state": "future",
+                "row_version": 1
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn null_or_duplicate_surface_metadata_cannot_enter_legacy_mode() {
+        let nulls: TransformResponse = serde_json::from_value(serde_json::json!({
+            "status": "ok",
+            "surface_state": null,
+            "row_version": null
+        }))
+        .unwrap();
+        assert!(validate_surface_metadata(false, &nulls).is_err());
+        assert!(serde_json::from_str::<TransformResponse>(
+            r#"{"status":"ok","surface_state":"inactive","surface_state":"active","row_version":1}"#
+        )
+        .is_err());
+    }
+
     #[test]
     fn full_array_fingerprint_tracks_render_provenance_not_request_annotations() {
         let plain = text(Role::System, "same", false);
@@ -884,6 +1117,7 @@ mod tests {
             serializer_profile: SERIALIZER_PROFILE,
             session_id: "s1",
             render_config: "p\u{241f}claude-code".into(),
+            tool_present: false,
             full_array_fingerprint: None,
             messages,
             usage: None,
@@ -1031,6 +1265,8 @@ mod tests {
             coverage_ordinal: None,
             boundary_id: Some(String::new()),
             ck_messages: Some(vec![text(Role::User, "MC OUTPUT", false)]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -1055,6 +1291,8 @@ mod tests {
             coverage_ordinal: Some(0),
             boundary_id: Some("ccm-0#0".into()),
             ck_messages: Some(vec![text(Role::User, "summary", true)]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -1079,6 +1317,8 @@ mod tests {
             coverage_ordinal: None,
             boundary_id: None,
             ck_messages: Some(conversation.clone()),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         assert!(matches!(
             plan_outcome(
@@ -1102,6 +1342,8 @@ mod tests {
             coverage_ordinal: None,
             boundary_id: Some(String::new()),
             ck_messages: None,
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         assert!(matches!(
             plan_outcome(
@@ -1178,7 +1420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_unavailable_module_error_is_lkg_eligible_unavailable() {
+    async fn store_unavailable_module_error_is_raw_fail_open_unavailable() {
         let outcome = module_error_outcome("store_unavailable", "store handle absent").await;
 
         match outcome {
@@ -1306,6 +1548,8 @@ mod tests {
                 text(Role::User, "SUMMARY", true),
                 text(Role::User, "m2", false),
             ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -1345,6 +1589,8 @@ mod tests {
             coverage_ordinal: Some(3),
             boundary_id: Some("ccm-3#0".into()),
             ck_messages: Some(ck_messages),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", &resp);
@@ -1374,6 +1620,8 @@ mod tests {
             coverage_ordinal: Some(1),
             boundary_id: Some("ccm-1#0".into()),
             ck_messages: Some(ck_messages),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", &resp);
@@ -1402,6 +1650,8 @@ mod tests {
             coverage_ordinal: Some(1),
             boundary_id: Some("ccm-1#1".into()),
             ck_messages: Some(ck_messages.clone()),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         assert!(
             matches!(
@@ -1437,6 +1687,8 @@ mod tests {
             coverage_ordinal: None,
             boundary_id: Some("ccm-0#0".into()),
             ck_messages: Some(conversation.clone()),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
 
         let outcome = plan_outcome(
@@ -1519,6 +1771,8 @@ mod tests {
             coverage_ordinal: Some(1),
             boundary_id: Some("ccm-1#0".into()),
             ck_messages: Some(ck_messages),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
         match out {
@@ -1557,6 +1811,8 @@ mod tests {
                 text(Role::System, "leaked", true),
                 text(Role::User, "u1", false),
             ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(
             SYSTEM_AT_1_BODY,
@@ -1582,6 +1838,8 @@ mod tests {
             coverage_ordinal: Some(0),
             boundary_id: Some("ccm-0#0".into()),
             ck_messages: Some(vec![text(Role::User, "u1", false)]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", &response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -1605,6 +1863,8 @@ mod tests {
                 text(Role::User, "SUMMARY", true),
                 text(Role::User, "u1", false),
             ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", &response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -1660,6 +1920,8 @@ mod tests {
                 tool_call(Role::Tool, "tc-1", false),
                 text(Role::User, "m2", false),
             ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -1680,6 +1942,8 @@ mod tests {
             coverage_ordinal: Some(0),
             boundary_id: Some("ccm-0#0".into()),
             ck_messages: None,
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
@@ -1699,6 +1963,8 @@ mod tests {
                 text(Role::User, "SUMMARY", true),
                 text(Role::User, "m2_TAGGED", false),
             ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         let outcome = plan_outcome(
             &body_with(2),
@@ -1723,6 +1989,8 @@ mod tests {
             coverage_ordinal: Some(0),
             boundary_id: Some("ccm-0#0".into()),
             ck_messages: Some(vec![]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", &resp),
@@ -1744,6 +2012,8 @@ mod tests {
             coverage_ordinal: Some(0),
             boundary_id: Some("ccm-0#0".into()),
             ck_messages: Some(vec![unsigned_reasoning, text(Role::User, "m1", false)]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
         };
         assert!(matches!(
             plan_outcome(
