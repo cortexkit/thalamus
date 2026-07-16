@@ -1402,8 +1402,6 @@ struct EnqueueParams {
     command: String,
     #[serde(default)]
     keep: Option<i64>,
-    #[serde(default)]
-    command_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1433,36 +1431,21 @@ fn enqueue_session_command(
             message: "command must be 'wrapup'".into(),
         });
     }
-    if params
-        .command_id
-        .as_deref()
-        .is_some_and(|value| !thalamus_core::is_valid_instance_token(value))
-    {
-        return Err(ManagementError {
-            code: "invalid_request",
-            message: "command_id is invalid".into(),
-        });
-    }
     let requested_keep = params.keep.unwrap_or(20);
     let keep = requested_keep.clamp(5, 100);
     let clamped = keep != requested_keep;
-    let command_id = match params.command_id {
-        Some(command_id) => command_id,
-        None => {
-            let counter = status
-                .command_id_counter
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                    value.checked_add(1)
-                })
-                .map_err(|_| ManagementError {
-                    code: "store_unavailable",
-                    message: "command identifier space exhausted".into(),
-                })?;
-            let command_id = format!("cmd-{}-{counter}", status.ingress_allocator.boot_id());
-            debug_assert!(thalamus_core::is_valid_instance_token(&command_id));
-            command_id
-        }
-    };
+    let counter = status
+        .command_id_counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| ManagementError {
+            code: "store_unavailable",
+            message: "command identifier space exhausted".into(),
+        })?;
+    let command_id = format!("cmd-{}-{counter}", status.ingress_allocator.boot_id());
+    debug_assert!(thalamus_core::is_valid_instance_token(&command_id));
+
     let store = status
         .command_store
         .lock()
@@ -1496,8 +1479,7 @@ fn enqueue_session_command(
             },
         })?;
     Ok(json!({
-        "ok": true,
-        "state": if result.queued { "queued" } else { "already_queued" },
+        "status": if result.queued { "queued" } else { "already_queued" },
         "command_id": result.command_id,
         "command": "wrapup",
         "keep": result.keep,
@@ -2143,12 +2125,14 @@ mod tests {
             &status,
             json!({
                 "instance_token": "token-a",
-                "command": "wrapup",
-                "command_id": "cmd-a"
+                "command": "wrapup"
             }),
         )
         .unwrap();
-        assert_eq!(first["state"], "queued");
+        assert_eq!(first["status"], "queued");
+        assert_eq!(first.as_object().unwrap().len(), 6);
+        assert!(first.get("ok").is_none());
+        assert!(first.get("state").is_none());
         assert_eq!(first["keep"], 20);
         assert_eq!(first["clamped"], false);
 
@@ -2157,8 +2141,7 @@ mod tests {
             json!({
                 "instance_token": "token-b",
                 "command": "wrapup",
-                "keep": -99,
-                "command_id": "cmd-b"
+                "keep": -99
             }),
         )
         .unwrap();
@@ -2169,13 +2152,12 @@ mod tests {
             json!({
                 "instance_token": "token-b",
                 "command": "wrapup",
-                "keep": 100,
-                "command_id": "cmd-c"
+                "keep": 100
             }),
         )
         .unwrap();
-        assert_eq!(duplicate["state"], "already_queued");
-        assert_eq!(duplicate["command_id"], "cmd-b");
+        assert_eq!(duplicate["status"], "already_queued");
+        assert_eq!(duplicate["command_id"], clamped["command_id"]);
         assert_eq!(duplicate["keep"], 5);
         assert_eq!(duplicate["clamped"], true);
     }
@@ -2196,14 +2178,102 @@ mod tests {
     }
 
     #[test]
+    fn deleted_command_id_is_never_reused_by_a_later_enqueue() {
+        let status = status_with_commands("command-id-aba");
+        let commands = status.command_store.lock().unwrap().clone().unwrap();
+        let mids = status.store_guard.lock().unwrap().clone().unwrap();
+        let enqueue = |status: &StatusView| {
+            enqueue_session_command(
+                status,
+                json!({
+                    "instance_token": "token-aba",
+                    "command": "wrapup"
+                }),
+            )
+            .unwrap()
+        };
+        let fps = [thalamus_core::MessageFps {
+            content_fp: "content".into(),
+            identity_fp: Some("identity".into()),
+        }];
+        let bind = |now_ms| thalamus_core::AtomicCommandBind {
+            instance_token: "token-aba",
+            request_boot_id: "test-boot",
+            request_sequence: 1,
+            project_root: "/tmp",
+            harness: HARNESS_CLAUDE_CODE,
+            now_ms,
+        };
+
+        let first = enqueue(&status);
+        let first_id = first["command_id"].as_str().unwrap().to_string();
+        let now = now_ms_i64();
+        let (_, first_bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session-aba",
+                None,
+                &fps,
+                now,
+                Some((&commands, bind(now))),
+            )
+            .unwrap();
+        assert_eq!(first_bound.unwrap().command_id, first_id);
+        commands.publish_ready(&first_id, now + 1).unwrap();
+        let first_claim = commands.claim(&first_id, now + 1).unwrap().unwrap();
+        assert!(commands
+            .finish_attempt(
+                &first_id,
+                first_claim.attempt_count,
+                thalamus_core::AttemptResult::Completed,
+                now + 2,
+                None,
+            )
+            .unwrap());
+
+        let second = enqueue(&status);
+        let second_id = second["command_id"].as_str().unwrap().to_string();
+        assert_ne!(first_id, second_id);
+        let (_, second_bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session-aba",
+                None,
+                &fps,
+                now + 3,
+                Some((&commands, bind(now + 3))),
+            )
+            .unwrap();
+        assert_eq!(second_bound.unwrap().command_id, second_id);
+        commands.publish_ready(&second_id, now + 4).unwrap();
+        let second_claim = commands.claim(&second_id, now + 4).unwrap().unwrap();
+
+        assert!(!commands
+            .finish_attempt(
+                &first_id,
+                first_claim.attempt_count,
+                thalamus_core::AttemptResult::Failed,
+                now + 5,
+                Some("late old result"),
+            )
+            .unwrap());
+        assert!(commands
+            .finish_attempt(
+                &second_id,
+                second_claim.attempt_count,
+                thalamus_core::AttemptResult::Completed,
+                now + 6,
+                None,
+            )
+            .unwrap());
+    }
+
+    #[test]
     fn command_status_uses_one_durable_and_one_boot_snapshot() {
         let status = status_with_commands("command-status");
         enqueue_session_command(
             &status,
             json!({
                 "instance_token": "token",
-                "command": "wrapup",
-                "command_id": "cmd"
+                "command": "wrapup"
             }),
         )
         .unwrap();

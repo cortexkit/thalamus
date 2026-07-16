@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub const RESPONSE_OBSERVATION_CAPACITY: usize = 4096;
@@ -8,12 +8,64 @@ struct Entry {
     latest_sequence: u64,
     completed_at_ms: Option<u64>,
     earlier_pending: bool,
+    recency: u128,
 }
 
 #[derive(Debug)]
 struct State {
     entries: HashMap<String, Entry>,
-    lru: VecDeque<String>,
+    recency: BTreeMap<u128, String>,
+    tick: u128,
+}
+
+impl State {
+    fn next_tick(&mut self) -> Option<u128> {
+        self.tick = self.tick.checked_add(1)?;
+        Some(self.tick)
+    }
+
+    fn touch(&mut self, key: &str) -> bool {
+        let Some(previous) = self.entries.get(key).map(|entry| entry.recency) else {
+            return false;
+        };
+        let Some(recency) = self.next_tick() else {
+            return false;
+        };
+        self.recency.remove(&previous);
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.recency = recency;
+        }
+        self.recency.insert(recency, key.to_string());
+        true
+    }
+
+    fn insert(&mut self, key: &str, sequence: u64, capacity: usize) -> bool {
+        let Some(recency) = self.next_tick() else {
+            return false;
+        };
+        if self.entries.len() == capacity {
+            let Some((oldest_recency, oldest_key)) = self
+                .recency
+                .first_key_value()
+                .map(|(recency, key)| (*recency, key.clone()))
+            else {
+                return false;
+            };
+            self.recency.remove(&oldest_recency);
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            key.to_string(),
+            Entry {
+                latest_sequence: sequence,
+                completed_at_ms: None,
+                earlier_pending: false,
+                recency,
+            },
+        );
+        self.recency.insert(recency, key.to_string());
+        true
+    }
 }
 
 /// Exact-lineage response completion observations with bounded true-LRU retention.
@@ -34,7 +86,8 @@ impl ResponseObservationStore {
             capacity,
             state: Arc::new(Mutex::new(State {
                 entries: HashMap::new(),
-                lru: VecDeque::new(),
+                recency: BTreeMap::new(),
+                tick: 0,
             })),
         }
     }
@@ -45,9 +98,11 @@ impl ResponseObservationStore {
             return None;
         }
         let mut state = self.state.lock().ok()?;
-        touch(&mut state.lru, key);
-
-        if let Some(entry) = state.entries.get_mut(key) {
+        if state.entries.contains_key(key) {
+            if !state.touch(key) {
+                return None;
+            }
+            let entry = state.entries.get_mut(key)?;
             if sequence <= entry.latest_sequence {
                 entry.earlier_pending = true;
                 return None;
@@ -64,19 +119,7 @@ impl ResponseObservationStore {
             return previous;
         }
 
-        if state.entries.len() == self.capacity {
-            if let Some(victim) = state.lru.pop_front() {
-                state.entries.remove(&victim);
-            }
-        }
-        state.entries.insert(
-            key.to_string(),
-            Entry {
-                latest_sequence: sequence,
-                completed_at_ms: None,
-                earlier_pending: false,
-            },
-        );
+        state.insert(key, sequence, self.capacity);
         None
     }
 
@@ -88,15 +131,21 @@ impl ResponseObservationStore {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        let Some(entry) = state.entries.get_mut(key) else {
-            return false;
-        };
-        if entry.latest_sequence != sequence {
+        if state
+            .entries
+            .get(key)
+            .is_none_or(|entry| entry.latest_sequence != sequence)
+        {
             return false;
         }
-        entry.completed_at_ms = Some(completed_at_ms);
-        touch(&mut state.lru, key);
-        true
+        if !state.touch(key) {
+            return false;
+        }
+        if let Some(entry) = state.entries.get_mut(key) {
+            entry.completed_at_ms = Some(completed_at_ms);
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -106,19 +155,20 @@ impl ResponseObservationStore {
             .map(|state| state.entries.len())
             .unwrap_or(0)
     }
+
+    #[cfg(test)]
+    fn recency_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.recency.len())
+            .unwrap_or(0)
+    }
 }
 
 impl Default for ResponseObservationStore {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn touch(lru: &mut VecDeque<String>, key: &str) {
-    if let Some(index) = lru.iter().position(|candidate| candidate == key) {
-        lru.remove(index);
-    }
-    lru.push_back(key.to_string());
 }
 
 #[cfg(test)]
@@ -155,8 +205,10 @@ mod tests {
         store.complete("a", 3, 30);
         store.begin_request("c", 4);
         assert_eq!(store.len(), 2);
+        assert_eq!(store.recency_len(), 2);
         assert_eq!(store.begin_request("b", 5), None);
         assert_eq!(store.len(), 2);
+        assert_eq!(store.recency_len(), 2);
     }
 
     #[test]

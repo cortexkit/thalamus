@@ -805,20 +805,24 @@ mod tests {
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use std::path::PathBuf;
 
-    fn store(label: &str) -> (PathBuf, Arc<SqliteStore>, DeferredCommandStore) {
-        let path = std::env::temp_dir().join(format!(
-            "thalamus-command-{label}-{}-{}.sqlite3",
-            std::process::id(),
-            crate::capture::now_ms()
-        ));
-        let descriptor = StorageDescriptor {
+    fn descriptor(path: &std::path::Path, label: &str) -> StorageDescriptor {
+        StorageDescriptor {
             module_id: "thalamus".to_string(),
             storage_namespace: format!("commands-{label}"),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: path.display().to_string(),
             },
-        };
+        }
+    }
+
+    fn store(label: &str) -> (PathBuf, Arc<SqliteStore>, DeferredCommandStore) {
+        let path = std::env::temp_dir().join(format!(
+            "thalamus-command-{label}-{}-{}.sqlite3",
+            std::process::id(),
+            crate::capture::now_ms()
+        ));
+        let descriptor = descriptor(&path, label);
         let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
         let commands = DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap();
         (path, shared, commands)
@@ -881,6 +885,64 @@ mod tests {
         let reopened = DeferredCommandStore::from_shared(shared).unwrap();
         assert_eq!(reopened.snapshot(12).unwrap().awaiting_trigger.count, 1);
         drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn fresh_store_reopen_preserves_bound_state_for_boot_promotion() {
+        let label = "fresh-bound-reopen";
+        let (path, shared, commands) = store(label);
+        let mids = crate::MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        enqueue(&commands, "token", "cmd", 10);
+        let fps = [crate::MessageFps {
+            content_fp: "content".into(),
+            identity_fp: Some("identity".into()),
+        }];
+        let (_, bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session",
+                None,
+                &fps,
+                11,
+                Some((
+                    &commands,
+                    crate::AtomicCommandBind {
+                        instance_token: "token",
+                        request_boot_id: "boot-a",
+                        request_sequence: 2,
+                        project_root: "/tmp",
+                        harness: "claude-code",
+                        now_ms: 11,
+                    },
+                )),
+            )
+            .unwrap();
+        assert_eq!(bound.unwrap().command_id, "cmd");
+        drop(commands);
+        drop(mids);
+        drop(shared);
+
+        let reopened_store =
+            Arc::new(cortexkit_store::open_sqlite(&descriptor(&path, label)).unwrap());
+        let reopened_mids = crate::MidStore::from_shared(Arc::clone(&reopened_store)).unwrap();
+        let reopened_commands =
+            DeferredCommandStore::from_shared(Arc::clone(&reopened_store)).unwrap();
+        assert_eq!(
+            reopened_commands
+                .snapshot(12)
+                .unwrap()
+                .bound_waiting_current
+                .count,
+            1
+        );
+        assert_eq!(reopened_commands.promote_waiting_on_boot(13).unwrap(), 1);
+        assert_eq!(
+            reopened_commands.snapshot(13).unwrap().retry_pending.count,
+            1
+        );
+        drop(reopened_commands);
+        drop(reopened_mids);
+        drop(reopened_store);
         let _ = std::fs::remove_file(path);
     }
 

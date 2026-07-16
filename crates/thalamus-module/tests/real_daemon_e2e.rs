@@ -471,6 +471,7 @@ struct MockTransform {
     /// values the proxy actually sends to the transform across turns.
     usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
+    transform_seen: TransformCapture,
 }
 
 #[async_trait]
@@ -575,6 +576,7 @@ impl ModuleHandler for MockTransform {
             .lock()
             .unwrap()
             .push(req.get("usage").cloned());
+        self.transform_seen.lock().unwrap().push(req.clone());
         let echo = req.get("full_array_fingerprint").cloned();
         let msgs = req["messages"].as_array().cloned().unwrap_or_default();
         // Fewer than 2 messages means no fold, but the full-array contract still
@@ -704,37 +706,47 @@ fn mock_transform_manifest() -> ModuleManifest {
 /// Spawn the in-process mock transform: it self-connects to the daemon and
 /// HELLO-registers as `mock-transform`. Returns its shared unavailable flag.
 fn spawn_mock_transform(connection_file: &Path) -> Arc<AtomicBool> {
-    let (unavailable, _usage, _reduce) = spawn_mock_transform_full(connection_file);
+    let (unavailable, _usage, _reduce, _transform) = spawn_mock_transform_full(connection_file);
     unavailable
 }
 
 /// The per-call `usage` capture: every request's `usage` field, in call order.
 type UsageCapture = Arc<Mutex<Vec<Option<serde_json::Value>>>>;
 type ReduceCapture = Arc<Mutex<Vec<serde_json::Value>>>;
+type TransformCapture = Arc<Mutex<Vec<serde_json::Value>>>;
 
 /// Like [`spawn_mock_transform`] but also returns the per-call `usage` capture, so
 /// a test can assert the usage values the proxy sends across turns.
-fn spawn_mock_transform_capturing(connection_file: &Path) -> (Arc<AtomicBool>, UsageCapture) {
-    let (unavailable, usage, _reduce) = spawn_mock_transform_full(connection_file);
-    (unavailable, usage)
+fn spawn_mock_transform_capturing(
+    connection_file: &Path,
+) -> (Arc<AtomicBool>, UsageCapture, TransformCapture) {
+    let (unavailable, usage, _reduce, transform) = spawn_mock_transform_full(connection_file);
+    (unavailable, usage, transform)
 }
 
 fn spawn_mock_transform_full(
     connection_file: &Path,
-) -> (Arc<AtomicBool>, UsageCapture, ReduceCapture) {
+) -> (
+    Arc<AtomicBool>,
+    UsageCapture,
+    ReduceCapture,
+    TransformCapture,
+) {
     let unavailable = Arc::new(AtomicBool::new(false));
     let usage_seen = Arc::new(Mutex::new(Vec::new()));
     let reduce_seen = Arc::new(Mutex::new(Vec::new()));
+    let transform_seen = Arc::new(Mutex::new(Vec::new()));
     let handler = MockTransform {
         unavailable: Arc::clone(&unavailable),
         usage_seen: Arc::clone(&usage_seen),
         reduce_seen: Arc::clone(&reduce_seen),
+        transform_seen: Arc::clone(&transform_seen),
     };
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
         let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
     });
-    (unavailable, usage_seen, reduce_seen)
+    (unavailable, usage_seen, reduce_seen, transform_seen)
 }
 
 /// A CC-shaped request body: the transform-relevant fields, a system block with
@@ -1002,7 +1014,8 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
 async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     let (upstream_port, _upstream_record) = spawn_mock_upstream_with_sse(true, REDUCE_SSE).await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let (_unavailable, _usage, reduce_seen) = spawn_mock_transform_full(&daemon.connection_file);
+    let (_unavailable, _usage, reduce_seen, _transform) =
+        spawn_mock_transform_full(&daemon.connection_file);
 
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
@@ -1060,7 +1073,8 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
 async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
     let (upstream_port, _record) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let (_unavailable, _usage, command_seen) = spawn_mock_transform_full(&daemon.connection_file);
+    let (_unavailable, _usage, command_seen, _transform) =
+        spawn_mock_transform_full(&daemon.connection_file);
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
@@ -1077,13 +1091,16 @@ async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
             "params": {
                 "instance_token": "instance-wrapup",
                 "command": "wrapup",
-                "keep": 31,
-                "command_id": "cmd-wrapup-e2e"
+                "keep": 31
             }
         }),
     )
     .await;
-    assert_eq!(enqueued["result"]["state"], "queued");
+    assert_eq!(enqueued["result"]["status"], "queued");
+    let command_id = enqueued["result"]["command_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let status = proxy_status(&mut consumer, route, 3).await;
     let proxy_addr = status["bound_addr"].as_str().unwrap();
@@ -1128,7 +1145,7 @@ async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
             .cloned()
         {
             assert_eq!(request["session_id"], "session-wrapup");
-            assert_eq!(request["command_id"], "cmd-wrapup-e2e");
+            assert_eq!(request["command_id"], command_id);
             assert_eq!(request["keep"], 31);
             break;
         }
@@ -1167,7 +1184,8 @@ async fn usage_signal_reaches_transform_across_turns_gzip() {
 async fn usage_signal_across_turns(gzip: bool) {
     let (upstream_port, _upstream_record) = spawn_mock_upstream_encoded(gzip).await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let (_unavailable, usage_seen) = spawn_mock_transform_capturing(&daemon.connection_file);
+    let (_unavailable, usage_seen, transform_seen) =
+        spawn_mock_transform_capturing(&daemon.connection_file);
 
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
@@ -1234,6 +1252,27 @@ async fn usage_signal_across_turns(gzip: bool) {
         turn2["context_limit_tokens"].as_u64().unwrap() > 0,
         "turn 2 usage must carry a positive context limit"
     );
+
+    let transform_requests = transform_seen.lock().unwrap();
+    assert!(
+        transform_requests[0]
+            .get("prev_response_completed_at_ms")
+            .is_none(),
+        "the first actual transform request must omit an unknown predecessor completion"
+    );
+    let first_observed = transform_requests[0]["request_observed_at_ms"]
+        .as_u64()
+        .expect("the actual transform request must carry its ingress timestamp");
+    let previous_completed = transform_requests[1]["prev_response_completed_at_ms"]
+        .as_u64()
+        .expect("the next actual transform request must carry the completed predecessor");
+    let second_observed = transform_requests[1]["request_observed_at_ms"]
+        .as_u64()
+        .expect("the next actual transform request must carry its ingress timestamp");
+    assert!(first_observed > 0);
+    assert!(previous_completed > 0);
+    assert!(second_observed >= previous_completed);
+    drop(transform_requests);
 
     let _ = std::fs::remove_dir_all(&project_root);
 }
