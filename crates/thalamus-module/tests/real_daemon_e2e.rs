@@ -507,17 +507,17 @@ impl ModuleHandler for MockTransform {
                 // Report the complete epoch vocabulary matching this build's attach pins.
                 return HandlerOutcome::Response(
                     serde_json::to_vec(&serde_json::json!({
-                        "ok": true,
-                        "store_open": true,
-                        "initialized": true,
-                        "row_version": 1,
-                        "epochs": {
-                            "profile_epoch": 1,
-                            "tagger_epoch": 1,
-                            "memory_render_epoch": 2,
-                            "compartment_render_epoch": 2,
-                        },
-                    }))
+                                    "ok": true,
+                                    "store_open": true,
+                                    "initialized": true,
+                                    "row_version": 1,
+                                    "epochs": {
+                    "profile_epoch": 1,
+                    "tagger_epoch": 3,
+                    "memory_render_epoch": 2,
+                                        "compartment_render_epoch": 2,
+                                    },
+                                }))
                     .unwrap(),
                 );
             }

@@ -39,20 +39,20 @@ use crate::ck_map::{
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
 const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 
-/// Epoch pins for the `claude-code-anthropic` profile: the render-format version
-/// numbers this build expects magic-context to report on its `status` op at attach.
-/// They are the compatibility contract between the two binaries — each names a distinct
-/// format magic-context can render m0/m1 in, and this build only understands one value
-/// of each:
-///   - `PROFILE_EPOCH` (`pe`): the message-composition format version.
-///   - `TAGGER_EPOCH` (`tf`): the tagger-feature format version.
+/// Compatibility pins for the `claude-code-anthropic` profile, plus one frozen legacy
+/// client-prefix member. The expected epochs are checked against Magic Context's status
+/// response at attach; the legacy member preserves the opaque client render identity:
+///   - `PROFILE_EPOCH` (`pe`): the message-composition format version and client member.
+///   - `EXPECTED_TAGGER_EPOCH`: the off-wire tagger-feature status assertion.
+///   - `LEGACY_RENDER_CONFIG_TF` (`tf`): the frozen client-prefix member.
 ///   - `MEMORY_RENDER_EPOCH` (`mre`): the m0 memory-block render format version.
 ///   - `COMPARTMENT_RENDER_EPOCH` (`cre`): the m0/m1 compartment render format version.
 ///
-/// Only `pe` and `tf` are sent in the render_config STRING below (that string is an
-/// input to magic-context's per-session fold discipline; `mre` and `cre` are folded by
-/// magic-context into its own effective config, so this build pins them for the attach
-/// check but does not send them). All four are checked at attach: a STRUCTURAL problem (a field
+/// Only `pe` and a frozen legacy `tf` member are sent in the render_config string below.
+/// Magic Context folds its current tagger-feature epoch into its own effective identity;
+/// changing the opaque client `tf1` prefix during the same epoch rollout would cause a
+/// second HARD pass. `mre` and `cre` are also module-owned effective-identity members.
+/// This build checks all four current epochs at attach: a STRUCTURAL problem (a field
 /// absent or unparseable) means the binaries cannot agree on the format → disable the
 /// transform, forward raw; a pure VALUE difference (present, parseable, but != the pin)
 /// is logged loudly but does NOT disable — magic-context self-coordinates a
@@ -60,21 +60,29 @@ const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 /// and a difference only means this build's expectations are stale and it should be
 /// rebuilt. Change these ONLY in a deploy coordinated with magic-context.
 pub const PROFILE_EPOCH: u32 = 1;
-pub const TAGGER_EPOCH: u32 = 1;
+/// Off-wire compatibility assertion for Magic Context's active tagger feature set.
+pub const EXPECTED_TAGGER_EPOCH: u32 = 3;
+/// Frozen opaque client-prefix member. Do not change this when the status pin changes.
+const LEGACY_RENDER_CONFIG_TF: u32 = 1;
 pub const MEMORY_RENDER_EPOCH: u32 = 2;
 pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 
 /// Build the render_config v2 string: `{profile}␟{harness}␟pe{pe}␟tf{tf}␟g{g16}`,
 /// U+241F-joined, no spaces. This string is an input to MC's fold discipline (stored
 /// per session as `last_render_config`): any member changing forces one coordinated
-/// HARD fold, so every byte-affecting knob on this side rides in it. `g16` is the
-/// selected guidance variant's frozen content-hash prefix, or `"0"` when that variant
-/// has no guidance. It remains stable within a variant. A request-local false/true surface
-/// transition intentionally changes both `tf` and `g`, forcing the coordinated hard pass.
+/// HARD fold. `g16` is the selected guidance variant's frozen content-hash prefix,
+/// or `"0"` when that variant has no guidance. It remains stable within a variant.
+/// `tf` is a frozen request-local surface member, not the MC-owned format epoch. A
+/// false/true surface transition intentionally changes both `tf` and `g`, forcing the
+/// coordinated hard pass.
 pub fn build_render_config(guidance_hash16: &str, tool_present: bool) -> String {
-    let effective_tagger_epoch = if tool_present { TAGGER_EPOCH } else { 0 };
+    let legacy_surface_tf = if tool_present {
+        LEGACY_RENDER_CONFIG_TF
+    } else {
+        0
+    };
     format!(
-        "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{PROFILE_EPOCH}\u{241f}tf{effective_tagger_epoch}\u{241f}g{guidance_hash16}"
+        "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{PROFILE_EPOCH}\u{241f}tf{legacy_surface_tf}\u{241f}g{guidance_hash16}"
     )
 }
 
@@ -938,7 +946,9 @@ mod tests {
     }
 
     #[test]
-    fn render_config_uses_request_local_effective_tagger_epoch() {
+    fn status_repin_cannot_change_frozen_request_local_tagger_member() {
+        assert_eq!(EXPECTED_TAGGER_EPOCH, 3);
+        assert_eq!(LEGACY_RENDER_CONFIG_TF, 1);
         assert_eq!(
             build_render_config("abc", false),
             "claude-code-anthropic␟claude-code␟pe1␟tf0␟gabc"

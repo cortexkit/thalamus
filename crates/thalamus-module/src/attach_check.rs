@@ -2,7 +2,7 @@
 //!
 //! At attach the module reads magic-context's `status` op and checks the render-format
 //! epochs it reports against this build's co-owned pins ([`PROFILE_EPOCH`],
-//! [`TAGGER_EPOCH`], [`MEMORY_RENDER_EPOCH`], [`COMPARTMENT_RENDER_EPOCH`]). The action splits by failure class
+//! [`EXPECTED_TAGGER_EPOCH`], [`MEMORY_RENDER_EPOCH`], [`COMPARTMENT_RENDER_EPOCH`]). The action splits by failure class
 //! (the split is the load-bearing design decision — see the epoch-contract memo):
 //!
 //!   - STRUCTURAL incompatibility — the status op is unreadable, or a required epoch
@@ -23,7 +23,7 @@
 use serde::Deserialize;
 
 use crate::subc_transform::{
-    COMPARTMENT_RENDER_EPOCH, MEMORY_RENDER_EPOCH, PROFILE_EPOCH, TAGGER_EPOCH,
+    COMPARTMENT_RENDER_EPOCH, EXPECTED_TAGGER_EPOCH, MEMORY_RENDER_EPOCH, PROFILE_EPOCH,
 };
 
 /// The epochs magic-context reports on its `status` op. All four are required; a
@@ -102,8 +102,10 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
             "profile_epoch mine={PROFILE_EPOCH} theirs={profile}"
         ));
     }
-    if tagger != TAGGER_EPOCH {
-        diffs.push(format!("tagger_epoch mine={TAGGER_EPOCH} theirs={tagger}"));
+    if tagger != EXPECTED_TAGGER_EPOCH {
+        diffs.push(format!(
+            "tagger_epoch mine={EXPECTED_TAGGER_EPOCH} theirs={tagger}"
+        ));
     }
     if memory != MEMORY_RENDER_EPOCH {
         diffs.push(format!(
@@ -139,7 +141,7 @@ mod tests {
         // If a pin bumps, this test moves with it. The co-owned constants are the test basis.
         let resp = body(
             &PROFILE_EPOCH.to_string(),
-            &TAGGER_EPOCH.to_string(),
+            &EXPECTED_TAGGER_EPOCH.to_string(),
             &MEMORY_RENDER_EPOCH.to_string(),
             &COMPARTMENT_RENDER_EPOCH.to_string(),
         );
@@ -151,7 +153,7 @@ mod tests {
         // A profile_epoch one ahead of the pin: value skew, transform stays enabled.
         let resp = body(
             &(PROFILE_EPOCH + 1).to_string(),
-            &TAGGER_EPOCH.to_string(),
+            &EXPECTED_TAGGER_EPOCH.to_string(),
             &MEMORY_RENDER_EPOCH.to_string(),
             &COMPARTMENT_RENDER_EPOCH.to_string(),
         );
@@ -165,7 +167,7 @@ mod tests {
     fn memory_render_skew_is_observed() {
         let resp = body(
             &PROFILE_EPOCH.to_string(),
-            &TAGGER_EPOCH.to_string(),
+            &EXPECTED_TAGGER_EPOCH.to_string(),
             &(MEMORY_RENDER_EPOCH + 5).to_string(),
             &COMPARTMENT_RENDER_EPOCH.to_string(),
         );
@@ -179,7 +181,7 @@ mod tests {
     fn compartment_render_skew_is_observed() {
         let resp = body(
             &PROFILE_EPOCH.to_string(),
-            &TAGGER_EPOCH.to_string(),
+            &EXPECTED_TAGGER_EPOCH.to_string(),
             &MEMORY_RENDER_EPOCH.to_string(),
             &(COMPARTMENT_RENDER_EPOCH + 1).to_string(),
         );
@@ -192,7 +194,7 @@ mod tests {
     #[test]
     fn absent_required_field_is_structural() {
         let resp = format!(
-            r#"{{"epochs":{{"profile_epoch":{PROFILE_EPOCH},"tagger_epoch":{TAGGER_EPOCH},"memory_render_epoch":{MEMORY_RENDER_EPOCH}}}}}"#
+            r#"{{"epochs":{{"profile_epoch":{PROFILE_EPOCH},"tagger_epoch":{EXPECTED_TAGGER_EPOCH},"memory_render_epoch":{MEMORY_RENDER_EPOCH}}}}}"#
         );
         match classify_status(resp.as_bytes()) {
             AttachCheck::Structural(msg) => assert!(msg.contains("incomplete")),
