@@ -113,6 +113,15 @@ fn build_ck_subc() -> PathBuf {
     assert!(status.success(), "building ck-subc failed");
     let bin = root.join("target/debug/ck-subc");
     assert!(bin.exists(), "ck-subc binary missing at {}", bin.display());
+    // Absorb macOS first-launch verification before the timed startup window: a
+    // freshly linked binary can sit in _dyld_start for several seconds while the
+    // system verifies it, which would eat the daemon's connection-file deadline.
+    // One throwaway exec caches the verdict for the binary's inode.
+    let _ = std::process::Command::new(&bin)
+        .arg("--help")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     bin
 }
 
