@@ -12,7 +12,7 @@ use thalamus_core::{
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_DELIVERIES: usize = 4;
 
 pub struct CommandWakeHints {

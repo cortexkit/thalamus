@@ -1458,7 +1458,9 @@ fn enqueue_session_command(
                     code: "store_unavailable",
                     message: "command identifier space exhausted".into(),
                 })?;
-            format!("cmd-{}-{counter}", status.ingress_allocator.boot_id())
+            let command_id = format!("cmd-{}-{counter}", status.ingress_allocator.boot_id());
+            debug_assert!(thalamus_core::is_valid_instance_token(&command_id));
+            command_id
         }
     };
     let store = status
@@ -2125,6 +2127,18 @@ mod tests {
     #[test]
     fn command_enqueue_defaults_clamps_and_keeps_first_pending_args() {
         let status = status_with_commands("command-enqueue");
+        let minted = enqueue_session_command(
+            &status,
+            json!({
+                "instance_token": "token-minted",
+                "command": "wrapup"
+            }),
+        )
+        .unwrap();
+        assert!(thalamus_core::is_valid_instance_token(
+            minted["command_id"].as_str().unwrap()
+        ));
+
         let first = enqueue_session_command(
             &status,
             json!({

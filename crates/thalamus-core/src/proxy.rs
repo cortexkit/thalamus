@@ -615,7 +615,7 @@ async fn forward(
                     &no_reduce_guidance
                 };
 
-                if has_validated_project_root(identity.project_root.as_deref())
+                if identity.project_root.is_some()
                     && identity.agent.is_compactable()
                     && transform_surface_ready
                 {
@@ -948,13 +948,6 @@ fn reduce_surface_transform_ready(
 ) -> bool {
     !tool_present
         || (can_append_guidance && full_guidance.block.is_some() && full_guidance.hash16 != "0")
-}
-
-fn has_validated_project_root(project_root: Option<&str>) -> bool {
-    project_root.is_some_and(|root| {
-        let path = std::path::Path::new(root);
-        path.is_absolute() && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
-    })
 }
 
 fn request_body_limit_bytes() -> usize {
@@ -1838,7 +1831,7 @@ mod tests {
         *slot.write().unwrap() = Some(pipeline);
 
         let capture_dir = temp_capture_dir("retry-proxy");
-        let raw_body = br#"{"model":"m","system":"Primary working directory: /tmp","messages":[{"role":"user","content":"hi"}]}"#;
+        let raw_body = br#"{"model":"m","system":"Primary working directory: /w/p","messages":[{"role":"user","content":"hi"}]}"#;
         let response_observations = ResponseObservationStore::new();
         assert_eq!(response_observations.begin_request("sess-retry", 1), None);
         let state = ProxyState {
