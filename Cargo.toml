@@ -55,6 +55,7 @@ cortexkit-lease = { git = "https://github.com/cortexkit/commons.git", rev = "f6d
 # version-aligned with commons).
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
+rand = "0.8"
 
 # gzip decompression for the cache-read probe: the proxy captures the response
 # body byte-verbatim (gzipped SSE, since Claude Code advertises gzip), so the

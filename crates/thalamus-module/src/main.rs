@@ -45,17 +45,20 @@ use thalamus_core::{
     build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
     parse_listen_addr,
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
-    run_listener, CaptureSink, FailureSink, GuidanceProvider, InstanceMap, MidStore, PipelineSlot,
-    ReduceSink, ReduceStats, RowVersionTracker, TransformPipeline, TransformStats, Upstream,
-    UsageStore,
+    run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
+    FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, MidStore, PipelineSlot,
+    ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker, TransformPipeline,
+    TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
 };
 
 mod attach_check;
 mod ck_map;
+mod command_client;
 mod guidance_client;
 mod reduce_client;
 mod subc_transform;
 use attach_check::AttachCheck;
+use command_client::spawn_command_worker;
 use guidance_client::{GuidanceCache, GuidanceSmoke};
 use reduce_client::{spawn_reduce_sink, ReduceEnqueueSink};
 use subc_client_rs::CallOptions;
@@ -69,7 +72,7 @@ use subc_protocol::{
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
-use subc_transform::{DeadlineStats, SubcTransform, HARNESS_CLAUDE_CODE};
+use subc_transform::{CommandIntegration, DeadlineStats, SubcTransform, HARNESS_CLAUDE_CODE};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -81,6 +84,7 @@ const DEFAULT_MODULE_ID: &str = "thalamus";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8378";
 const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
+const SESSION_COMMAND_ENQUEUE_OP: &str = "session.command.enqueue";
 
 /// How often the in-memory usage and instance maps are swept.
 const MAP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -251,6 +255,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // is empirically derived).
     let context_1m_seen = Arc::new(AtomicU64::new(0));
     let row_versions = thalamus_core::RowVersionTracker::default();
+    let ingress_allocator = Arc::new(IngressAllocator::new());
+    let response_observations = ResponseObservationStore::new();
     let proxy_state = ProxyState {
         client: build_upstream_client(&upstream),
         upstream,
@@ -267,6 +273,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         guidance: Arc::clone(&guidance_slot),
         reduce_sink: Arc::clone(&reduce_sink_slot),
         reduce_stats: Arc::clone(&reduce_stats),
+        ingress_allocator: Arc::clone(&ingress_allocator),
+        response_observations: response_observations.clone(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -313,6 +321,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         context_1m_seen: Arc::clone(&context_1m_seen),
         reduce_stats: Arc::clone(&reduce_stats),
+        ingress_allocator: Arc::clone(&ingress_allocator),
+        command_id_counter: AtomicU64::new(0),
+        command_store: Mutex::new(None),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -338,6 +349,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         &reduce_sink_slot,
         usage_store.clone(),
         row_versions.clone(),
+        response_observations,
     )
     .await;
     drop(tx);
@@ -401,6 +413,11 @@ struct InstallFailure {
     leg: ValueLeg,
     message: String,
     attach_check: Option<AttachCheck>,
+}
+
+struct PipelineCommandState {
+    commands: Arc<DeferredCommandStore>,
+    response_observations: ResponseObservationStore,
 }
 
 impl ValueLeg {
@@ -471,6 +488,9 @@ struct StatusView {
     context_1m_seen: Arc<AtomicU64>,
     /// End-to-end response-tee and Magic Context enqueue counters.
     reduce_stats: Arc<ReduceStats>,
+    ingress_allocator: Arc<IngressAllocator>,
+    command_id_counter: AtomicU64,
+    command_store: Mutex<Option<Arc<DeferredCommandStore>>>,
 }
 
 impl StatusView {
@@ -564,6 +584,27 @@ impl StatusView {
             .filter(|timestamp| *timestamp >= self.boot_started_at_ms);
         let storage = self.storage.lock().ok().and_then(|g| g.clone());
         let reduce = self.reduce_stats.snapshot();
+        let ctx_commands = self
+            .command_store
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|store| {
+                let durable = store.snapshot(now_ms_i64());
+                let current_boot = store.stats().snapshot();
+                match durable {
+                    Ok(durable) => json!({
+                        "durable": durable,
+                        "current_boot": current_boot,
+                        "snapshot_error": null,
+                    }),
+                    Err(error) => json!({
+                        "durable": null,
+                        "current_boot": current_boot,
+                        "snapshot_error": format!("{error:?}"),
+                    }),
+                }
+            });
         let attach_epoch_check = self
             .attach_epoch_check
             .lock()
@@ -638,6 +679,7 @@ impl StatusView {
             }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
             "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
+            "ctx_commands": ctx_commands,
             "ctx_reduce": {
                 "intercepted": reduce.intercepted,
                 "queued": reduce.queued,
@@ -690,6 +732,7 @@ async fn module_loop<R>(
     reduce_sink_slot: &ReduceSinkSlot,
     usage_store: Option<UsageStore>,
     row_versions: RowVersionTracker,
+    response_observations: ResponseObservationStore,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
@@ -704,7 +747,7 @@ where
     // The HELLO_ACK carries the managed storage descriptor. Open and migrate the MID
     // sidecar under the daemon-issued single-writer lease. A failure disables only the
     // transform plane; the loopback listener remains a raw fail-open gateway.
-    let (boot, mid_store) = boot_mid_store(&ack, config);
+    let (boot, mid_store, command_store) = boot_mid_store(&ack, config);
     if !boot.ok {
         if let Some(error) = &boot.error {
             if let Ok(mut sink) = failure.lock() {
@@ -721,8 +764,13 @@ where
     if let Ok(mut slot) = status.store_guard.lock() {
         *slot = mid_store.clone();
     }
+    if let Ok(mut slot) = status.command_store.lock() {
+        *slot = command_store.clone();
+    }
 
-    if let (Some(mids), Some(target)) = (mid_store, config.transform_target.as_deref()) {
+    if let (Some(mids), Some(commands), Some(target)) =
+        (mid_store, command_store, config.transform_target.as_deref())
+    {
         let usage_for_transform = usage_store.as_ref().cloned().unwrap_or_default();
         match install_pipeline(
             config,
@@ -731,6 +779,10 @@ where
             usage_for_transform,
             Arc::clone(&status.reduce_stats),
             row_versions.clone(),
+            PipelineCommandState {
+                commands,
+                response_observations: response_observations.clone(),
+            },
         )
         .await
         {
@@ -791,13 +843,14 @@ where
     }
 }
 
-/// Resolve the managed storage descriptor, open the durable MID sidecar under the
-/// single-writer lease, and apply its migrations. The returned `MidStore` owns the
-/// lease handle and must be retained for the module lifetime.
 fn boot_mid_store(
     ack: &ModuleHelloAckBody,
     config: &ModuleConfig,
-) -> (StoreBootReport, Option<Arc<MidStore>>) {
+) -> (
+    StoreBootReport,
+    Option<Arc<MidStore>>,
+    Option<Arc<DeferredCommandStore>>,
+) {
     let (descriptor, source) = match resolve_descriptor(ack, config) {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -809,6 +862,7 @@ fn boot_mid_store(
                     error: Some(error),
                 },
                 None,
+                None,
             );
         }
     };
@@ -816,26 +870,58 @@ fn boot_mid_store(
         StorageBackend::Sqlite { path } => path.clone(),
         other => format!("<non-sqlite backend: {}>", other.label()),
     };
-    match MidStore::open(&descriptor) {
-        Ok(mids) => (
-            StoreBootReport {
-                ok: true,
-                store_path,
-                descriptor_source: source,
-                error: None,
-            },
-            Some(Arc::new(mids)),
-        ),
-        Err(error) => (
+    let mids = match MidStore::open(&descriptor) {
+        Ok(mids) => Arc::new(mids),
+        Err(error) => {
+            return (
+                StoreBootReport {
+                    ok: false,
+                    store_path,
+                    descriptor_source: source,
+                    error: Some(format!("open MID store: {error:?}")),
+                },
+                None,
+                None,
+            )
+        }
+    };
+    let commands = match DeferredCommandStore::from_shared(mids.shared_store()) {
+        Ok(commands) => Arc::new(commands),
+        Err(error) => {
+            return (
+                StoreBootReport {
+                    ok: false,
+                    store_path,
+                    descriptor_source: source,
+                    error: Some(format!("open deferred command store: {error:?}")),
+                },
+                None,
+                None,
+            )
+        }
+    };
+    if let Err(error) = commands.promote_waiting_on_boot(now_ms_i64()) {
+        return (
             StoreBootReport {
                 ok: false,
                 store_path,
                 descriptor_source: source,
-                error: Some(format!("open MID store: {error:?}")),
+                error: Some(format!("promote deferred commands: {error:?}")),
             },
             None,
-        ),
+            None,
+        );
     }
+    (
+        StoreBootReport {
+            ok: true,
+            store_path,
+            descriptor_source: source,
+            error: None,
+        },
+        Some(mids),
+        Some(commands),
+    )
 }
 
 /// Resolve the durable state descriptor. A genuinely absent daemon descriptor uses the
@@ -884,6 +970,7 @@ async fn install_pipeline(
     usage_store: UsageStore,
     reduce_stats: Arc<ReduceStats>,
     row_versions: RowVersionTracker,
+    command_state: PipelineCommandState,
 ) -> Result<
     (
         TransformPipeline,
@@ -894,6 +981,10 @@ async fn install_pipeline(
     ),
     InstallFailure,
 > {
+    let PipelineCommandState {
+        commands,
+        response_observations,
+    } = command_state;
     let consumer = Arc::new(
         SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
             .await
@@ -902,6 +993,11 @@ async fn install_pipeline(
                 message: format!("consumer connect: {e}"),
                 attach_check: None,
             })?,
+    );
+    let command_wake = spawn_command_worker(
+        Arc::clone(&consumer),
+        target.to_string(),
+        Arc::clone(&commands),
     );
     // Attach-time compatibility belt: read magic-context's `status` epochs and
     // classify them against this build's pins. A STRUCTURAL response (an absent or
@@ -993,6 +1089,11 @@ async fn install_pipeline(
         mids,
         usage_store,
         row_versions,
+        CommandIntegration {
+            commands,
+            wake: command_wake,
+            response_observations,
+        },
     );
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
@@ -1294,6 +1395,99 @@ struct StatusRequest {
     params: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnqueueParams {
+    instance_token: String,
+    command: String,
+    #[serde(default)]
+    keep: Option<i64>,
+}
+
+#[derive(Debug)]
+struct ManagementError {
+    code: &'static str,
+    message: String,
+}
+
+fn enqueue_session_command(
+    status: &StatusView,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ManagementError> {
+    let params: EnqueueParams =
+        serde_json::from_value(params).map_err(|error| ManagementError {
+            code: "invalid_request",
+            message: format!("invalid session.command.enqueue params: {error}"),
+        })?;
+    if !thalamus_core::is_valid_instance_token(&params.instance_token) {
+        return Err(ManagementError {
+            code: "invalid_request",
+            message: "instance_token is invalid".into(),
+        });
+    }
+    if params.command != "wrapup" {
+        return Err(ManagementError {
+            code: "invalid_request",
+            message: "command must be 'wrapup'".into(),
+        });
+    }
+    let requested_keep = params.keep.unwrap_or(20);
+    let keep = requested_keep.clamp(5, 100);
+    let clamped = keep != requested_keep;
+    let counter = status
+        .command_id_counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| ManagementError {
+            code: "store_unavailable",
+            message: "command identifier space exhausted".into(),
+        })?;
+    let command_id = format!("cmd-{}-{counter}", status.ingress_allocator.boot_id());
+    debug_assert!(thalamus_core::is_valid_instance_token(&command_id));
+
+    let store = status
+        .command_store
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .ok_or_else(|| ManagementError {
+            code: "store_unavailable",
+            message: "deferred command store is unavailable".into(),
+        })?;
+    let result = store
+        .enqueue(EnqueueCommand {
+            instance_token: params.instance_token,
+            command_id,
+            keep,
+            clamped,
+            created_at_ms: now_ms_i64(),
+            enqueue_boot_id: status.ingress_allocator.boot_id().to_string(),
+            min_request_sequence: status
+                .ingress_allocator
+                .next_sequence()
+                .unwrap_or(MAX_REQUEST_SEQUENCE),
+        })
+        .map_err(|error| match error {
+            CommandStoreError::QueueFull => ManagementError {
+                code: "command_queue_full",
+                message: "deferred command queue is full".into(),
+            },
+            _ => ManagementError {
+                code: "store_unavailable",
+                message: "deferred command store is unavailable".into(),
+            },
+        })?;
+    Ok(json!({
+        "status": if result.queued { "queued" } else { "already_queued" },
+        "command_id": result.command_id,
+        "command": "wrapup",
+        "keep": result.keep,
+        "clamped": result.clamped,
+        "expires_at_ms": result.expires_at_ms,
+    }))
+}
+
 async fn handle_status_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -1339,6 +1533,21 @@ async fn handle_status_request(
                 .await;
             }
         },
+        SESSION_COMMAND_ENQUEUE_OP => match enqueue_session_command(status, request.params) {
+            Ok(value) => value,
+            Err(error) => {
+                return send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    error.code,
+                    &error.message,
+                )
+                .await;
+            }
+        },
         other => {
             return send_route_error(
                 writer,
@@ -1348,7 +1557,7 @@ async fn handle_status_request(
                 corr,
                 "unknown_method",
                 &format!(
-                    "unknown method '{other}', expected '{PROXY_STATUS_OP}' or '{SESSION_RESOLVE_OP}'"
+                    "unknown method '{other}', expected '{PROXY_STATUS_OP}', '{SESSION_RESOLVE_OP}', or '{SESSION_COMMAND_ENQUEUE_OP}'"
                 ),
             )
             .await;
@@ -1457,6 +1666,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     name: SESSION_RESOLVE_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                 },
+                ManagementOperation {
+                    name: SESSION_COMMAND_ENQUEUE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
             ],
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
@@ -1543,6 +1756,9 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            command_id_counter: AtomicU64::new(0),
+            command_store: Mutex::new(None),
         }
     }
 
@@ -1877,6 +2093,197 @@ mod tests {
     fn session_resolve_rejects_missing_token_param() {
         let status = status_with_instances(Some(InstanceMap::new()));
         assert!(resolve_session(&status, &json!({})).is_err());
+    }
+
+    fn status_with_commands(label: &str) -> StatusView {
+        let config = test_config(label);
+        let descriptor = dev_descriptor(&config);
+        let mids = Arc::new(MidStore::open(&descriptor).unwrap());
+        let commands = Arc::new(DeferredCommandStore::from_shared(mids.shared_store()).unwrap());
+        let status = status_with_storage(Some(boot(true, None)));
+        *status.store_guard.lock().unwrap() = Some(mids);
+        *status.command_store.lock().unwrap() = Some(commands);
+        status
+    }
+
+    #[test]
+    fn command_enqueue_defaults_clamps_and_keeps_first_pending_args() {
+        let status = status_with_commands("command-enqueue");
+        let minted = enqueue_session_command(
+            &status,
+            json!({
+                "instance_token": "token-minted",
+                "command": "wrapup"
+            }),
+        )
+        .unwrap();
+        assert!(thalamus_core::is_valid_instance_token(
+            minted["command_id"].as_str().unwrap()
+        ));
+
+        let first = enqueue_session_command(
+            &status,
+            json!({
+                "instance_token": "token-a",
+                "command": "wrapup"
+            }),
+        )
+        .unwrap();
+        assert_eq!(first["status"], "queued");
+        assert_eq!(first.as_object().unwrap().len(), 6);
+        assert!(first.get("ok").is_none());
+        assert!(first.get("state").is_none());
+        assert_eq!(first["keep"], 20);
+        assert_eq!(first["clamped"], false);
+
+        let clamped = enqueue_session_command(
+            &status,
+            json!({
+                "instance_token": "token-b",
+                "command": "wrapup",
+                "keep": -99
+            }),
+        )
+        .unwrap();
+        assert_eq!(clamped["keep"], 5);
+        assert_eq!(clamped["clamped"], true);
+        let duplicate = enqueue_session_command(
+            &status,
+            json!({
+                "instance_token": "token-b",
+                "command": "wrapup",
+                "keep": 100
+            }),
+        )
+        .unwrap();
+        assert_eq!(duplicate["status"], "already_queued");
+        assert_eq!(duplicate["command_id"], clamped["command_id"]);
+        assert_eq!(duplicate["keep"], 5);
+        assert_eq!(duplicate["clamped"], true);
+    }
+
+    #[test]
+    fn command_enqueue_validation_is_strict() {
+        let status = status_with_commands("command-validation");
+        for params in [
+            json!({"instance_token":"bad token","command":"wrapup"}),
+            json!({"instance_token":"token","command":"other"}),
+            json!({"instance_token":"token","command":"wrapup","keep":1.5}),
+            json!({"instance_token":"token","command":"wrapup","extra":true}),
+            json!({"instance_token":"token","command":"wrapup","command_id":"bad id"}),
+        ] {
+            let error = enqueue_session_command(&status, params).unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+        }
+    }
+
+    #[test]
+    fn deleted_command_id_is_never_reused_by_a_later_enqueue() {
+        let status = status_with_commands("command-id-aba");
+        let commands = status.command_store.lock().unwrap().clone().unwrap();
+        let mids = status.store_guard.lock().unwrap().clone().unwrap();
+        let enqueue = |status: &StatusView| {
+            enqueue_session_command(
+                status,
+                json!({
+                    "instance_token": "token-aba",
+                    "command": "wrapup"
+                }),
+            )
+            .unwrap()
+        };
+        let fps = [thalamus_core::MessageFps {
+            content_fp: "content".into(),
+            identity_fp: Some("identity".into()),
+        }];
+        let bind = |now_ms| thalamus_core::AtomicCommandBind {
+            instance_token: "token-aba",
+            request_boot_id: "test-boot",
+            request_sequence: 1,
+            project_root: "/tmp",
+            harness: HARNESS_CLAUDE_CODE,
+            now_ms,
+        };
+
+        let first = enqueue(&status);
+        let first_id = first["command_id"].as_str().unwrap().to_string();
+        let now = now_ms_i64();
+        let (_, first_bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session-aba",
+                None,
+                &fps,
+                now,
+                Some((&commands, bind(now))),
+            )
+            .unwrap();
+        assert_eq!(first_bound.unwrap().command_id, first_id);
+        commands.publish_ready(&first_id, now + 1).unwrap();
+        let first_claim = commands.claim(&first_id, now + 1).unwrap().unwrap();
+        assert!(commands
+            .finish_attempt(
+                &first_id,
+                first_claim.attempt_count,
+                thalamus_core::AttemptResult::Completed,
+                now + 2,
+                None,
+            )
+            .unwrap());
+
+        let second = enqueue(&status);
+        let second_id = second["command_id"].as_str().unwrap().to_string();
+        assert_ne!(first_id, second_id);
+        let (_, second_bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session-aba",
+                None,
+                &fps,
+                now + 3,
+                Some((&commands, bind(now + 3))),
+            )
+            .unwrap();
+        assert_eq!(second_bound.unwrap().command_id, second_id);
+        commands.publish_ready(&second_id, now + 4).unwrap();
+        let second_claim = commands.claim(&second_id, now + 4).unwrap().unwrap();
+
+        assert!(!commands
+            .finish_attempt(
+                &first_id,
+                first_claim.attempt_count,
+                thalamus_core::AttemptResult::Failed,
+                now + 5,
+                Some("late old result"),
+            )
+            .unwrap());
+        assert!(commands
+            .finish_attempt(
+                &second_id,
+                second_claim.attempt_count,
+                thalamus_core::AttemptResult::Completed,
+                now + 6,
+                None,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn command_status_uses_one_durable_and_one_boot_snapshot() {
+        let status = status_with_commands("command-status");
+        enqueue_session_command(
+            &status,
+            json!({
+                "instance_token": "token",
+                "command": "wrapup"
+            }),
+        )
+        .unwrap();
+        let snapshot = status.snapshot();
+        assert_eq!(
+            snapshot["ctx_commands"]["durable"]["awaiting_trigger"]["count"],
+            1
+        );
+        assert_eq!(snapshot["ctx_commands"]["current_boot"]["queued"], 1);
+        assert!(snapshot["ctx_commands"]["snapshot_error"].is_null());
     }
 
     #[test]

@@ -42,6 +42,10 @@ pub struct TransformInput {
     /// Whether this exact provider request advertises one canonical `ctx_reduce`
     /// definition. Missing or malformed tool surfaces fail closed to false.
     pub tool_present: bool,
+    /// Ingress timing and causal sequence allocated before body collection.
+    pub request_stamp: Option<crate::RequestStamp>,
+    /// Exactly one valid wrapper instance header, or `None` for duplicates and invalid values.
+    pub instance_token: Option<String>,
 }
 
 /// The transform's forwarding decision and scope resolution. `conversation_key` is
@@ -165,6 +169,8 @@ mod tests {
                 project_root: Some("/w/p".to_string()),
                 guidance_hash16: "0".to_string(),
                 tool_present: false,
+                request_stamp: None,
+                instance_token: None,
             })
             .await;
         assert_eq!(result.outcome, TransformOutcome::Passthrough);
