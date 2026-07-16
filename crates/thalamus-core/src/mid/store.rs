@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::conversation_key::conversation_key;
+use crate::deferred_command::{BoundCommand, CommandBindRequest, DeferredCommandStore};
 use crate::mid::assign::{
     assign_mids, content_fingerprint, AssignError, AssignedMid, HistoricalPin, MessageFps,
     MidAssignment, PinnedMid,
@@ -33,6 +34,17 @@ pub struct ResolvedLineage {
     pub assigned: Vec<AssignedMid>,
     pub epoch: u64,
     pub switched: bool,
+}
+
+/// Metadata needed to bind a parent command to the lineage resolved by this request.
+#[derive(Debug, Clone, Copy)]
+pub struct AtomicCommandBind<'a> {
+    pub instance_token: &'a str,
+    pub request_boot_id: &'a str,
+    pub request_sequence: u64,
+    pub project_root: &'a str,
+    pub harness: &'a str,
+    pub now_ms: i64,
 }
 
 const MID_NAMESPACE: &str = "mid";
@@ -175,6 +187,11 @@ impl MidStore {
         Ok(Self { store })
     }
 
+    /// Clone the leased store handle so another repository can share the same writer.
+    pub fn shared_store(&self) -> Arc<SqliteStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Assign mids from the current messages' pre-computed content fingerprints
     /// (in array order), persisting the advanced pin state under `key` (the
     /// conversation key). This is the primary interface: the caller computes
@@ -198,25 +215,7 @@ impl MidStore {
         })
     }
 
-    /// Resolve the conversation lineage AND assign mids in ONE atomic transaction —
-    /// the composite-key entry point that replaces bare-session keying.
-    ///
-    /// `agent_id` is `None` for a PARENT turn (switch-detection runs), `Some(hex)`
-    /// for a SUBAGENT (reads the parent's current epoch, never bumps — a subagent
-    /// cannot `/clear`). An `Untrusted` request is caller-guarded and never reaches
-    /// here.
-    ///
-    /// The whole read→decide→write runs under one store-mutex-held connection, so a
-    /// switch's epoch bump and the fresh-lineage pin write commit together — no
-    /// interleaving request can observe a half-applied switch.
-    ///
-    /// PARENT sequence: read the session's current epoch `E`, load pins under the
-    /// current key, run `assign_mids` to get `match_len`. If `match_len < prior.len()
-    /// && match_len < current.len()` (a non-prefix rewrite = `/clear` /
-    /// native-compaction), BUMP: `E' = max(now_ms, E+1)`, persist the epoch, then
-    /// assign the fresh lineage against an EMPTY prior and write pins under the NEW
-    /// key — nothing is written under the old key. Otherwise (append or
-    /// prefix-preserving revert) keep `E` and persist pins under the current key.
+    /// Resolve lineage and assign message identities in one atomic store transaction.
     pub fn resolve_and_assign_fps(
         &self,
         session_id: &str,
@@ -224,13 +223,25 @@ impl MidStore {
         current: &[MessageFps],
         now_ms: i64,
     ) -> Result<ResolvedLineage, StoreError> {
+        self.resolve_and_assign_fps_with_command(session_id, agent_id, current, now_ms, None)
+            .map(|(lineage, _)| lineage)
+    }
+
+    /// Resolve lineage, assign message identities, and bind one eligible parent command
+    /// on the same fenced connection. This prevents a crash between lineage choice and
+    /// command capture from retargeting work to a later conversation.
+    pub fn resolve_and_assign_fps_with_command(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        current: &[MessageFps],
+        now_ms: i64,
+        command: Option<(&DeferredCommandStore, AtomicCommandBind<'_>)>,
+    ) -> Result<(ResolvedLineage, Option<BoundCommand>), StoreError> {
         self.store.with_conn_fenced(|conn| {
             let epoch = load_epoch(conn, session_id)?;
 
-            // A subagent reads the parent's current epoch and never runs
-            // switch-detection (it cannot start a new lineage). Recovery applies
-            // under its composite key exactly like a parent's.
-            if let Some(agent_id) = agent_id {
+            let resolved = if let Some(agent_id) = agent_id {
                 let key = conversation_key(session_id, Some(agent_id), epoch);
                 let prior = load_pins(conn, &key)?;
                 let next_ordinal = load_next_ordinal(conn, &key)?;
@@ -238,92 +249,76 @@ impl MidStore {
                 let result = assign_mids(&prior, &history, current, next_ordinal)
                     .map_err(assign_error_to_sqlite)?;
                 persist_pins(conn, &key, &result, now_ms)?;
-                return Ok(ResolvedLineage {
+                ResolvedLineage {
                     conversation_key: key,
                     assigned: result.assigned,
                     epoch,
                     switched: false,
-                });
-            }
+                }
+            } else {
+                let key_current = conversation_key(session_id, None, epoch);
+                let prior = load_pins(conn, &key_current)?;
+                let next_ordinal = load_next_ordinal(conn, &key_current)?;
+                let history = load_history(conn, &key_current, next_ordinal);
+                let result = assign_mids(&prior, &history, current, next_ordinal)
+                    .map_err(assign_error_to_sqlite)?;
 
-            // Parent: run switch-detection against the current-epoch key. The
-            // discriminator (`match_len`) is computed on structural fingerprints
-            // BEFORE any history recovery, so recovery can never mask a rewrite.
-            let key_current = conversation_key(session_id, None, epoch);
-            let prior = load_pins(conn, &key_current)?;
-            let next_ordinal = load_next_ordinal(conn, &key_current)?;
-            let history = load_history(conn, &key_current, next_ordinal);
-            let result = assign_mids(&prior, &history, current, next_ordinal)
-                .map_err(assign_error_to_sqlite)?;
+                // A trailing replacement preserves every earlier message and is a side
+                // request or edit, not a new parent lineage. The prior length floor keeps
+                // a one-message total rewrite from being mistaken for this case.
+                let is_trailing_side_request = result.prior_len >= 2
+                    && current.len() >= result.prior_len
+                    && result.match_len == result.prior_len - 1;
+                let is_switch = result.match_len < result.prior_len
+                    && result.match_len < current.len()
+                    && !is_trailing_side_request;
+                if !is_switch {
+                    persist_pins(conn, &key_current, &result, now_ms)?;
+                    ResolvedLineage {
+                        conversation_key: key_current,
+                        assigned: result.assigned,
+                        epoch,
+                        switched: false,
+                    }
+                } else {
+                    let new_epoch = next_lineage_epoch(epoch, now_ms)?;
+                    persist_epoch(conn, session_id, new_epoch, now_ms)?;
+                    let key_new = conversation_key(session_id, None, new_epoch);
+                    let fresh =
+                        assign_mids(&[], &[], current, 0).map_err(assign_error_to_sqlite)?;
+                    persist_pins(conn, &key_new, &fresh, now_ms)?;
+                    ResolvedLineage {
+                        conversation_key: key_new,
+                        assigned: fresh.assigned,
+                        epoch: new_epoch,
+                        switched: true,
+                    }
+                }
+            };
 
-            // A LINEAGE SWITCH is a non-prefix rewrite of the array (a `/clear`-minted
-            // new conversation, or a native compaction that collapses the prefix). It
-            // presents as `match_len < prior_len && match_len < current_len` — the
-            // reused prefix is shorter than BOTH the old and new arrays.
-            //
-            // EXCEPTION — a TRAILING SIDE-REQUEST is not a switch. Claude Code
-            // interleaves side-requests (a "suggestion mode" spinner) that reuse the whole
-            // conversation prefix but replace prior's LAST message with ephemeral content;
-            // that side-request persists a pin for its ephemeral last message. The next
-            // REAL turn then shares the first `prior_len - 1` messages (everything except
-            // prior's ephemeral last) and diverges only from there. This shows up as
-            // `match_len == prior_len - 1`: the reused prefix is exactly all-but-prior's-
-            // last. Two observed shapes: an equal-length SWAP (replace the last;
-            // `current_len == prior_len`) and a SWAP+APPEND (replace the last and append
-            // more, e.g. a <system-reminder> + nudge; `current_len > prior_len`).
-            //
-            // `match_len == prior_len - 1` is provably NEVER a genuine lineage switch on
-            // the same key, for ANY `current_len >= prior_len`: it means prior's entire
-            // `[0 .. prior_len-1]` prefix survived verbatim. A `/clear` mints a NEW WIRE
-            // session-id (it forks by session-id and never reaches this same-key path), and
-            // a native compaction collapses the prefix into a summary (`match_len` falls to
-            // ~0, nowhere near `prior_len - 1`). No same-key event drops ONLY prior's last
-            // message while preserving all the rest — except a side-request over a live
-            // conversation (or a genuine edit of the last message, which is also safe to
-            // keep on-lineage: the edited message gets a fresh mid while prefix identity remains
-            // preserved). So do NOT bump.
-            //
-            // The `prior_len >= 2` floor is load-bearing: at `prior_len == 1`,
-            // `match_len == prior_len - 1` is `match_len == 0` = TOTAL divergence (`[A]` to
-            // `[B]`, no shared prefix), a legitimate single-message rewrite that SHOULD
-            // switch — not a trailing side-request (which requires a non-empty preserved
-            // prefix).
-            //
-            // NOTE: `current_len >= prior_len` is the structural generalization; only
-            // `current_len == prior_len` (swap) and `current_len == prior_len + 1`
-            // (swap+append) are empirically observed on the wire. The `>=` rests on the
-            // proof above (any `current_len >= prior_len` with `match_len == prior_len - 1`
-            // preserves the full prior prefix), reviewed adversarially.
-            let is_trailing_side_request = result.prior_len >= 2
-                && current.len() >= result.prior_len
-                && result.match_len == result.prior_len - 1;
-            let is_switch = result.match_len < result.prior_len
-                && result.match_len < current.len()
-                && !is_trailing_side_request;
-            if !is_switch {
-                persist_pins(conn, &key_current, &result, now_ms)?;
-                return Ok(ResolvedLineage {
-                    conversation_key: key_current,
-                    assigned: result.assigned,
-                    epoch,
-                    switched: false,
-                });
-            }
-
-            // Lineage switch: bump the epoch (persisted BEFORE the key is used for
-            // any downstream bind), then start a fresh lineage under the new key —
-            // with EMPTY history (recovery never crosses conversation keys).
-            let new_epoch = next_lineage_epoch(epoch, now_ms)?;
-            persist_epoch(conn, session_id, new_epoch, now_ms)?;
-            let key_new = conversation_key(session_id, None, new_epoch);
-            let fresh = assign_mids(&[], &[], current, 0).map_err(assign_error_to_sqlite)?;
-            persist_pins(conn, &key_new, &fresh, now_ms)?;
-            Ok(ResolvedLineage {
-                conversation_key: key_new,
-                assigned: fresh.assigned,
-                epoch: new_epoch,
-                switched: true,
-            })
+            let bound = if agent_id.is_none() {
+                if let Some((commands, candidate)) = command {
+                    commands
+                        .bind_in_conn(
+                            conn,
+                            &CommandBindRequest {
+                                instance_token: candidate.instance_token,
+                                request_boot_id: candidate.request_boot_id,
+                                request_sequence: candidate.request_sequence,
+                                scope_key: &resolved.conversation_key,
+                                project_root: candidate.project_root,
+                                harness: candidate.harness,
+                                now_ms: candidate.now_ms,
+                            },
+                        )?
+                        .bound
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((resolved, bound))
         })
     }
 
@@ -646,6 +641,92 @@ mod tests {
             })
             .unwrap();
         assert!(store.pins("sid").is_err());
+    }
+
+    #[test]
+    fn parent_lineage_resolution_atomically_captures_exact_command_route() {
+        use crate::deferred_command::{DeferredCommandStore, EnqueueCommand};
+
+        let shared = temp_store("atomic-command-bind");
+        let mids = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let commands = DeferredCommandStore::from_shared(shared).unwrap();
+        commands
+            .enqueue(EnqueueCommand {
+                instance_token: "token".into(),
+                command_id: "cmd".into(),
+                keep: 20,
+                clamped: false,
+                created_at_ms: 10,
+                enqueue_boot_id: "boot-a".into(),
+                min_request_sequence: 2,
+            })
+            .unwrap();
+        let (resolved, bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session",
+                None,
+                &fps(&["one"]),
+                11,
+                Some((
+                    &commands,
+                    AtomicCommandBind {
+                        instance_token: "token",
+                        request_boot_id: "boot-a",
+                        request_sequence: 2,
+                        project_root: "/tmp",
+                        harness: "claude-code",
+                        now_ms: 11,
+                    },
+                )),
+            )
+            .unwrap();
+        assert_eq!(bound.unwrap().command_id, "cmd");
+        commands.publish_ready("cmd", 12).unwrap();
+        let claimed = commands.claim("cmd", 12).unwrap().unwrap();
+        assert_eq!(claimed.scope_key, resolved.conversation_key);
+        assert_eq!(claimed.project_root, "/tmp");
+        assert_eq!(claimed.harness, "claude-code");
+    }
+
+    #[test]
+    fn subagent_resolution_cannot_bind_parent_command() {
+        use crate::deferred_command::{DeferredCommandStore, EnqueueCommand};
+
+        let shared = temp_store("subagent-command-bind");
+        let mids = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let commands = DeferredCommandStore::from_shared(shared).unwrap();
+        commands
+            .enqueue(EnqueueCommand {
+                instance_token: "token".into(),
+                command_id: "cmd".into(),
+                keep: 20,
+                clamped: false,
+                created_at_ms: 10,
+                enqueue_boot_id: "boot-a".into(),
+                min_request_sequence: 1,
+            })
+            .unwrap();
+        let (_, bound) = mids
+            .resolve_and_assign_fps_with_command(
+                "session",
+                Some("abc"),
+                &fps(&["one"]),
+                11,
+                Some((
+                    &commands,
+                    AtomicCommandBind {
+                        instance_token: "token",
+                        request_boot_id: "boot-a",
+                        request_sequence: 1,
+                        project_root: "/tmp",
+                        harness: "claude-code",
+                        now_ms: 11,
+                    },
+                )),
+            )
+            .unwrap();
+        assert!(bound.is_none());
+        assert_eq!(commands.snapshot(12).unwrap().awaiting_trigger.count, 1);
     }
 
     #[test]

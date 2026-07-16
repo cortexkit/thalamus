@@ -50,11 +50,16 @@ use crate::{
     decision_log::{DecisionLog, DecisionRow},
     failure::FailureSink,
     guidance::{append_system_block, AppendOutcome, GuidanceMaterial, GuidanceProvider},
-    identity::{extract_identity, instance_token_from_headers, AgentClass, INSTANCE_TOKEN_HEADER},
+    identity::{
+        exact_instance_token_from_headers, extract_identity, instance_token_from_headers,
+        AgentClass, INSTANCE_TOKEN_HEADER,
+    },
+    ingress::IngressAllocator,
     instance_map::InstanceMap,
     outbound::validate_anthropic_outbound,
     pipeline::{ForwardPlan, TransformPipeline},
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
+    response_observation::ResponseObservationStore,
     tool_surface::authorized_ctx_reduce_tool,
     usage_store::UsageStore,
 };
@@ -349,6 +354,10 @@ pub struct ProxyState {
     pub reduce_sink: ReduceSinkSlot,
     /// Shared interception/enqueue counters surfaced on `proxy.status`.
     pub reduce_stats: Arc<ReduceStats>,
+    /// Allocates request ordering numbers and arrival timestamps before body collection.
+    pub ingress_allocator: Arc<IngressAllocator>,
+    /// Exact-lineage completion observations shared by transform and response tee.
+    pub response_observations: ResponseObservationStore,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -495,6 +504,7 @@ async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
+    let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
 
     let (parts, body) = req.into_parts();
@@ -519,6 +529,11 @@ async fn forward(
     // Capture the inbound request (headers in wire order). Sensitive values are
     // redacted in the capture copy only; forwarding uses `parts.headers` verbatim.
     let req_headers = header_pairs(&parts.headers);
+    let exact_instance_token = exact_instance_token_from_headers(
+        req_headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
     let capture_req_headers = header_pairs_for_capture(&parts.headers);
     if let Some(id) = exchange_id {
         state.capture.write_request(
@@ -600,7 +615,7 @@ async fn forward(
                     &no_reduce_guidance
                 };
 
-                if identity.project_root.is_some()
+                if has_validated_project_root(identity.project_root.as_deref())
                     && identity.agent.is_compactable()
                     && transform_surface_ready
                 {
@@ -615,6 +630,8 @@ async fn forward(
                             &identity,
                             &requested_guidance.hash16,
                             request_reduce_tool_name,
+                            request_stamp.clone(),
+                            exact_instance_token.clone(),
                         )
                         .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
@@ -862,6 +879,17 @@ async fn forward(
             })
         })
     });
+    let response_observation_record = request_stamp.as_ref().and_then(|stamp| {
+        forward_plan.as_ref().and_then(|plan| {
+            plan.resolved_scope_key.as_ref().map(|scope_key| {
+                (
+                    state.response_observations.clone(),
+                    scope_key.clone(),
+                    stamp.request_sequence,
+                )
+            })
+        })
+    });
     let reduce_record = accepted_plan.and_then(|plan| {
         if !plan.is_active_rewrite() {
             return None;
@@ -888,8 +916,11 @@ async fn forward(
         exchange_id,
         resp_parts.status.as_u16(),
         resp_headers,
-        usage_record,
-        reduce_record,
+        ResponseRecords {
+            usage: usage_record,
+            reduce: reduce_record,
+            observation: response_observation_record,
+        },
     );
 
     let mut response = Response::builder().status(resp_parts.status);
@@ -917,6 +948,13 @@ fn reduce_surface_transform_ready(
 ) -> bool {
     !tool_present
         || (can_append_guidance && full_guidance.block.is_some() && full_guidance.hash16 != "0")
+}
+
+fn has_validated_project_root(project_root: Option<&str>) -> bool {
+    project_root.is_some_and(|root| {
+        let path = std::path::Path::new(root);
+        path.is_absolute() && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+    })
 }
 
 fn request_body_limit_bytes() -> usize {
@@ -1145,11 +1183,18 @@ pub struct TeeBody<B = Incoming> {
     /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
     /// EOF. The module worker performs all daemon IPC asynchronously.
     reduce_record: Option<ReduceRecord>,
+    response_observation_record: Option<(ResponseObservationStore, String, u64)>,
 }
 
 enum StreamOutcome {
     CleanEof,
     UpstreamError,
+}
+
+struct ResponseRecords {
+    usage: Option<(UsageStore, String, u64, u64)>,
+    reduce: Option<ReduceRecord>,
+    observation: Option<(ResponseObservationStore, String, u64)>,
 }
 
 impl<B> TeeBody<B> {
@@ -1159,8 +1204,7 @@ impl<B> TeeBody<B> {
         exchange_id: Option<u64>,
         status: u16,
         resp_headers: Vec<(String, String)>,
-        usage_record: Option<(UsageStore, String, u64, u64)>,
-        reduce_record: Option<ReduceRecord>,
+        records: ResponseRecords,
     ) -> Self {
         Self {
             upstream,
@@ -1171,8 +1215,9 @@ impl<B> TeeBody<B> {
             status,
             resp_headers,
             flushed: false,
-            usage_record,
-            reduce_record,
+            usage_record: records.usage,
+            reduce_record: records.reduce,
+            response_observation_record: records.observation,
         }
     }
 
@@ -1281,6 +1326,9 @@ impl<B> TeeBody<B> {
                 );
             }
             self.schedule_reduce_interception();
+            if let Some((store, scope_key, sequence)) = &self.response_observation_record {
+                store.complete(scope_key, *sequence, now_ms());
+            }
         }
     }
 }
@@ -1572,6 +1620,8 @@ mod tests {
             guidance: empty_guidance_slot(),
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            response_observations: ResponseObservationStore::new(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1653,6 +1703,8 @@ mod tests {
             guidance: empty_guidance_slot(),
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            response_observations: ResponseObservationStore::new(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1786,7 +1838,9 @@ mod tests {
         *slot.write().unwrap() = Some(pipeline);
 
         let capture_dir = temp_capture_dir("retry-proxy");
-        let raw_body = br#"{"model":"m","system":"Primary working directory: /w/p","messages":[{"role":"user","content":"hi"}]}"#;
+        let raw_body = br#"{"model":"m","system":"Primary working directory: /tmp","messages":[{"role":"user","content":"hi"}]}"#;
+        let response_observations = ResponseObservationStore::new();
+        assert_eq!(response_observations.begin_request("sess-retry", 1), None);
         let state = ProxyState {
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
@@ -1803,6 +1857,8 @@ mod tests {
             guidance: empty_guidance_slot(),
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            response_observations: response_observations.clone(),
         };
 
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1847,6 +1903,9 @@ mod tests {
             vec![true, true],
             "the exact-lineage gate must cover both the rejected rewrite and raw retry"
         );
+        assert!(response_observations
+            .begin_request("sess-retry", 2)
+            .is_some());
         let _ = fs::remove_dir_all(capture_dir);
     }
 
@@ -1895,6 +1954,8 @@ mod tests {
             guidance: empty_guidance_slot(),
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            response_observations: ResponseObservationStore::new(),
         };
         let flaky_run = Arc::clone(&flaky);
         let state_run = state.clone();
@@ -1997,13 +2058,16 @@ data: {"type":"message_stop"}
             None,
             200,
             vec![("content-encoding".to_string(), "gzip".to_string())],
-            None,
-            Some((
-                sink.clone(),
-                Arc::clone(&stats),
-                "parent␟agent␟7".to_string(),
-                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
-            )),
+            ResponseRecords {
+                usage: None,
+                reduce: Some((
+                    sink.clone(),
+                    Arc::clone(&stats),
+                    "parent␟agent␟7".to_string(),
+                    crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+                )),
+                observation: None,
+            },
         );
         tee.collect().await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -2049,13 +2113,16 @@ data: {"type":"message_stop"}
             None,
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
-            None,
-            Some((
-                sink.clone(),
-                Arc::clone(&stats),
-                "scope".to_string(),
-                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
-            )),
+            ResponseRecords {
+                usage: None,
+                reduce: Some((
+                    sink.clone(),
+                    Arc::clone(&stats),
+                    "scope".to_string(),
+                    crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+                )),
+                observation: None,
+            },
         );
         tee.collect().await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -2082,13 +2149,16 @@ data: {"type":"message_stop"}
             None,
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
-            None,
-            Some((
-                sink.clone(),
-                Arc::clone(&stats),
-                "scope".to_string(),
-                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
-            )),
+            ResponseRecords {
+                usage: None,
+                reduce: Some((
+                    sink.clone(),
+                    Arc::clone(&stats),
+                    "scope".to_string(),
+                    crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+                )),
+                observation: None,
+            },
         );
         assert!(tee.collect().await.is_err());
         assert!(sink.0.lock().unwrap().is_empty());
@@ -2111,13 +2181,16 @@ data: {"type":"message_stop"}
             None,
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
-            None,
-            Some((
-                sink.clone(),
-                Arc::clone(&stats),
-                "scope".to_string(),
-                crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
-            )),
+            ResponseRecords {
+                usage: None,
+                reduce: Some((
+                    sink.clone(),
+                    Arc::clone(&stats),
+                    "scope".to_string(),
+                    crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
+                )),
+                observation: None,
+            },
         );
         tee.collect().await.unwrap();
 
@@ -2125,6 +2198,55 @@ data: {"type":"message_stop"}
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.intercepted, 0);
         assert_eq!(snapshot.parse_failed, 1);
+    }
+
+    #[tokio::test]
+    async fn response_observation_requires_http_200_clean_eof() {
+        use http_body_util::BodyExt;
+
+        let clean_store = ResponseObservationStore::new();
+        clean_store.begin_request("clean", 1);
+        let clean = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            Bytes::from_static(b"ok"),
+        ))]));
+        TeeBody::new(
+            clean,
+            CaptureSink::disabled(),
+            None,
+            200,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                observation: Some((clean_store.clone(), "clean".into(), 1)),
+            },
+        )
+        .collect()
+        .await
+        .unwrap();
+        assert!(clean_store.begin_request("clean", 2).is_some());
+
+        let error_store = ResponseObservationStore::new();
+        error_store.begin_request("error", 3);
+        let error = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            Bytes::from_static(b"error"),
+        ))]));
+        TeeBody::new(
+            error,
+            CaptureSink::disabled(),
+            None,
+            500,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                observation: Some((error_store.clone(), "error".into(), 3)),
+            },
+        )
+        .collect()
+        .await
+        .unwrap();
+        assert_eq!(error_store.begin_request("error", 4), None);
     }
 
     #[tokio::test]
@@ -2144,14 +2266,44 @@ data: {"type":"message_stop"}
             Some(exchange_id),
             200,
             vec![("content-type".to_string(), "text/plain".to_string())],
-            None,
-            None,
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                observation: None,
+            },
         );
         let _ = tee.frame().await.unwrap().unwrap();
         drop(tee);
         let captured = fs::read(dir.join("000-resp-body")).unwrap();
         assert_eq!(captured, data.as_ref());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_instance_headers_survive_collection_and_are_ineligible() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            HeaderName::from_static(INSTANCE_TOKEN_HEADER),
+            HeaderValue::from_static("same"),
+        );
+        headers.append(
+            HeaderName::from_static(INSTANCE_TOKEN_HEADER),
+            HeaderValue::from_static("same"),
+        );
+        let pairs = header_pairs(&headers);
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(name, _)| name == INSTANCE_TOKEN_HEADER)
+                .count(),
+            2
+        );
+        assert!(exact_instance_token_from_headers(
+            pairs
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+        )
+        .is_none());
     }
 
     #[test]
@@ -2213,13 +2365,16 @@ data: {"type":"message_stop"}
             Some(capture.next_exchange().unwrap()),
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
-            Some((
-                usage_store.clone(),
-                scope_key.to_string(),
-                DEFAULT_CONTEXT_LIMIT_TOKENS,
-                1,
-            )),
-            None,
+            ResponseRecords {
+                usage: Some((
+                    usage_store.clone(),
+                    scope_key.to_string(),
+                    DEFAULT_CONTEXT_LIMIT_TOKENS,
+                    1,
+                )),
+                reduce: None,
+                observation: None,
+            },
         );
 
         let first = tee.frame().await.unwrap().unwrap();

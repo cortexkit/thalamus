@@ -178,14 +178,34 @@ where
     for (name, value) in headers {
         if name.eq_ignore_ascii_case(INSTANCE_TOKEN_HEADER) {
             let trimmed = value.trim();
-            // Reuse the session-id validation: non-empty, bounded, safe charset.
-            if is_valid_session_id(trimmed) {
+            if is_valid_instance_token(trimmed) {
                 return Some(trimmed.to_string());
             }
             return None;
         }
     }
     None
+}
+
+/// Validate one opaque wrapper instance token outside an HTTP header context.
+pub fn is_valid_instance_token(value: &str) -> bool {
+    is_valid_session_id(value)
+}
+
+/// Extract a token only when exactly one valid header value exists.
+pub fn exact_instance_token_from_headers<'a, I>(headers: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut values = headers
+        .into_iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(INSTANCE_TOKEN_HEADER));
+    let (_, value) = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let value = value.trim();
+    is_valid_instance_token(value).then(|| value.to_string())
 }
 
 /// Extract the project root from the decoded request body's system prompt.
@@ -332,6 +352,28 @@ mod tests {
     fn missing_session_id_is_none() {
         let headers = [("accept", "*/*")];
         assert_eq!(session_id_from_headers(headers), None);
+    }
+
+    #[test]
+    fn exact_instance_header_rejects_identical_and_conflicting_duplicates() {
+        assert_eq!(
+            exact_instance_token_from_headers([("x-ck-instance", "token")]),
+            Some("token".to_string())
+        );
+        assert_eq!(
+            exact_instance_token_from_headers([
+                ("x-ck-instance", "token"),
+                ("X-Ck-Instance", "token"),
+            ]),
+            None
+        );
+        assert_eq!(
+            exact_instance_token_from_headers([
+                ("x-ck-instance", "token-a"),
+                ("x-ck-instance", "token-b"),
+            ]),
+            None
+        );
     }
 
     #[test]

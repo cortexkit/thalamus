@@ -170,6 +170,8 @@ impl TransformPipeline {
         identity: &RequestIdentity,
         guidance_hash16: &str,
         authorized_reduce_tool_name: Option<&str>,
+        request_stamp: Option<crate::RequestStamp>,
+        instance_token: Option<String>,
     ) -> ForwardPlan {
         let TransformResult {
             mut outcome,
@@ -187,6 +189,8 @@ impl TransformPipeline {
                 project_root: identity.project_root.clone(),
                 guidance_hash16: guidance_hash16.to_string(),
                 tool_present: authorized_reduce_tool_name.is_some(),
+                request_stamp,
+                instance_token,
             })
             .await;
 
@@ -283,7 +287,9 @@ mod tests {
     #[tokio::test]
     async fn unavailable_always_forwards_current_raw_request() {
         let pipeline = pipeline(TransformOutcome::Unavailable("down".to_string()));
-        let plan = pipeline.plan(b"current", &identity(), "0", None).await;
+        let plan = pipeline
+            .plan(b"current", &identity(), "0", None, None, None)
+            .await;
 
         assert_eq!(plan.bytes, b"current");
         assert!(plan.degraded);
@@ -294,7 +300,9 @@ mod tests {
     #[tokio::test]
     async fn raw_only_fence_forwards_raw_and_records_reason() {
         let pipeline = pipeline(TransformOutcome::RawOnlyFence("bad echo".to_string()));
-        let plan = pipeline.plan(b"current", &identity(), "0", None).await;
+        let plan = pipeline
+            .plan(b"current", &identity(), "0", None, None, None)
+            .await;
         pipeline.record_final_plan(&plan);
 
         assert_eq!(plan.bytes, b"current");
@@ -315,7 +323,14 @@ mod tests {
             resolved: true,
         }));
         let plan = pipeline
-            .plan(b"current", &identity(), "fullhash", Some("ctx_reduce"))
+            .plan(
+                b"current",
+                &identity(),
+                "fullhash",
+                Some("ctx_reduce"),
+                None,
+                None,
+            )
             .await;
 
         assert_eq!(plan.bytes, b"rewritten");
@@ -340,6 +355,8 @@ mod tests {
                 &identity(),
                 "fullhash",
                 Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME),
+                None,
+                None,
             )
             .await;
 
@@ -359,7 +376,14 @@ mod tests {
             resolved: true,
         }));
         let plan = pipeline
-            .plan(b"current", &identity(), "fullhash", Some("ctx_reduce"))
+            .plan(
+                b"current",
+                &identity(),
+                "fullhash",
+                Some("ctx_reduce"),
+                None,
+                None,
+            )
             .await;
 
         assert!(plan.uses_full_guidance());
@@ -374,7 +398,9 @@ mod tests {
             row_version: None,
             resolved: false,
         }));
-        let plan = pipeline.plan(b"raw", &identity(), "0", None).await;
+        let plan = pipeline
+            .plan(b"raw", &identity(), "0", None, None, None)
+            .await;
 
         assert_eq!(plan.scope_key, "s1␟resolved");
         assert_eq!(plan.resolved_scope_key, None);

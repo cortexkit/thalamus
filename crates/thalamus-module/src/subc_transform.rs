@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use thalamus_core::{
-    MidStore, RowVersionObservation, RowVersionTracker, Transform, TransformInput,
+    AtomicCommandBind, BoundCommand, CommandWakeSink, DeferredCommandStore, MidStore,
+    ResponseObservationStore, RowVersionObservation, RowVersionTracker, Transform, TransformInput,
     TransformOutcome, TransformResult, TransformUsage, UsageStore,
 };
 
@@ -106,6 +107,10 @@ struct TransformRequest<'a> {
     session_id: &'a str,
     render_config: String,
     tool_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_response_completed_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_observed_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     full_array_fingerprint: Option<String>,
     messages: Vec<WireMessage<'a>>,
@@ -292,6 +297,13 @@ where
     }
 }
 
+/// Command state shared with the transform without coupling core to subc transport.
+pub struct CommandIntegration {
+    pub commands: Arc<DeferredCommandStore>,
+    pub wake: Arc<dyn CommandWakeSink>,
+    pub response_observations: ResponseObservationStore,
+}
+
 /// The transform backed by a subc consumer route to magic-context, plus the mid
 /// sidecar it assigns per-message identities with.
 pub struct SubcTransform {
@@ -307,6 +319,9 @@ pub struct SubcTransform {
     usage_store: UsageStore,
     row_versions: RowVersionTracker,
     deadline_stats: Arc<DeadlineStats>,
+    commands: Arc<DeferredCommandStore>,
+    command_wake: Arc<dyn CommandWakeSink>,
+    response_observations: ResponseObservationStore,
     /// Opt-in diagnostic: when set, the RAW magic-context TransformResponse bytes are
     /// written here per pass (keyed by the array fingerprint so a response file
     /// correlates 1:1 with the submitted module-request). This is the instrument that
@@ -323,6 +338,7 @@ impl SubcTransform {
         mids: Arc<MidStore>,
         usage_store: UsageStore,
         row_versions: RowVersionTracker,
+        commands: CommandIntegration,
     ) -> Self {
         Self {
             consumer,
@@ -335,6 +351,9 @@ impl SubcTransform {
             usage_store,
             row_versions,
             deadline_stats: Arc::new(DeadlineStats::default()),
+            commands: commands.commands,
+            command_wake: commands.wake,
+            response_observations: commands.response_observations,
             response_dump_dir: None,
         }
     }
@@ -384,6 +403,25 @@ impl SubcTransform {
     /// The shared per-tier deadline-trip counters (for `proxy.status`).
     pub fn deadline_stats(&self) -> Arc<DeadlineStats> {
         Arc::clone(&self.deadline_stats)
+    }
+
+    fn finish_bound_plan(
+        &self,
+        result: TransformResult,
+        bound_command: Option<&BoundCommand>,
+    ) -> TransformResult {
+        if let Some(bound) = bound_command {
+            let now = now_ms();
+            match self.commands.publish_ready(&bound.command_id, now) {
+                Ok(true) => self.command_wake.wake(&bound.command_id),
+                Ok(false) => {}
+                Err(error) => self
+                    .commands
+                    .stats()
+                    .record_error(format!("publish ready: {error:?}"), now),
+            }
+        }
+        result
     }
 
     fn target(&self) -> RouteTarget {
@@ -478,16 +516,46 @@ impl Transform for SubcTransform {
                 identity_fp: Some(identity_fingerprint_ck(m)),
             })
             .collect();
-        let resolved =
-            match self
-                .mids
-                .resolve_and_assign_fps(&input.session_id, agent_id, &fps, now_ms())
-            {
-                Ok(r) => r,
-                Err(e) => return degrade(TransformOutcome::Unavailable(format!("lineage: {e:?}"))),
-            };
+        let atomic_command = input
+            .instance_token
+            .as_deref()
+            .zip(input.request_stamp.as_ref())
+            .zip(input.project_root.as_deref())
+            .map(
+                |((instance_token, stamp), project_root)| AtomicCommandBind {
+                    instance_token,
+                    request_boot_id: &stamp.boot_id,
+                    request_sequence: stamp.request_sequence,
+                    project_root,
+                    harness: HARNESS_CLAUDE_CODE,
+                    now_ms: now_ms(),
+                },
+            );
+        let (resolved, bound_command) = match self.mids.resolve_and_assign_fps_with_command(
+            &input.session_id,
+            agent_id,
+            &fps,
+            now_ms(),
+            atomic_command.map(|candidate| (&*self.commands, candidate)),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                return degrade(TransformOutcome::Unavailable(format!("lineage: {error:?}")))
+            }
+        };
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
+        let finish = |result| self.finish_bound_plan(result, bound_command.as_ref());
+        let observed = input
+            .request_stamp
+            .as_ref()
+            .map(|stamp| stamp.request_observed_at_ms);
+        let previous = input.request_stamp.as_ref().and_then(|stamp| {
+            self.response_observations
+                .begin_request(&key, stamp.request_sequence)
+        });
+        let (prev_response_completed_at_ms, request_observed_at_ms) =
+            wire_observations(previous, observed);
 
         // 4. Read the token-pressure signal under the RESOLVED key (a fresh lineage
         //    reads no stale fill), and build + send the v2 request keyed on it.
@@ -509,6 +577,8 @@ impl Transform for SubcTransform {
             session_id: &key,
             render_config: build_render_config(guidance_hash16, input.tool_present),
             tool_present: input.tool_present,
+            prev_response_completed_at_ms,
+            request_observed_at_ms,
             full_array_fingerprint: Some(fingerprint.clone()),
             messages,
             usage: usage.map(|u| WireUsage {
@@ -519,7 +589,7 @@ impl Transform for SubcTransform {
         let body = match serde_json::to_vec(&request) {
             Ok(b) => b,
             Err(e) => {
-                return TransformResult {
+                return finish(TransformResult {
                     outcome: TransformOutcome::RawOnlyFence(format!(
                         "encode transform request envelope: {e}"
                     )),
@@ -528,7 +598,7 @@ impl Transform for SubcTransform {
                     surface_state: thalamus_core::TransformSurfaceState::Inactive,
                     row_version: None,
                     send_permit: None,
-                }
+                })
             }
         };
 
@@ -552,14 +622,14 @@ impl Transform for SubcTransform {
             match call_with_budget(call, budget, is_emergency, &self.deadline_stats).await {
                 Ok(bytes) => bytes,
                 Err(outcome) => {
-                    return TransformResult {
+                    return finish(TransformResult {
                         outcome,
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
                         surface_state: thalamus_core::TransformSurfaceState::Inactive,
                         row_version: None,
                         send_permit: None,
-                    }
+                    })
                 }
             };
         // Diagnostic: capture the raw response (with its coverage_ordinal) so what MC
@@ -568,14 +638,14 @@ impl Transform for SubcTransform {
         let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
             Ok(r) => r,
             Err(e) => {
-                return TransformResult {
+                return finish(TransformResult {
                     outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
                     conversation_key: Some(key.clone()),
                     resolved_conversation_key: Some(key),
                     surface_state: thalamus_core::TransformSurfaceState::Inactive,
                     row_version: None,
                     send_permit: None,
-                }
+                })
             }
         };
 
@@ -586,14 +656,14 @@ impl Transform for SubcTransform {
             match validate_surface_metadata(input.tool_present, &resp) {
                 Ok(metadata) => metadata,
                 Err(reason) => {
-                    return TransformResult {
+                    return finish(TransformResult {
                         outcome: TransformOutcome::RawOnlyFence(reason),
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
                         surface_state: thalamus_core::TransformSurfaceState::Inactive,
                         row_version: None,
                         send_permit: None,
-                    }
+                    })
                 }
             }
         } else {
@@ -602,7 +672,7 @@ impl Transform for SubcTransform {
         let send_permit = if let Some(version) = row_version {
             let (observation, permit) = self.row_versions.admit(&key, version).await;
             if let RowVersionObservation::Stale { max_seen } = observation {
-                return TransformResult {
+                return finish(TransformResult {
                     outcome: TransformOutcome::RawOnlyFence(format!(
                         "stale transform row_version {version} below process max {max_seen}"
                     )),
@@ -611,7 +681,7 @@ impl Transform for SubcTransform {
                     surface_state,
                     row_version: Some(version),
                     send_permit: Some(permit),
-                };
+                });
             }
             Some(permit)
         } else {
@@ -619,14 +689,14 @@ impl Transform for SubcTransform {
         };
 
         let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp);
-        TransformResult {
+        finish(TransformResult {
             outcome,
             conversation_key: Some(key.clone()),
             resolved_conversation_key: Some(key),
             surface_state,
             row_version,
             send_permit,
-        }
+        })
     }
 }
 
@@ -897,6 +967,14 @@ fn array_fingerprint(conversation: &[CkMessage]) -> String {
     encoded
 }
 
+fn wire_observations(previous: Option<u64>, observed: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let observed = observed.filter(|timestamp| *timestamp > 0);
+    let previous = previous
+        .filter(|timestamp| *timestamp > 0)
+        .filter(|timestamp| observed.is_some_and(|current| *timestamp <= current));
+    (previous, observed)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -921,6 +999,18 @@ mod tests {
                 ordinal: o,
             })
             .collect()
+    }
+
+    #[test]
+    fn wire_observations_omit_zero_and_future_values() {
+        assert_eq!(
+            wire_observations(Some(99), Some(100)),
+            (Some(99), Some(100))
+        );
+        assert_eq!(wire_observations(Some(0), Some(100)), (None, Some(100)));
+        assert_eq!(wire_observations(Some(101), Some(100)), (None, Some(100)));
+        assert_eq!(wire_observations(Some(99), Some(0)), (None, None));
+        assert_eq!(wire_observations(None, None), (None, None));
     }
 
     fn body_with(n: usize) -> Vec<u8> {
@@ -1128,11 +1218,24 @@ mod tests {
             session_id: "s1",
             render_config: "p\u{241f}claude-code".into(),
             tool_present: false,
+            prev_response_completed_at_ms: None,
+            request_observed_at_ms: None,
             full_array_fingerprint: None,
             messages,
             usage: None,
         };
         let bytes = serde_json::to_vec(&request).expect("submit serialization must not fail");
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(wire.get("prev_response_completed_at_ms").is_none());
+        assert!(wire.get("request_observed_at_ms").is_none());
+        let timed = TransformRequest {
+            prev_response_completed_at_ms: Some(99),
+            request_observed_at_ms: Some(100),
+            ..request.clone()
+        };
+        let timed_wire = serde_json::to_value(timed).unwrap();
+        assert_eq!(timed_wire["prev_response_completed_at_ms"], 99);
+        assert_eq!(timed_wire["request_observed_at_ms"], 100);
 
         // Round-trips back to an equal CK array (Opaque block byte-identical).
         #[derive(serde::Deserialize)]

@@ -493,6 +493,17 @@ impl ModuleHandler for MockTransform {
                 }
             }
         };
+        if req.get("method").and_then(|method| method.as_str()) == Some("session.wrapup") {
+            self.reduce_seen.lock().unwrap().push(req);
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&serde_json::json!({
+                    "disposition": "completed",
+                    "rounds": 1,
+                    "summary": "wrapped"
+                }))
+                .unwrap(),
+            );
+        }
         if req.get("method").and_then(|method| method.as_str()) == Some("agent_drops.append") {
             self.reduce_seen.lock().unwrap().push(req);
             return HandlerOutcome::Response(
@@ -1042,6 +1053,99 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     assert_eq!(status["ctx_reduce"]["server_duplicate"], 0);
     assert_eq!(status["ctx_reduce"]["enqueue_failed"], 0);
     let _ = std::fs::remove_dir_all(project_root);
+}
+
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
+    let (upstream_port, _record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let (_unavailable, _usage, command_seen) = spawn_mock_transform_full(&daemon.connection_file);
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+
+    let project_root = unique_temp_dir("thalamus-wrapup-e2e");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route = route_open(&mut consumer, &project_root, "management", 1).await;
+    let enqueued = common::raw_route_request(
+        &mut consumer,
+        route,
+        2,
+        serde_json::json!({
+            "method": "session.command.enqueue",
+            "params": {
+                "instance_token": "instance-wrapup",
+                "command": "wrapup",
+                "keep": 31,
+                "command_id": "cmd-wrapup-e2e"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(enqueued["result"]["state"], "queued");
+
+    let status = proxy_status(&mut consumer, route, 3).await;
+    let proxy_addr = status["bound_addr"].as_str().unwrap();
+    let subagent_body = cc_subagent_request_body(project_root.to_str().unwrap(), 0);
+    let subagent_response = drive_cc_request_hdrs(
+        proxy_addr,
+        "session-wrapup",
+        Some("instance-wrapup"),
+        Some("abc123"),
+        &subagent_body,
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&subagent_response).starts_with("HTTP/1.1 200"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!command_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| request["method"] == "session.wrapup"));
+
+    let body = cc_request_body(
+        project_root.to_str().unwrap(),
+        "deferred wrapup parent trigger",
+    );
+    let response = drive_cc_request_hdrs(
+        proxy_addr,
+        "session-wrapup",
+        Some("instance-wrapup"),
+        None,
+        &body,
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(request) = command_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == "session.wrapup")
+            .cloned()
+        {
+            assert_eq!(request["session_id"], "session-wrapup");
+            assert_eq!(request["command_id"], "cmd-wrapup-e2e");
+            assert_eq!(request["keep"], 31);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred session.wrapup was not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let status = proxy_status(&mut consumer, route, 4).await;
+    assert_eq!(status["ctx_commands"]["current_boot"]["completed"], 1);
+    assert_eq!(
+        status["ctx_commands"]["durable"]["retry_pending"]["count"],
+        0
+    );
+    let _ = std::fs::remove_dir_all(&project_root);
 }
 
 #[tokio::test]

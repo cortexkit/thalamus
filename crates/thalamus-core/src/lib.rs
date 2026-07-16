@@ -23,9 +23,11 @@ pub mod canonical;
 pub mod capture;
 pub mod conversation_key;
 pub mod decision_log;
+pub mod deferred_command;
 pub mod failure;
 pub mod guidance;
 pub mod identity;
+pub mod ingress;
 pub mod instance_map;
 pub mod message_array;
 pub mod mid;
@@ -33,6 +35,7 @@ pub mod outbound;
 pub mod pipeline;
 pub mod proxy;
 pub mod reduce_intercept;
+pub mod response_observation;
 pub mod row_version;
 pub mod tool_surface;
 pub mod transform;
@@ -45,18 +48,27 @@ pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
 pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use decision_log::{DecisionLog, DecisionRow};
+pub use deferred_command::{
+    AttemptResult, BindOutcome, BoundCommand, ClaimedCommand, CommandRuntimeSnapshot,
+    CommandSnapshot, CommandStats, CommandStoreError, CommandWakeSink, DeferredCommandStore,
+    EnqueueCommand, EnqueueResult, ATTEMPT_LEASE_MS, AUTO_DELIVERY_WINDOW_MS, BIND_WINDOW_MS,
+    COMMAND_QUEUE_CAPACITY, MAX_WRAPUP_REQUEST_BUDGET_SECS, PLAN_BACKSTOP_MS,
+};
 pub use failure::{FailureSink, FailureState};
 pub use guidance::{
     append_system_block, AppendOutcome, GuidanceMaterial, GuidanceProvider, GuidanceVariant,
 };
 pub use identity::{
-    extract_identity, instance_token_from_headers, AgentClass, RequestIdentity,
-    HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
+    exact_instance_token_from_headers, extract_identity, instance_token_from_headers,
+    is_valid_instance_token, AgentClass, RequestIdentity, HARNESS_CLAUDE_CODE,
+    INSTANCE_TOKEN_HEADER,
 };
+pub use ingress::{IngressAllocator, RequestStamp, MAX_REQUEST_SEQUENCE};
 pub use instance_map::{InstanceEntry, InstanceMap};
 pub use message_array::{replace_messages_array, MessageArrayError};
 pub use mid::{
-    assign_mids, content_fingerprint, AssignedMid, HistoricalPin, MessageFps, MidStore, PinnedMid,
+    assign_mids, content_fingerprint, AssignedMid, AtomicCommandBind, HistoricalPin, MessageFps,
+    MidStore, PinnedMid,
 };
 pub use outbound::{
     encoded_messages_cache_control_count, latest_message_cache_control,
@@ -72,6 +84,7 @@ pub use reduce_intercept::{
     is_reduce_tool, parse_reduce_calls, ReduceCall, ReduceQueueError, ReduceSink, ReduceStats,
     ReduceStatsSnapshot, REDUCE_DROP_ARG,
 };
+pub use response_observation::{ResponseObservationStore, RESPONSE_OBSERVATION_CAPACITY};
 pub use row_version::{LineageSendPermit, RowVersionObservation, RowVersionTracker};
 pub use tool_surface::{authorized_ctx_reduce_tool, CTX_REDUCE_TOOL_NAME};
 pub use transform::{

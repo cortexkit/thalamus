@@ -11,4 +11,4 @@ pub use assign::{
     assign_mids, content_fingerprint, mid_for_ordinal, AssignedMid, HistoricalPin, MessageFps,
     MidAssignment, PinnedMid,
 };
-pub use store::MidStore;
+pub use store::{AtomicCommandBind, MidStore};
