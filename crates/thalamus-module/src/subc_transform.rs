@@ -345,23 +345,28 @@ async fn admit_with_deadline(
         })
 }
 
-fn publish_bound_plan(
-    commands: &DeferredCommandStore,
-    command_wake: &dyn CommandWakeSink,
-    result: TransformResult,
-    bound_command: Option<&BoundCommand>,
-) -> TransformResult {
-    if let Some(bound) = bound_command {
-        let now = now_ms();
-        match commands.publish_ready(&bound.command_id, now) {
-            Ok(true) => command_wake.wake(&bound.command_id),
-            Ok(false) => {}
-            Err(error) => commands
-                .stats()
-                .record_error(format!("publish ready: {error:?}"), now),
-        }
+#[async_trait]
+trait TransformConsumer: Send + Sync {
+    async fn call(
+        &self,
+        target: RouteTarget,
+        bind: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, CallError>;
+}
+
+#[async_trait]
+impl TransformConsumer for SubcConsumer {
+    async fn call(
+        &self,
+        target: RouteTarget,
+        bind: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, CallError> {
+        SubcConsumer::call(self, target, bind, body, options).await
     }
-    result
 }
 
 /// Command state shared with the transform without coupling core to subc transport.
@@ -374,7 +379,7 @@ pub struct CommandIntegration {
 /// The transform backed by a subc consumer route to magic-context, plus the mid
 /// sidecar it assigns per-message identities with.
 pub struct SubcTransform {
-    consumer: Arc<SubcConsumer>,
+    consumer: Arc<dyn TransformConsumer>,
     module_id: String,
     call_opts: CallOptions,
     mids: Arc<MidStore>,
@@ -396,6 +401,8 @@ pub struct SubcTransform {
     /// cross-boundary inference about what the transform actually served vs what the
     /// proxy forwarded. Off unless a dump dir is configured.
     response_dump_dir: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    test_budget: Option<Duration>,
 }
 
 impl SubcTransform {
@@ -422,6 +429,8 @@ impl SubcTransform {
             command_wake: commands.wake,
             response_observations: commands.response_observations,
             response_dump_dir: None,
+            #[cfg(test)]
+            test_budget: None,
         }
     }
 
@@ -467,22 +476,36 @@ impl SubcTransform {
         );
     }
 
+    fn attempt_budget(&self, usage: Option<TransformUsage>) -> (Duration, bool) {
+        #[cfg(test)]
+        if let Some(budget) = self.test_budget {
+            return (budget, false);
+        }
+        request_budget(usage)
+    }
+
     /// The shared per-tier deadline-trip counters (for `proxy.status`).
     pub fn deadline_stats(&self) -> Arc<DeadlineStats> {
         Arc::clone(&self.deadline_stats)
     }
 
-    fn finish_bound_plan(
+    fn publish_ready_epilogue(
         &self,
         result: TransformResult,
         bound_command: Option<&BoundCommand>,
     ) -> TransformResult {
-        publish_bound_plan(
-            &self.commands,
-            self.command_wake.as_ref(),
-            result,
-            bound_command,
-        )
+        if let Some(bound) = bound_command {
+            let now = now_ms();
+            match self.commands.publish_ready(&bound.command_id, now) {
+                Ok(true) => self.command_wake.wake(&bound.command_id),
+                Ok(false) => {}
+                Err(error) => self
+                    .commands
+                    .stats()
+                    .record_error(format!("publish ready: {error:?}"), now),
+            }
+        }
+        result
     }
 
     fn target(&self) -> RouteTarget {
@@ -592,208 +615,217 @@ impl Transform for SubcTransform {
         };
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
-        let finish = |result| self.finish_bound_plan(result, bound_command.as_ref());
-        let observed = input
-            .request_stamp
-            .as_ref()
-            .map(|stamp| stamp.request_observed_at_ms);
-        let previous = input.request_stamp.as_ref().and_then(|stamp| {
-            self.response_observations
-                .begin_request(&key, stamp.request_sequence)
-        });
-        let (prev_response_completed_at_ms, request_observed_at_ms) =
-            wire_observations(previous, observed);
+        let result = async {
+            let observed = input
+                .request_stamp
+                .as_ref()
+                .map(|stamp| stamp.request_observed_at_ms);
+            let previous = input.request_stamp.as_ref().and_then(|stamp| {
+                self.response_observations
+                    .begin_request(&key, stamp.request_sequence)
+            });
+            let (prev_response_completed_at_ms, request_observed_at_ms) =
+                wire_observations(previous, observed);
 
-        // 4. Read the token-pressure signal under the RESOLVED key (a fresh lineage
-        //    reads no stale fill), and build + send the v2 request keyed on it.
-        let usage = self.usage_store.latest(&key);
-        let messages: Vec<WireMessage> = conversation
-            .iter()
-            .zip(&assigned)
-            .map(|(ck, a)| WireMessage {
-                mid: a.mid.clone(),
-                ordinal: a.ordinal,
-                ck,
-            })
-            .collect();
-        let fingerprint = array_fingerprint(&conversation);
-        let request = TransformRequest {
-            kind: "transform",
-            v: 2,
-            serializer_profile: SERIALIZER_PROFILE,
-            session_id: &key,
-            render_config: build_render_config(guidance_hash16, input.tool_present),
-            tool_present: input.tool_present,
-            prev_response_completed_at_ms,
-            request_observed_at_ms,
-            full_array_fingerprint: Some(fingerprint.clone()),
-            messages,
-            usage: usage.map(|u| WireUsage {
-                current_total_input_tokens: u.current_total_input_tokens,
-                context_limit_tokens: u.context_limit_tokens,
-            }),
-        };
-        let body = match serde_json::to_vec(&request) {
-            Ok(b) => b,
-            Err(e) => {
-                return finish(TransformResult {
-                    outcome: TransformOutcome::RawOnlyFence(format!(
-                        "encode transform request envelope: {e}"
-                    )),
-                    conversation_key: Some(key.clone()),
-                    resolved_conversation_key: Some(key),
-                    surface_state: thalamus_core::TransformSurfaceState::Inactive,
-                    row_version: None,
-                    send_permit: None,
+            // 4. Read the token-pressure signal under the RESOLVED key (a fresh lineage
+            //    reads no stale fill), and build + send the v2 request keyed on it.
+            let usage = self.usage_store.latest(&key);
+            let messages: Vec<WireMessage> = conversation
+                .iter()
+                .zip(&assigned)
+                .map(|(ck, a)| WireMessage {
+                    mid: a.mid.clone(),
+                    ordinal: a.ordinal,
+                    ck,
                 })
-            }
-        };
-
-        // Fill-tiered deadline: a wedged transform below emergency fill must fail
-        // open fast (raw passthrough is safe there), while the emergency inline fold
-        // keeps its long budget (raw would overflow). The budget is both the SDK call
-        // timeout and an outer timeout around the entire call future, so queueing or
-        // flow-control waits outside the SDK's own timer cannot wedge this request.
-        // Response decoding and row admission share this absolute budget, so no
-        // later stage can wait longer than the complete transform attempt permits.
-        let (budget, is_emergency) = request_budget(usage);
-        let attempt_deadline = Instant::now() + budget;
-        let absolute_timeout = |stage| TransformResult {
-            outcome: absolute_deadline_outcome(stage, budget, is_emergency, &self.deadline_stats),
-            conversation_key: Some(key.clone()),
-            resolved_conversation_key: Some(key.clone()),
-            surface_state: thalamus_core::TransformSurfaceState::Inactive,
-            row_version: None,
-            send_permit: None,
-        };
-        let Some(call_budget) = remaining_budget(attempt_deadline) else {
-            return finish(absolute_timeout("module call setup"));
-        };
-        let call_opts = CallOptions {
-            timeout: call_budget,
-            ..self.call_opts.clone()
-        };
-        let call = self.consumer.call(
-            self.target(),
-            self.bind_identity(&key, input),
-            body,
-            call_opts,
-        );
-        let resp_bytes =
-            match call_with_budget(call, call_budget, is_emergency, &self.deadline_stats).await {
-                Ok(bytes) => bytes,
-                Err(outcome) => {
-                    return finish(TransformResult {
-                        outcome,
+                .collect();
+            let fingerprint = array_fingerprint(&conversation);
+            let request = TransformRequest {
+                kind: "transform",
+                v: 2,
+                serializer_profile: SERIALIZER_PROFILE,
+                session_id: &key,
+                render_config: build_render_config(guidance_hash16, input.tool_present),
+                tool_present: input.tool_present,
+                prev_response_completed_at_ms,
+                request_observed_at_ms,
+                full_array_fingerprint: Some(fingerprint.clone()),
+                messages,
+                usage: usage.map(|u| WireUsage {
+                    current_total_input_tokens: u.current_total_input_tokens,
+                    context_limit_tokens: u.context_limit_tokens,
+                }),
+            };
+            let body = match serde_json::to_vec(&request) {
+                Ok(b) => b,
+                Err(e) => {
+                    return TransformResult {
+                        outcome: TransformOutcome::RawOnlyFence(format!(
+                            "encode transform request envelope: {e}"
+                        )),
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
                         surface_state: thalamus_core::TransformSurfaceState::Inactive,
                         row_version: None,
                         send_permit: None,
-                    })
+                    }
                 }
             };
-        if remaining_budget(attempt_deadline).is_none() {
-            return finish(absolute_timeout("response decode"));
-        }
-        // Diagnostic: capture the raw response (with its coverage_ordinal) so what MC
-        // RETURNED is directly observable, independent of what the proxy forwards.
-        self.dump_response(&key, &fingerprint, &resp_bytes);
-        let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                return finish(TransformResult {
-                    outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
-                    conversation_key: Some(key.clone()),
-                    resolved_conversation_key: Some(key),
-                    surface_state: thalamus_core::TransformSurfaceState::Inactive,
-                    row_version: None,
-                    send_permit: None,
-                })
-            }
-        };
-        if remaining_budget(attempt_deadline).is_none() {
-            return finish(absolute_timeout("response decode"));
-        }
 
-        // 5. Admit the durable generation before any local rendering. The owned permit
-        // remains attached to the result through provider response headers, preventing an
-        // older concurrent response from overtaking a committed newer row.
-        let (surface_state, row_version) = if resp.status == "ok" {
-            match validate_surface_metadata(input.tool_present, &resp) {
-                Ok(metadata) => metadata,
-                Err(reason) => {
-                    return finish(TransformResult {
-                        outcome: TransformOutcome::RawOnlyFence(reason),
+            // Fill-tiered deadline: a wedged transform below emergency fill must fail
+            // open fast (raw passthrough is safe there), while the emergency inline fold
+            // keeps its long budget (raw would overflow). The budget is both the SDK call
+            // timeout and an outer timeout around the entire call future, so queueing or
+            // flow-control waits outside the SDK's own timer cannot wedge this request.
+            // Response decoding and row admission share this absolute budget, so no
+            // later stage can wait longer than the complete transform attempt permits.
+            let (budget, is_emergency) = self.attempt_budget(usage);
+            let attempt_deadline = Instant::now() + budget;
+            let absolute_timeout = |stage| TransformResult {
+                outcome: absolute_deadline_outcome(
+                    stage,
+                    budget,
+                    is_emergency,
+                    &self.deadline_stats,
+                ),
+                conversation_key: Some(key.clone()),
+                resolved_conversation_key: Some(key.clone()),
+                surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                row_version: None,
+                send_permit: None,
+            };
+            let Some(call_budget) = remaining_budget(attempt_deadline) else {
+                return absolute_timeout("module call setup");
+            };
+            let call_opts = CallOptions {
+                timeout: call_budget,
+                ..self.call_opts.clone()
+            };
+            let call = self.consumer.call(
+                self.target(),
+                self.bind_identity(&key, input),
+                body,
+                call_opts,
+            );
+            let resp_bytes =
+                match call_with_budget(call, call_budget, is_emergency, &self.deadline_stats).await
+                {
+                    Ok(bytes) => bytes,
+                    Err(outcome) => {
+                        return TransformResult {
+                            outcome,
+                            conversation_key: Some(key.clone()),
+                            resolved_conversation_key: Some(key),
+                            surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                            row_version: None,
+                            send_permit: None,
+                        }
+                    }
+                };
+            if remaining_budget(attempt_deadline).is_none() {
+                return absolute_timeout("response decode");
+            }
+            // Capture the raw Magic Context response, including coverage_ordinal, so
+            // diagnostics show what the transform returned rather than only forwarded bytes.
+            self.dump_response(&key, &fingerprint, &resp_bytes);
+            let resp: TransformResponse = match serde_json::from_slice(&resp_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    return TransformResult {
+                        outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
                         surface_state: thalamus_core::TransformSurfaceState::Inactive,
                         row_version: None,
                         send_permit: None,
-                    })
+                    }
                 }
+            };
+            if remaining_budget(attempt_deadline).is_none() {
+                return absolute_timeout("response decode");
             }
-        } else {
-            (thalamus_core::TransformSurfaceState::Inactive, None)
-        };
-        let send_permit = if let Some(version) = row_version {
-            let (observation, permit) = match admit_with_deadline(
-                &self.row_versions,
-                &key,
-                version,
-                attempt_deadline,
-                budget,
-                is_emergency,
-                &self.deadline_stats,
-            )
-            .await
-            {
-                Ok(admission) => admission,
-                Err(outcome) => {
-                    return finish(TransformResult {
-                        outcome,
+
+            // 5. Admit the durable generation before any local rendering. The owned permit
+            // remains attached to the result through provider response headers, preventing an
+            // older concurrent response from overtaking a committed newer row.
+            let (surface_state, row_version) = if resp.status == "ok" {
+                match validate_surface_metadata(input.tool_present, &resp) {
+                    Ok(metadata) => metadata,
+                    Err(reason) => {
+                        return TransformResult {
+                            outcome: TransformOutcome::RawOnlyFence(reason),
+                            conversation_key: Some(key.clone()),
+                            resolved_conversation_key: Some(key),
+                            surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                            row_version: None,
+                            send_permit: None,
+                        }
+                    }
+                }
+            } else {
+                (thalamus_core::TransformSurfaceState::Inactive, None)
+            };
+            let send_permit = if let Some(version) = row_version {
+                let (observation, permit) = match admit_with_deadline(
+                    &self.row_versions,
+                    &key,
+                    version,
+                    attempt_deadline,
+                    budget,
+                    is_emergency,
+                    &self.deadline_stats,
+                )
+                .await
+                {
+                    Ok(admission) => admission,
+                    Err(outcome) => {
+                        return TransformResult {
+                            outcome,
+                            conversation_key: Some(key.clone()),
+                            resolved_conversation_key: Some(key),
+                            surface_state,
+                            row_version: Some(version),
+                            send_permit: None,
+                        }
+                    }
+                };
+                if let RowVersionObservation::Stale { max_seen } = observation {
+                    return TransformResult {
+                        outcome: TransformOutcome::RawOnlyFence(format!(
+                            "stale transform row_version {version} below process max {max_seen}"
+                        )),
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
                         surface_state,
                         row_version: Some(version),
-                        send_permit: None,
-                    })
+                        send_permit: Some(permit),
+                    };
                 }
+                Some(permit)
+            } else {
+                None
             };
-            if let RowVersionObservation::Stale { max_seen } = observation {
-                return finish(TransformResult {
-                    outcome: TransformOutcome::RawOnlyFence(format!(
-                        "stale transform row_version {version} below process max {max_seen}"
-                    )),
-                    conversation_key: Some(key.clone()),
-                    resolved_conversation_key: Some(key),
-                    surface_state,
-                    row_version: Some(version),
-                    send_permit: Some(permit),
-                });
+            if remaining_budget(attempt_deadline).is_none() {
+                drop(send_permit);
+                return absolute_timeout("row-version admission");
             }
-            Some(permit)
-        } else {
-            None
-        };
-        if remaining_budget(attempt_deadline).is_none() {
-            drop(send_permit);
-            return finish(absolute_timeout("row-version admission"));
-        }
 
-        let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp);
-        if remaining_budget(attempt_deadline).is_none() {
-            drop(send_permit);
-            return finish(absolute_timeout("local response rendering"));
+            let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp);
+            if remaining_budget(attempt_deadline).is_none() {
+                drop(send_permit);
+                return absolute_timeout("local response rendering");
+            }
+            TransformResult {
+                outcome,
+                conversation_key: Some(key.clone()),
+                resolved_conversation_key: Some(key),
+                surface_state,
+                row_version,
+                send_permit,
+            }
         }
-        finish(TransformResult {
-            outcome,
-            conversation_key: Some(key.clone()),
-            resolved_conversation_key: Some(key),
-            surface_state,
-            row_version,
-            send_permit,
-        })
+        .await;
+        self.publish_ready_epilogue(result, bound_command.as_ref())
     }
 }
 
@@ -1137,60 +1169,136 @@ mod tests {
         (mids, commands)
     }
 
-    fn bind_test_command(
-        mids: &MidStore,
-        commands: &DeferredCommandStore,
-        suffix: usize,
-    ) -> BoundCommand {
+    #[derive(Debug)]
+    enum MockTransformMode {
+        Healthy { row_version: u64 },
+        IntegrityFence,
+        GarbageResponse,
+        Unavailable,
+    }
+
+    #[derive(Debug)]
+    struct MockTransformConsumer {
+        mode: Mutex<Option<MockTransformMode>>,
+    }
+
+    #[async_trait]
+    impl TransformConsumer for MockTransformConsumer {
+        async fn call(
+            &self,
+            _target: RouteTarget,
+            _bind: BindIdentity,
+            body: Vec<u8>,
+            _options: CallOptions,
+        ) -> Result<Vec<u8>, CallError> {
+            let mode = self.mode.lock().unwrap().take().unwrap();
+            if matches!(mode, MockTransformMode::Unavailable) {
+                return Err(CallError::Module(subc_protocol::ErrorBody {
+                    code: "store_unavailable".into(),
+                    message: "mock unavailable".into(),
+                }));
+            }
+            if matches!(mode, MockTransformMode::GarbageResponse) {
+                return Ok(b"not-json".to_vec());
+            }
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let ck_messages: Vec<serde_json::Value> = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["ck"].clone())
+                .collect();
+            let row_version = match mode {
+                MockTransformMode::Healthy { row_version } => row_version,
+                MockTransformMode::IntegrityFence => 1,
+                MockTransformMode::GarbageResponse | MockTransformMode::Unavailable => {
+                    unreachable!()
+                }
+            };
+            let mut response = serde_json::json!({
+                "status": "ok",
+                "served_from": "mock",
+                "action": "PASSTHROUGH",
+                "boundary_id": "",
+                "reconcile_pending": false,
+                "version": 1,
+                "row_version": row_version,
+                "surface_state": "inactive",
+                "committed": false,
+                "ck_messages": ck_messages,
+            });
+            if !matches!(mode, MockTransformMode::IntegrityFence) {
+                response["full_array_fingerprint"] = request["full_array_fingerprint"].clone();
+            }
+            Ok(serde_json::to_vec(&response).unwrap())
+        }
+    }
+
+    fn enqueue_apply_command(commands: &DeferredCommandStore, suffix: &str) -> (String, String) {
         let token = format!("token-{suffix}");
         let command_id = format!("command-{suffix}");
-        let bound_at_ms = now_ms();
+        let now = now_ms();
         commands
             .enqueue(EnqueueCommand {
                 instance_token: token.clone(),
                 command_id: command_id.clone(),
                 keep: 20,
                 clamped: false,
-                created_at_ms: bound_at_ms,
+                created_at_ms: now,
                 enqueue_boot_id: "boot".into(),
                 min_request_sequence: 1,
             })
             .unwrap();
-        let fps = [thalamus_core::MessageFps {
-            content_fp: format!("content-{suffix}"),
-            identity_fp: Some(format!("identity-{suffix}")),
-        }];
-        let (_, bound) = mids
-            .resolve_and_assign_fps_with_command(
-                &format!("session-{suffix}"),
-                None,
-                &fps,
-                bound_at_ms,
-                Some((
-                    commands,
-                    AtomicCommandBind {
-                        instance_token: &token,
-                        request_boot_id: "boot",
-                        request_sequence: 1,
-                        project_root: "/tmp",
-                        harness: HARNESS_CLAUDE_CODE,
-                        now_ms: bound_at_ms,
-                    },
-                )),
-            )
-            .unwrap();
-        bound.unwrap()
+        (token, command_id)
     }
 
-    fn result_for_test(outcome: TransformOutcome, key: &str) -> TransformResult {
-        TransformResult {
-            outcome,
-            conversation_key: Some(key.into()),
-            resolved_conversation_key: Some(key.into()),
-            surface_state: thalamus_core::TransformSurfaceState::Inactive,
-            row_version: None,
-            send_permit: None,
+    fn transform_input(session_id: &str, instance_token: String) -> TransformInput {
+        TransformInput {
+            body: body_with(2),
+            session_id: session_id.into(),
+            project_root: Some("/tmp".into()),
+            agent_id: None,
+            guidance_hash16: "0".into(),
+            tool_present: false,
+            request_stamp: Some(thalamus_core::RequestStamp {
+                boot_id: Arc::from("boot"),
+                request_sequence: 1,
+                request_observed_at_ms: now_ms() as u64,
+            }),
+            instance_token: Some(instance_token),
         }
+    }
+
+    fn transform_for_apply_test(
+        label: &str,
+        mode: MockTransformMode,
+        row_versions: RowVersionTracker,
+        test_budget: Option<Duration>,
+    ) -> (
+        SubcTransform,
+        Arc<DeferredCommandStore>,
+        Arc<RecordingCommandWake>,
+    ) {
+        let (mids, commands) = command_test_stores(label);
+        let wake = Arc::new(RecordingCommandWake::default());
+        let consumer: Arc<dyn TransformConsumer> = Arc::new(MockTransformConsumer {
+            mode: Mutex::new(Some(mode)),
+        });
+        let transform = SubcTransform {
+            consumer,
+            module_id: "mock-transform".into(),
+            call_opts: CallOptions::default(),
+            mids,
+            usage_store: UsageStore::new(),
+            row_versions,
+            deadline_stats: Arc::new(DeadlineStats::default()),
+            commands: Arc::clone(&commands),
+            command_wake: wake.clone(),
+            response_observations: ResponseObservationStore::new(),
+            response_dump_dir: None,
+            test_budget,
+        };
+        (transform, commands, wake)
     }
 
     fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
@@ -1230,86 +1338,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_post_bind_outcome_publishes_ready() {
-        let (mids, commands) = command_test_stores("publish-outcomes");
-        let wake = RecordingCommandWake::default();
-        let outcomes = [
-            TransformOutcome::Rewritten(b"rewritten".to_vec()),
-            TransformOutcome::Passthrough,
-            TransformOutcome::RawOnlyFence("fenced".into()),
-            TransformOutcome::Unavailable("unavailable".into()),
-            TransformOutcome::Unavailable(
-                "transform absolute deadline exceeded during row-version admission".into(),
+    #[tokio::test]
+    async fn real_apply_branches_publish_bound_commands_once() {
+        let cases = [
+            (
+                "rewrite",
+                MockTransformMode::Healthy { row_version: 1 },
+                "rewritten",
+            ),
+            (
+                "integrity-fence",
+                MockTransformMode::IntegrityFence,
+                "fence",
+            ),
+            ("unavailable", MockTransformMode::Unavailable, "unavailable"),
+            (
+                "decode-failure",
+                MockTransformMode::GarbageResponse,
+                "decode",
             ),
         ];
-        for (index, outcome) in outcomes.into_iter().enumerate() {
-            let bound = bind_test_command(&mids, &commands, index);
-            let result = publish_bound_plan(
-                &commands,
-                &wake,
-                result_for_test(outcome, &format!("session-{index}")),
-                Some(&bound),
+        for (label, mode, expected) in cases {
+            let (transform, commands, wake) = transform_for_apply_test(
+                &format!("real-apply-{label}"),
+                mode,
+                RowVersionTracker::default(),
+                None,
             );
-            assert!(matches!(
-                result.outcome,
-                TransformOutcome::Rewritten(_)
-                    | TransformOutcome::Passthrough
-                    | TransformOutcome::RawOnlyFence(_)
-                    | TransformOutcome::Unavailable(_)
-            ));
-            assert_eq!(
-                commands.snapshot(now_ms()).unwrap().retry_pending.count,
-                index as u64 + 1
-            );
+            let (token, command_id) = enqueue_apply_command(&commands, label);
+            let result = transform
+                .apply(&transform_input(&format!("session-{label}"), token))
+                .await;
+            match expected {
+                "rewritten" => assert!(matches!(result.outcome, TransformOutcome::Rewritten(_))),
+                "fence" => assert!(matches!(result.outcome, TransformOutcome::RawOnlyFence(_))),
+                "unavailable" => {
+                    assert!(matches!(result.outcome, TransformOutcome::Unavailable(_)))
+                }
+                "decode" => assert!(matches!(
+                    result.outcome,
+                    TransformOutcome::RawOnlyFence(ref reason) if reason.contains("decode response")
+                )),
+                _ => unreachable!(),
+            }
+            let snapshot = commands.snapshot(now_ms()).unwrap();
+            assert_eq!(snapshot.retry_pending.count, 1, "case {label}");
+            assert_eq!(snapshot.bound_waiting_current.count, 0, "case {label}");
+            assert_eq!(wake.0.lock().unwrap().as_slice(), [command_id]);
         }
-        assert_eq!(wake.0.lock().unwrap().len(), 5);
     }
 
     #[tokio::test]
-    async fn held_row_gate_times_out_and_publishes_before_backstop() {
-        let (mids, commands) = command_test_stores("held-row-gate");
-        let bound = bind_test_command(&mids, &commands, 20);
-        let wake = RecordingCommandWake::default();
+    async fn real_apply_row_gate_timeout_publishes_before_backstop() {
         let row_versions = RowVersionTracker::default();
-        let (_, held_permit) = row_versions.admit("session-20", 1).await;
-        let stats = DeadlineStats::default();
-        let budget = Duration::from_millis(15);
+        let (_, held_permit) = row_versions.admit("session-row-timeout", 1).await;
+        let (transform, commands, wake) = transform_for_apply_test(
+            "real-apply-row-timeout",
+            MockTransformMode::Healthy { row_version: 2 },
+            row_versions,
+            Some(Duration::from_millis(15)),
+        );
+        let (token, command_id) = enqueue_apply_command(&commands, "row-timeout");
         let started = Instant::now();
-        let outcome = admit_with_deadline(
-            &row_versions,
-            "session-20",
-            2,
-            started + budget,
-            budget,
-            false,
-            &stats,
-        )
-        .await
-        .unwrap_err();
+        let result = transform
+            .apply(&transform_input("session-row-timeout", token))
+            .await;
         assert!(matches!(
-            &outcome,
+            &result.outcome,
             TransformOutcome::Unavailable(reason)
                 if reason.contains("row-version admission")
         ));
         assert!(started.elapsed() < Duration::from_millis(250));
-        assert!(commands.reconcile_due(now_ms(), 10).unwrap().is_empty());
-        assert_eq!(
-            commands
-                .snapshot(now_ms())
-                .unwrap()
-                .bound_waiting_current
-                .count,
-            1
-        );
-        publish_bound_plan(
-            &commands,
-            &wake,
-            result_for_test(outcome, "session-20"),
-            Some(&bound),
-        );
-        assert_eq!(commands.snapshot(now_ms()).unwrap().retry_pending.count, 1);
-        assert_eq!(wake.0.lock().unwrap().as_slice(), ["command-20"]);
+        let snapshot = commands.snapshot(now_ms()).unwrap();
+        assert_eq!(snapshot.retry_pending.count, 1);
+        assert_eq!(snapshot.bound_waiting_current.count, 0);
+        assert_eq!(wake.0.lock().unwrap().as_slice(), [command_id]);
         drop(held_permit);
     }
 
