@@ -28,8 +28,12 @@ impl CommandWakeSink for CommandWakeHints {
 #[derive(Debug, Deserialize)]
 struct WrapupResponse {
     disposition: String,
-    #[serde(rename = "rounds")]
-    _rounds: u64,
+    /// Present on terminal dispositions; the recoverable `retryable` shape
+    /// carries only `disposition` and `reason`, so this must stay optional.
+    #[serde(default, rename = "rounds")]
+    _rounds: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// Start periodic durable reconciliation and return its transport-neutral wake sink.
@@ -167,11 +171,20 @@ fn apply_response(commands: &DeferredCommandStore, claimed: &ClaimedCommand, byt
             return;
         }
     };
+    let reason_text;
     let (result, error) = match response.disposition.as_str() {
         "completed" => (AttemptResult::Completed, None),
         "nothing_to_compact" => (AttemptResult::NothingToCompact, None),
         "already_in_progress" => (AttemptResult::AlreadyInProgress, None),
         "failed" => (AttemptResult::Failed, Some("magic-context reported failed")),
+        "retryable" => {
+            reason_text = format!(
+                "magic-context retryable: {}",
+                response.reason.as_deref().unwrap_or("no reason given")
+            );
+            finish_retry(commands, claimed, &reason_text);
+            return;
+        }
         other => {
             finish_retry(
                 commands,
@@ -262,5 +275,16 @@ mod tests {
         )
         .is_ok());
         assert!(serde_json::from_slice::<WrapupResponse>(br#"{"summary":"done"}"#).is_err());
+    }
+
+    #[test]
+    fn retryable_response_decodes_without_rounds_and_keeps_reason() {
+        let response: WrapupResponse = serde_json::from_slice(
+            br#"{"ok":false,"disposition":"retryable","reason":"snapshot_stale"}"#,
+        )
+        .unwrap();
+        assert_eq!(response.disposition, "retryable");
+        assert_eq!(response._rounds, None);
+        assert_eq!(response.reason.as_deref(), Some("snapshot_stale"));
     }
 }
