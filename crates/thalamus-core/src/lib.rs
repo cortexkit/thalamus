@@ -72,7 +72,8 @@ pub use mid::{
 };
 pub use outbound::{
     encoded_messages_cache_control_count, latest_message_cache_control,
-    preserved_cache_control_count, validate_anthropic_outbound,
+    preserved_cache_control_count, preserved_markers_and_message_policy,
+    validate_anthropic_outbound,
 };
 pub use pipeline::{ForwardPlan, TransformPipeline, TransformStats};
 pub use proxy::{

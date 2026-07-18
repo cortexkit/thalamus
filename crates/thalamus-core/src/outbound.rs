@@ -58,15 +58,22 @@ pub fn validate_anthropic_outbound(bytes: &[u8]) -> Result<(), String> {
 pub fn preserved_cache_control_count(bytes: &[u8]) -> Result<usize, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("request body is not valid JSON: {error}"))?;
-    Ok(value
-        .get("system")
-        .map(count_content_value_markers)
-        .unwrap_or(0)
-        + value
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-            .map(|tools| tools.iter().map(count_block_markers).sum())
-            .unwrap_or(0))
+    Ok(preserved_cache_control_count_value(&value))
+}
+
+/// Extract the preserved marker count and newest authored message marker in one parse.
+///
+/// A parse failure uses [`preserved_cache_control_count`]'s error because preserved
+/// markers are the first metadata validated by the transform. Message-policy errors
+/// retain [`latest_message_cache_control`]'s error unchanged.
+pub fn preserved_markers_and_message_policy(
+    bytes: &[u8],
+) -> Result<(usize, Option<serde_json::Value>), String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("request body is not valid JSON: {error}"))?;
+    let preserved_markers = preserved_cache_control_count_value(&value);
+    let authored_message_policy = latest_message_cache_control_value(&value)?;
+    Ok((preserved_markers, authored_message_policy))
 }
 
 /// Return the exact newest authored cache marker attached to a direct message content
@@ -75,6 +82,24 @@ pub fn preserved_cache_control_count(bytes: &[u8]) -> Result<usize, String> {
 pub fn latest_message_cache_control(body: &[u8]) -> Result<Option<serde_json::Value>, String> {
     let root: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    latest_message_cache_control_value(&root)
+}
+
+fn preserved_cache_control_count_value(value: &serde_json::Value) -> usize {
+    value
+        .get("system")
+        .map(count_content_value_markers)
+        .unwrap_or(0)
+        + value
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .map(|tools| tools.iter().map(count_block_markers).sum())
+            .unwrap_or(0)
+}
+
+fn latest_message_cache_control_value(
+    root: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
     let messages = match root.get("messages").and_then(serde_json::Value::as_array) {
         Some(messages) => messages,
         None => return Ok(None),
@@ -291,6 +316,47 @@ mod tests {
             latest_message_cache_control(body).unwrap_err(),
             "message cache_control must be an object"
         );
+    }
+
+    #[test]
+    fn combined_marker_metadata_matches_independent_helpers() {
+        let marked = serde_json::to_vec(&json!({
+            "system": [{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}],
+            "tools": [{"name":"x","cache_control":{"type":"ephemeral"}}],
+            "messages": [{
+                "role":"user",
+                "content":[{"type":"text","text":"m","cache_control":{"type":"ephemeral","ttl":"1h"}}]
+            }]
+        }))
+        .unwrap();
+        let unmarked = br#"{"system":[],"tools":[],"messages":[{"role":"user","content":[{"type":"text","text":"m"}]}]}"#.to_vec();
+
+        for body in [marked, unmarked] {
+            let separate = (
+                preserved_cache_control_count(&body).unwrap(),
+                latest_message_cache_control(&body).unwrap(),
+            );
+            assert_eq!(
+                preserved_markers_and_message_policy(&body).unwrap(),
+                separate
+            );
+        }
+
+        let non_object = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":"bad"}]}]}"#;
+        assert_eq!(preserved_cache_control_count(non_object).unwrap(), 0);
+        assert_eq!(
+            preserved_markers_and_message_policy(non_object).unwrap_err(),
+            latest_message_cache_control(non_object).unwrap_err()
+        );
+
+        let invalid = br#"{"messages":["#;
+        assert_eq!(
+            preserved_markers_and_message_policy(invalid).unwrap_err(),
+            preserved_cache_control_count(invalid).unwrap_err()
+        );
+        assert!(latest_message_cache_control(invalid)
+            .unwrap_err()
+            .starts_with("invalid JSON:"));
     }
 
     #[test]

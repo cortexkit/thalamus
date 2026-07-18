@@ -1020,22 +1020,20 @@ fn plan_outcome(
     for message in &mut rendered {
         strip_transport_cache_directives(message);
     }
-    let preserved_markers = match thalamus_core::preserved_cache_control_count(body) {
-        Ok(count) => count,
-        Err(error) => {
-            return TransformOutcome::RawOnlyFence(format!(
-                "count preserved cache markers: {error}"
-            ))
-        }
-    };
-    let authored_message_policy = match thalamus_core::latest_message_cache_control(body) {
-        Ok(policy) => policy,
-        Err(error) => {
-            return TransformOutcome::RawOnlyFence(format!(
-                "read authored message cache policy: {error}"
-            ))
-        }
-    };
+    let (preserved_markers, authored_message_policy) =
+        match thalamus_core::preserved_markers_and_message_policy(body) {
+            Ok(metadata) => metadata,
+            Err(error) if error.starts_with("request body is not valid JSON:") => {
+                return TransformOutcome::RawOnlyFence(format!(
+                    "count preserved cache markers: {error}"
+                ))
+            }
+            Err(error) => {
+                return TransformOutcome::RawOnlyFence(format!(
+                    "read authored message cache policy: {error}"
+                ))
+            }
+        };
     let marker_free_encoded =
         match broca_provider::families::anthropic_encode::encode_messages(&rendered) {
             Ok(messages) => messages,
