@@ -556,7 +556,16 @@ fn take_wire_conversation(
 
     // Broca prepends the top-level system projection, then appends exactly one CK
     // message per wire array element. Count from the raw array so a wire System role
-    // can never be mistaken for part of the prepended projection.
+    // can never be mistaken for part of the prepended projection. The prefix must be
+    // all-System; otherwise decoder cardinality drift could silently shift every MID.
+    if let Some(index) = decoded_messages[..projection_len]
+        .iter()
+        .position(|message| message.role != Role::System)
+    {
+        return Err(format!(
+            "projection prefix contains a non-system message at index {index}"
+        ));
+    }
     Ok(decoded_messages.split_off(projection_len))
 }
 
@@ -2331,6 +2340,18 @@ mod tests {
             TransformOutcome::RawOnlyFence(ref reason)
                 if reason.contains("wire messages lead with a system message")
         ));
+    }
+
+    #[test]
+    fn non_system_projection_prefix_fails_closed_on_decoder_cardinality_drift() {
+        let body = br#"{"messages":[{"role":"user","content":"wire"}]}"#;
+        let simulated_split = vec![
+            text(Role::User, "unexpected split head", false),
+            text(Role::User, "wire", false),
+        ];
+
+        let error = take_wire_conversation(body, simulated_split).unwrap_err();
+        assert!(error.contains("projection prefix contains a non-system message"));
     }
 
     #[test]
