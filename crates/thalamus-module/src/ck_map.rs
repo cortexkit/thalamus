@@ -200,8 +200,7 @@ fn hash_block(h: &mut Sha256, block: &ContentBlock) {
     // Serialize ONLY the kind (typed content), never provider_extras — a
     // relocating cache_control marker lives in provider_extras and must not change
     // the fingerprint of an otherwise-identical persisted message.
-    let kind_bytes = serde_json::to_vec(&block.kind).unwrap_or_default();
-    h.update(&kind_bytes);
+    hash_json(h, &block.kind);
 }
 
 /// The EXACT identity fingerprint of a normalized CkMessage: role + every content
@@ -227,10 +226,33 @@ pub fn identity_fingerprint_ck(msg: &CkMessage) -> String {
     h.update(role_tag(msg.role).as_bytes());
     for block in &msg.content {
         h.update(b"\x1f");
-        let block_bytes = serde_json::to_vec(block).unwrap_or_default();
-        h.update(&block_bytes);
+        hash_json(&mut h, block);
     }
     hex(&h.finalize())
+}
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_json<T: serde::Serialize + ?Sized>(hash: &mut Sha256, value: &T) {
+    // `to_vec(...).unwrap_or_default()` previously updated the digest only after a
+    // complete successful serialization. Stream into a cloned digest state so a
+    // serializer that writes partial JSON and then errors still contributes zero
+    // bytes, exactly matching that behavior without buffering the JSON body.
+    let mut candidate = hash.clone();
+    if serde_json::to_writer(Sha256Writer(&mut candidate), value).is_ok() {
+        *hash = candidate;
+    }
 }
 
 fn role_tag(role: Role) -> &'static str {
@@ -466,6 +488,136 @@ pub(crate) mod tests {
             identity_fingerprint_ck(&plain),
             identity_fingerprint_ck(&plain.clone()),
             "byte-identical messages have identical identity fingerprints"
+        );
+    }
+
+    #[test]
+    fn streaming_fingerprints_match_buffered_fingerprints_across_ck_shapes() {
+        use broca_ck::{OpaqueBlock, OpaqueSource, ToolResultOutput};
+
+        fn buffered_content_fingerprint(msg: &CkMessage) -> String {
+            let mut hash = Sha256::new();
+            hash.update(role_tag(msg.role).as_bytes());
+            for block in &msg.content {
+                hash.update(b"\x1f");
+                let bytes = serde_json::to_vec(&block.kind).unwrap_or_default();
+                hash.update(bytes);
+            }
+            hex(&hash.finalize())
+        }
+
+        fn buffered_identity_fingerprint(msg: &CkMessage) -> String {
+            let mut hash = Sha256::new();
+            hash.update(role_tag(msg.role).as_bytes());
+            for block in &msg.content {
+                hash.update(b"\x1f");
+                let bytes = serde_json::to_vec(block).unwrap_or_default();
+                hash.update(bytes);
+            }
+            hex(&hash.finalize())
+        }
+
+        let tool_use = msg_with(
+            Role::Assistant,
+            ContentKind::ToolCall {
+                id: "toolu-1".into(),
+                name: "read".into(),
+                input: serde_json::json!({"path": "/tmp/input", "lines": [1, 2, 3]}),
+                thought_signature: Some("signature".into()),
+                provider_executed: false,
+            },
+        );
+        let tool_result = msg_with(
+            Role::Tool,
+            ContentKind::ToolResult {
+                id: "toolu-1".into(),
+                tool_name: "read".into(),
+                output: ToolResultOutput::bare(ToolResultOutputKind::Text {
+                    text: "result".into(),
+                }),
+                provider_executed: false,
+            },
+        );
+        let reasoning = msg_with(
+            Role::Assistant,
+            ContentKind::Reasoning {
+                text: "private chain".into(),
+                signature: Some("reasoning-signature".into()),
+            },
+        );
+        let opaque = msg_with(
+            Role::Assistant,
+            ContentKind::Opaque(OpaqueBlock {
+                source: OpaqueSource::Wire {
+                    wire: "anthropic".into(),
+                },
+                kind: "server_tool_use".into(),
+                raw: br#"{"type":"server_tool_use","id":"srv-1"}"#.to_vec(),
+                arc: None,
+            }),
+        );
+        let mut multi_block = text_msg(Role::Assistant, "visible", false);
+        multi_block
+            .content
+            .push(ContentBlock::bare(ContentKind::RedactedReasoning {
+                data: "encrypted".into(),
+            }));
+        let mut empty_content = text_msg(Role::User, "removed", false);
+        empty_content.content.clear();
+        let with_block_extras = with_cache_control(text_msg(Role::User, "marked", false));
+
+        let messages = [
+            ("text", text_msg(Role::User, "hello", false)),
+            ("tool_use", tool_use),
+            ("tool_result", tool_result),
+            ("reasoning", reasoning),
+            ("opaque", opaque),
+            ("multi_block", multi_block),
+            ("empty_content", empty_content),
+            ("block_provider_extras", with_block_extras),
+        ];
+
+        for (shape, message) in &messages {
+            assert_eq!(
+                content_fingerprint_ck(message),
+                buffered_content_fingerprint(message),
+                "streamed structural fingerprint changed for {shape}"
+            );
+            assert_eq!(
+                identity_fingerprint_ck(message),
+                buffered_identity_fingerprint(message),
+                "streamed identity fingerprint changed for {shape}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_hash_discards_partial_serialization_on_error() {
+        struct PartialThenError;
+
+        impl serde::Serialize for PartialThenError {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                use serde::ser::SerializeSeq;
+
+                let mut sequence = serializer.serialize_seq(Some(2))?;
+                sequence.serialize_element("partial")?;
+                Err(serde::ser::Error::custom("forced serialization failure"))
+            }
+        }
+
+        let mut hash = Sha256::new();
+        hash.update(b"prefix");
+        let unchanged = hash.clone().finalize();
+
+        hash_json(&mut hash, &PartialThenError);
+
+        assert_eq!(
+            hash.finalize(),
+            unchanged,
+            "partial serializer output must not enter the committed digest"
         );
     }
 
