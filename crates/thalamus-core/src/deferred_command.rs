@@ -14,36 +14,45 @@ pub const AUTO_DELIVERY_WINDOW_MS: i64 = 7600 * 1000;
 
 const COMMAND_NAMESPACE: &str = "deferred_commands";
 const COMMAND_KIND_WRAPUP: &str = "wrapup";
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-        CREATE TABLE pending_instance_commands (
-          instance_token TEXT NOT NULL,
-          command_kind TEXT NOT NULL,
-          command_id TEXT NOT NULL UNIQUE,
-          args_json TEXT NOT NULL,
-          clamped INTEGER NOT NULL,
-          state TEXT NOT NULL,
-          created_at_ms INTEGER NOT NULL,
-          bind_deadline_ms INTEGER NOT NULL,
-          enqueue_boot_id TEXT NOT NULL,
-          min_request_sequence INTEGER NOT NULL,
-          bound_scope_key TEXT,
-          bound_project_root TEXT,
-          bound_harness TEXT,
-          bound_at_ms INTEGER,
-          attempt_count INTEGER NOT NULL DEFAULT 0,
-          next_attempt_at_ms INTEGER,
-          attempt_lease_until_ms INTEGER,
-          delivery_deadline_ms INTEGER,
-          last_error TEXT,
-          updated_at_ms INTEGER NOT NULL,
-          PRIMARY KEY (instance_token, command_kind)
-        );
-        CREATE INDEX pending_instance_commands_due
-          ON pending_instance_commands(state, next_attempt_at_ms);
-    ",
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "
+            CREATE TABLE pending_instance_commands (
+              instance_token TEXT NOT NULL,
+              command_kind TEXT NOT NULL,
+              command_id TEXT NOT NULL UNIQUE,
+              args_json TEXT NOT NULL,
+              clamped INTEGER NOT NULL,
+              state TEXT NOT NULL,
+              created_at_ms INTEGER NOT NULL,
+              bind_deadline_ms INTEGER NOT NULL,
+              enqueue_boot_id TEXT NOT NULL,
+              min_request_sequence INTEGER NOT NULL,
+              bound_scope_key TEXT,
+              bound_project_root TEXT,
+              bound_harness TEXT,
+              bound_at_ms INTEGER,
+              attempt_count INTEGER NOT NULL DEFAULT 0,
+              next_attempt_at_ms INTEGER,
+              attempt_lease_until_ms INTEGER,
+              delivery_deadline_ms INTEGER,
+              last_error TEXT,
+              updated_at_ms INTEGER NOT NULL,
+              PRIMARY KEY (instance_token, command_kind)
+            );
+            CREATE INDEX pending_instance_commands_due
+              ON pending_instance_commands(state, next_attempt_at_ms);
+        ",
+    },
+    Migration {
+        version: 2,
+        statements: "
+            CREATE INDEX pending_instance_commands_expiry
+              ON pending_instance_commands(state, bind_deadline_ms);
+        ",
+    },
+];
 
 #[derive(Debug)]
 pub enum CommandStoreError {
@@ -335,24 +344,11 @@ impl DeferredCommandStore {
     }
 
     fn purge_expired_in_conn(&self, conn: &Connection, now_ms: i64) -> rusqlite::Result<u64> {
-        let expired_ids = select_ids(
-            conn,
-            "SELECT command_id FROM pending_instance_commands
+        let expired = conn.execute(
+            "DELETE FROM pending_instance_commands
              WHERE state='awaiting_trigger' AND bind_deadline_ms < ?1",
-            now_ms,
-        )?;
-        let mut expired = 0;
-        for command_id in expired_ids {
-            let changed = conn.execute(
-                "DELETE FROM pending_instance_commands
-                 WHERE command_id=?1 AND state='awaiting_trigger' AND bind_deadline_ms < ?2",
-                params![command_id, now_ms],
-            )?;
-            if changed != 1 {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            expired += 1;
-        }
+            params![now_ms],
+        )? as u64;
         if expired > 0 {
             self.stats
                 .update(|snapshot| snapshot.unbound_expired += expired);
@@ -896,6 +892,18 @@ mod tests {
         drop(commands);
         let reopened = DeferredCommandStore::from_shared(shared).unwrap();
         assert_eq!(reopened.snapshot(12).unwrap().awaiting_trigger.count, 1);
+        let expiry_index_count: i64 = reopened
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type='index' AND name='pending_instance_commands_expiry'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(expiry_index_count, 1);
         drop(reopened);
         let _ = std::fs::remove_file(path);
     }
@@ -1062,9 +1070,10 @@ mod tests {
     }
 
     #[test]
-    fn expired_unbound_is_purged_without_touching_bound_work() {
+    fn purge_deletes_only_expired_awaiting_rows_and_reports_count() {
         let (_path, _shared, commands) = store("expiry");
         enqueue(&commands, "expired", "cmd-expired", 0);
+        enqueue(&commands, "live", "cmd-live", 1);
         enqueue(&commands, "bound", "cmd-bound", 1);
         bind(&commands, "bound", "cmd-bound", 2);
         let outcome = commands
@@ -1085,6 +1094,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outcome.expired_unbound, 1);
+        assert_eq!(commands.state_and_attempt("cmd-expired"), None);
+        assert_eq!(
+            commands.state_and_attempt("cmd-live").unwrap().0,
+            "awaiting_trigger"
+        );
         assert_eq!(
             commands.state_and_attempt("cmd-bound").unwrap().0,
             "bound_waiting_current"
@@ -1181,6 +1195,29 @@ mod tests {
             detail.contains("USING INDEX sqlite_autoindex_pending_instance_commands_")
                 && detail.contains("instance_token=? AND command_kind=?"),
             "bind query must use the composite primary-key index: {detail}"
+        );
+    }
+
+    #[test]
+    fn expiry_purge_uses_state_deadline_index() {
+        let (_path, _shared, commands) = store("expiry-index");
+        let detail = commands
+            .store
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "EXPLAIN QUERY PLAN DELETE FROM pending_instance_commands
+                     WHERE state='awaiting_trigger' AND bind_deadline_ms < ?1",
+                )?;
+                let details = statement
+                    .query_map(params![0], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(details.join(" "))
+            })
+            .unwrap();
+        assert!(
+            detail.contains("USING INDEX pending_instance_commands_expiry")
+                && detail.contains("state=? AND bind_deadline_ms<?"),
+            "expiry purge must use the state/deadline index: {detail}"
         );
     }
 
