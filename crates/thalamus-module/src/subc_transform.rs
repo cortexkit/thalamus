@@ -810,7 +810,7 @@ impl Transform for SubcTransform {
                 return absolute_timeout("row-version admission");
             }
 
-            let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, &resp);
+            let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, resp);
             if remaining_budget(attempt_deadline).is_none() {
                 drop(send_permit);
                 return absolute_timeout("local response rendering");
@@ -879,15 +879,15 @@ fn validate_surface_metadata(
 ///
 /// Every healthy response carries the full canonical CK output, including no-fold
 /// passes. The proxy no longer splices a synthetic prefix into Claude Code's raw
-/// tail: it validates the response envelope, plans cache markers on a render-only
-/// clone, encodes the whole array positionally, and replaces the original top-level
+/// tail: it validates the response envelope, plans cache markers on the owned response
+/// array, encodes the whole array positionally, and replaces the original top-level
 /// `messages` value while preserving every other request byte.
 fn plan_outcome(
     body: &[u8],
     conversation: &[CkMessage],
     assigned: &[thalamus_core::AssignedMid],
     sent_fingerprint: &str,
-    resp: &TransformResponse,
+    resp: TransformResponse,
 ) -> TransformOutcome {
     if resp.status != "ok" {
         return TransformOutcome::RawOnlyFence(format!(
@@ -905,10 +905,10 @@ fn plan_outcome(
         return TransformOutcome::RawOnlyFence("fingerprint echo mismatch".to_string());
     }
 
-    let Some(returned) = resp.ck_messages.as_deref() else {
+    let Some(mut rendered) = resp.ck_messages else {
         return TransformOutcome::RawOnlyFence("ok response missing ck_messages".to_string());
     };
-    if returned.is_empty() {
+    if rendered.is_empty() {
         return TransformOutcome::RawOnlyFence(
             "ok response returned an empty ck_messages array".to_string(),
         );
@@ -976,7 +976,6 @@ fn plan_outcome(
     // Magic Context's canonical output is transport-marker-free. Normalize defensively at the
     // same standard-block boundary as ingress, then apply the CC-specific provider
     // projection markers without touching identity-bearing request state.
-    let mut rendered = returned.to_vec();
     for message in &mut rendered {
         strip_transport_cache_directives(message);
     }
@@ -1739,7 +1738,7 @@ mod tests {
             &fingerprint[..fingerprint.len().min(16)]
         );
 
-        let outcome = plan_outcome(&body, &conversation, &assigned, &fingerprint, &resp);
+        let outcome = plan_outcome(&body, &conversation, &assigned, &fingerprint, resp);
         match &outcome {
             TransformOutcome::Rewritten(bytes) => {
                 let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -1801,7 +1800,7 @@ mod tests {
             &conversation,
             &assigned(&[0]),
             "fp",
-            &response,
+            response,
         );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("healthy no-coverage response must apply ck_messages: {outcome:?}");
@@ -1827,7 +1826,7 @@ mod tests {
             &conversation,
             &assigned(&[0]),
             "fp",
-            &response,
+            response,
         );
         assert!(matches!(
             outcome,
@@ -1854,7 +1853,7 @@ mod tests {
                 &conversation,
                 &assigned(&[0]),
                 "fp",
-                &response,
+                response,
             ),
             TransformOutcome::RawOnlyFence(reason)
                 if reason.contains("missing full_array_fingerprint")
@@ -1879,7 +1878,7 @@ mod tests {
                 &conversation,
                 &assigned(&[0]),
                 "fp",
-                &response,
+                response,
             ),
             TransformOutcome::RawOnlyFence(_)
         ));
@@ -2061,6 +2060,35 @@ mod tests {
     }
 
     #[test]
+    fn ownership_transfer_preserves_multi_message_output_bytes() {
+        let body = br#"{"model":"claude","messages":[{"role":"user","content":"old0"},{"role":"assistant","content":"old1"}],"system":"s","metadata":{"keep":true}}"#;
+        let conversation = vec![
+            text(Role::User, "old0", false),
+            text(Role::Assistant, "old1", false),
+        ];
+        let response = TransformResponse {
+            status: "ok".to_string(),
+            full_array_fingerprint: Some("fp".to_string()),
+            coverage_ordinal: None,
+            boundary_id: None,
+            ck_messages: Some(vec![
+                text(Role::User, "SUMMARY", true),
+                text(Role::Assistant, "answer", false),
+                text(Role::User, "tail", false),
+            ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
+        };
+
+        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
+        let TransformOutcome::Rewritten(bytes) = outcome else {
+            panic!("representative full-array response must rewrite: {outcome:?}");
+        };
+        let expected = br#"{"model":"claude","messages":[{"role":"user","content":[{"type":"text","text":"SUMMARY","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"answer"}]},{"role":"user","content":[{"type":"text","text":"tail","cache_control":{"type":"ephemeral"}}]}],"system":"s","metadata":{"keep":true}}"#;
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
     fn folded_response_replaces_the_complete_messages_array() {
         let conversation = vec![
             text(Role::User, "m0", false),
@@ -2084,7 +2112,7 @@ mod tests {
             &conversation,
             &assigned(&[0, 1, 2]),
             "fp",
-            &response,
+            response,
         );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("expected complete rewrite, got {outcome:?}");
@@ -2121,7 +2149,7 @@ mod tests {
             row_version: FieldPresence::Missing,
         };
 
-        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", &resp);
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("coverage ordinal 3")),
             "a gap watermark must fence to raw, got {out:?}"
@@ -2152,7 +2180,7 @@ mod tests {
             row_version: FieldPresence::Missing,
         };
 
-        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", &resp);
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
         assert!(
             matches!(out, TransformOutcome::Rewritten(_)),
             "an exact assigned-ordinal watermark must still fold"
@@ -2181,24 +2209,24 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
         };
+        let mismatched = TransformResponse {
+            boundary_id: Some("ccm-1#0".into()),
+            ..matching.clone()
+        };
         assert!(
             matches!(
-                plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", &matching),
+                plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", matching),
                 TransformOutcome::Rewritten(_)
             ),
             "the exact final content position must validate"
         );
 
-        let mismatched = TransformResponse {
-            boundary_id: Some("ccm-1#0".into()),
-            ..matching
-        };
         let out = plan_outcome(
             &body_with(3),
             &conv,
             &assigned(&[0, 1, 2]),
             "fp",
-            &mismatched,
+            mismatched,
         );
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("boundary_id mismatch")),
@@ -2224,7 +2252,7 @@ mod tests {
             &conversation,
             &assigned(&[0]),
             "fp",
-            &response,
+            response,
         );
         assert!(
             matches!(&outcome, TransformOutcome::RawOnlyFence(reason) if reason.contains("without coverage_ordinal")),
@@ -2302,7 +2330,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
         };
-        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", &resp);
+        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp);
         match out {
             TransformOutcome::Rewritten(bytes) => {
                 let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2347,7 +2375,7 @@ mod tests {
             &conversation,
             &assigned(&[0, 1, 2]),
             "fp",
-            &response,
+            response,
         );
         assert!(matches!(
             outcome,
@@ -2369,7 +2397,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
         };
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", &response);
+        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("MC's non-empty full output is authoritative: {outcome:?}");
         };
@@ -2394,7 +2422,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
         };
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", &response);
+        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("whole-array apply must not index-copy the raw input: {outcome:?}");
         };
@@ -2456,7 +2484,7 @@ mod tests {
             &conversation,
             &assigned(&[0, 1, 2]),
             "fp",
-            &response,
+            response,
         );
         assert!(matches!(outcome, TransformOutcome::Rewritten(_)));
     }
@@ -2474,7 +2502,7 @@ mod tests {
             row_version: FieldPresence::Missing,
         };
         assert!(matches!(
-            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", &resp),
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", resp),
             TransformOutcome::RawOnlyFence(reason) if reason.contains("missing ck_messages")
         ));
     }
@@ -2499,7 +2527,7 @@ mod tests {
             &conversation,
             &assigned(&[0, 1]),
             "fp",
-            &response,
+            response,
         );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("full-array output mutation must be delivered: {outcome:?}");
@@ -2521,7 +2549,7 @@ mod tests {
             row_version: FieldPresence::Missing,
         };
         assert!(matches!(
-            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", &resp),
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp),
             TransformOutcome::RawOnlyFence(_)
         ));
     }
@@ -2549,7 +2577,7 @@ mod tests {
                 &conversation,
                 &assigned(&[0, 1]),
                 "fp",
-                &response,
+                response,
             ),
             TransformOutcome::RawOnlyFence(reason)
                 if reason.contains("encode full CK messages")
