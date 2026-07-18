@@ -255,18 +255,30 @@ impl DeferredCommandStore {
                 )
                 .optional()?;
             if let Some((command_id, args_json, clamped, state, deadline)) = existing {
-                let keep = parse_keep(&args_json)?;
-                return Ok(TransactionResult::Existing(EnqueueResult {
-                    queued: false,
-                    command_id,
-                    keep,
-                    clamped: clamped != 0,
-                    expires_at_ms: if state == "awaiting_trigger" {
-                        deadline
-                    } else {
-                        0
-                    },
-                }));
+                if state == "failed" {
+                    let changed = conn.execute(
+                        "DELETE FROM pending_instance_commands
+                         WHERE instance_token=?1 AND command_kind=?2 AND command_id=?3
+                           AND state='failed'",
+                        params![command.instance_token, COMMAND_KIND_WRAPUP, command_id],
+                    )?;
+                    if changed != 1 {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                } else {
+                    let keep = parse_keep(&args_json)?;
+                    return Ok(TransactionResult::Existing(EnqueueResult {
+                        queued: false,
+                        command_id,
+                        keep,
+                        clamped: clamped != 0,
+                        expires_at_ms: if state == "awaiting_trigger" {
+                            deadline
+                        } else {
+                            0
+                        },
+                    }));
+                }
             }
 
             let count: i64 = conn.query_row(
@@ -1195,23 +1207,104 @@ mod tests {
     }
 
     #[test]
-    fn delivery_deadline_retains_failed_row_after_lease() {
+    fn explicit_failed_command_is_replaced_by_a_fresh_bindable_command() {
+        let (_path, _shared, commands) = store("replace-explicit-failed");
+        enqueue(&commands, "token", "old", 10);
+        bind(&commands, "token", "old", 11);
+        commands.publish_ready("old", 12).unwrap();
+        let claimed = commands.claim("old", 12).unwrap().unwrap();
+        assert!(commands
+            .finish_attempt(
+                "old",
+                claimed.attempt_count,
+                AttemptResult::Failed,
+                13,
+                Some("terminal failure"),
+            )
+            .unwrap());
+        assert_eq!(commands.snapshot(14).unwrap().retained_failed.count, 1);
+
+        let replacement = enqueue(&commands, "token", "new", 14);
+        assert!(replacement.queued);
+        assert_eq!(replacement.command_id, "new");
+        assert_eq!(replacement.expires_at_ms, 14 + BIND_WINDOW_MS);
+        assert_eq!(commands.stats().snapshot().queued, 2);
+        assert_eq!(commands.state_and_attempt("old"), None);
+        assert_eq!(
+            commands.state_and_attempt("new"),
+            Some(("awaiting_trigger".into(), 0))
+        );
+        assert_eq!(commands.snapshot(14).unwrap().retained_failed.count, 0);
+
+        bind(&commands, "token", "new", 15);
+        assert!(!commands
+            .finish_attempt(
+                "old",
+                claimed.attempt_count,
+                AttemptResult::Completed,
+                16,
+                None,
+            )
+            .unwrap());
+        assert_eq!(
+            commands.state_and_attempt("new"),
+            Some(("bound_waiting_current".into(), 0))
+        );
+    }
+
+    #[test]
+    fn active_commands_remain_deduplicated() {
+        let (_path, _shared, commands) = store("active-dedup");
+        enqueue(&commands, "token", "active", 10);
+
+        let awaiting_duplicate = enqueue(&commands, "token", "awaiting-duplicate", 11);
+        assert!(!awaiting_duplicate.queued);
+        assert_eq!(awaiting_duplicate.command_id, "active");
+        assert_eq!(
+            commands.state_and_attempt("active"),
+            Some(("awaiting_trigger".into(), 0))
+        );
+
+        bind(&commands, "token", "active", 12);
+        commands.publish_ready("active", 13).unwrap();
+        commands.claim("active", 13).unwrap().unwrap();
+        let in_flight_duplicate = enqueue(&commands, "token", "in-flight-duplicate", 14);
+        assert!(!in_flight_duplicate.queued);
+        assert_eq!(in_flight_duplicate.command_id, "active");
+        assert_eq!(
+            commands.state_and_attempt("active"),
+            Some(("in_flight".into(), 1))
+        );
+        assert_eq!(commands.stats().snapshot().duplicate, 2);
+    }
+
+    #[test]
+    fn deadline_failed_command_is_replaced_by_a_fresh_bindable_command() {
         let (_path, _shared, commands) = store("deadline");
-        enqueue(&commands, "token", "cmd", 10);
-        bind(&commands, "token", "cmd", 11);
-        commands.publish_ready("cmd", 12).unwrap();
+        enqueue(&commands, "token", "old", 10);
+        bind(&commands, "token", "old", 11);
+        commands.publish_ready("old", 12).unwrap();
         let after_deadline = 12 + AUTO_DELIVERY_WINDOW_MS;
         let claim_at = after_deadline - 1;
-        let claimed = commands.claim("cmd", claim_at).unwrap().unwrap();
+        let claimed = commands.claim("old", claim_at).unwrap().unwrap();
         assert!(commands
             .reconcile_due(after_deadline, 10)
             .unwrap()
             .is_empty());
-        assert_eq!(commands.state_and_attempt("cmd").unwrap().0, "in_flight");
-        commands
-            .reconcile_due(claim_at + ATTEMPT_LEASE_MS, 10)
-            .unwrap();
+        assert_eq!(commands.state_and_attempt("old").unwrap().0, "in_flight");
+        let failed_at = claim_at + ATTEMPT_LEASE_MS;
+        commands.reconcile_due(failed_at, 10).unwrap();
         assert_eq!(claimed.attempt_count, 1);
-        assert_eq!(commands.state_and_attempt("cmd").unwrap().0, "failed");
+        assert_eq!(commands.state_and_attempt("old").unwrap().0, "failed");
+
+        let replacement = enqueue(&commands, "token", "new", failed_at + 1);
+        assert!(replacement.queued);
+        assert_eq!(replacement.command_id, "new");
+        assert_eq!(commands.state_and_attempt("old"), None);
+        assert_eq!(
+            commands.state_and_attempt("new"),
+            Some(("awaiting_trigger".into(), 0))
+        );
+        bind(&commands, "token", "new", failed_at + 2);
     }
 }
