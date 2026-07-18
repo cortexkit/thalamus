@@ -844,7 +844,7 @@ async fn forward(
                 )));
             }
         };
-        // Usage and destructive effects must reflect the bytes actually accepted.
+        // A raw retry must not authorize destructive response effects.
         accepted_plan = None;
     }
 
@@ -876,7 +876,7 @@ async fn forward(
         state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
     }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
-        accepted_plan.and_then(|plan| {
+        forward_plan.as_ref().and_then(|plan| {
             plan.resolved_scope_key.as_ref().map(|resolved_key| {
                 (
                     store.clone(),
@@ -1810,12 +1810,32 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
-                            let status = if n == 0 { 400 } else { 200 };
+                            let (status, content_type, response_body) = if n == 0 {
+                                (400, "text/plain", Bytes::from_static(b"rejected"))
+                            } else {
+                                (
+                                    200,
+                                    "text/event-stream",
+                                    Bytes::from_static(
+                                        br#"data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":22000,"cache_creation_input_tokens":9}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_retry_reduce","name":"mcp__subc__magic-context_ctx_reduce"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"drop\":\"3-5\"}"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_stop"}
+
+"#,
+                                    ),
+                                )
+                            };
                             Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(status)
-                                    .header("content-type", "text/plain")
-                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .header("content-type", content_type)
+                                    .body(Full::new(response_body))
                                     .unwrap(),
                             )
                         }
@@ -1856,7 +1876,7 @@ mod tests {
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
                     resolved_conversation_key: Some("sess-retry".to_string()),
-                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    surface_state: crate::transform::TransformSurfaceState::Active,
                     row_version: Some(1),
                     send_permit: Some(send_permit),
                 }
@@ -1870,11 +1890,16 @@ mod tests {
         *slot.write().unwrap() = Some(pipeline);
 
         let capture_dir = temp_capture_dir("retry-proxy");
-        let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","description":"reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}],"messages":[{"role":"user","content":"hi"}]}"#;
         let no_reduce_block = br#"{"type":"text","text":"no reduce"}"#;
         let expected_raw_retry = append_guidance_to_body(raw_body, Some(no_reduce_block));
         let response_observations = ResponseObservationStore::new();
         assert_eq!(response_observations.begin_request("sess-retry", 1), None);
+        let usage_store = UsageStore::new();
+        let reduce_sink = Arc::new(RecordingReduceSink::default());
+        let reduce_sink_slot = empty_reduce_sink_slot();
+        *reduce_sink_slot.write().unwrap() = Some(reduce_sink.clone());
+        let reduce_stats = Arc::new(ReduceStats::default());
         let guidance = empty_guidance_slot();
         *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
         let state = ProxyState {
@@ -1883,7 +1908,7 @@ mod tests {
             capture: CaptureSink::to_dir(&capture_dir),
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: slot,
-            usage_store: Some(UsageStore::new()),
+            usage_store: Some(usage_store.clone()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -1891,8 +1916,8 @@ mod tests {
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
             guidance,
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
+            reduce_sink: reduce_sink_slot,
+            reduce_stats: Arc::clone(&reduce_stats),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
             response_observations: response_observations.clone(),
         };
@@ -1942,6 +1967,17 @@ mod tests {
         assert!(response_observations
             .begin_request("sess-retry", 2)
             .is_some());
+        let usage = usage_store
+            .latest("sess-retry")
+            .expect("the accepted raw retry must record usage");
+        assert_eq!(usage.current_total_input_tokens, 22_020);
+        assert_eq!(usage.context_limit_tokens, DEFAULT_CONTEXT_LIMIT_TOKENS);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            reduce_sink.0.lock().unwrap().is_empty(),
+            "a raw-retry response must not enqueue ctx_reduce"
+        );
+        assert_eq!(reduce_stats.snapshot().intercepted, 0);
         let _ = fs::remove_dir_all(capture_dir);
     }
 
