@@ -972,6 +972,14 @@ fn request_body_limit_bytes() -> usize {
         .unwrap_or(DEFAULT_MAX_REQUEST_BODY_BYTES)
 }
 
+fn request_body_initial_capacity(hint: hyper::body::SizeHint, max_bytes: usize) -> Option<usize> {
+    let hinted_bytes = hint.exact().unwrap_or_else(|| hint.lower());
+    usize::try_from(hinted_bytes)
+        .ok()
+        .map(|capacity| capacity.min(max_bytes))
+        .filter(|capacity| *capacity > 0)
+}
+
 async fn collect_request_body_with_limits<B>(
     mut body: B,
     max_bytes: usize,
@@ -982,7 +990,9 @@ where
     B::Error: std::fmt::Display,
 {
     tokio::time::timeout(read_timeout, async move {
-        let mut collected = Vec::new();
+        let mut collected = request_body_initial_capacity(body.size_hint(), max_bytes)
+            .map(Vec::with_capacity)
+            .unwrap_or_default();
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| RequestBodyError::Read(format!("{e}")))?;
             if let Some(data) = frame.data_ref() {
@@ -1430,6 +1440,42 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    struct HintedBody {
+        inner: Full<Bytes>,
+        hint: hyper::body::SizeHint,
+    }
+
+    impl HintedBody {
+        fn with_exact(data: Bytes, exact: u64) -> Self {
+            let mut hint = hyper::body::SizeHint::new();
+            hint.set_exact(exact);
+            Self {
+                inner: Full::new(data),
+                hint,
+            }
+        }
+    }
+
+    impl Body for HintedBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Pin::new(&mut self.inner).poll_frame(cx)
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.inner.is_end_stream()
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            self.hint.clone()
+        }
     }
 
     #[test]
@@ -2572,6 +2618,49 @@ data: {"type":"message_stop"}
     }
 
     #[tokio::test]
+    async fn request_body_size_hint_presizes_and_clamps_without_changing_bytes() {
+        let expected = Bytes::from_static(b"known-length-body");
+        let exact_body = Full::new(expected.clone());
+        assert_eq!(
+            request_body_initial_capacity(exact_body.size_hint(), 64),
+            Some(expected.len())
+        );
+        let collected = collect_request_body_with_limits(exact_body, 64, Duration::from_secs(1))
+            .await
+            .ok()
+            .expect("known-length body should collect successfully");
+        assert_eq!(collected, expected);
+
+        let empty =
+            collect_request_body_with_limits(Full::new(Bytes::new()), 64, Duration::from_secs(1))
+                .await
+                .ok()
+                .expect("empty body should collect successfully");
+        assert!(empty.is_empty());
+
+        let mut lower_only = hyper::body::SizeHint::new();
+        lower_only.set_lower(5);
+        assert_eq!(request_body_initial_capacity(lower_only, 64), Some(5));
+        assert_eq!(
+            request_body_initial_capacity(hyper::body::SizeHint::new(), 64),
+            None
+        );
+
+        let max_bytes = 8;
+        let oversized_hint = HintedBody::with_exact(Bytes::from_static(b"ok"), 1_000_000);
+        assert_eq!(
+            request_body_initial_capacity(oversized_hint.size_hint(), max_bytes),
+            Some(max_bytes)
+        );
+        let collected =
+            collect_request_body_with_limits(oversized_hint, max_bytes, Duration::from_secs(1))
+                .await
+                .ok()
+                .expect("clamped oversized hint should not reject an in-limit body");
+        assert_eq!(collected, Bytes::from_static(b"ok"));
+    }
+
+    #[tokio::test]
     async fn request_body_over_cap_is_rejected() {
         let err = collect_request_body_with_limits(
             Full::new(Bytes::from(vec![b'x'; 9])),
@@ -2584,6 +2673,23 @@ data: {"type":"message_stop"}
             RequestBodyError::TooLarge { limit_bytes } => assert_eq!(limit_bytes, 8),
             RequestBodyError::Timeout { .. } | RequestBodyError::Read(_) => {
                 panic!("expected an over-cap rejection")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_body_over_cap_is_rejected_despite_small_hint() {
+        let err = collect_request_body_with_limits(
+            HintedBody::with_exact(Bytes::from(vec![b'x'; 9]), 1),
+            8,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            RequestBodyError::TooLarge { limit_bytes } => assert_eq!(limit_bytes, 8),
+            RequestBodyError::Timeout { .. } | RequestBodyError::Read(_) => {
+                panic!("expected the incremental over-cap rejection")
             }
         }
     }
