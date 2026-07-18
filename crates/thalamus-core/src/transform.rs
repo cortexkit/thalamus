@@ -48,6 +48,8 @@ pub struct TransformInput {
     pub request_stamp: Option<crate::RequestStamp>,
     /// Exactly one valid wrapper instance header, or `None` for duplicates and invalid values.
     pub instance_token: Option<String>,
+    /// Shared publish target for parent lineage resolution, when compaction is configured.
+    pub instance_map: Option<crate::InstanceMap>,
 }
 
 /// The transform's forwarding decision and scope resolution. `conversation_key` is
@@ -72,6 +74,9 @@ pub struct TransformResult {
     /// with the reported row version and resolved key before forwarding.
     #[doc(hidden)]
     pub send_permit: Option<crate::LineageSendPermit>,
+    /// Terminal ownership begun at exact-lineage resolution and carried into the response tee.
+    #[doc(hidden)]
+    pub lineage_request: Option<crate::LineageRequest>,
 }
 
 /// The transform's exact request-local reduce-surface output state.
@@ -152,6 +157,7 @@ impl Transform for IdentityTransform {
             surface_state: TransformSurfaceState::Inactive,
             row_version: None,
             send_permit: None,
+            lineage_request: None,
         }
     }
 }
@@ -174,6 +180,7 @@ mod tests {
                 tool_present: false,
                 request_stamp: None,
                 instance_token: None,
+                instance_map: None,
             })
             .await;
         assert_eq!(result.outcome, TransformOutcome::Passthrough);

@@ -29,6 +29,7 @@ pub mod guidance;
 pub mod identity;
 pub mod ingress;
 pub mod instance_map;
+pub mod lineage_cohort;
 pub mod message_array;
 pub mod mid;
 pub mod outbound;
@@ -65,6 +66,10 @@ pub use identity::{
 };
 pub use ingress::{IngressAllocator, RequestStamp, MAX_REQUEST_SEQUENCE};
 pub use instance_map::{InstanceEntry, InstanceMap};
+pub use lineage_cohort::{
+    BeginTicket, LineageCohort, LineageRequest, LINEAGE_COHORT_IDLE_TTL_MS,
+    LINEAGE_COHORT_REAP_TTL_MS,
+};
 pub use message_array::{replace_messages_array, MessageArrayError};
 pub use mid::{
     assign_mids, content_fingerprint, AssignedMid, AtomicCommandBind, HistoricalPin, MessageFps,
@@ -85,11 +90,11 @@ pub use reduce_intercept::{
     is_reduce_tool, parse_reduce_calls, ReduceCall, ReduceQueueError, ReduceSink, ReduceStats,
     ReduceStatsSnapshot, REDUCE_DROP_ARG,
 };
-pub use response_observation::{ResponseObservationStore, RESPONSE_OBSERVATION_CAPACITY};
+pub use response_observation::ResponseObservationStore;
 pub use row_version::{LineageSendPermit, RowVersionObservation, RowVersionTracker};
 pub use tool_surface::{authorized_ctx_reduce_tool, CTX_REDUCE_TOOL_NAME};
 pub use transform::{
     IdentityTransform, Transform, TransformInput, TransformOutcome, TransformResult,
     TransformSurfaceState, TransformUsage,
 };
-pub use usage_store::UsageStore;
+pub use usage_store::{UsageRecordCausality, UsageStore};

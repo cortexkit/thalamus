@@ -10,7 +10,7 @@
 //! survives across passes (the no-churn half of the contract) and retired
 //! ordinals are never reused (the no-reuse half).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cortexkit_store::{Migration, SqliteStore, StorageDescriptor, StoreError};
 use rusqlite::{types::Type, OptionalExtension};
@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::conversation_key::conversation_key;
 use crate::deferred_command::{BoundCommand, CommandBindRequest, DeferredCommandStore};
+use crate::instance_map::InstanceMap;
 use crate::mid::assign::{
     assign_mids, content_fingerprint, AssignError, AssignedMid, HistoricalPin, MessageFps,
     MidAssignment, PinnedMid,
@@ -171,6 +172,8 @@ impl From<HistoryRow> for HistoricalPin {
 /// The mid sidecar, over a shared leased sqlite store.
 pub struct MidStore {
     store: Arc<SqliteStore>,
+    /// Serializes durable lineage commit plus its immediately-following map publish.
+    resolve_publish_lock: Mutex<()>,
 }
 
 impl MidStore {
@@ -184,7 +187,10 @@ impl MidStore {
     /// migration. The store's single-writer lease is held by whoever opened it.
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
         store.migrate(MID_NAMESPACE, MIGRATIONS)?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            resolve_publish_lock: Mutex::new(()),
+        })
     }
 
     /// Clone the leased store handle so another repository can share the same writer.
@@ -223,13 +229,22 @@ impl MidStore {
         current: &[MessageFps],
         now_ms: i64,
     ) -> Result<ResolvedLineage, StoreError> {
-        self.resolve_and_assign_fps_with_command(session_id, agent_id, current, now_ms, None)
+        self.resolve_and_assign_fps_with_command(session_id, agent_id, current, now_ms, None, None)
             .map(|(lineage, _)| lineage)
     }
 
-    /// Resolve lineage, assign message identities, and bind one eligible parent command
-    /// on the same fenced connection. This prevents a crash between lineage choice and
-    /// command capture from retargeting work to a later conversation.
+    /// Resolve lineage and durably commit before publishing the parent instance mapping.
+    ///
+    /// The outer resolve lock spans both the fenced transaction and post-commit map
+    /// insert. It prevents a later resolution from committing and publishing between an
+    /// earlier commit and its publish, while `?` prevents any publish when commit fails.
+    /// Lock order is `resolve_publish_lock` first; the connection and InstanceMap mutexes
+    /// are leaf locks acquired sequentially, never simultaneously.
+    ///
+    /// The SQLite connection already serializes every resolution. This lock extends that
+    /// existing serialized region only through one in-memory map insert, so it adds no
+    /// meaningful hot-path contention. Bare resolves use this same method and lock even
+    /// when they request no publication, so an epoch bump cannot bypass ordering.
     pub fn resolve_and_assign_fps_with_command(
         &self,
         session_id: &str,
@@ -237,8 +252,13 @@ impl MidStore {
         current: &[MessageFps],
         now_ms: i64,
         command: Option<(&DeferredCommandStore, AtomicCommandBind<'_>)>,
+        instance_publish: Option<(&InstanceMap, &str)>,
     ) -> Result<(ResolvedLineage, Option<BoundCommand>), StoreError> {
-        self.store.with_conn_fenced(|conn| {
+        let _resolve_guard = self
+            .resolve_publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (resolved, bound) = self.store.with_conn_fenced(|conn| {
             let epoch = load_epoch(conn, session_id)?;
 
             let resolved = if let Some(agent_id) = agent_id {
@@ -318,8 +338,19 @@ impl MidStore {
             } else {
                 None
             };
+
             Ok((resolved, bound))
-        })
+        })?;
+
+        if agent_id.is_none() {
+            if let Some((map, token)) = instance_publish {
+                // `with_conn_fenced` committed before returning above. Publish only its
+                // committed result while the outer resolve lock still excludes later
+                // resolve/commit/publish sequences.
+                map.upsert_parent(token, &resolved.conversation_key, resolved.epoch, now_ms);
+            }
+        }
+        Ok((resolved, bound))
     }
 
     /// Assign mids directly from message `Value`s (fingerprints them with the
@@ -650,6 +681,7 @@ mod tests {
         let shared = temp_store("atomic-command-bind");
         let mids = MidStore::from_shared(Arc::clone(&shared)).unwrap();
         let commands = DeferredCommandStore::from_shared(shared).unwrap();
+        let instances = InstanceMap::new();
         commands
             .enqueue(EnqueueCommand {
                 instance_token: "token".into(),
@@ -678,14 +710,111 @@ mod tests {
                         now_ms: 11,
                     },
                 )),
+                Some((&instances, "token")),
             )
             .unwrap();
         assert_eq!(bound.unwrap().command_id, "cmd");
         commands.publish_ready("cmd", 12).unwrap();
         let claimed = commands.claim("cmd", 12).unwrap().unwrap();
         assert_eq!(claimed.scope_key, resolved.conversation_key);
+        let published = instances.resolve("token").unwrap();
+        assert_eq!(published.conversation_key, resolved.conversation_key);
+        assert_eq!(published.epoch, resolved.epoch);
         assert_eq!(claimed.project_root, "/tmp");
         assert_eq!(claimed.harness, "claude-code");
+    }
+
+    #[test]
+    fn commit_failure_returns_without_publishing_instance_mapping() {
+        let shared = temp_store("instance-publish-commit-failure");
+        let mids = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let instances = InstanceMap::new();
+        shared
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE commit_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE commit_child (
+                         parent_id INTEGER NOT NULL,
+                         FOREIGN KEY(parent_id) REFERENCES commit_parent(id)
+                             DEFERRABLE INITIALLY DEFERRED
+                     );
+                     CREATE TRIGGER fail_mid_commit AFTER INSERT ON mid_sidecar
+                     BEGIN
+                         INSERT INTO commit_child(parent_id) VALUES (1);
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let error = mids
+            .resolve_and_assign_fps_with_command(
+                "session",
+                None,
+                &fps(&["a"]),
+                100,
+                None,
+                Some((&instances, "token")),
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+        assert_eq!(instances.resolve("token"), None);
+        assert!(mids.pins("session").unwrap().is_empty());
+    }
+
+    #[test]
+    fn resumed_old_request_re_resolves_before_atomic_instance_publish() {
+        let mids = MidStore::from_shared(temp_store("atomic-instance-publish")).unwrap();
+        let instances = InstanceMap::new();
+
+        // Model a delayed resolver that observed epoch zero but has not published.
+        // A newer request switches and publishes a newer epoch first.
+        let stale_snapshot = mids
+            .resolve_and_assign_fps("session", None, &fps(&["a", "b"]), 100)
+            .unwrap();
+        let (newer, _) = mids
+            .resolve_and_assign_fps_with_command(
+                "session",
+                None,
+                &fps(&["x", "y"]),
+                200,
+                None,
+                Some((&instances, "token")),
+            )
+            .unwrap();
+        assert!(newer.epoch > stale_snapshot.epoch);
+        assert_eq!(instances.resolve("token").unwrap().epoch, newer.epoch);
+
+        // Reproduce the old completion-order bug directly: a delayed stale publish
+        // runs after the newer publish. The live-entry monotonic belt rejects it.
+        instances.upsert_parent(
+            "token",
+            &stale_snapshot.conversation_key,
+            stale_snapshot.epoch,
+            201,
+        );
+        assert_eq!(instances.resolve("token").unwrap().epoch, newer.epoch);
+
+        // Even after primary-map eviction removes that belt, the resumed operation
+        // enters the outer lock and fence again, then publishes committed durable state.
+        assert_eq!(instances.sweep_idle(202, 0), 1);
+        let (resumed, _) = mids
+            .resolve_and_assign_fps_with_command(
+                "session",
+                None,
+                &fps(&["a", "b", "c"]),
+                300,
+                None,
+                Some((&instances, "token")),
+            )
+            .unwrap();
+
+        let published = instances.resolve("token").unwrap();
+        assert!(resumed.epoch >= newer.epoch);
+        assert!(resumed.epoch > stale_snapshot.epoch);
+        assert_eq!(published.epoch, resumed.epoch);
+        assert_eq!(published.conversation_key, resumed.conversation_key);
     }
 
     #[test]
@@ -695,6 +824,7 @@ mod tests {
         let shared = temp_store("subagent-command-bind");
         let mids = MidStore::from_shared(Arc::clone(&shared)).unwrap();
         let commands = DeferredCommandStore::from_shared(shared).unwrap();
+        let instances = InstanceMap::new();
         commands
             .enqueue(EnqueueCommand {
                 instance_token: "token".into(),
@@ -723,9 +853,11 @@ mod tests {
                         now_ms: 11,
                     },
                 )),
+                Some((&instances, "token")),
             )
             .unwrap();
         assert!(bound.is_none());
+        assert_eq!(instances.resolve("token"), None);
         assert_eq!(commands.snapshot(12).unwrap().awaiting_trigger.count, 1);
     }
 
@@ -1064,6 +1196,7 @@ mod tests {
     fn switch_fails_closed_when_the_epoch_is_already_exhausted() {
         let shared = temp_store("epoch-overflow");
         let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let instances = InstanceMap::new();
         let corrupt_epoch = u64::MAX;
         let corrupt_key = conversation_key("sid", None, corrupt_epoch);
         let pins_json = serde_json::to_string(&vec![PinRow {
@@ -1090,11 +1223,23 @@ mod tests {
             .unwrap();
 
         let err = store
-            .resolve_and_assign_fps("sid", None, &fps(&["z"]), 2000)
+            .resolve_and_assign_fps_with_command(
+                "sid",
+                None,
+                &fps(&["z"]),
+                2000,
+                None,
+                Some((&instances, "token")),
+            )
             .unwrap_err();
         assert!(
             err.to_string().contains("lineage epoch overflowed"),
             "an exhausted epoch should fail closed instead of wrapping"
+        );
+        assert_eq!(
+            instances.resolve("token"),
+            None,
+            "a rejected resolution must not publish an instance mapping"
         );
     }
 

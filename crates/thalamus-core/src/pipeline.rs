@@ -43,6 +43,8 @@ pub struct ForwardPlan {
     pub row_version: Option<u64>,
     /// Admission guard retained until upstream response headers complete.
     send_permit: Option<crate::LineageSendPermit>,
+    /// Request-lifetime terminal guard begun immediately after exact-lineage resolution.
+    lineage_request: Option<crate::LineageRequest>,
 }
 
 impl ForwardPlan {
@@ -70,6 +72,14 @@ impl ForwardPlan {
 
     pub(crate) fn take_send_permit(&mut self) -> Option<crate::LineageSendPermit> {
         self.send_permit.take()
+    }
+
+    pub(crate) fn lineage_request(&self) -> Option<&crate::LineageRequest> {
+        self.lineage_request.as_ref()
+    }
+
+    pub(crate) fn take_lineage_request(&mut self) -> Option<crate::LineageRequest> {
+        self.lineage_request.take()
     }
 
     /// Downgrade a late-failing rewrite to the current raw request while preserving its
@@ -174,6 +184,7 @@ impl TransformPipeline {
         authorized_reduce_tool_name: Option<&str>,
         request_stamp: Option<crate::RequestStamp>,
         instance_token: Option<String>,
+        instance_map: Option<crate::InstanceMap>,
     ) -> ForwardPlan {
         let TransformResult {
             mut outcome,
@@ -182,6 +193,7 @@ impl TransformPipeline {
             surface_state,
             row_version,
             send_permit,
+            lineage_request,
         } = self
             .transform
             .apply(&TransformInput {
@@ -194,6 +206,7 @@ impl TransformPipeline {
                 tool_present: authorized_reduce_tool_name.is_some(),
                 request_stamp,
                 instance_token,
+                instance_map,
             })
             .await;
 
@@ -231,6 +244,7 @@ impl TransformPipeline {
             surface_state,
             row_version,
             send_permit,
+            lineage_request,
         }
     }
 }
@@ -266,6 +280,7 @@ mod tests {
                 surface_state: self.state,
                 row_version: self.row_version,
                 send_permit,
+                lineage_request: None,
             }
         }
     }
@@ -291,7 +306,7 @@ mod tests {
     async fn unavailable_always_forwards_current_raw_request() {
         let pipeline = pipeline(TransformOutcome::Unavailable("down".to_string()));
         let plan = pipeline
-            .plan(b"current", 0, &identity(), "0", None, None, None)
+            .plan(b"current", 0, &identity(), "0", None, None, None, None)
             .await;
 
         assert_eq!(plan.bytes, b"current");
@@ -304,7 +319,7 @@ mod tests {
     async fn raw_only_fence_forwards_raw_and_records_reason() {
         let pipeline = pipeline(TransformOutcome::RawOnlyFence("bad echo".to_string()));
         let plan = pipeline
-            .plan(b"current", 0, &identity(), "0", None, None, None)
+            .plan(b"current", 0, &identity(), "0", None, None, None, None)
             .await;
         pipeline.record_final_plan(&plan);
 
@@ -332,6 +347,7 @@ mod tests {
                 &identity(),
                 "fullhash",
                 Some("ctx_reduce"),
+                None,
                 None,
                 None,
             )
@@ -362,6 +378,7 @@ mod tests {
                 Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME),
                 None,
                 None,
+                None,
             )
             .await;
 
@@ -389,6 +406,7 @@ mod tests {
                 Some("ctx_reduce"),
                 None,
                 None,
+                None,
             )
             .await;
 
@@ -405,7 +423,7 @@ mod tests {
             resolved: false,
         }));
         let plan = pipeline
-            .plan(b"raw", 0, &identity(), "0", None, None, None)
+            .plan(b"raw", 0, &identity(), "0", None, None, None, None)
             .await;
 
         assert_eq!(plan.scope_key, "s1␟resolved");

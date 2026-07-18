@@ -585,6 +585,7 @@ impl Transform for SubcTransform {
             surface_state: thalamus_core::TransformSurfaceState::Inactive,
             row_version: None,
             send_permit: None,
+            lineage_request: None,
             outcome,
         };
 
@@ -648,6 +649,10 @@ impl Transform for SubcTransform {
             &fps,
             now_ms(),
             atomic_command.map(|candidate| (&*self.commands, candidate)),
+            input
+                .instance_map
+                .as_ref()
+                .zip(input.instance_token.as_deref()),
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -656,18 +661,26 @@ impl Transform for SubcTransform {
         };
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
-        let result = async {
-            let observed = input
-                .request_stamp
-                .as_ref()
-                .map(|stamp| stamp.request_observed_at_ms);
-            let previous = input.request_stamp.as_ref().and_then(|stamp| {
-                self.response_observations
-                    .begin_request(&key, stamp.request_sequence)
-            });
-            let (prev_response_completed_at_ms, request_observed_at_ms) =
-                wire_observations(previous, observed);
 
+        // Cohort membership starts at exact-lineage resolution and the guard survives
+        // every awaited stage. If this future is cancelled or panics before reaching the
+        // proxy, dropping the local guard records a dirty terminal automatically.
+        let lineage_request = input.request_stamp.as_ref().and_then(|stamp| {
+            self.response_observations
+                .begin_request(&key, stamp.request_sequence, now_ms())
+        });
+        let observed = input
+            .request_stamp
+            .as_ref()
+            .map(|stamp| stamp.request_observed_at_ms);
+        let previous = lineage_request
+            .as_ref()
+            .and_then(|request| request.ticket().prev_clean_completed_at_ms)
+            .and_then(|timestamp| u64::try_from(timestamp).ok());
+        let (prev_response_completed_at_ms, request_observed_at_ms) =
+            wire_observations(previous, observed);
+
+        let mut result = async {
             // 4. Read the token-pressure signal under the RESOLVED key (a fresh lineage
             //    reads no stale fill), and build + send the v2 request keyed on it.
             let usage = self.usage_store.latest(&key);
@@ -709,6 +722,7 @@ impl Transform for SubcTransform {
                         surface_state: thalamus_core::TransformSurfaceState::Inactive,
                         row_version: None,
                         send_permit: None,
+                        lineage_request: None,
                     }
                 }
             };
@@ -734,6 +748,7 @@ impl Transform for SubcTransform {
                 surface_state: thalamus_core::TransformSurfaceState::Inactive,
                 row_version: None,
                 send_permit: None,
+                lineage_request: None,
             };
             let Some(call_budget) = remaining_budget(attempt_deadline) else {
                 return absolute_timeout("module call setup");
@@ -760,6 +775,7 @@ impl Transform for SubcTransform {
                             surface_state: thalamus_core::TransformSurfaceState::Inactive,
                             row_version: None,
                             send_permit: None,
+                            lineage_request: None,
                         }
                     }
                 };
@@ -779,6 +795,7 @@ impl Transform for SubcTransform {
                         surface_state: thalamus_core::TransformSurfaceState::Inactive,
                         row_version: None,
                         send_permit: None,
+                        lineage_request: None,
                     }
                 }
             };
@@ -800,6 +817,7 @@ impl Transform for SubcTransform {
                             surface_state: thalamus_core::TransformSurfaceState::Inactive,
                             row_version: None,
                             send_permit: None,
+                            lineage_request: None,
                         }
                     }
                 }
@@ -827,6 +845,7 @@ impl Transform for SubcTransform {
                             surface_state,
                             row_version: Some(version),
                             send_permit: None,
+                            lineage_request: None,
                         }
                     }
                 };
@@ -840,6 +859,7 @@ impl Transform for SubcTransform {
                         surface_state,
                         row_version: Some(version),
                         send_permit: Some(permit),
+                        lineage_request: None,
                     };
                 }
                 Some(permit)
@@ -863,9 +883,11 @@ impl Transform for SubcTransform {
                 surface_state,
                 row_version,
                 send_permit,
+                lineage_request: None,
             }
         }
         .await;
+        result.lineage_request = lineage_request;
         self.publish_ready_epilogue(result, bound_command.as_ref())
     }
 }
@@ -1333,6 +1355,7 @@ mod tests {
                 request_observed_at_ms: now_ms() as u64,
             }),
             instance_token: Some(instance_token),
+            instance_map: None,
         }
     }
 
@@ -1393,6 +1416,7 @@ mod tests {
                 request_observed_at_ms: 1,
             }),
             instance_token: Some("instance".into()),
+            instance_map: None,
         };
         assert!(atomic_command_bind(&input, 1).is_none());
 
@@ -1454,6 +1478,25 @@ mod tests {
             assert_eq!(snapshot.bound_waiting_current.count, 0, "case {label}");
             assert_eq!(wake.0.lock().unwrap().as_slice(), [command_id]);
         }
+    }
+
+    #[tokio::test]
+    async fn parent_publish_survives_a_later_transform_upstream_failure() {
+        let (transform, _, _) = transform_for_apply_test(
+            "publish-before-failure",
+            MockTransformMode::Unavailable,
+            RowVersionTracker::default(),
+            None,
+        );
+        let instance_map = thalamus_core::InstanceMap::new();
+        let mut input = transform_input("session-publish", "instance-publish".into());
+        input.instance_map = Some(instance_map.clone());
+
+        let result = transform.apply(&input).await;
+        assert!(matches!(result.outcome, TransformOutcome::Unavailable(_)));
+        let entry = instance_map.resolve("instance-publish").unwrap();
+        assert_eq!(entry.conversation_key, "session-publish");
+        assert_eq!(entry.epoch, 0);
     }
 
     #[tokio::test]
@@ -2410,6 +2453,7 @@ mod tests {
             tool_present: false,
             request_stamp: None,
             instance_token: None,
+            instance_map: None,
         };
 
         let result = transform.apply(&input).await;

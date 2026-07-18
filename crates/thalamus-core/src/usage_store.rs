@@ -15,10 +15,7 @@
 use std::{
     collections::HashMap,
     io::Read,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 use crate::{
@@ -31,8 +28,16 @@ use crate::{
 struct UsageEntry {
     usage: TransformUsage,
     last_record_ms: i64,
-    /// Monotonic per-key sequence; stale out-of-order completions are ignored.
+    /// Sequence of the latest causally replaceable record. Overlapping or older
+    /// completions MAX-combine usage without advancing this fence.
     sequence: u64,
+}
+
+/// Causal ingress facts carried from lineage begin to response recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageRecordCausality {
+    pub sequence: u64,
+    pub idle_at_begin: bool,
 }
 
 /// A cloneable handle to the per-conversation usage map, keyed on the conversation
@@ -40,14 +45,12 @@ struct UsageEntry {
 #[derive(Clone)]
 pub struct UsageStore {
     inner: Arc<Mutex<HashMap<String, UsageEntry>>>,
-    next_sequence: Arc<AtomicU64>,
 }
 
 impl Default for UsageStore {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            next_sequence: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -55,11 +58,6 @@ impl Default for UsageStore {
 impl UsageStore {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Monotonic sequence for a usage record on this store (one per in-flight turn).
-    pub fn allocate_sequence(&self) -> u64 {
-        self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The freshest usage observed for a conversation key, if any.
@@ -70,34 +68,53 @@ impl UsageStore {
             .and_then(|m| m.get(key).map(|e| e.usage))
     }
 
-    /// Record the usage observed on a conversation's response, stamping the record
-    /// time for the idle sweep.
+    /// Record usage with the request's causal state frozen at lineage begin.
     ///
-    /// The `context_limit_tokens` denominator is LATCHED per key by a monotonic max: a
-    /// lineage that ever saw a larger window (a `context-1m` request → 1M nominal) keeps
-    /// the larger denominator for its lifetime, so a hypothetical later request that
-    /// dropped the beta cannot briefly shrink the denominator and false-trigger an
-    /// emergency fold on a 1M session. Shrinking is the harm direction (over-trigger →
-    /// premature fold); growing is safe. The token COUNT always takes the fresh value.
-    pub fn record(&self, key: &str, usage: TransformUsage, now_ms: i64, sequence: u64) {
-        if let Ok(mut m) = self.inner.lock() {
-            if let Some(prev) = m.get(key) {
-                if sequence < prev.sequence {
-                    return;
-                }
-            }
-            let mut usage = usage;
-            if let Some(prev) = m.get(key) {
-                usage.context_limit_tokens = usage
+    /// Fill may fall only when a request began from an idle lineage and is not older
+    /// than the stored sequence. An overlapping or late-older response MAX-combines
+    /// token count instead; this safely biases genuinely concurrent turns toward an
+    /// earlier fold rather than allowing a stale subset to under-report pressure.
+    /// The context denominator remains a monotonic-MAX latch on every path.
+    pub fn record(
+        &self,
+        key: &str,
+        usage: TransformUsage,
+        now_ms: i64,
+        sequence: u64,
+        idle_at_begin: bool,
+    ) {
+        if let Ok(mut entries) = self.inner.lock() {
+            let Some(previous) = entries.get(key).copied() else {
+                entries.insert(
+                    key.to_string(),
+                    UsageEntry {
+                        usage,
+                        last_record_ms: now_ms,
+                        sequence,
+                    },
+                );
+                return;
+            };
+
+            let replace = idle_at_begin && sequence >= previous.sequence;
+            let usage = TransformUsage {
+                current_total_input_tokens: if replace {
+                    usage.current_total_input_tokens
+                } else {
+                    usage
+                        .current_total_input_tokens
+                        .max(previous.usage.current_total_input_tokens)
+                },
+                context_limit_tokens: usage
                     .context_limit_tokens
-                    .max(prev.usage.context_limit_tokens);
-            }
-            m.insert(
+                    .max(previous.usage.context_limit_tokens),
+            };
+            entries.insert(
                 key.to_string(),
                 UsageEntry {
                     usage,
                     last_record_ms: now_ms,
-                    sequence,
+                    sequence: if replace { sequence } else { previous.sequence },
                 },
             );
         }
@@ -116,14 +133,15 @@ impl UsageStore {
         content_encoding: Option<&str>,
         context_limit_tokens: u64,
         now_ms: i64,
-        sequence: u64,
+        causality: UsageRecordCausality,
     ) {
         if let Ok(Some(usage)) = usage_from_response_prefix(body, content_encoding) {
             self.record(
                 key,
                 to_transform_usage(usage, context_limit_tokens),
                 now_ms,
-                sequence,
+                causality.sequence,
+                causality.idle_at_begin,
             );
         }
     }
@@ -236,6 +254,7 @@ mod tests {
             },
             1000,
             1,
+            true,
         );
         assert_eq!(s.latest("s1").unwrap().current_total_input_tokens, 100);
         assert_eq!(s.latest("s2"), None);
@@ -255,6 +274,7 @@ mod tests {
             },
             1,
             1,
+            true,
         );
         // A later request with the small (167k) denominator must NOT shrink the latch.
         s.record(
@@ -265,6 +285,7 @@ mod tests {
             },
             2,
             2,
+            true,
         );
         let u = s.latest("k").unwrap();
         assert_eq!(
@@ -284,6 +305,7 @@ mod tests {
             },
             3,
             3,
+            true,
         );
         assert_eq!(s.latest("k").unwrap().context_limit_tokens, 1_000_000);
     }
@@ -295,8 +317,8 @@ mod tests {
             current_total_input_tokens: 1,
             context_limit_tokens: 200_000,
         };
-        s.record("live", u, 10_000, 1);
-        s.record("dead", u, 1_000, 2);
+        s.record("live", u, 10_000, 1, true);
+        s.record("dead", u, 1_000, 2, true);
         // TTL 5s at t=10_000: "dead" (age 9000) evicts, "live" survives.
         assert_eq!(s.sweep_idle(10_000, 5_000), 1);
         assert!(s.latest("live").is_some());
@@ -314,7 +336,17 @@ mod tests {
         let gz = enc.finish().unwrap();
 
         let s = UsageStore::new();
-        s.record_from_response("s1", &gz, Some("gzip"), 200_000, 1000, 1);
+        s.record_from_response(
+            "s1",
+            &gz,
+            Some("gzip"),
+            200_000,
+            1000,
+            UsageRecordCausality {
+                sequence: 1,
+                idle_at_begin: true,
+            },
+        );
         let u = s.latest("s1").unwrap();
         // total_input = 10 + 35000 + 120
         assert_eq!(u.current_total_input_tokens, 35_130);
@@ -324,7 +356,17 @@ mod tests {
     #[test]
     fn response_without_usage_is_ignored() {
         let s = UsageStore::new();
-        s.record_from_response("s1", b"event: ping\ndata: {}\n\n", None, 200_000, 1000, 1);
+        s.record_from_response(
+            "s1",
+            b"event: ping\ndata: {}\n\n",
+            None,
+            200_000,
+            1000,
+            UsageRecordCausality {
+                sequence: 1,
+                idle_at_begin: true,
+            },
+        );
         assert_eq!(s.latest("s1"), None);
     }
 
@@ -343,26 +385,101 @@ mod tests {
         let truncated = &gz[..gz.len() - 8];
 
         let s = UsageStore::new();
-        s.record_from_response("s1", truncated, Some("gzip"), 200_000, 1000, 1);
+        s.record_from_response(
+            "s1",
+            truncated,
+            Some("gzip"),
+            200_000,
+            1000,
+            UsageRecordCausality {
+                sequence: 1,
+                idle_at_begin: true,
+            },
+        );
         let usage = s.latest("s1").unwrap();
         assert_eq!(usage.current_total_input_tokens, 22_020);
         assert_eq!(usage.context_limit_tokens, 200_000);
     }
 
     #[test]
-    fn stale_sequence_does_not_overwrite_newer_usage() {
-        let s = UsageStore::new();
-        let u2 = TransformUsage {
-            current_total_input_tokens: 200,
+    fn stale_raw_completion_cannot_replace_newer_overlapping_fill() {
+        let store = UsageStore::new();
+        let high = TransformUsage {
+            current_total_input_tokens: 150_000,
+            context_limit_tokens: 1_000_000,
+        };
+        let low = TransformUsage {
+            current_total_input_tokens: 40_000,
             context_limit_tokens: 167_000,
         };
-        let u1 = TransformUsage {
-            current_total_input_tokens: 50,
-            context_limit_tokens: 167_000,
-        };
-        s.record("k", u2, 100, 2);
-        s.record("k", u1, 101, 1);
-        assert_eq!(s.latest("k").unwrap().current_total_input_tokens, 200);
+
+        // A(seq1) began idle, then B(seq2) overlapped and completed first.
+        store.record("k", high, 100, 2, false);
+        store.record("k", low, 101, 1, true);
+
+        let recorded = store.latest("k").unwrap();
+        assert_eq!(recorded.current_total_input_tokens, 150_000);
+        assert_eq!(recorded.context_limit_tokens, 1_000_000);
+    }
+
+    #[test]
+    fn overlapping_spinner_subset_max_combines_without_advancing_sequence() {
+        let store = UsageStore::new();
+        store.record(
+            "k",
+            TransformUsage {
+                current_total_input_tokens: 120_000,
+                context_limit_tokens: 1_000_000,
+            },
+            100,
+            1,
+            true,
+        );
+        store.record(
+            "k",
+            TransformUsage {
+                current_total_input_tokens: 30_000,
+                context_limit_tokens: 167_000,
+            },
+            101,
+            2,
+            false,
+        );
+
+        let recorded = store.latest("k").unwrap();
+        assert_eq!(recorded.current_total_input_tokens, 120_000);
+        assert_eq!(recorded.context_limit_tokens, 1_000_000);
+        assert_eq!(store.inner.lock().unwrap()["k"].sequence, 1);
+    }
+
+    #[test]
+    fn idle_post_fold_successor_can_legitimately_drop_fill() {
+        let store = UsageStore::new();
+        store.record(
+            "k",
+            TransformUsage {
+                current_total_input_tokens: 150_000,
+                context_limit_tokens: 1_000_000,
+            },
+            100,
+            1,
+            true,
+        );
+        store.record(
+            "k",
+            TransformUsage {
+                current_total_input_tokens: 25_000,
+                context_limit_tokens: 167_000,
+            },
+            200,
+            2,
+            true,
+        );
+
+        let recorded = store.latest("k").unwrap();
+        assert_eq!(recorded.current_total_input_tokens, 25_000);
+        assert_eq!(recorded.context_limit_tokens, 1_000_000);
+        assert_eq!(store.inner.lock().unwrap()["k"].sequence, 2);
     }
 
     #[test]

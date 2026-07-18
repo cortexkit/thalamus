@@ -46,9 +46,9 @@ use thalamus_core::{
     parse_listen_addr,
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
     run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
-    FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, MidStore, PipelineSlot,
-    ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker, TransformPipeline,
-    TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
+    FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidStore,
+    PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker,
+    TransformPipeline, TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
 };
 
 mod attach_check;
@@ -86,7 +86,7 @@ const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
 const SESSION_COMMAND_ENQUEUE_OP: &str = "session.command.enqueue";
 
-/// How often the in-memory usage and instance maps are swept.
+/// How often the in-memory usage, instance, and lineage maps are swept.
 const MAP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Evict a usage entry after this long with no new response recorded under its key.
 const USAGE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
@@ -256,7 +256,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let context_1m_seen = Arc::new(AtomicU64::new(0));
     let row_versions = thalamus_core::RowVersionTracker::default();
     let ingress_allocator = Arc::new(IngressAllocator::new());
-    let response_observations = ResponseObservationStore::new();
+    let lineage_cohort = LineageCohort::new();
+    let response_observations = ResponseObservationStore::with_cohort(lineage_cohort.clone());
     let proxy_state = ProxyState {
         client: build_upstream_client(&upstream),
         upstream,
@@ -274,7 +275,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         reduce_sink: Arc::clone(&reduce_sink_slot),
         reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::clone(&ingress_allocator),
-        response_observations: response_observations.clone(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -286,6 +286,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // These maps share one timer but retain independent activity clocks and TTLs.
     let sweep_usage = usage_store.clone();
     let sweep_instances = instance_map.clone();
+    let sweep_lineages = lineage_cohort.clone();
     let sweep_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(MAP_SWEEP_INTERVAL);
         ticker.tick().await; // the first tick fires immediately; skip it
@@ -298,6 +299,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
             if let Some(m) = sweep_instances.as_ref() {
                 m.sweep_idle(now, INSTANCE_IDLE_TTL_MS);
             }
+            sweep_lineages.sweep(now);
         }
     });
 
@@ -2074,7 +2076,7 @@ mod tests {
     fn session_resolve_returns_parent_key_for_known_token() {
         let map = InstanceMap::new();
         // A parent request under instance "tok-1" resolved to conversation key "sid".
-        map.upsert_parent("tok-1", "sid\u{241f}1783420000000", 4242);
+        map.upsert_parent("tok-1", "sid\u{241f}1783420000000", 1, 4242);
         let status = status_with_instances(Some(map));
 
         let out = resolve_session(&status, &json!({ "instance_token": "tok-1" })).unwrap();
@@ -2215,6 +2217,7 @@ mod tests {
                 &fps,
                 now,
                 Some((&commands, bind(now))),
+                None,
             )
             .unwrap();
         assert_eq!(first_bound.unwrap().command_id, first_id);
@@ -2240,6 +2243,7 @@ mod tests {
                 &fps,
                 now + 3,
                 Some((&commands, bind(now + 3))),
+                None,
             )
             .unwrap();
         assert_eq!(second_bound.unwrap().command_id, second_id);

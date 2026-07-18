@@ -935,6 +935,7 @@ mod tests {
                         now_ms: 11,
                     },
                 )),
+                None,
             )
             .unwrap();
         assert_eq!(bound.unwrap().command_id, "cmd");

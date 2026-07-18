@@ -51,17 +51,16 @@ use crate::{
     failure::FailureSink,
     guidance::{append_system_block, AppendOutcome, GuidanceMaterial, GuidanceProvider},
     identity::{
-        exact_instance_token_from_headers, extract_identity, instance_token_from_headers,
-        AgentClass, INSTANCE_TOKEN_HEADER,
+        exact_instance_token_from_headers, extract_identity, AgentClass, INSTANCE_TOKEN_HEADER,
     },
     ingress::IngressAllocator,
     instance_map::InstanceMap,
+    lineage_cohort::LineageRequest,
     outbound::validate_anthropic_outbound,
     pipeline::{ForwardPlan, TransformPipeline},
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
-    response_observation::ResponseObservationStore,
     tool_surface::authorized_ctx_reduce_tool,
-    usage_store::UsageStore,
+    usage_store::{UsageRecordCausality, UsageStore},
 };
 
 /// The default fill denominator for the transform's usage signal
@@ -356,8 +355,6 @@ pub struct ProxyState {
     pub reduce_stats: Arc<ReduceStats>,
     /// Allocates request ordering numbers and arrival timestamps before body collection.
     pub ingress_allocator: Arc<IngressAllocator>,
-    /// Exact-lineage completion observations shared by transform and response tee.
-    pub response_observations: ResponseObservationStore,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -647,6 +644,7 @@ async fn forward(
                             request_reduce_tool_name,
                             request_stamp.clone(),
                             exact_instance_token.clone(),
+                            state.instance_map.clone(),
                         )
                         .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
@@ -713,27 +711,6 @@ async fn forward(
                             consecutive_degrades,
                             dropped_rows: state.decision_log.dropped_rows(),
                         });
-                    }
-
-                    // Instance-token upsert for `session.resolve`: a PARENT request
-                    // that carries a valid `x-ck-instance` maps that token to the
-                    // resolved conversation key (which is what the parent's traffic
-                    // binds under). ONLY parent requests upsert, so a subagent's turn
-                    // (same token) never overwrites the parent — `session.resolve`
-                    // structurally returns the human's top-level conversation. A
-                    // `/clear` bumps the epoch, so this refreshes the map to the new
-                    // lineage on the same turn.
-                    if matches!(identity.agent, AgentClass::Parent) {
-                        if let Some(map) = state.instance_map.as_ref() {
-                            let token = instance_token_from_headers(
-                                req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                            );
-                            if let Some(token) = token {
-                                if let Some(resolved_key) = plan.resolved_scope_key.as_deref() {
-                                    map.upsert_parent(&token, resolved_key, now_ms() as i64);
-                                }
-                            }
-                        }
                     }
 
                     forward_bytes = Bytes::from(plan.bytes.clone());
@@ -883,25 +860,15 @@ async fn forward(
     }
     let usage_record = state.usage_store.as_ref().and_then(|store| {
         forward_plan.as_ref().and_then(|plan| {
-            plan.resolved_scope_key.as_ref().map(|resolved_key| {
-                (
-                    store.clone(),
-                    resolved_key.clone(),
-                    request_context_limit,
-                    store.allocate_sequence(),
-                )
-            })
-        })
-    });
-    let response_observation_record = request_stamp.as_ref().and_then(|stamp| {
-        forward_plan.as_ref().and_then(|plan| {
-            plan.resolved_scope_key.as_ref().map(|scope_key| {
-                (
-                    state.response_observations.clone(),
-                    scope_key.clone(),
-                    stamp.request_sequence,
-                )
-            })
+            let resolved_key = plan.resolved_scope_key.as_ref()?;
+            let lineage = plan.lineage_request()?;
+            Some((
+                store.clone(),
+                resolved_key.clone(),
+                request_context_limit,
+                lineage.sequence(),
+                lineage.ticket().idle_at_begin,
+            ))
         })
     });
     let reduce_record = accepted_plan.and_then(|plan| {
@@ -924,6 +891,11 @@ async fn forward(
                 )
             })
     });
+    // Move terminal ownership into the streaming body. Any error before this point
+    // drops the plan-held guard dirty; every stream outcome is finalized by TeeBody.
+    let lineage_request = forward_plan
+        .as_mut()
+        .and_then(ForwardPlan::take_lineage_request);
     let tee = TeeBody::new(
         resp_body,
         state.capture.clone(),
@@ -933,7 +905,7 @@ async fn forward(
         ResponseRecords {
             usage: usage_record,
             reduce: reduce_record,
-            observation: response_observation_record,
+            lineage: lineage_request,
         },
     );
 
@@ -1196,22 +1168,24 @@ pub struct TeeBody<B = Incoming> {
     /// using the third element as the context-limit denominator. Keying on the scope
     /// key (not the bare session-id) is what keeps a subagent's / a post-`/clear`
     /// lineage's fill separate from the parent's.
-    usage_record: Option<(UsageStore, String, u64, u64)>,
+    usage_record: Option<(UsageStore, String, u64, u64, bool)>,
     /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
     /// EOF. The module worker performs all daemon IPC asynchronously.
     reduce_record: Option<ReduceRecord>,
-    response_observation_record: Option<(ResponseObservationStore, String, u64)>,
+    /// Exactly-once terminal ownership for requests that resolved a lineage.
+    lineage_request: Option<LineageRequest>,
 }
 
+#[derive(Clone, Copy)]
 enum StreamOutcome {
     CleanEof,
     UpstreamError,
 }
 
 struct ResponseRecords {
-    usage: Option<(UsageStore, String, u64, u64)>,
+    usage: Option<(UsageStore, String, u64, u64, bool)>,
     reduce: Option<ReduceRecord>,
-    observation: Option<(ResponseObservationStore, String, u64)>,
+    lineage: Option<LineageRequest>,
 }
 
 impl<B> TeeBody<B> {
@@ -1234,7 +1208,7 @@ impl<B> TeeBody<B> {
             flushed: false,
             usage_record: records.usage,
             reduce_record: records.reduce,
-            response_observation_record: records.observation,
+            lineage_request: records.lineage,
         }
     }
 
@@ -1314,6 +1288,7 @@ impl<B> TeeBody<B> {
             return;
         }
         self.flushed = true;
+        let terminal_ms = now_ms();
         if let Some(id) = self.exchange_id {
             self.capture.write_response(
                 &ResponseMeta {
@@ -1321,31 +1296,37 @@ impl<B> TeeBody<B> {
                     status: self.status,
                     headers: &self.resp_headers,
                     body_len: self.body_len,
-                    completed_at_ms: now_ms(),
+                    completed_at_ms: terminal_ms,
                 },
                 &self.accumulated,
             );
         }
-        // Record the turn's usage only after a fully streamed 200 response, so
-        // the next request can use fresh usage data when deciding how much
-        // history to include. Ignore partial or error-flushed 200s because those
-        // are only diagnostic captures.
-        if self.status == 200 && matches!(outcome, StreamOutcome::CleanEof) {
-            if let Some((store, scope_key, context_limit, sequence)) = &self.usage_record {
-                let enc = self.content_encoding().map(|s| s.to_string());
+        let clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);
+        // Record usage before removing cohort membership. Otherwise a successor could
+        // begin from an idle lineage and read the previous turn's stale pressure value.
+        if clean {
+            if let Some((store, scope_key, context_limit, sequence, idle_at_begin)) =
+                &self.usage_record
+            {
+                let enc = self.content_encoding().map(str::to_string);
                 store.record_from_response(
                     scope_key,
                     &self.accumulated,
                     enc.as_deref(),
                     *context_limit,
-                    now_ms() as i64,
-                    *sequence,
+                    i64::try_from(terminal_ms).unwrap_or(i64::MAX),
+                    UsageRecordCausality {
+                        sequence: *sequence,
+                        idle_at_begin: *idle_at_begin,
+                    },
                 );
             }
             self.schedule_reduce_interception();
-            if let Some((store, scope_key, sequence)) = &self.response_observation_record {
-                store.complete(scope_key, *sequence, now_ms());
-            }
+        }
+        // This is the single explicit terminal. Drop is the fallback for every panic,
+        // cancellation, response-build failure, or body drop before this point.
+        if let Some(request) = self.lineage_request.as_mut() {
+            request.finish(clean, i64::try_from(terminal_ms).unwrap_or(i64::MAX));
         }
     }
 }
@@ -1689,7 +1670,6 @@ mod tests {
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-            response_observations: ResponseObservationStore::new(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
@@ -1735,6 +1715,30 @@ mod tests {
         use hyper::body::Incoming;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        struct TrackingTransform(crate::ResponseObservationStore);
+
+        #[async_trait::async_trait]
+        impl crate::Transform for TrackingTransform {
+            async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
+                let lineage_request = input.request_stamp.as_ref().and_then(|stamp| {
+                    self.0.begin_request(
+                        "sess-timeout",
+                        stamp.request_sequence,
+                        i64::try_from(now_ms()).unwrap_or(i64::MAX),
+                    )
+                });
+                crate::TransformResult {
+                    outcome: crate::TransformOutcome::Passthrough,
+                    conversation_key: Some("sess-timeout".into()),
+                    resolved_conversation_key: Some("sess-timeout".into()),
+                    surface_state: crate::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request,
+                }
+            }
+        }
+
         std::env::set_var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1752,6 +1756,13 @@ mod tests {
                 .await;
         });
 
+        let observations = crate::ResponseObservationStore::new();
+        let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(TrackingTransform(
+            observations.clone(),
+        ))));
+        let pipeline_slot = empty_pipeline_slot();
+        *pipeline_slot.write().unwrap() = Some(pipeline);
+
         let capture_dir = temp_capture_dir("upstream-timeout");
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy_listener.local_addr().unwrap().port();
@@ -1760,7 +1771,7 @@ mod tests {
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
+            pipeline: pipeline_slot,
             usage_store: None,
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
@@ -1772,18 +1783,18 @@ mod tests {
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-            response_observations: ResponseObservationStore::new(),
         };
         tokio::spawn(async move {
             let _ = run_listener(proxy_listener, state).await;
         });
 
-        let body = b"{}";
+        let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
         let started = std::time::Instant::now();
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
             "POST /v1/messages HTTP/1.1\r\n\
              Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-timeout\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\
@@ -1811,6 +1822,11 @@ mod tests {
             head.contains("504") || head.to_lowercase().contains("gateway timeout"),
             "expected gateway timeout response, got: {head}"
         );
+        let successor = observations
+            .begin_request("sess-timeout", 2, i64::MAX)
+            .unwrap();
+        assert!(successor.ticket().idle_at_begin);
+        assert_eq!(successor.ticket().prev_clean_completed_at_ms, None);
         let _ = fs::remove_dir_all(capture_dir);
         std::env::remove_var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV);
     }
@@ -1876,6 +1892,7 @@ mod tests {
                     surface_state: crate::transform::TransformSurfaceState::Inactive,
                     row_version: None,
                     send_permit: None,
+                    lineage_request: None,
                 }
             }
         }
@@ -1928,7 +1945,6 @@ mod tests {
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-            response_observations: ResponseObservationStore::new(),
         };
 
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2075,11 +2091,20 @@ data: {"type":"message_stop"}
             }
         }
 
-        struct RewriteOnce(crate::RowVersionTracker);
+        let response_observations = crate::ResponseObservationStore::new();
+
+        struct RewriteOnce(crate::RowVersionTracker, crate::ResponseObservationStore);
         #[async_trait]
         impl Transform for RewriteOnce {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 let (_, send_permit) = self.0.admit("sess-retry", 1).await;
+                let lineage_request = input.request_stamp.as_ref().and_then(|stamp| {
+                    self.1.begin_request(
+                        "sess-retry",
+                        stamp.request_sequence,
+                        i64::try_from(now_ms()).unwrap_or(i64::MAX),
+                    )
+                });
                 let rewritten = String::from_utf8(input.body.clone())
                     .unwrap()
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
@@ -2091,12 +2116,14 @@ data: {"type":"message_stop"}
                     surface_state: crate::transform::TransformSurfaceState::Active,
                     row_version: Some(1),
                     send_permit: Some(send_permit),
+                    lineage_request,
                 }
             }
         }
 
         let pipeline = Arc::new(TransformPipeline::new(Box::new(RewriteOnce(
             row_versions.clone(),
+            response_observations.clone(),
         ))));
         let slot = empty_pipeline_slot();
         *slot.write().unwrap() = Some(pipeline);
@@ -2105,8 +2132,6 @@ data: {"type":"message_stop"}
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","description":"reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}],"messages":[{"role":"user","content":"hi"}]}"#;
         let no_reduce_block = br#"{"type":"text","text":"no reduce"}"#;
         let expected_raw_retry = append_guidance_to_body(raw_body, Some(no_reduce_block));
-        let response_observations = ResponseObservationStore::new();
-        assert_eq!(response_observations.begin_request("sess-retry", 1), None);
         let usage_store = UsageStore::new();
         let reduce_sink = Arc::new(RecordingReduceSink::default());
         let reduce_sink_slot = empty_reduce_sink_slot();
@@ -2131,7 +2156,6 @@ data: {"type":"message_stop"}
             reduce_sink: reduce_sink_slot,
             reduce_stats: Arc::clone(&reduce_stats),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-            response_observations: response_observations.clone(),
         };
 
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2180,9 +2204,10 @@ data: {"type":"message_stop"}
             vec![true, true],
             "the exact-lineage gate must cover both the rejected rewrite and raw retry"
         );
-        assert!(response_observations
-            .begin_request("sess-retry", 2)
-            .is_some());
+        let successor = response_observations
+            .begin_request("sess-retry", 2, i64::MAX)
+            .unwrap();
+        assert!(successor.ticket().prev_clean_completed_at_ms.is_some());
         let usage = usage_store
             .latest("sess-retry")
             .expect("the accepted raw retry must record usage");
@@ -2243,7 +2268,6 @@ data: {"type":"message_stop"}
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-            response_observations: ResponseObservationStore::new(),
         };
         let flaky_run = Arc::clone(&flaky);
         let state_run = state.clone();
@@ -2354,7 +2378,7 @@ data: {"type":"message_stop"}
                     "parent␟agent␟7".to_string(),
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
-                observation: None,
+                lineage: None,
             },
         );
         tee.collect().await.unwrap();
@@ -2409,7 +2433,7 @@ data: {"type":"message_stop"}
                     "scope".to_string(),
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
-                observation: None,
+                lineage: None,
             },
         );
         tee.collect().await.unwrap();
@@ -2445,7 +2469,7 @@ data: {"type":"message_stop"}
                     "scope".to_string(),
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
-                observation: None,
+                lineage: None,
             },
         );
         assert!(tee.collect().await.is_err());
@@ -2477,7 +2501,7 @@ data: {"type":"message_stop"}
                     "scope".to_string(),
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
-                observation: None,
+                lineage: None,
             },
         );
         tee.collect().await.unwrap();
@@ -2492,8 +2516,8 @@ data: {"type":"message_stop"}
     async fn response_observation_requires_http_200_clean_eof() {
         use http_body_util::BodyExt;
 
-        let clean_store = ResponseObservationStore::new();
-        clean_store.begin_request("clean", 1);
+        let clean_store = crate::ResponseObservationStore::new();
+        let clean_request = clean_store.begin_request("clean", 1, 10).unwrap();
         let clean = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
             Bytes::from_static(b"ok"),
         ))]));
@@ -2506,16 +2530,20 @@ data: {"type":"message_stop"}
             ResponseRecords {
                 usage: None,
                 reduce: None,
-                observation: Some((clean_store.clone(), "clean".into(), 1)),
+                lineage: Some(clean_request),
             },
         )
         .collect()
         .await
         .unwrap();
-        assert!(clean_store.begin_request("clean", 2).is_some());
+        let clean_successor = clean_store.begin_request("clean", 2, i64::MAX).unwrap();
+        assert!(clean_successor
+            .ticket()
+            .prev_clean_completed_at_ms
+            .is_some());
 
-        let error_store = ResponseObservationStore::new();
-        error_store.begin_request("error", 3);
+        let error_store = crate::ResponseObservationStore::new();
+        let error_request = error_store.begin_request("error", 3, 10).unwrap();
         let error = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
             Bytes::from_static(b"error"),
         ))]));
@@ -2528,13 +2556,14 @@ data: {"type":"message_stop"}
             ResponseRecords {
                 usage: None,
                 reduce: None,
-                observation: Some((error_store.clone(), "error".into(), 3)),
+                lineage: Some(error_request),
             },
         )
         .collect()
         .await
         .unwrap();
-        assert_eq!(error_store.begin_request("error", 4), None);
+        let error_successor = error_store.begin_request("error", 4, i64::MAX).unwrap();
+        assert_eq!(error_successor.ticket().prev_clean_completed_at_ms, None);
     }
 
     #[tokio::test]
@@ -2544,6 +2573,8 @@ data: {"type":"message_stop"}
         let dir = temp_capture_dir("tee-drop");
         let capture = CaptureSink::to_dir(&dir);
         let exchange_id = capture.next_exchange().unwrap();
+        let observations = crate::ResponseObservationStore::new();
+        let lineage_request = observations.begin_request("dropped", 1, 10).unwrap();
         let data = Bytes::from_static(b"partial-bytes");
         let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
             data.clone(),
@@ -2557,11 +2588,14 @@ data: {"type":"message_stop"}
             ResponseRecords {
                 usage: None,
                 reduce: None,
-                observation: None,
+                lineage: Some(lineage_request),
             },
         );
         let _ = tee.frame().await.unwrap().unwrap();
         drop(tee);
+        let successor = observations.begin_request("dropped", 2, i64::MAX).unwrap();
+        assert!(successor.ticket().idle_at_begin);
+        assert_eq!(successor.ticket().prev_clean_completed_at_ms, None);
         let captured = fs::read(dir.join("000-resp-body")).unwrap();
         assert_eq!(captured, data.as_ref());
         let _ = fs::remove_dir_all(dir);
@@ -2700,6 +2734,8 @@ data: {"type":"message_stop"}
         let capture = CaptureSink::to_dir(&dir);
         let scope_key = "scope-key";
         let usage_store = UsageStore::new();
+        let observations = crate::ResponseObservationStore::new();
+        let lineage_request = observations.begin_request(scope_key, 1, 10).unwrap();
         let data = Bytes::from_static(
             b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
         );
@@ -2719,9 +2755,10 @@ data: {"type":"message_stop"}
                     scope_key.to_string(),
                     DEFAULT_CONTEXT_LIMIT_TOKENS,
                     1,
+                    true,
                 )),
                 reduce: None,
-                observation: None,
+                lineage: Some(lineage_request),
             },
         );
 
@@ -2734,6 +2771,9 @@ data: {"type":"message_stop"}
         );
 
         assert_eq!(usage_store.latest(scope_key), None);
+        let successor = observations.begin_request(scope_key, 2, i64::MAX).unwrap();
+        assert!(successor.ticket().idle_at_begin);
+        assert_eq!(successor.ticket().prev_clean_completed_at_ms, None);
         let captured = fs::read(dir.join("000-resp-body")).unwrap();
         assert_eq!(captured, data.as_ref());
         let _ = fs::remove_dir_all(dir);
