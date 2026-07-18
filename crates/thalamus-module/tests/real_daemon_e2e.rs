@@ -882,7 +882,10 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
 
     // The consumer route to the transform opens lazily on first request; retry the
     // healthy drive until the upstream sees Magic Context's complete output rendered through the
-    // shared Anthropic encoder. Both m0 and the newest tail receive message markers.
+    // shared Anthropic encoder. m0 (synthetic, array-form) carries the message cache marker; the
+    // newest tail here has scalar content provenance, so it is left scalar and UNMARKED — marking
+    // it would force it to array form for one turn and flip its bytes back when the marker
+    // relocated, busting the prompt-cache prefix (the scalar-tail cache-bust fix).
     let is_full_array = |bytes: &[u8]| -> bool {
         serde_json::from_slice::<serde_json::Value>(bytes)
             .ok()
@@ -892,8 +895,8 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
                     msgs.len() == 2
                         && msgs[0]["content"][0]["text"] == "SUMMARY"
                         && msgs[0]["content"][0]["cache_control"]["type"] == "ephemeral"
-                        && msgs[1]["content"][0]["text"] == "second-turn-1"
-                        && msgs[1]["content"][0]["cache_control"]["type"] == "ephemeral",
+                        && msgs[1]["content"] == "second-turn-1"
+                        && msgs[1]["content"]["cache_control"].is_null(),
                 )
             })
             .unwrap_or(false)
@@ -919,7 +922,17 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
     let transformed = upstream_record.lock().unwrap().clone().unwrap();
     let tv: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
     assert_eq!(tv["messages"][0]["content"][0]["text"], "SUMMARY");
-    assert_eq!(tv["messages"][1]["content"][0]["text"], "second-turn-1");
+    assert_eq!(
+        tv["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral",
+        "m0 carries the message cache marker"
+    );
+    // The scalar-provenance tail stays a scalar string and is NOT marked, so its bytes do not
+    // oscillate array<->scalar as the marker relocates across append-only turns.
+    assert_eq!(tv["messages"][1]["content"], "second-turn-1");
+    assert!(
+        tv["messages"][1]["content"].is_string(),
+        "scalar tail stays scalar (unmarked)"
+    );
     assert!(tv["system"][0]["text"]
         .as_str()
         .unwrap()
