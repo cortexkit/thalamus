@@ -534,16 +534,9 @@ impl SubcTransform {
 }
 
 fn take_wire_conversation(
-    body: &[u8],
+    wire_len: usize,
     mut decoded_messages: Vec<CkMessage>,
 ) -> Result<Vec<CkMessage>, String> {
-    let root: serde_json::Value =
-        serde_json::from_slice(body).map_err(|error| format!("parse request body: {error}"))?;
-    let wire_len = root
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::len)
-        .ok_or_else(|| "request body has no messages array".to_string())?;
     let projection_len = decoded_messages
         .len()
         .checked_sub(wire_len)
@@ -603,14 +596,15 @@ impl Transform for SubcTransform {
 
         // 2. Remove exactly the top-level system projection the decoder prepends,
         //    leaving a 1:1 copy of the raw wire messages array.
-        let mut conversation = match take_wire_conversation(&input.body, decoded.messages) {
-            Ok(conversation) => conversation,
-            Err(error) => {
-                return degrade(TransformOutcome::RawOnlyFence(format!(
-                    "separate top-level system projection: {error}"
-                )))
-            }
-        };
+        let mut conversation =
+            match take_wire_conversation(input.wire_message_count, decoded.messages) {
+                Ok(conversation) => conversation,
+                Err(error) => {
+                    return degrade(TransformOutcome::RawOnlyFence(format!(
+                        "separate top-level system projection: {error}"
+                    )))
+                }
+            };
         if conversation
             .first()
             .is_some_and(|message| message.role == Role::System)
@@ -1301,6 +1295,7 @@ mod tests {
     fn transform_input(session_id: &str, instance_token: String) -> TransformInput {
         TransformInput {
             body: body_with(2),
+            wire_message_count: 2,
             session_id: session_id.into(),
             project_root: Some("/tmp".into()),
             agent_id: None,
@@ -1360,6 +1355,7 @@ mod tests {
     fn relative_project_root_cannot_create_a_command_bind() {
         let input = TransformInput {
             body: Vec::new(),
+            wire_message_count: 0,
             session_id: "session".into(),
             agent_id: None,
             project_root: Some("relative/project".into()),
@@ -2325,6 +2321,7 @@ mod tests {
                 ]
             }"#
             .to_vec(),
+            wire_message_count: 2,
             session_id: "session-wire-leading-system".into(),
             agent_id: None,
             project_root: Some("/tmp/project".into()),
@@ -2344,18 +2341,17 @@ mod tests {
 
     #[test]
     fn non_system_projection_prefix_fails_closed_on_decoder_cardinality_drift() {
-        let body = br#"{"messages":[{"role":"user","content":"wire"}]}"#;
         let simulated_split = vec![
             text(Role::User, "unexpected split head", false),
             text(Role::User, "wire", false),
         ];
 
-        let error = take_wire_conversation(body, simulated_split).unwrap_err();
+        let error = take_wire_conversation(1, simulated_split).unwrap_err();
         assert!(error.contains("projection prefix contains a non-system message"));
     }
 
     #[test]
-    fn exact_projection_strip_preserves_normal_wire_conversation() {
+    fn threaded_count_preserves_normal_conversation_and_fails_closed_on_drift() {
         let wire = br#"{
             "model": "claude-sonnet-4-5",
             "system": [
@@ -2375,8 +2371,15 @@ mod tests {
             .into_iter()
             .skip_while(|message| message.role == Role::System)
             .collect();
-        let exact_conversation = take_wire_conversation(wire, decoded.messages)
-            .expect("projection count must separate the wire array");
+        let too_small = take_wire_conversation(2, decoded.messages.clone()).unwrap_err();
+        assert!(too_small.contains("projection prefix contains a non-system message"));
+        let too_large =
+            take_wire_conversation(decoded.messages.len() + 1, decoded.messages.clone())
+                .unwrap_err();
+        assert!(too_large.contains("is smaller than wire message count"));
+
+        let exact_conversation = take_wire_conversation(3, decoded.messages)
+            .expect("threaded count must separate the wire array");
         assert_eq!(exact_conversation, legacy_conversation);
 
         let fingerprints = |messages: &[CkMessage]| {

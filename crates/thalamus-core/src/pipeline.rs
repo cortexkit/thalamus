@@ -164,9 +164,11 @@ impl TransformPipeline {
     }
 
     /// Run the transform and choose transformed bytes or the current raw request.
+    #[allow(clippy::too_many_arguments)]
     pub async fn plan(
         &self,
         raw: &[u8],
+        wire_message_count: usize,
         identity: &RequestIdentity,
         guidance_hash16: &str,
         authorized_reduce_tool_name: Option<&str>,
@@ -184,6 +186,7 @@ impl TransformPipeline {
             .transform
             .apply(&TransformInput {
                 body: raw.to_vec(),
+                wire_message_count,
                 session_id: identity.session_id.clone(),
                 agent_id: identity.agent.agent_id().map(str::to_string),
                 project_root: identity.project_root.clone(),
@@ -288,7 +291,7 @@ mod tests {
     async fn unavailable_always_forwards_current_raw_request() {
         let pipeline = pipeline(TransformOutcome::Unavailable("down".to_string()));
         let plan = pipeline
-            .plan(b"current", &identity(), "0", None, None, None)
+            .plan(b"current", 0, &identity(), "0", None, None, None)
             .await;
 
         assert_eq!(plan.bytes, b"current");
@@ -301,7 +304,7 @@ mod tests {
     async fn raw_only_fence_forwards_raw_and_records_reason() {
         let pipeline = pipeline(TransformOutcome::RawOnlyFence("bad echo".to_string()));
         let plan = pipeline
-            .plan(b"current", &identity(), "0", None, None, None)
+            .plan(b"current", 0, &identity(), "0", None, None, None)
             .await;
         pipeline.record_final_plan(&plan);
 
@@ -325,6 +328,7 @@ mod tests {
         let plan = pipeline
             .plan(
                 b"current",
+                0,
                 &identity(),
                 "fullhash",
                 Some("ctx_reduce"),
@@ -352,6 +356,7 @@ mod tests {
         let plan = pipeline
             .plan(
                 b"current",
+                0,
                 &identity(),
                 "fullhash",
                 Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME),
@@ -378,6 +383,7 @@ mod tests {
         let plan = pipeline
             .plan(
                 b"current",
+                0,
                 &identity(),
                 "fullhash",
                 Some("ctx_reduce"),
@@ -399,7 +405,7 @@ mod tests {
             resolved: false,
         }));
         let plan = pipeline
-            .plan(b"raw", &identity(), "0", None, None, None)
+            .plan(b"raw", 0, &identity(), "0", None, None, None)
             .await;
 
         assert_eq!(plan.scope_key, "s1␟resolved");

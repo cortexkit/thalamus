@@ -562,6 +562,14 @@ async fn forward(
     let pipeline = state.pipeline.read().ok().and_then(|g| g.clone());
     if let Some(pipeline) = pipeline.as_ref() {
         if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            // `body_json` was parsed directly from `body_bytes`, and the downstream decoder
+            // receives that same buffer, so the count and decoded messages describe identical
+            // bytes without another JSON parse. A missing array uses `usize::MAX` so the
+            // transform's checked subtraction fails if decoding unexpectedly succeeds.
+            let wire_message_count = body_json
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .map_or(usize::MAX, Vec::len);
             let header_refs: Vec<(&str, &str)> = req_headers
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -627,6 +635,7 @@ async fn forward(
                     let mut plan = pipeline
                         .plan(
                             &body_bytes,
+                            wire_message_count,
                             &identity,
                             &requested_guidance.hash16,
                             request_reduce_tool_name,

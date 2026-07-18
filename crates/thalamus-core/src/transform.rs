@@ -26,6 +26,8 @@ pub struct TransformUsage {
 pub struct TransformInput {
     /// The raw request body bytes (the self-contained Anthropic request).
     pub body: Vec<u8>,
+    /// Number of entries in the raw body's top-level `messages` array.
+    pub wire_message_count: usize,
     /// The compaction session key (the wire session-id) — the FIRST component of the
     /// conversation key, shared by a parent and all its subagents.
     pub session_id: String,
@@ -164,6 +166,7 @@ mod tests {
         let result = t
             .apply(&TransformInput {
                 body: b"{}".to_vec(),
+                wire_message_count: 0,
                 session_id: "s1".to_string(),
                 agent_id: None,
                 project_root: Some("/w/p".to_string()),
