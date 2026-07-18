@@ -13,6 +13,23 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerPlanError(pub String);
 
+/// A message whose retained render provenance would produce different provider bytes once a
+/// block-level cache marker is attached. Marking it forces the encoder off its
+/// provenance-preserved shape for that turn; when the marker later relocates, the message
+/// reverts, so an unchanged prompt-prefix message would oscillate shape and bust the prompt
+/// cache. Today this is exactly the scalar-content set (`content_form == "scalar"`): a scalar
+/// message renders `content` as a string but must fall back to a block array once a block carries
+/// `cache_control`. The predicate is pinned to the mechanism so a future compact-provenance form
+/// inherits the protection.
+fn marker_would_mutate_render_shape(msg: &CkMessage) -> bool {
+    matches!(
+        msg.provider_extras
+            .get("anthropic")
+            .and_then(|extras| extras.get("content_form")),
+        Some(serde_json::Value::String(form)) if form == "scalar"
+    )
+}
+
 /// Apply Claude Code full-array message markers within the budget left by the raw
 /// provider-bound request.
 ///
@@ -45,14 +62,14 @@ pub fn apply_cc_cache_markers(
         .enumerate()
         .rev()
         .find_map(|(index, message)| {
-            (!message.meta.synthetic && matches!(message.role, Role::User | Role::Tool))
-                .then(|| last_cacheable_ck_block(message).map(|block| (index, block)))
-                .flatten()
+            (!message.meta.synthetic
+                && matches!(message.role, Role::User | Role::Tool)
+                && !marker_would_mutate_render_shape(message))
+            .then(|| last_cacheable_ck_block(message).map(|block| (index, block)))
+            .flatten()
         });
     let m0 = messages.first().and_then(|message| {
-        message
-            .meta
-            .synthetic
+        (message.meta.synthetic && !marker_would_mutate_render_shape(message))
             .then(|| last_cacheable_ck_block(message).map(|block| (0, block)))
             .flatten()
     });
@@ -293,6 +310,16 @@ pub(crate) mod tests {
         }
     }
 
+    fn scalar_text_msg(role: Role, text: &str, synthetic: bool) -> CkMessage {
+        let mut message = text_msg(role, text, synthetic);
+        message
+            .provider_extras
+            .entry("anthropic".to_string())
+            .or_default()
+            .insert("content_form".to_string(), serde_json::json!("scalar"));
+        message
+    }
+
     fn has_cache_marker(message: &CkMessage, block_index: usize) -> bool {
         message.content[block_index]
             .provider_extras
@@ -319,6 +346,71 @@ pub(crate) mod tests {
             .expect("marked CK encodes");
         assert!(encoded[2].get().contains("cache_control"));
         assert!(encoded[0].get().contains("cache_control"));
+    }
+
+    #[test]
+    fn scalar_message_bytes_stay_stable_when_marker_moves_across_three_turns() {
+        let turn1 = vec![
+            text_msg(Role::User, "m0", true),
+            scalar_text_msg(Role::User, "scalar prompt", false),
+        ];
+        let turn2 = vec![
+            text_msg(Role::User, "m0", true),
+            scalar_text_msg(Role::User, "scalar prompt", false),
+            text_msg(Role::User, "newer prompt", false),
+        ];
+        let turn3 = vec![
+            text_msg(Role::User, "m0", true),
+            scalar_text_msg(Role::User, "scalar prompt", false),
+            text_msg(Role::User, "newer prompt", false),
+            text_msg(Role::User, "newest prompt", false),
+        ];
+
+        let render = |mut messages: Vec<CkMessage>| {
+            apply_cc_cache_markers(&mut messages, 2, None).unwrap();
+            broca_provider::families::anthropic_encode::encode_messages(&messages).unwrap()
+        };
+        let encoded_turn1 = render(turn1);
+        let encoded_turn2 = render(turn2);
+        let encoded_turn3 = render(turn3);
+
+        let scalar_bytes =
+            |encoded: &[Box<serde_json::value::RawValue>]| encoded[1].get().as_bytes().to_vec();
+        assert_eq!(scalar_bytes(&encoded_turn1), scalar_bytes(&encoded_turn2));
+        assert_eq!(scalar_bytes(&encoded_turn2), scalar_bytes(&encoded_turn3));
+        assert_eq!(
+            scalar_bytes(&encoded_turn1),
+            br#"{"role":"user","content":"scalar prompt"}"#
+        );
+    }
+
+    #[test]
+    fn scalar_newest_tail_is_excluded_and_marker_falls_to_older_user() {
+        let mut messages = vec![
+            text_msg(Role::User, "m0", true),
+            text_msg(Role::User, "older user", false),
+            scalar_text_msg(Role::User, "scalar tail", false),
+        ];
+
+        let applied = apply_cc_cache_markers(&mut messages, 3, None).unwrap();
+
+        assert_eq!(applied, vec![(1, 0)]);
+        assert!(!has_cache_marker(&messages[2], 0));
+        assert!(has_cache_marker(&messages[1], 0));
+    }
+
+    #[test]
+    fn all_scalar_marker_candidates_are_excluded() {
+        let mut messages = vec![
+            scalar_text_msg(Role::User, "scalar m0", true),
+            scalar_text_msg(Role::User, "scalar tail", false),
+        ];
+
+        let applied = apply_cc_cache_markers(&mut messages, 2, None).unwrap();
+
+        assert!(applied.is_empty());
+        assert!(!has_cache_marker(&messages[0], 0));
+        assert!(!has_cache_marker(&messages[1], 0));
     }
 
     #[test]
