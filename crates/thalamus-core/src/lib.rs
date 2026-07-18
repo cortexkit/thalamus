@@ -73,7 +73,8 @@ pub use lineage_cohort::{
 pub use message_array::{replace_messages_array, MessageArrayError};
 pub use mid::{
     assign_mids, content_fingerprint, AssignedMid, AtomicCommandBind, HistoricalPin, MessageFps,
-    MidStore, PinnedMid,
+    MidLatencyMetricSnapshot, MidLatencySnapshot, MidLatencyStats, MidStore, PinnedMid,
+    MID_LATENCY_SAMPLE_CAP,
 };
 pub use outbound::{
     encoded_messages_cache_control_count, latest_message_cache_control,

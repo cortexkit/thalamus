@@ -46,8 +46,8 @@ use thalamus_core::{
     parse_listen_addr,
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
     run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
-    FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidStore,
-    PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker,
+    FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidLatencyStats,
+    MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker,
     TransformPipeline, TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
 };
 
@@ -317,6 +317,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         attach_epoch_check: Mutex::new(None),
         storage: Mutex::new(None),
         store_guard: Mutex::new(None),
+        mid_latency_stats: Mutex::new(None),
         transform_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
         instance_map: instance_map.clone(),
@@ -469,6 +470,8 @@ struct StatusView {
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
     store_guard: Mutex<Option<Arc<MidStore>>>,
+    /// Shared rolling resolve timings from the MID sidecar, filled when the store boots.
+    mid_latency_stats: Mutex<Option<MidLatencyStats>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
     /// per-outcome counters (rewritten / passthrough / unavailable / raw-only fence)
     /// that let a live drive prove the transform was reached. `None` when no
@@ -586,6 +589,12 @@ impl StatusView {
             .filter(|timestamp| *timestamp >= self.boot_started_at_ms);
         let storage = self.storage.lock().ok().and_then(|g| g.clone());
         let reduce = self.reduce_stats.snapshot();
+        let mid_latency = self
+            .mid_latency_stats
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|stats| serde_json::to_value(stats.snapshot()).unwrap_or_else(|_| json!({})));
         let ctx_commands = self
             .command_store
             .lock()
@@ -655,6 +664,7 @@ impl StatusView {
                 "descriptor_source": r.descriptor_source,
                 "error": r.error,
             })),
+            "mid_latency": mid_latency,
             // First-class value-leg (transform plane) liveness.
             "transform_configured": self.transform_configured,
             "transform_installed": self.value_leg.lock().ok().and_then(|g| *g)
@@ -765,6 +775,9 @@ where
     }
     if let Ok(mut slot) = status.store_guard.lock() {
         *slot = mid_store.clone();
+    }
+    if let Ok(mut slot) = status.mid_latency_stats.lock() {
+        *slot = mid_store.as_ref().map(|store| store.latency_stats());
     }
     if let Ok(mut slot) = status.command_store.lock() {
         *slot = command_store.clone();
@@ -1752,6 +1765,7 @@ mod tests {
             attach_epoch_check: Mutex::new(None),
             storage: Mutex::new(storage),
             store_guard: Mutex::new(None),
+            mid_latency_stats: Mutex::new(None),
             transform_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
             instance_map: None,
@@ -2103,6 +2117,7 @@ mod tests {
         let mids = Arc::new(MidStore::open(&descriptor).unwrap());
         let commands = Arc::new(DeferredCommandStore::from_shared(mids.shared_store()).unwrap());
         let status = status_with_storage(Some(boot(true, None)));
+        *status.mid_latency_stats.lock().unwrap() = Some(mids.latency_stats());
         *status.store_guard.lock().unwrap() = Some(mids);
         *status.command_store.lock().unwrap() = Some(commands);
         status
@@ -2288,6 +2303,42 @@ mod tests {
         );
         assert_eq!(snapshot["ctx_commands"]["current_boot"]["queued"], 1);
         assert!(snapshot["ctx_commands"]["snapshot_error"].is_null());
+    }
+
+    #[test]
+    fn status_snapshot_exposes_mid_latency_measurements() {
+        let status = status_with_commands("mid-latency-status");
+        let stats = status
+            .mid_latency_stats
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("MID stats are wired when the store boots");
+        for sample in 1..=100 {
+            stats.record(
+                std::time::Duration::from_micros(sample),
+                std::time::Duration::from_micros(sample * 2),
+            );
+        }
+
+        let snapshot = status.snapshot();
+        assert_eq!(
+            snapshot["mid_latency"]["resolve_lock_wait_us"]["p50_us"],
+            50
+        );
+        assert_eq!(
+            snapshot["mid_latency"]["resolve_lock_wait_us"]["p99_us"],
+            99
+        );
+        assert_eq!(
+            snapshot["mid_latency"]["resolve_lock_wait_us"]["max_us"],
+            100
+        );
+        assert_eq!(
+            snapshot["mid_latency"]["resolve_lock_wait_us"]["count"],
+            100
+        );
+        assert_eq!(snapshot["mid_latency"]["fence_us"]["p50_us"], 100);
     }
 
     #[test]

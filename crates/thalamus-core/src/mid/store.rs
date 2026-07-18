@@ -10,7 +10,14 @@
 //! survives across passes (the no-churn half of the contract) and retired
 //! ordinals are never reused (the no-reuse half).
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
 
 use cortexkit_store::{Migration, SqliteStore, StorageDescriptor, StoreError};
 use rusqlite::{types::Type, OptionalExtension};
@@ -46,6 +53,117 @@ pub struct AtomicCommandBind<'a> {
     pub project_root: &'a str,
     pub harness: &'a str,
     pub now_ms: i64,
+}
+
+/// Maximum number of recent samples retained for percentile calculation. The running
+/// count and maximum remain lifetime values even as old samples leave the ring.
+pub const MID_LATENCY_SAMPLE_CAP: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MidLatencyMetricSnapshot {
+    pub p50_us: u32,
+    pub p99_us: u32,
+    pub max_us: u32,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct MidLatencySnapshot {
+    pub resolve_lock_wait_us: MidLatencyMetricSnapshot,
+    pub fence_us: MidLatencyMetricSnapshot,
+}
+
+struct MidLatencyMetric {
+    samples: Mutex<VecDeque<u32>>,
+    count: AtomicU64,
+    max: AtomicU32,
+}
+
+impl Default for MidLatencyMetric {
+    fn default() -> Self {
+        Self {
+            samples: Mutex::new(VecDeque::with_capacity(MID_LATENCY_SAMPLE_CAP)),
+            count: AtomicU64::new(0),
+            max: AtomicU32::new(0),
+        }
+    }
+}
+
+impl MidLatencyMetric {
+    fn record(&self, sample: u32) {
+        if let Ok(mut samples) = self.samples.lock() {
+            if samples.len() == MID_LATENCY_SAMPLE_CAP {
+                samples.pop_front();
+            }
+            samples.push_back(sample);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.max.fetch_max(sample, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> MidLatencyMetricSnapshot {
+        let mut samples = self
+            .samples
+            .lock()
+            .map(|samples| samples.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        samples.sort_unstable();
+        let percentile = |percentage: usize| {
+            if samples.is_empty() {
+                return 0;
+            }
+            let rank = (samples.len() * percentage).div_ceil(100).max(1) - 1;
+            samples[rank]
+        };
+        MidLatencyMetricSnapshot {
+            p50_us: percentile(50),
+            p99_us: percentile(99),
+            max_us: self.max.load(Ordering::Relaxed),
+            count: self.count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct MidLatencyStatsInner {
+    resolve_lock_wait_us: MidLatencyMetric,
+    fence_us: MidLatencyMetric,
+}
+
+/// Shared rolling resolve-latency measurements exposed by `proxy.status`.
+#[derive(Clone)]
+pub struct MidLatencyStats {
+    inner: Arc<MidLatencyStatsInner>,
+}
+
+impl Default for MidLatencyStats {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(MidLatencyStatsInner {
+                resolve_lock_wait_us: MidLatencyMetric::default(),
+                fence_us: MidLatencyMetric::default(),
+            }),
+        }
+    }
+}
+
+impl MidLatencyStats {
+    pub fn record(&self, resolve_lock_wait: std::time::Duration, fence: std::time::Duration) {
+        self.inner
+            .resolve_lock_wait_us
+            .record(duration_us(resolve_lock_wait));
+        self.inner.fence_us.record(duration_us(fence));
+    }
+
+    pub fn snapshot(&self) -> MidLatencySnapshot {
+        MidLatencySnapshot {
+            resolve_lock_wait_us: self.inner.resolve_lock_wait_us.snapshot(),
+            fence_us: self.inner.fence_us.snapshot(),
+        }
+    }
+}
+
+fn duration_us(duration: std::time::Duration) -> u32 {
+    duration.as_micros().min(u32::MAX as u128) as u32
 }
 
 const MID_NAMESPACE: &str = "mid";
@@ -174,6 +292,7 @@ pub struct MidStore {
     store: Arc<SqliteStore>,
     /// Serializes durable lineage commit plus its immediately-following map publish.
     resolve_publish_lock: Mutex<()>,
+    latency_stats: MidLatencyStats,
 }
 
 impl MidStore {
@@ -190,12 +309,18 @@ impl MidStore {
         Ok(Self {
             store,
             resolve_publish_lock: Mutex::new(()),
+            latency_stats: MidLatencyStats::default(),
         })
     }
 
     /// Clone the leased store handle so another repository can share the same writer.
     pub fn shared_store(&self) -> Arc<SqliteStore> {
         Arc::clone(&self.store)
+    }
+
+    /// Clone the shared resolve-latency measurements for status reporting.
+    pub fn latency_stats(&self) -> MidLatencyStats {
+        self.latency_stats.clone()
     }
 
     /// Assign mids from the current messages' pre-computed content fingerprints
@@ -254,11 +379,16 @@ impl MidStore {
         command: Option<(&DeferredCommandStore, AtomicCommandBind<'_>)>,
         instance_publish: Option<(&InstanceMap, &str)>,
     ) -> Result<(ResolvedLineage, Option<BoundCommand>), StoreError> {
-        let _resolve_guard = self
+        let lock_wait_started = Instant::now();
+        let resolve_guard = self
             .resolve_publish_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (resolved, bound) = self.store.with_conn_fenced(|conn| {
+        let lock_wait = lock_wait_started.elapsed();
+        let fence_started = Instant::now();
+        // The connection-mutex wait is inside cortexkit-store's with_conn_fenced, so
+        // fence_us folds that wait into the one duration observable from this layer.
+        let fenced = self.store.with_conn_fenced(|conn| {
             let epoch = load_epoch(conn, session_id)?;
 
             let resolved = if let Some(agent_id) = agent_id {
@@ -340,7 +470,17 @@ impl MidStore {
             };
 
             Ok((resolved, bound))
-        })?;
+        });
+        let fence = fence_started.elapsed();
+
+        let (resolved, bound) = match fenced {
+            Ok(result) => result,
+            Err(error) => {
+                drop(resolve_guard);
+                self.latency_stats.record(lock_wait, fence);
+                return Err(error);
+            }
+        };
 
         if agent_id.is_none() {
             if let Some((map, token)) = instance_publish {
@@ -350,6 +490,8 @@ impl MidStore {
                 map.upsert_parent(token, &resolved.conversation_key, resolved.epoch, now_ms);
             }
         }
+        drop(resolve_guard);
+        self.latency_stats.record(lock_wait, fence);
         Ok((resolved, bound))
     }
 
@@ -586,6 +728,57 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn latency_snapshot_computes_percentiles_max_and_count() {
+        let stats = MidLatencyStats::default();
+        for sample in 1..=100 {
+            stats.record(
+                std::time::Duration::from_micros(sample),
+                std::time::Duration::from_micros(sample * 2),
+            );
+        }
+
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.resolve_lock_wait_us,
+            MidLatencyMetricSnapshot {
+                p50_us: 50,
+                p99_us: 99,
+                max_us: 100,
+                count: 100,
+            }
+        );
+        assert_eq!(snapshot.fence_us.p50_us, 100);
+        assert_eq!(snapshot.fence_us.p99_us, 198);
+        assert_eq!(snapshot.fence_us.max_us, 200);
+        assert_eq!(snapshot.fence_us.count, 100);
+    }
+
+    #[test]
+    fn latency_sample_ring_is_bounded_but_count_and_max_are_lifetime_values() {
+        let stats = MidLatencyStats::default();
+        for sample in 1..=(MID_LATENCY_SAMPLE_CAP as u32 + 7) {
+            stats.record(
+                std::time::Duration::from_micros(sample as u64),
+                std::time::Duration::ZERO,
+            );
+        }
+
+        let snapshot = stats.snapshot().resolve_lock_wait_us;
+        assert_eq!(snapshot.count, (MID_LATENCY_SAMPLE_CAP + 7) as u64);
+        assert_eq!(snapshot.max_us, (MID_LATENCY_SAMPLE_CAP + 7) as u32);
+        assert_eq!(
+            stats
+                .inner
+                .resolve_lock_wait_us
+                .samples
+                .lock()
+                .unwrap()
+                .len(),
+            MID_LATENCY_SAMPLE_CAP
+        );
     }
 
     #[test]

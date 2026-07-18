@@ -81,13 +81,25 @@ impl FailureSink {
             .and_then(|bytes| serde_json::from_slice::<FailureState>(&bytes).ok())
             .unwrap_or_default();
         let last_flush_at_ms = state.last_ok_at_ms.max(state.last_failure_at_ms);
-        Self {
+        let legacy_lkg_error = state
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.to_ascii_lowercase().contains("lkg"));
+        let mut sink = Self {
             path,
             state,
             last_flush_at_ms,
             #[cfg(test)]
             write_count: 0,
+        };
+        if legacy_lkg_error {
+            // The LKG subsystem was removed; this one-time migration retires its
+            // forensic residue so proxy.status and disk state stop surfacing a deleted
+            // subsystem error while preserving the failure history timestamps and count.
+            sink.state.last_error = None;
+            let _ = sink.flush();
         }
+        sink
     }
 
     /// The current in-memory state.
@@ -251,6 +263,56 @@ mod tests {
         let persisted = FailureSink::open(&path);
         assert_eq!(persisted.state().failure_count, 2);
         assert_eq!(persisted.state().last_error.as_deref(), Some("second"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_retires_legacy_lkg_error_without_resetting_failure_history() {
+        let path = tmp_path("legacy-lkg");
+        let prior = FailureState {
+            failure_count: 2,
+            last_error: Some("lkg store boot: lkg self-check read did not match write".into()),
+            last_failure_at_ms: Some(10),
+            last_ok_at_ms: Some(20),
+        };
+        std::fs::write(&path, serde_json::to_vec(&prior).unwrap()).unwrap();
+
+        let sink = FailureSink::open(&path);
+        assert_eq!(
+            sink.write_count, 1,
+            "the migration must rewrite the file once"
+        );
+        assert_eq!(sink.state().last_error, None);
+        assert_eq!(sink.state().failure_count, 2);
+        assert_eq!(sink.state().last_failure_at_ms, prior.last_failure_at_ms);
+        assert_eq!(sink.state().last_ok_at_ms, prior.last_ok_at_ms);
+
+        let persisted: FailureState =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.last_error, None);
+        assert_eq!(persisted.failure_count, 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_preserves_non_lkg_error_without_rewriting() {
+        let path = tmp_path("non-lkg");
+        let prior = FailureState {
+            failure_count: 3,
+            last_error: Some("transform_failed: provider returned invalid bytes".into()),
+            last_failure_at_ms: Some(30),
+            last_ok_at_ms: Some(40),
+        };
+        let encoded = serde_json::to_vec(&prior).unwrap();
+        std::fs::write(&path, &encoded).unwrap();
+
+        let sink = FailureSink::open(&path);
+        assert_eq!(
+            sink.write_count, 0,
+            "normal boots must not rewrite the file"
+        );
+        assert_eq!(sink.state(), &prior);
+        assert_eq!(std::fs::read(&path).unwrap(), encoded);
         let _ = std::fs::remove_file(&path);
     }
 
