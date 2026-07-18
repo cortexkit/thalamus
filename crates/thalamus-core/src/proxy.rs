@@ -559,7 +559,13 @@ async fn forward(
     let mut no_reduce_guidance = GuidanceMaterial::none();
     let mut requested_full_guidance = GuidanceMaterial::none();
     let mut primary_guidance = GuidanceMaterial::none();
-    let pipeline = state.pipeline.read().ok().and_then(|g| g.clone());
+    // Only the Messages API owns conversation transformation and guidance. Other
+    // endpoints can carry the same JSON shape but must remain byte-verbatim and stateless.
+    let pipeline = if method == hyper::Method::POST && parts.uri.path() == "/v1/messages" {
+        state.pipeline.read().ok().and_then(|g| g.clone())
+    } else {
+        None
+    };
     if let Some(pipeline) = pipeline.as_ref() {
         if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
             // `body_json` was parsed directly from `body_bytes`, and the downstream decoder
@@ -1764,6 +1770,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_tokens_bypasses_transform_guidance_and_forwards_verbatim() {
+        use crate::{
+            pipeline::TransformPipeline,
+            transform::{Transform, TransformInput, TransformOutcome, TransformResult},
+        };
+        use async_trait::async_trait;
+        use hyper::body::Incoming;
+        use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Default)]
+        struct UpstreamRecord(Arc<StdMutex<Option<(String, Vec<u8>)>>>);
+
+        let upstream_record = UpstreamRecord::default();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let record_for_server = upstream_record.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let record = record_for_server.clone();
+                async move {
+                    let path = req
+                        .uri()
+                        .path_and_query()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    *record.0.lock().unwrap() = Some((path, body.to_vec()));
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"input_tokens":123}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        struct CountingRewrite(Arc<AtomicUsize>);
+        #[async_trait]
+        impl Transform for CountingRewrite {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let rewritten = String::from_utf8(input.body.clone())
+                    .unwrap()
+                    .replace(r#""content":"hi""#, r#""content":"rewritten""#)
+                    .into_bytes();
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(rewritten),
+                    conversation_key: Some("sess-count".to_string()),
+                    resolved_conversation_key: Some("sess-count".to_string()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                }
+            }
+        }
+
+        struct CountingGuidance(Arc<AtomicUsize>);
+        #[async_trait]
+        impl GuidanceProvider for CountingGuidance {
+            async fn resolve_guidance(
+                &self,
+                _session_id: &str,
+                _project_root: Option<&str>,
+                _variant: crate::GuidanceVariant,
+            ) -> GuidanceMaterial {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                GuidanceMaterial {
+                    hash16: "0123456789abcdef".to_string(),
+                    block: Some(br#"{"type":"text","text":"guidance"}"#.to_vec()),
+                }
+            }
+        }
+
+        let transform_calls = Arc::new(AtomicUsize::new(0));
+        let pipeline = Arc::new(TransformPipeline::new(Box::new(CountingRewrite(
+            Arc::clone(&transform_calls),
+        ))));
+        let pipeline_slot = empty_pipeline_slot();
+        *pipeline_slot.write().unwrap() = Some(pipeline);
+
+        let guidance_calls = Arc::new(AtomicUsize::new(0));
+        let guidance_slot = empty_guidance_slot();
+        *guidance_slot.write().unwrap() =
+            Some(Arc::new(CountingGuidance(Arc::clone(&guidance_calls))));
+
+        let failure_dir = temp_capture_dir("count-tokens-passthrough");
+        let upstream = Upstream::http_loopback(upstream_port);
+        let state = ProxyState {
+            upstream: upstream.clone(),
+            client: build_upstream_client(&upstream),
+            capture: CaptureSink::disabled(),
+            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
+            pipeline: pipeline_slot,
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+            guidance: guidance_slot,
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            response_observations: ResponseObservationStore::new(),
+        };
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-count\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            raw_body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(raw_body).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        assert!(
+            String::from_utf8_lossy(&response).contains("input_tokens"),
+            "the upstream response must reach the client"
+        );
+        assert_eq!(transform_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(guidance_calls.load(Ordering::Relaxed), 0);
+        let (upstream_path, upstream_body) = upstream_record
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upstream received count_tokens request");
+        assert_eq!(upstream_path, "/v1/messages/count_tokens?beta=true");
+        assert_eq!(upstream_body, raw_body);
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+        let _ = fs::remove_dir_all(failure_dir);
+    }
+
+    #[tokio::test]
     async fn rewritten_upstream_400_retries_once_with_raw_body() {
         use crate::{
             pipeline::TransformPipeline,
@@ -1930,7 +2096,7 @@ data: {"type":"message_stop"}
 
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
-            "POST /v1/messages HTTP/1.1\r\n\
+            "POST /v1/messages?beta=true HTTP/1.1\r\n\
              Host: api.anthropic.com\r\n\
              X-Claude-Code-Session-Id: sess-retry\r\n\
              Content-Type: application/json\r\n\
@@ -1956,6 +2122,10 @@ data: {"type":"message_stop"}
             bodies.len(),
             2,
             "expected rewritten then raw upstream calls"
+        );
+        assert!(
+            String::from_utf8_lossy(&bodies[0]).contains(r#""content":"rewritten""#),
+            "a query string must not prevent /v1/messages transformation"
         );
         assert_ne!(bodies[0], expected_raw_retry);
         assert_eq!(bodies[1], expected_raw_retry);
