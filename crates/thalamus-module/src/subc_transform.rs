@@ -533,6 +533,42 @@ impl SubcTransform {
     }
 }
 
+fn take_wire_conversation(
+    body: &[u8],
+    mut decoded_messages: Vec<CkMessage>,
+) -> Result<Vec<CkMessage>, String> {
+    let root: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| format!("parse request body: {error}"))?;
+    let wire_len = root
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .ok_or_else(|| "request body has no messages array".to_string())?;
+    let projection_len = decoded_messages
+        .len()
+        .checked_sub(wire_len)
+        .ok_or_else(|| {
+            format!(
+                "decoded message count {} is smaller than wire message count {wire_len}",
+                decoded_messages.len()
+            )
+        })?;
+
+    // Broca prepends the top-level system projection, then appends exactly one CK
+    // message per wire array element. Count from the raw array so a wire System role
+    // can never be mistaken for part of the prepended projection. The prefix must be
+    // all-System; otherwise decoder cardinality drift could silently shift every MID.
+    if let Some(index) = decoded_messages[..projection_len]
+        .iter()
+        .position(|message| message.role != Role::System)
+    {
+        return Err(format!(
+            "projection prefix contains a non-system message at index {index}"
+        ));
+    }
+    Ok(decoded_messages.split_off(projection_len))
+}
+
 #[async_trait]
 impl Transform for SubcTransform {
     async fn apply(&self, input: &TransformInput) -> TransformResult {
@@ -565,13 +601,24 @@ impl Transform for SubcTransform {
             Err(e) => return degrade(TransformOutcome::Unavailable(format!("decode: {e}"))),
         };
 
-        // 2. strip the leading Role::System run decode prepends — submit
-        //    conversation messages only (1:1 with the wire messages array).
-        let mut conversation: Vec<CkMessage> = decoded
-            .messages
-            .into_iter()
-            .skip_while(|m| m.role == Role::System)
-            .collect();
+        // 2. Remove exactly the top-level system projection the decoder prepends,
+        //    leaving a 1:1 copy of the raw wire messages array.
+        let mut conversation = match take_wire_conversation(&input.body, decoded.messages) {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                return degrade(TransformOutcome::RawOnlyFence(format!(
+                    "separate top-level system projection: {error}"
+                )))
+            }
+        };
+        if conversation
+            .first()
+            .is_some_and(|message| message.role == Role::System)
+        {
+            return degrade(TransformOutcome::RawOnlyFence(
+                "wire messages lead with a system message".to_string(),
+            ));
+        }
 
         // 2b. Strip transport-layer cache directives before submitting: a directive
         //    like Claude Code's cache_control moves between turns, and magic-context
@@ -2257,6 +2304,121 @@ mod tests {
         assert!(
             matches!(&outcome, TransformOutcome::RawOnlyFence(reason) if reason.contains("without coverage_ordinal")),
             "an unanchored boundary must fence, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_leading_system_fences_instead_of_being_deleted() {
+        let (transform, _, _) = transform_for_apply_test(
+            "wire-leading-system",
+            MockTransformMode::Healthy { row_version: 1 },
+            RowVersionTracker::default(),
+            None,
+        );
+        let input = TransformInput {
+            body: br#"{
+                "model": "claude-sonnet-4-5",
+                "system": "- Primary working directory: /tmp/project",
+                "messages": [
+                    {"role": "system", "content": "must survive"},
+                    {"role": "user", "content": "hello"}
+                ]
+            }"#
+            .to_vec(),
+            session_id: "session-wire-leading-system".into(),
+            agent_id: None,
+            project_root: Some("/tmp/project".into()),
+            guidance_hash16: "0".into(),
+            tool_present: false,
+            request_stamp: None,
+            instance_token: None,
+        };
+
+        let result = transform.apply(&input).await;
+        assert!(matches!(
+            result.outcome,
+            TransformOutcome::RawOnlyFence(ref reason)
+                if reason.contains("wire messages lead with a system message")
+        ));
+    }
+
+    #[test]
+    fn non_system_projection_prefix_fails_closed_on_decoder_cardinality_drift() {
+        let body = br#"{"messages":[{"role":"user","content":"wire"}]}"#;
+        let simulated_split = vec![
+            text(Role::User, "unexpected split head", false),
+            text(Role::User, "wire", false),
+        ];
+
+        let error = take_wire_conversation(body, simulated_split).unwrap_err();
+        assert!(error.contains("projection prefix contains a non-system message"));
+    }
+
+    #[test]
+    fn exact_projection_strip_preserves_normal_wire_conversation() {
+        let wire = br#"{
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": "base system prompt"},
+                {"type": "text", "text": "- Primary working directory: /tmp/project"}
+            ],
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "system", "content": "system-reminder text"},
+                {"role": "assistant", "content": "hi"}
+            ]
+        }"#;
+        let decoded = anthropic_decode::decode(wire).expect("normal wire shape must decode");
+        let legacy_conversation: Vec<CkMessage> = decoded
+            .messages
+            .clone()
+            .into_iter()
+            .skip_while(|message| message.role == Role::System)
+            .collect();
+        let exact_conversation = take_wire_conversation(wire, decoded.messages)
+            .expect("projection count must separate the wire array");
+        assert_eq!(exact_conversation, legacy_conversation);
+
+        let fingerprints = |messages: &[CkMessage]| {
+            messages
+                .iter()
+                .map(|message| thalamus_core::MessageFps {
+                    content_fp: content_fingerprint_ck(message),
+                    identity_fp: Some(identity_fingerprint_ck(message)),
+                })
+                .collect::<Vec<_>>()
+        };
+        let legacy_fingerprints = fingerprints(&legacy_conversation);
+        let exact_fingerprints = fingerprints(&exact_conversation);
+        assert_eq!(exact_fingerprints, legacy_fingerprints);
+
+        let legacy_assignment =
+            thalamus_core::assign_mids(&[], &[], &legacy_fingerprints, 0).unwrap();
+        let exact_assignment =
+            thalamus_core::assign_mids(&[], &[], &exact_fingerprints, 0).unwrap();
+        assert_eq!(exact_assignment.assigned, legacy_assignment.assigned);
+
+        let legacy_submitted = legacy_conversation
+            .iter()
+            .zip(&legacy_assignment.assigned)
+            .map(|(ck, assigned)| WireMessage {
+                mid: assigned.mid.clone(),
+                ordinal: assigned.ordinal,
+                ck,
+            })
+            .collect::<Vec<_>>();
+        let exact_submitted = exact_conversation
+            .iter()
+            .zip(&exact_assignment.assigned)
+            .map(|(ck, assigned)| WireMessage {
+                mid: assigned.mid.clone(),
+                ordinal: assigned.ordinal,
+                ck,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_value(exact_submitted).unwrap(),
+            serde_json::to_value(legacy_submitted).unwrap()
         );
     }
 
