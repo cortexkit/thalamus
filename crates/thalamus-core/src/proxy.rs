@@ -735,11 +735,6 @@ async fn forward(
         &forward_bytes,
         primary_guidance.block.as_deref(),
     ));
-    let raw_retry_bytes = Bytes::from(append_guidance_to_body(
-        &body_bytes,
-        no_reduce_guidance.block.as_deref(),
-    ));
-
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
     // the exact bytes we send (a transform changes the length).
@@ -808,6 +803,10 @@ async fn forward(
         .as_ref()
         .is_some_and(|p| p.outcome_label == "rewritten" && matches!(status, 400 | 422));
     if should_raw_retry {
+        let raw_retry_bytes = Bytes::from(append_guidance_to_body(
+            &body_bytes,
+            no_reduce_guidance.block.as_deref(),
+        ));
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(
                 "upstream rejected rewritten body with {status}; retrying once with original bytes"
@@ -1433,6 +1432,21 @@ mod tests {
     }
 
     #[test]
+    fn raw_retry_body_is_built_only_inside_retry_branch() {
+        let source = include_str!("proxy.rs");
+        let retry_branch = source.find("if should_raw_retry {").unwrap();
+        let construction = source
+            .find("let raw_retry_bytes = Bytes::from(append_guidance_to_body(")
+            .unwrap();
+        let retry_request = source
+            .find(".request(build_upstream(raw_retry_bytes.clone())?)")
+            .unwrap();
+
+        assert!(retry_branch < construction);
+        assert!(construction < retry_request);
+    }
+
+    #[test]
     fn context_limit_uses_configured_default_without_1m_beta() {
         // A normal 200k session: the configured (167k) denominator, not 1M.
         let betas = "claude-code-20250219,oauth-2025-04-20,mid-conversation-system-2026-04-07";
@@ -1804,6 +1818,22 @@ mod tests {
             }
         });
 
+        struct FixedGuidance;
+        #[async_trait]
+        impl GuidanceProvider for FixedGuidance {
+            async fn resolve_guidance(
+                &self,
+                _session_id: &str,
+                _project_root: Option<&str>,
+                _variant: crate::GuidanceVariant,
+            ) -> GuidanceMaterial {
+                GuidanceMaterial {
+                    hash16: "0123456789abcdef".to_string(),
+                    block: Some(br#"{"type":"text","text":"no reduce"}"#.to_vec()),
+                }
+            }
+        }
+
         struct RewriteOnce(crate::RowVersionTracker);
         #[async_trait]
         impl Transform for RewriteOnce {
@@ -1831,9 +1861,13 @@ mod tests {
         *slot.write().unwrap() = Some(pipeline);
 
         let capture_dir = temp_capture_dir("retry-proxy");
-        let raw_body = br#"{"model":"m","system":"Primary working directory: /w/p","messages":[{"role":"user","content":"hi"}]}"#;
+        let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let no_reduce_block = br#"{"type":"text","text":"no reduce"}"#;
+        let expected_raw_retry = append_guidance_to_body(raw_body, Some(no_reduce_block));
         let response_observations = ResponseObservationStore::new();
         assert_eq!(response_observations.begin_request("sess-retry", 1), None);
+        let guidance = empty_guidance_slot();
+        *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
         let state = ProxyState {
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
@@ -1847,7 +1881,7 @@ mod tests {
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
+            guidance,
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
@@ -1889,8 +1923,8 @@ mod tests {
             2,
             "expected rewritten then raw upstream calls"
         );
-        assert_ne!(bodies[0], raw_body.to_vec());
-        assert_eq!(bodies[1], raw_body.to_vec());
+        assert_ne!(bodies[0], expected_raw_retry);
+        assert_eq!(bodies[1], expected_raw_retry);
         assert_eq!(
             *gate_was_held.lock().unwrap(),
             vec![true, true],
