@@ -916,6 +916,37 @@ fn validate_surface_metadata(
     }
 }
 
+fn splice_reencoded_marker_anchors(
+    mut marker_free_encoded: Vec<Box<serde_json::value::RawValue>>,
+    rendered: &[CkMessage],
+    applied_markers: &[(usize, usize)],
+) -> Result<
+    Vec<Box<serde_json::value::RawValue>>,
+    broca_provider::families::anthropic_encode::EncodeError,
+> {
+    for (position, &(message_index, _)) in applied_markers.iter().enumerate() {
+        if applied_markers[..position]
+            .iter()
+            .any(|(prior_index, _)| *prior_index == message_index)
+        {
+            continue;
+        }
+
+        // The Anthropic encoder maps each message independently; its enumerated index is
+        // used only in errors. Marker planning mutates only the reported message indices
+        // and never shifts them, so unchanged RawValues remain exact and replacing each
+        // distinct anchor with its one-message encoding is byte-identical to re-encoding
+        // the complete array.
+        let mut encoded_anchor = broca_provider::families::anthropic_encode::encode_messages(
+            std::slice::from_ref(&rendered[message_index]),
+        )?;
+        marker_free_encoded[message_index] = encoded_anchor
+            .pop()
+            .expect("one input message always produces one encoded message");
+    }
+    Ok(marker_free_encoded)
+}
+
 /// Resolve Magic Context's response into a complete provider-facing messages array.
 ///
 /// Every healthy response carries the full canonical CK output, including no-fold
@@ -1064,18 +1095,15 @@ fn plan_outcome(
         }
     };
 
-    let encoded = if applied_markers.is_empty() {
-        marker_free_encoded
-    } else {
-        match broca_provider::families::anthropic_encode::encode_messages(&rendered) {
+    let encoded =
+        match splice_reencoded_marker_anchors(marker_free_encoded, &rendered, &applied_markers) {
             Ok(messages) => messages,
             Err(error) => {
                 return TransformOutcome::RawOnlyFence(format!(
                     "encode full CK messages after marker plan: {error}"
                 ))
             }
-        }
-    };
+        };
     let bytes = match thalamus_core::replace_messages_array(body, &encoded) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1473,6 +1501,61 @@ mod tests {
             .map(|i| format!(r#"{{"role":"user","content":"m{i}"}}"#))
             .collect();
         format!(r#"{{"messages":[{}],"system":"s"}}"#, msgs.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn marker_anchor_splice_matches_full_array_encode_byte_for_byte() {
+        let mut rendered = vec![
+            text(Role::User, "m0", true),
+            text(Role::Assistant, "unchanged scalar", false),
+            text(Role::User, "newest user tail", false),
+        ];
+        rendered[1]
+            .provider_extras
+            .entry("anthropic".to_string())
+            .or_default()
+            .insert("content_form".to_string(), serde_json::json!("scalar"));
+
+        let marker_free_encoded =
+            broca_provider::families::anthropic_encode::encode_messages(&rendered).unwrap();
+        let applied_markers = apply_cc_cache_markers(&mut rendered, 2, None).unwrap();
+        assert_eq!(applied_markers, vec![(2, 0), (0, 0)]);
+
+        let full_reencode =
+            broca_provider::families::anthropic_encode::encode_messages(&rendered).unwrap();
+        let spliced =
+            splice_reencoded_marker_anchors(marker_free_encoded, &rendered, &applied_markers)
+                .unwrap();
+        let full_bytes: Vec<&[u8]> = full_reencode
+            .iter()
+            .map(|message| message.get().as_bytes())
+            .collect();
+        let spliced_bytes: Vec<&[u8]> = spliced
+            .iter()
+            .map(|message| message.get().as_bytes())
+            .collect();
+        assert_eq!(spliced_bytes, full_bytes);
+    }
+
+    #[test]
+    fn empty_marker_plan_returns_original_encoded_messages() {
+        let mut rendered = vec![text(Role::User, "no marker budget", false)];
+        let marker_free_encoded =
+            broca_provider::families::anthropic_encode::encode_messages(&rendered).unwrap();
+        let original_ptrs: Vec<*const serde_json::value::RawValue> = marker_free_encoded
+            .iter()
+            .map(|message| message.as_ref() as *const _)
+            .collect();
+        let applied_markers = apply_cc_cache_markers(&mut rendered, 4, None).unwrap();
+        assert!(applied_markers.is_empty());
+
+        let encoded =
+            splice_reencoded_marker_anchors(marker_free_encoded, &rendered, &applied_markers)
+                .unwrap();
+        assert!(original_ptrs
+            .iter()
+            .zip(&encoded)
+            .all(|(original, message)| std::ptr::eq(*original, message.as_ref())));
     }
 
     fn surface_response(
