@@ -37,6 +37,12 @@ import sys
 
 RIG_ROOT = os.path.expanduser("~/.local/share/cortexkit/ckdev-rig")
 
+# The rig lays its module data out XDG-style under `data/`, so the gateway's
+# capture and state directories are nested rather than sitting directly beneath
+# the rig root. `data/cortexkit/thalamus` is a different directory holding the
+# SQLite store and its lease, and is deliberately not read here.
+RIG_DATA_SUBDIR = os.path.join("data", "thalamus")
+
 # A fenced pass forwards the conversation Claude Code just sent. It is NOT a
 # byte-identical copy of the received request: foundational guidance is appended
 # to the top-level `system` array on every forward, including degraded ones, so
@@ -359,9 +365,18 @@ def main():
     sub.add_parser("skeletons").set_defaults(func=cmd_skeletons)
 
     args = parser.parse_args()
-    args.captures = args.captures or os.path.join(args.rig_root, "aiproxy-dump")
-    args.state_dir = args.state_dir or os.path.join(args.rig_root, "aiproxy-state")
+    data_root = os.path.join(args.rig_root, RIG_DATA_SUBDIR)
+    args.captures = args.captures or os.path.join(data_root, "aiproxy-dump")
+    args.state_dir = args.state_dir or os.path.join(data_root, "aiproxy-state")
     args.connection = args.connection or os.path.join(args.rig_root, "run", "subc-connection.json")
+
+    # Fail loudly on a bad path rather than reporting an empty but passing run:
+    # a mistyped root would otherwise look indistinguishable from a drive step
+    # that legitimately produced no evidence.
+    for label, path in (("capture directory", args.captures), ("state directory", args.state_dir)):
+        if not os.path.isdir(path):
+            print(f"error: {label} not found: {path}", file=sys.stderr)
+            return 2
 
     args.func(args)
 
