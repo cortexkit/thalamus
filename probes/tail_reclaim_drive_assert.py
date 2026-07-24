@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Assertion harness for the tail_reclaim joint drive.
+
+Magic Context owns every induction in this drive (deploying the flip binary,
+stopping its own module to force a transport fence, and serving a corrupted
+response to force an integrity fence). Thalamus owns every assertion, and this
+script is that half: it reads only Thalamus-side evidence that already exists on
+disk, so nothing here can perturb the run it is measuring.
+
+Evidence sources, all written by the gateway during normal operation:
+  - the per-turn decision log (JSONL), for each pass's recorded outcome;
+  - the capture directory, for the exact bytes received and forwarded;
+  - proxy.status over the management surface, for the attach-time epoch belt.
+
+Subcommands map onto the agreed drive card:
+  skew       precondition for assertion 1: the belt must SEE Magic Context's
+             profile-epoch bump and must NOT disable the transform over it.
+  control    staging step 3.5: prove the drive-fault build with its fault arm
+             unset is wire-identical to the deploy candidate, so a later
+             byte-identity failure can only mean recovery is broken.
+  arc        the fence/recover assertions: classify each pass, require fenced
+             passes to forward the conversation unmodified, and require the
+             recovery pass to reproduce the pre-fence projection byte for byte.
+  skeletons  assertion 2 support: locate reduction placeholders in forwarded
+             bytes to confirm they survive the encoder.
+
+Read-only. Every check prints PASS/FAIL/INFO and the exit status is non-zero if
+any assertion failed, so this can gate a drive step directly.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+RIG_ROOT = os.path.expanduser("~/.local/share/cortexkit/ckdev-rig")
+
+# A fenced pass forwards the conversation Claude Code just sent. It is NOT a
+# byte-identical copy of the received request: foundational guidance is appended
+# to the top-level `system` array on every forward, including degraded ones, so
+# the wire never oscillates on transform health. The invariant that actually
+# holds on a fenced pass is therefore about `messages` alone.
+PLACEHOLDER = "[dropped "
+
+failures = []
+checks = 0
+
+
+def check(ok, label, detail=""):
+    global checks
+    checks += 1
+    if ok:
+        print(f"  PASS  {label}")
+    else:
+        print(f"  FAIL  {label}")
+        if detail:
+            print(f"        {detail}")
+        failures.append(label)
+    return ok
+
+
+def info(label, detail=""):
+    print(f"  INFO  {label}")
+    if detail:
+        print(f"        {detail}")
+
+
+def load_json(path):
+    with open(path, "rb") as handle:
+        return json.load(handle)
+
+
+def messages_of(path):
+    """The `messages` array of a captured body, or None if unparseable.
+
+    Capture directories also hold non-JSON bodies (liveness probes, and any
+    request forwarded verbatim on a non-/v1/messages path), so callers must
+    tolerate a miss rather than treating it as evidence.
+    """
+    try:
+        return load_json(path).get("messages")
+    except Exception:
+        return None
+
+
+def system_of(path):
+    try:
+        return load_json(path).get("system")
+    except Exception:
+        return None
+
+
+def decision_rows(state_dir, boot=None):
+    """Every decision row for one boot, oldest first.
+
+    Each boot writes its own file, so the newest file is the live boot unless a
+    specific one is named.
+    """
+    directory = os.path.join(state_dir, "decisions")
+    files = sorted(
+        (os.path.join(directory, name) for name in os.listdir(directory)),
+        key=os.path.getmtime,
+    )
+    if boot:
+        files = [path for path in files if boot in path]
+    elif files:
+        files = files[-1:]
+    rows = []
+    for path in files:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    rows.append(json.loads(line))
+    return rows
+
+
+def query_status(connection, module):
+    out = subprocess.run(
+        [
+            "./target/release/examples/subc-query",
+            connection,
+            "management",
+            module,
+            '{"method":"proxy.status"}',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"subc-query failed: {out.stderr.strip() or out.stdout.strip()}")
+    parsed = json.loads(out.stdout)
+    return parsed.get("result", parsed)
+
+
+def cmd_skew(args):
+    """Assertion 1 precondition.
+
+    Two things must be true at once, and only together do they prove the belt is
+    working: it must report the epoch difference (so we know it observed the
+    bump) while keeping the transform installed (so we know a pure value skew
+    does not take the value leg down).
+    """
+    print("== assertion 1 precondition: attach-epoch belt ==")
+    status = query_status(args.connection, args.module)
+    attach = status.get("attach_epoch_check") or {}
+    detail = attach.get("detail") or ""
+
+    check(
+        attach.get("status") == "value_skew",
+        "attach_epoch_check reports value_skew",
+        f"got status={attach.get('status')!r} detail={detail!r}",
+    )
+    check(
+        "profile_epoch" in detail,
+        "skew names profile_epoch",
+        f"detail={detail!r}",
+    )
+    check(
+        status.get("value_leg") == "installed",
+        "value leg stayed installed through the skew",
+        f"value_leg={status.get('value_leg')!r}",
+    )
+    check(
+        status.get("transform_installed") is True,
+        "transform still installed",
+        f"transform_installed={status.get('transform_installed')!r}",
+    )
+    info("full attach detail", detail)
+
+
+def cmd_control(args):
+    """Staging step 3.5.
+
+    Compares the exact bytes forwarded for the same logical pass under the two
+    builds. This is deliberately an observation of the artifacts rather than a
+    restatement of Magic Context's pinning test: the test proves the source
+    property, this proves the wire the later assertions are written against.
+    """
+    print("== staging 3.5: build control (deploy candidate vs drive-fault, fault unset) ==")
+    deploy = os.path.join(args.captures, f"{args.deploy_exchange}-fwd-body")
+    fault = os.path.join(args.captures, f"{args.fault_exchange}-fwd-body")
+
+    for path in (deploy, fault):
+        if not os.path.exists(path):
+            check(False, f"capture present: {os.path.basename(path)}", f"missing {path}")
+            return
+
+    deploy_messages = messages_of(deploy)
+    fault_messages = messages_of(fault)
+    check(
+        deploy_messages is not None and fault_messages is not None,
+        "both control captures parse as JSON",
+    )
+    check(
+        deploy_messages == fault_messages,
+        "forwarded messages identical across builds",
+        "the drive-fault build diverges from the deploy candidate with its fault "
+        "arm unset; a later byte-identity failure would be ambiguous until fixed",
+    )
+    check(
+        system_of(deploy) == system_of(fault),
+        "forwarded system array identical across builds",
+    )
+
+
+def cmd_arc(args):
+    """The fence/recover assertions, over one contiguous run of exchanges.
+
+    Fenced passes are identified from the decision log rather than inferred from
+    the bytes, so a pass that merely looks unmodified cannot be mistaken for a
+    fence. Three properties are asserted: fenced passes forward the current
+    conversation unmodified, at least one fence actually occurred (otherwise the
+    induction silently failed and the whole arc is vacuous), and the recovery
+    pass reproduces the pre-fence projection exactly.
+    """
+    print("== fence arc: raw forward, honest attribution, byte-identical reapply ==")
+    rows = decision_rows(args.state_dir, args.boot)
+    if not rows:
+        check(False, "decision rows present for this boot")
+        return
+
+    window = [
+        row
+        for row in rows
+        if args.first <= row.get("exchange_id", -1) <= args.last
+    ]
+    if not window:
+        check(False, f"decision rows in exchange range {args.first}..{args.last}")
+        return
+
+    info(f"{len(window)} passes in range {args.first}..{args.last}")
+    for row in window:
+        info(
+            f"  ex{row.get('exchange_id')} outcome={row.get('outcome')}",
+            f"reason={row.get('reason')!r} fill={row.get('fill_pct'):.1f}%"
+            if isinstance(row.get("fill_pct"), (int, float))
+            else f"reason={row.get('reason')!r}",
+        )
+
+    fenced = [row for row in window if row.get("outcome") != "rewritten"]
+    healthy = [row for row in window if row.get("outcome") == "rewritten"]
+
+    # Without this the arc proves nothing: an induction that never landed would
+    # leave every pass healthy and every downstream assertion trivially true.
+    check(
+        len(fenced) >= 1,
+        "at least one pass actually fenced (induction landed)",
+        "no non-rewritten outcome in range; the fence never occurred",
+    )
+    if args.expect_fenced:
+        check(
+            len(fenced) == args.expect_fenced,
+            f"exactly {args.expect_fenced} fenced pass(es)",
+            f"found {len(fenced)}: {[row.get('exchange_id') for row in fenced]}",
+        )
+
+    for row in fenced:
+        exchange = row.get("exchange_id")
+        check(
+            row.get("outcome") in ("raw_only_fence", "passthrough", "unavailable"),
+            f"ex{exchange} attributed as a fence, not a transform success",
+            f"outcome={row.get('outcome')!r}",
+        )
+        received = os.path.join(args.captures, f"{exchange}-req-body")
+        forwarded = os.path.join(args.captures, f"{exchange}-fwd-body")
+        if not (os.path.exists(received) and os.path.exists(forwarded)):
+            check(False, f"ex{exchange} captures present")
+            continue
+        received_messages = messages_of(received)
+        forwarded_messages = messages_of(forwarded)
+        check(
+            received_messages is not None and forwarded_messages is not None,
+            f"ex{exchange} bodies parse",
+        )
+        # The conversation must reach the provider exactly as Claude Code sent
+        # it. Guidance rides in `system`, so `messages` is the honest comparison.
+        check(
+            received_messages == forwarded_messages,
+            f"ex{exchange} forwarded the current conversation unmodified",
+            "fenced pass altered `messages`; it must forward what Claude Code sent",
+        )
+        forwarded_text = json.dumps(forwarded_messages)
+        check(
+            PLACEHOLDER not in forwarded_text,
+            f"ex{exchange} carries no reduction placeholder",
+            "a fenced pass showed a mutation; Claude Code rebuilds from its own "
+            "array, so mutations must exist only in the applied projection",
+        )
+
+    if args.reapply_baseline and healthy:
+        recovery = healthy[-1]
+        exchange = recovery.get("exchange_id")
+        baseline = os.path.join(args.captures, f"{args.reapply_baseline}-fwd-body")
+        after = os.path.join(args.captures, f"{exchange}-fwd-body")
+        if os.path.exists(baseline) and os.path.exists(after):
+            check(
+                messages_of(baseline) == messages_of(after),
+                f"recovery ex{exchange} reproduces pre-fence projection byte for byte",
+                "durable state did not carry the mutation across the outage",
+            )
+        else:
+            check(False, "reapply baseline and recovery captures present")
+
+
+def cmd_skeletons(args):
+    """Assertion 2 support: reduction placeholders survive the encoder."""
+    print("== reduction placeholders in forwarded bytes ==")
+    found = []
+    for name in sorted(os.listdir(args.captures)):
+        if not name.endswith("-fwd-body"):
+            continue
+        path = os.path.join(args.captures, name)
+        messages = messages_of(path)
+        if messages is None:
+            continue
+        text = json.dumps(messages)
+        count = text.count(PLACEHOLDER)
+        if count:
+            found.append((name.split("-")[0], count))
+    if found:
+        for exchange, count in found:
+            info(f"ex{exchange}: {count} placeholder(s)")
+    check(bool(found), "at least one forwarded body carries a reduction placeholder")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rig-root", default=RIG_ROOT)
+    parser.add_argument("--captures", default=None)
+    parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--connection", default=None)
+    parser.add_argument("--module", default="thalamus")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("skew").set_defaults(func=cmd_skew)
+
+    control = sub.add_parser("control")
+    control.add_argument("--deploy-exchange", required=True)
+    control.add_argument("--fault-exchange", required=True)
+    control.set_defaults(func=cmd_control)
+
+    arc = sub.add_parser("arc")
+    arc.add_argument("--first", type=int, required=True)
+    arc.add_argument("--last", type=int, required=True)
+    arc.add_argument("--boot", default=None)
+    arc.add_argument("--expect-fenced", type=int, default=None)
+    arc.add_argument(
+        "--reapply-baseline",
+        default=None,
+        help="exchange id of the healthy pass before the fence, compared against "
+        "the last healthy pass in range",
+    )
+    arc.set_defaults(func=cmd_arc)
+
+    sub.add_parser("skeletons").set_defaults(func=cmd_skeletons)
+
+    args = parser.parse_args()
+    args.captures = args.captures or os.path.join(args.rig_root, "aiproxy-dump")
+    args.state_dir = args.state_dir or os.path.join(args.rig_root, "aiproxy-state")
+    args.connection = args.connection or os.path.join(args.rig_root, "run", "subc-connection.json")
+
+    args.func(args)
+
+    print()
+    if failures:
+        print(f"RESULT: {len(failures)} of {checks} checks FAILED")
+        for label in failures:
+            print(f"  - {label}")
+        return 1
+    print(f"RESULT: all {checks} checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
