@@ -65,6 +65,17 @@ pub const PROFILE_EPOCH: u32 = 1;
 pub const EXPECTED_TAGGER_EPOCH: u32 = 3;
 /// Frozen opaque client-prefix member. Do not change this when the status pin changes.
 const LEGACY_RENDER_CONFIG_TF: u32 = 1;
+/// Frozen opaque client-prefix member, mirroring `LEGACY_RENDER_CONFIG_TF`.
+///
+/// The wire `pe` member and the off-wire [`PROFILE_EPOCH`] status pin are deliberately
+/// separate constants even though they currently hold the same value. `render_config` is
+/// an input to Magic Context's fold discipline, so changing any member forces a hard fold;
+/// Magic Context ALSO self-coordinates one hard fold internally whenever it bumps its own
+/// profile epoch. Were the wire member to track the status pin, raising the pin to match a
+/// Magic Context bump would move `pe` on the wire and force a SECOND, redundant fold on
+/// every live session. Keeping the wire member frozen means the status pin can be raised
+/// to clear an attach-time value skew without emitting a single different request byte.
+const LEGACY_RENDER_CONFIG_PE: u32 = 1;
 pub const MEMORY_RENDER_EPOCH: u32 = 2;
 pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 
@@ -83,8 +94,8 @@ pub fn build_render_config(guidance_hash16: &str, tool_present: bool) -> String 
         0
     };
     format!(
-        "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{PROFILE_EPOCH}\u{241f}tf{legacy_surface_tf}\u{241f}g{guidance_hash16}"
-    )
+            "{SERIALIZER_PROFILE}\u{241f}{HARNESS_CLAUDE_CODE}\u{241f}pe{LEGACY_RENDER_CONFIG_PE}\u{241f}tf{legacy_surface_tf}\u{241f}g{guidance_hash16}"
+        )
 }
 
 /// One submitted message on the transform wire: the `{mid, ordinal, ck}` envelope
@@ -1627,6 +1638,28 @@ mod tests {
         assert_eq!(
             build_render_config("abc", true),
             "claude-code-anthropic␟claude-code␟pe1␟tf1␟gabc"
+        );
+    }
+
+    /// The `pe` value on the wire must stay frozen even when [`PROFILE_EPOCH`], which is
+    /// only an off-wire compatibility assertion, is raised to match a newer Magic Context.
+    ///
+    /// Magic Context already performs one coordinated hard fold internally whenever it
+    /// bumps its own profile epoch. `render_config` is an input to that same fold
+    /// discipline, so if the wire value tracked the assertion, raising the assertion would
+    /// change the emitted bytes and force a second, redundant fold on every live session.
+    /// Pinning the exact bytes here means the assertion can be raised without altering any
+    /// request; re-coupling the two constants makes these literals disagree.
+    #[test]
+    fn status_repin_cannot_change_frozen_request_local_profile_member() {
+        assert_eq!(LEGACY_RENDER_CONFIG_PE, 1);
+        assert_eq!(
+            build_render_config("abc", true),
+            "claude-code-anthropic␟claude-code␟pe1␟tf1␟gabc"
+        );
+        assert_eq!(
+            build_render_config("abc", false),
+            "claude-code-anthropic␟claude-code␟pe1␟tf0␟gabc"
         );
     }
 

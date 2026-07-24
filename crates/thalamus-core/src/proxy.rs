@@ -1842,8 +1842,12 @@ mod tests {
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        /// The upstream path and body bytes captured by the mock server, shared with the
+        /// assertions after the exchange completes.
+        type RecordedExchange = Arc<StdMutex<Option<(String, Vec<u8>)>>>;
+
         #[derive(Clone, Default)]
-        struct UpstreamRecord(Arc<StdMutex<Option<(String, Vec<u8>)>>>);
+        struct UpstreamRecord(RecordedExchange);
 
         let upstream_record = UpstreamRecord::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
