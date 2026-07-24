@@ -312,6 +312,53 @@ def cmd_arc(args):
             check(False, "reapply baseline and recovery captures present")
 
 
+# The exact tool name the gateway authorizes for reduction calls. Anything else is
+# ignored by the interceptor, so scanning for this name applies the same filter the
+# gateway itself does.
+REDUCE_TOOL_NAME = "mcp__subc__magic-context_ctx_reduce"
+
+
+def reduce_call_identities(captures):
+    """Every reduction call found in captured traffic, as (exchange, id, arguments).
+
+    The call identity is the provider's tool-use id, which the gateway forwards
+    verbatim as the delivery command id. Reading it from captured bytes yields an
+    identity derived independently of the delivery counters and of anything the
+    compaction module reports, so the two sides can be compared rather than assumed
+    to refer to the same call.
+
+    A call appears in a later request than the one that triggered it: the model
+    emits it in a response, and the harness replays that response as an assistant
+    message on the following turn. Scanning requests therefore finds each call once
+    it has been echoed back, and again on every subsequent turn, so only the
+    earliest appearance is kept.
+    """
+    seen = {}
+    for name in sorted(os.listdir(captures)):
+        if not name.endswith("-req-body"):
+            continue
+        exchange = name.split("-")[0]
+        try:
+            body = load_json(os.path.join(captures, name))
+        except Exception:
+            continue
+        for message in body.get("messages", []):
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") != "tool_use":
+                    continue
+                if block.get("name") != REDUCE_TOOL_NAME:
+                    continue
+                identity = block.get("id")
+                if identity and identity not in seen:
+                    seen[identity] = (exchange, identity, block.get("input"))
+    return sorted(seen.values(), key=lambda row: int(row[0]))
+
+
 def cmd_reduce(args):
     """Reduction-delivery outcome, read from the gateway's own counters.
 
@@ -334,6 +381,19 @@ def cmd_reduce(args):
                  while the tool surface has already told the model it was queued.
     """
     print("== reduction delivery counters ==")
+    if args.identities:
+        # Reported rather than asserted: the identity is evidence to compare against
+        # what the compaction module recorded, and only the comparison is meaningful.
+        if not os.path.isdir(args.captures):
+            check(False, f"capture directory present: {args.captures}")
+            return
+        rows = reduce_call_identities(args.captures)
+        if rows:
+            for exchange, identity, arguments in rows:
+                info(f"ex{exchange} call {identity}", json.dumps(arguments))
+        else:
+            info("no reduction calls found in captured traffic")
+
     status = query_status(args.connection, args.module)
     current = status.get("ctx_reduce")
     if current is None:
@@ -476,6 +536,12 @@ def main():
         choices=("delivered", "lost"),
         default=None,
         help="assert the delivery outcome; omit to only report movement",
+    )
+    reduce.add_argument(
+        "--identities",
+        action="store_true",
+        help="also report each reduction call's id and arguments from captured "
+        "traffic, for comparison against what the compaction module recorded",
     )
     reduce.set_defaults(func=cmd_reduce, needs_disk=False)
 
