@@ -312,6 +312,108 @@ def cmd_arc(args):
             check(False, "reapply baseline and recovery captures present")
 
 
+def cmd_reduce(args):
+    """Reduction-delivery outcome, read from the gateway's own counters.
+
+    Delivery to the compaction module is asynchronous and at-most-once: the tee
+    intercepts a reduction call, hands it to a bounded in-memory queue, and a
+    worker retries a fixed number of times before giving up. Whether a call
+    survived that path is therefore not visible in the request bytes at all, only
+    in these counters, which is why this check exists separately from the byte
+    assertions.
+
+    Counters are cumulative for the process, so a run that shares a gateway with
+    earlier traffic must compare against a baseline rather than absolute values:
+    save one before the arc, compare after.
+
+    The two outcomes are distinguished by which counter moved:
+      delivered  intercepted -> queued -> accepted by the module. The call is
+                 durable downstream, so a later outage cannot lose it.
+      lost       intercepted and queued, but the worker exhausted its retries and
+                 nothing was accepted. The call is gone with no durable trace,
+                 while the tool surface has already told the model it was queued.
+    """
+    print("== reduction delivery counters ==")
+    status = query_status(args.connection, args.module)
+    current = status.get("ctx_reduce")
+    if current is None:
+        check(False, "proxy.status exposes ctx_reduce counters")
+        return
+
+    if args.save:
+        with open(args.save, "w", encoding="utf-8") as handle:
+            json.dump(current, handle, indent=2, sort_keys=True)
+        info(f"baseline saved to {args.save}", json.dumps(current, sort_keys=True))
+        return
+
+    baseline = {}
+    if args.since:
+        if not os.path.exists(args.since):
+            check(False, f"baseline present: {args.since}")
+            return
+        baseline = load_json(args.since)
+
+    delta = {
+        key: current.get(key, 0) - baseline.get(key, 0)
+        for key in current
+        if isinstance(current.get(key), int)
+    }
+    for key in sorted(delta):
+        if delta[key]:
+            info(f"{key}: +{delta[key]}")
+    if not any(delta.values()):
+        info("no counter movement since the baseline")
+    if current.get("last_parse_error"):
+        info("last_parse_error", str(current["last_parse_error"]))
+
+    if args.expect == "delivered":
+        check(delta.get("intercepted", 0) > 0, "a reduction call was intercepted")
+        check(delta.get("queued", 0) > 0, "the call was handed to the delivery worker")
+        check(
+            delta.get("server_queued", 0) > 0 or delta.get("server_duplicate", 0) > 0,
+            "the module accepted the call (durable downstream)",
+            "without this the call is not durable, so any later outage assertion "
+            "would be testing a call that was never stored",
+        )
+        check(
+            delta.get("enqueue_failed", 0) == 0,
+            "no delivery failure",
+            f"enqueue_failed moved by {delta.get('enqueue_failed', 0)}",
+        )
+        check(
+            delta.get("queue_dropped", 0) == 0,
+            "nothing dropped for queue pressure",
+        )
+    elif args.expect == "lost":
+        # Observation, not a pass/fail on the gateway: at-most-once delivery is the
+        # documented behavior. The checks confirm the scenario was actually
+        # reproduced, so the recorded evidence is not mistaken for a clean run.
+        reproduced = check(
+            delta.get("intercepted", 0) > 0, "a reduction call was intercepted"
+        )
+        reproduced &= check(
+            delta.get("enqueue_failed", 0) > 0,
+            "delivery failed after exhausting retries (the loss being measured)",
+            "no delivery failure recorded, so this run did not reproduce the "
+            "scenario and proves nothing about it",
+        )
+        reproduced &= check(
+            delta.get("server_queued", 0) == 0,
+            "the module accepted nothing",
+            "something was accepted, so this was a partial rather than total loss "
+            "and the blast radius differs from what is being recorded",
+        )
+        # Only claim the observation once the scenario is confirmed reproduced.
+        # Printing it unconditionally would put a finding into the record that the
+        # counters do not support.
+        if reproduced:
+            info(
+                "RECORDED: the call was lost with no durable trace",
+                "the tool surface has already acknowledged it to the model, so "
+                "nothing downstream will retry or report it",
+            )
+
+
 def cmd_skeletons(args):
     """Assertion 2 support: reduction placeholders survive the encoder."""
     print("== reduction placeholders in forwarded bytes ==")
@@ -342,12 +444,14 @@ def main():
     parser.add_argument("--module", default="thalamus")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("skew").set_defaults(func=cmd_skew)
+    # Only the checks that read recorded evidence need the directories to exist;
+    # the status-backed ones work against a gateway that has served no traffic yet.
+    sub.add_parser("skew").set_defaults(func=cmd_skew, needs_disk=False)
 
     control = sub.add_parser("control")
     control.add_argument("--deploy-exchange", required=True)
     control.add_argument("--fault-exchange", required=True)
-    control.set_defaults(func=cmd_control)
+    control.set_defaults(func=cmd_control, needs_disk=True)
 
     arc = sub.add_parser("arc")
     arc.add_argument("--first", type=int, required=True)
@@ -360,9 +464,20 @@ def main():
         help="exchange id of the healthy pass before the fence, compared against "
         "the last healthy pass in range",
     )
-    arc.set_defaults(func=cmd_arc)
+    arc.set_defaults(func=cmd_arc, needs_disk=True)
 
-    sub.add_parser("skeletons").set_defaults(func=cmd_skeletons)
+    sub.add_parser("skeletons").set_defaults(func=cmd_skeletons, needs_disk=True)
+
+    reduce = sub.add_parser("reduce")
+    reduce.add_argument("--save", default=None, help="write the current counters as a baseline")
+    reduce.add_argument("--since", default=None, help="compare against a saved baseline")
+    reduce.add_argument(
+        "--expect",
+        choices=("delivered", "lost"),
+        default=None,
+        help="assert the delivery outcome; omit to only report movement",
+    )
+    reduce.set_defaults(func=cmd_reduce, needs_disk=False)
 
     args = parser.parse_args()
     data_root = os.path.join(args.rig_root, RIG_DATA_SUBDIR)
@@ -373,10 +488,14 @@ def main():
     # Fail loudly on a bad path rather than reporting an empty but passing run:
     # a mistyped root would otherwise look indistinguishable from a drive step
     # that legitimately produced no evidence.
-    for label, path in (("capture directory", args.captures), ("state directory", args.state_dir)):
-        if not os.path.isdir(path):
-            print(f"error: {label} not found: {path}", file=sys.stderr)
-            return 2
+    if getattr(args, "needs_disk", True):
+        for label, path in (
+            ("capture directory", args.captures),
+            ("state directory", args.state_dir),
+        ):
+            if not os.path.isdir(path):
+                print(f"error: {label} not found: {path}", file=sys.stderr)
+                return 2
 
     args.func(args)
 
