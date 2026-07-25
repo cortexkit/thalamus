@@ -93,7 +93,9 @@ pub use reduce_intercept::{
 };
 pub use response_observation::ResponseObservationStore;
 pub use row_version::{LineageSendPermit, RowVersionObservation, RowVersionTracker};
-pub use tool_surface::{authorized_ctx_reduce_tool, CTX_REDUCE_TOOL_NAME};
+pub use tool_surface::{
+    authorized_ctx_reduce_tool, classify_ctx_reduce_tool, ReduceToolSurface, CTX_REDUCE_TOOL_NAME,
+};
 pub use transform::{
     IdentityTransform, Transform, TransformInput, TransformOutcome, TransformResult,
     TransformSurfaceState, TransformUsage,

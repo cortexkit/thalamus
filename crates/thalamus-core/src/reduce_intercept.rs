@@ -91,6 +91,7 @@ pub struct ReduceStats {
     server_noop: AtomicU64,
     server_duplicate: AtomicU64,
     enqueue_failed: AtomicU64,
+    tool_unauthorized: AtomicU64,
 }
 
 /// A point-in-time `proxy.status` view of [`ReduceStats`].
@@ -104,6 +105,13 @@ pub struct ReduceStatsSnapshot {
     pub server_noop: u64,
     pub server_duplicate: u64,
     pub enqueue_failed: u64,
+    /// Requests offering the authorized tool name with a definition this build refused.
+    ///
+    /// Refusing is correct, but it is otherwise invisible: the tool is advertised to the
+    /// model, reduction silently does not arm, and no error appears anywhere. A non-zero
+    /// value here means the two sides disagree about the tool's shape, which is
+    /// indistinguishable from the tool simply being absent without this counter.
+    pub tool_unauthorized: u64,
 }
 
 impl ReduceStats {
@@ -159,6 +167,10 @@ impl ReduceStats {
             .fetch_add(count as u64, Ordering::Relaxed);
     }
 
+    pub fn record_tool_unauthorized(&self) {
+        self.tool_unauthorized.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> ReduceStatsSnapshot {
         ReduceStatsSnapshot {
             intercepted: self.intercepted.load(Ordering::Relaxed),
@@ -169,6 +181,7 @@ impl ReduceStats {
             server_noop: self.server_noop.load(Ordering::Relaxed),
             server_duplicate: self.server_duplicate.load(Ordering::Relaxed),
             enqueue_failed: self.enqueue_failed.load(Ordering::Relaxed),
+            tool_unauthorized: self.tool_unauthorized.load(Ordering::Relaxed),
         }
     }
 }

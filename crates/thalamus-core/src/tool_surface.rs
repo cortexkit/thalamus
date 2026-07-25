@@ -9,11 +9,37 @@ use serde_json::Value;
 /// Provider-visible name produced by Claude Code for SUBC's Magic Context tool.
 pub const CTX_REDUCE_TOOL_NAME: &str = "mcp__subc__magic-context_ctx_reduce";
 
-/// Return the exact authorized tool name when the request exposes one canonical
-/// `ctx_reduce` definition. Missing, malformed, duplicate, renamed, or schema-drifted
-/// definitions fail closed to `None`.
-pub fn authorized_ctx_reduce_tool(request: &Value) -> Option<&'static str> {
-    let tools = request.as_object()?.get("tools")?.as_array()?;
+/// How a request's tool array bears on the reduction surface.
+///
+/// The distinction between the two negative cases is worth carrying: one means the
+/// harness is simply not offering the tool, the other means it is offering something
+/// under the authorized name that this build will not accept. Both disable reduction
+/// identically, but only the second indicates a mismatch between the two sides, and
+/// without separating them that mismatch is indistinguishable from ordinary absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceToolSurface {
+    /// No tool carrying the authorized name appears in the request.
+    Absent,
+    /// Exactly one definition, matching the canonical shape.
+    Authorized(&'static str),
+    /// The authorized name is present, but the definition is not one this build will
+    /// accept: duplicated, missing its schema, or schema-drifted. Fails closed.
+    Unauthorized,
+}
+
+/// Classify a request's reduction tool surface.
+///
+/// Authorization is exact by design. The reduction tool drives a destructive path, so a
+/// definition looser than the canonical one could let a model pass arguments the
+/// effector never validated; anything unrecognized is refused rather than interpreted.
+pub fn classify_ctx_reduce_tool(request: &Value) -> ReduceToolSurface {
+    let Some(tools) = request
+        .as_object()
+        .and_then(|request| request.get("tools"))
+        .and_then(Value::as_array)
+    else {
+        return ReduceToolSurface::Absent;
+    };
     let mut matching = tools.iter().filter(|tool| {
         tool.as_object()
             .and_then(|tool| tool.get("name"))
@@ -21,13 +47,29 @@ pub fn authorized_ctx_reduce_tool(request: &Value) -> Option<&'static str> {
             == Some(CTX_REDUCE_TOOL_NAME)
     });
 
-    let tool = matching.next()?;
+    let Some(tool) = matching.next() else {
+        return ReduceToolSurface::Absent;
+    };
     if matching.next().is_some() {
-        return None;
+        return ReduceToolSurface::Unauthorized;
     }
 
-    let schema = tool.as_object()?.get("input_schema")?;
-    canonical_ctx_reduce_schema(schema).then_some(CTX_REDUCE_TOOL_NAME)
+    match tool.as_object().and_then(|tool| tool.get("input_schema")) {
+        Some(schema) if canonical_ctx_reduce_schema(schema) => {
+            ReduceToolSurface::Authorized(CTX_REDUCE_TOOL_NAME)
+        }
+        _ => ReduceToolSurface::Unauthorized,
+    }
+}
+
+/// Return the exact authorized tool name when the request exposes one canonical
+/// `ctx_reduce` definition. Missing, malformed, duplicate, renamed, or schema-drifted
+/// definitions fail closed to `None`.
+pub fn authorized_ctx_reduce_tool(request: &Value) -> Option<&'static str> {
+    match classify_ctx_reduce_tool(request) {
+        ReduceToolSurface::Authorized(name) => Some(name),
+        ReduceToolSurface::Absent | ReduceToolSurface::Unauthorized => None,
+    }
 }
 
 fn canonical_ctx_reduce_schema(schema: &Value) -> bool {
@@ -64,7 +106,66 @@ fn canonical_ctx_reduce_schema(schema: &Value) -> bool {
 mod tests {
     use serde_json::{json, Value};
 
-    use super::{authorized_ctx_reduce_tool, CTX_REDUCE_TOOL_NAME};
+    use super::{
+        authorized_ctx_reduce_tool, classify_ctx_reduce_tool, ReduceToolSurface,
+        CTX_REDUCE_TOOL_NAME,
+    };
+
+    /// The definition observed from a harness whose schema had drifted: permissive
+    /// additional properties and no `required` array. It carries the authorized name, so
+    /// it must classify as refused rather than as the tool being absent — the two look
+    /// identical downstream and only this distinction reveals the mismatch.
+    #[test]
+    fn drifted_schema_under_the_authorized_name_is_refused_not_absent() {
+        let request = json!({
+            "tools": [{
+                "name": CTX_REDUCE_TOOL_NAME,
+                "description": "subc tool magic-context_ctx_reduce",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"drop": {"type": "string"}},
+                    "additionalProperties": true
+                }
+            }]
+        });
+        assert_eq!(
+            classify_ctx_reduce_tool(&request),
+            ReduceToolSurface::Unauthorized
+        );
+        assert_eq!(authorized_ctx_reduce_tool(&request), None);
+    }
+
+    #[test]
+    fn a_request_without_the_tool_is_absent_not_refused() {
+        let request = json!({"tools": [{"name": "mcp__other__tool", "input_schema": {}}]});
+        assert_eq!(
+            classify_ctx_reduce_tool(&request),
+            ReduceToolSurface::Absent
+        );
+        let no_tools = json!({"model": "claude"});
+        assert_eq!(
+            classify_ctx_reduce_tool(&no_tools),
+            ReduceToolSurface::Absent
+        );
+    }
+
+    #[test]
+    fn duplicate_definitions_are_refused_rather_than_absent() {
+        let request = json!({"tools": [canonical_tool(), canonical_tool()]});
+        assert_eq!(
+            classify_ctx_reduce_tool(&request),
+            ReduceToolSurface::Unauthorized
+        );
+    }
+
+    #[test]
+    fn the_canonical_definition_authorizes() {
+        let request = json!({"tools": [canonical_tool()]});
+        assert_eq!(
+            classify_ctx_reduce_tool(&request),
+            ReduceToolSurface::Authorized(CTX_REDUCE_TOOL_NAME)
+        );
+    }
 
     fn canonical_tool() -> Value {
         json!({

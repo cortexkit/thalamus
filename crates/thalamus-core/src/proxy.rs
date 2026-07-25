@@ -59,7 +59,7 @@ use crate::{
     outbound::validate_anthropic_outbound,
     pipeline::{ForwardPlan, TransformPipeline},
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
-    tool_surface::authorized_ctx_reduce_tool,
+    tool_surface::{classify_ctx_reduce_tool, ReduceToolSurface},
     usage_store::{UsageRecordCausality, UsageStore},
 };
 
@@ -578,7 +578,18 @@ async fn forward(
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             if let Some(identity) = extract_identity(header_refs, &body_json) {
-                let request_reduce_tool_name = authorized_ctx_reduce_tool(&body_json);
+                let reduce_surface = classify_ctx_reduce_tool(&body_json);
+                // A refused definition is correct but otherwise silent: the tool is
+                // advertised to the model, reduction never arms, and nothing surfaces.
+                // Counting it separates "the harness is not offering the tool" from
+                // "the harness and this build disagree about its shape".
+                if matches!(reduce_surface, ReduceToolSurface::Unauthorized) {
+                    state.reduce_stats.record_tool_unauthorized();
+                }
+                let request_reduce_tool_name = match reduce_surface {
+                    ReduceToolSurface::Authorized(name) => Some(name),
+                    ReduceToolSurface::Absent | ReduceToolSurface::Unauthorized => None,
+                };
                 // Forward raw (no compaction) when the request is not a compaction
                 // candidate: a sub-request without a project_root (e.g. title-gen), or
                 // an `Untrusted` agent classification (a subagent-marked turn whose id
