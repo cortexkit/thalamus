@@ -709,6 +709,11 @@ impl StatusView {
                     "raw_only_fence": raw_only_fence,
                     "last_unavailable_reason": s.last_unavailable_reason(),
                     "last_raw_only_fence_reason": s.last_raw_only_fence_reason(),
+                    "slow_passes": s.slow_passes(),
+                    "last_slow_pass": s.last_slow_pass().map(|p| json!({
+                        "wall_ms": p.wall_ms,
+                        "outcome": p.outcome,
+                    })),
                 })
             }),
             "deadline_trips": self.deadline_stats.lock().ok().and_then(|g| g.clone()).map(|s| {

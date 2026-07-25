@@ -92,6 +92,21 @@ impl ForwardPlan {
     }
 }
 
+/// How slow a pass must be before it is worth reporting on its own.
+///
+/// Chosen to sit far above healthy latency and far below the forwarding deadline, so it
+/// separates "unusual" from "about to be given up on". A pass slower than this still
+/// succeeds and still forwards, which is exactly why it needs its own signal: it is not
+/// a failure anywhere, so no failure counter will ever mention it.
+const SLOW_PASS_MS: u64 = 5_000;
+
+/// A pass that succeeded but took long enough to be worth naming.
+#[derive(Debug, Clone)]
+pub struct SlowPass {
+    pub wall_ms: u64,
+    pub outcome: &'static str,
+}
+
 /// Per-outcome counters surfaced by `proxy.status`.
 #[derive(Debug, Default)]
 pub struct TransformStats {
@@ -101,6 +116,16 @@ pub struct TransformStats {
     pub raw_only_fence: AtomicU64,
     last_raw_only_fence_reason: Mutex<Option<String>>,
     last_unavailable_reason: Mutex<Option<String>>,
+    /// Passes that completed successfully but took longer than [`SLOW_PASS_MS`].
+    ///
+    /// A transform that is slow but still answering is invisible to every other signal
+    /// here: it produces no fence, no degrade, and no timeout, so each outcome counter
+    /// records it as an ordinary success. It is equally invisible to process-level
+    /// supervision, which sees a live module answering probes. Counting it separately is
+    /// what keeps that gap from being observable only by reading the decision log after
+    /// someone already suspects a problem.
+    slow_passes: AtomicU64,
+    last_slow_pass: Mutex<Option<SlowPass>>,
 }
 
 impl TransformStats {
@@ -126,6 +151,31 @@ impl TransformStats {
             }
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record how long a completed pass took, so an unusually slow one is visible.
+    ///
+    /// Deliberately separate from the outcome counters: the duration is only known once
+    /// the pass has finished, and a slow pass is orthogonal to which outcome it reached.
+    pub fn record_wall(&self, wall_ms: u64, outcome: &'static str) {
+        if wall_ms < SLOW_PASS_MS {
+            return;
+        }
+        self.slow_passes.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.last_slow_pass.lock() {
+            *slot = Some(SlowPass { wall_ms, outcome });
+        }
+    }
+
+    pub fn slow_passes(&self) -> u64 {
+        self.slow_passes.load(Ordering::Relaxed)
+    }
+
+    pub fn last_slow_pass(&self) -> Option<SlowPass> {
+        self.last_slow_pass
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     pub fn snapshot(&self) -> (u64, u64, u64, u64) {
@@ -254,6 +304,41 @@ mod tests {
     use super::*;
     use crate::identity::AgentClass;
     use async_trait::async_trait;
+
+    /// A pass that succeeds but takes far too long must be reportable on its own.
+    ///
+    /// It reaches a normal outcome, so every outcome counter treats it as ordinary, and
+    /// it answers inside its budget, so no deadline counter fires either. Without a
+    /// signal of its own, such a pass is discoverable only by reading the decision log,
+    /// which requires already suspecting it is there.
+    #[test]
+    fn a_slow_but_successful_pass_is_reported_separately() {
+        let stats = TransformStats::default();
+
+        stats.record_wall(20, "rewritten");
+        stats.record_wall(SLOW_PASS_MS - 1, "rewritten");
+        assert_eq!(
+            stats.slow_passes(),
+            0,
+            "healthy latency must not be reported as slow"
+        );
+        assert!(stats.last_slow_pass().is_none());
+
+        stats.record_wall(82_080, "rewritten");
+        assert_eq!(stats.slow_passes(), 1);
+        let slow = stats.last_slow_pass().expect("the slow pass must be named");
+        assert_eq!(slow.wall_ms, 82_080);
+        assert_eq!(
+            slow.outcome, "rewritten",
+            "the outcome matters: a slow SUCCESS is the case no other counter covers"
+        );
+
+        // The newest slow pass replaces the previous one, so the report describes the
+        // latest occurrence rather than the first one ever seen.
+        stats.record_wall(9_000, "passthrough");
+        assert_eq!(stats.slow_passes(), 2);
+        assert_eq!(stats.last_slow_pass().expect("recorded").wall_ms, 9_000);
+    }
 
     struct FixedTransform {
         outcome: TransformOutcome,

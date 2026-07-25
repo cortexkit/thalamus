@@ -659,6 +659,7 @@ async fn forward(
                         )
                         .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
+                    pipeline.stats().record_wall(wall_ms, plan.outcome_label);
 
                     // The exact provider-bound body includes the guidance variant selected
                     // by the accepted surface state. A late failure becomes RawOnlyFence
