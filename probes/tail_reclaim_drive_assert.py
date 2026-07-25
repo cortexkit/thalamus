@@ -49,6 +49,27 @@ RIG_DATA_SUBDIR = os.path.join("data", "thalamus")
 # the wire never oscillates on transform health. The invariant that actually
 # holds on a fenced pass is therefore about `messages` alone.
 PLACEHOLDER = "[dropped "
+# The overlay's tag marker. Non-ASCII on purpose: it is the canary for the escaping
+# hazard below, since a scanner that cannot see this cannot see a real marker either.
+TAG_MARKER_SAMPLE = "\u00a71\u00a7"
+
+
+def _assert_scanner_can_see_non_ascii():
+    """Fail loudly if this script's own JSON scanning would miss a non-ASCII needle.
+
+    Searching serialized JSON for a literal is only sound when the serializer emits
+    that literal rather than an escape for it. The default escapes non-ASCII, so a
+    search for a marker silently matches nothing and reports a clean result that is
+    indistinguishable from the marker genuinely being absent. Proving the scanner can
+    find a known-present needle before trusting it to report an absence removes that
+    failure mode from every check below.
+    """
+    probe = [{"content": f"x {TAG_MARKER_SAMPLE} y"}]
+    if TAG_MARKER_SAMPLE not in json.dumps(probe, ensure_ascii=False):
+        raise SystemExit(
+            "scanner self-check failed: this script cannot see a non-ASCII marker in "
+            "serialized JSON, so every absence it reports would be meaningless"
+        )
 
 failures = []
 checks = 0
@@ -289,7 +310,10 @@ def cmd_arc(args):
             f"ex{exchange} forwarded the current conversation unmodified",
             "fenced pass altered `messages`; it must forward what Claude Code sent",
         )
-        forwarded_text = json.dumps(forwarded_messages)
+        # ensure_ascii=False is load-bearing whenever the needle may contain non-ASCII:
+        # the default escapes such characters into \uXXXX sequences, so a search for the
+        # literal silently finds nothing and reports a clean result rather than an error.
+        forwarded_text = json.dumps(forwarded_messages, ensure_ascii=False)
         check(
             PLACEHOLDER not in forwarded_text,
             f"ex{exchange} carries no reduction placeholder",
@@ -477,6 +501,7 @@ def cmd_reduce(args):
 def cmd_skeletons(args):
     """Assertion 2 support: reduction placeholders survive the encoder."""
     print("== reduction placeholders in forwarded bytes ==")
+    _assert_scanner_can_see_non_ascii()
     found = []
     for name in sorted(os.listdir(args.captures)):
         if not name.endswith("-fwd-body"):
@@ -485,7 +510,9 @@ def cmd_skeletons(args):
         messages = messages_of(path)
         if messages is None:
             continue
-        text = json.dumps(messages)
+        # See the note on ensure_ascii above: keep the serialized form literal so a
+        # non-ASCII needle cannot be silently escaped out of existence.
+        text = json.dumps(messages, ensure_ascii=False)
         count = text.count(PLACEHOLDER)
         if count:
             found.append((name.split("-")[0], count))
