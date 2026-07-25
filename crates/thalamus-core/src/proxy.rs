@@ -2032,6 +2032,141 @@ mod tests {
         let _ = fs::remove_dir_all(failure_dir);
     }
 
+    /// A rewrite the provider would reject must not reach the provider.
+    ///
+    /// The final gate exists to catch a transformed body that is structurally invalid, and
+    /// the point of catching it is that the client's own request goes instead. Asserting
+    /// only that the pass is labelled as fenced leaves the sending unchecked: an
+    /// implementation that reported the fence and forwarded the invalid body anyway would
+    /// satisfy that assertion, and the record would then claim a refusal that did not
+    /// happen.
+    ///
+    /// So this reads what the provider actually received.
+    #[tokio::test]
+    async fn a_rewrite_the_provider_would_reject_is_not_sent_to_the_provider() {
+        use crate::{
+            pipeline::TransformPipeline,
+            transform::{Transform, TransformInput, TransformOutcome, TransformResult},
+        };
+        use async_trait::async_trait;
+        use hyper::body::Incoming;
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream_record: Arc<StdMutex<Option<Vec<u8>>>> = Arc::new(StdMutex::new(None));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let record_for_server = Arc::clone(&upstream_record);
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let record = Arc::clone(&record_for_server);
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    *record.lock().unwrap() = Some(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        /// Produces a body the provider rejects: an in-array system message followed by a
+        /// user message, which its placement rule forbids.
+        struct InvalidRewrite;
+        #[async_trait]
+        impl Transform for InvalidRewrite {
+            async fn apply(&self, _input: &TransformInput) -> TransformResult {
+                let invalid = br#"{"model":"m","messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]}"#.to_vec();
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(invalid),
+                    conversation_key: Some("sess-invalid".to_string()),
+                    resolved_conversation_key: Some("sess-invalid".to_string()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+
+        let pipeline_slot = empty_pipeline_slot();
+        *pipeline_slot.write().unwrap() =
+            Some(Arc::new(TransformPipeline::new(Box::new(InvalidRewrite))));
+
+        let failure_dir = temp_capture_dir("invalid-rewrite-withheld");
+        let upstream = Upstream::http_loopback(upstream_port);
+        let state = ProxyState {
+            upstream: upstream.clone(),
+            client: build_upstream_client(&upstream),
+            capture: CaptureSink::disabled(),
+            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
+            pipeline: pipeline_slot,
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+        };
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-invalid\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            raw_body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(raw_body).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        let forwarded = upstream_record
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the provider must receive a request");
+        assert!(
+            !String::from_utf8_lossy(&forwarded).contains(r#""role":"system""#),
+            "the rejected rewrite reached the provider; reporting the refusal while still \
+             sending the body is the failure this guards"
+        );
+        assert_eq!(
+            forwarded, raw_body,
+            "a withheld rewrite must be replaced by the client's own request"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+        let _ = fs::remove_dir_all(failure_dir);
+    }
+
     /// A request asking for a summary of the conversation must not be treated as a turn.
     ///
     /// It arrives on the same endpoint carrying the same conversation, so only its content
