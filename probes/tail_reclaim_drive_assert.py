@@ -29,6 +29,7 @@ any assertion failed, so this can gate a drive step directly.
 """
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -52,6 +53,88 @@ PLACEHOLDER = "[dropped "
 # The overlay's tag marker. Non-ASCII on purpose: it is the canary for the escaping
 # hazard below, since a scanner that cannot see this cannot see a real marker either.
 TAG_MARKER_SAMPLE = "\u00a71\u00a7"
+# A leading tag marker on a text block, e.g. "§12§ some text".
+LEADING_MARKER = re.compile(r"^\u00a7(\d+)\u00a7 ")
+
+
+def leading_marker(text):
+    """The leading tag marker and the remaining text, if the text carries one."""
+    match = LEADING_MARKER.match(text or "")
+    return (match.group(1), text[match.end() :]) if match else (None, text)
+
+
+def model_authored_text(captures, exchange):
+    """Reassemble what the model itself wrote in an exchange's response.
+
+    This is the independent second source for judging a marker change. A request
+    body alone cannot distinguish a marker the overlay applied from marker-shaped
+    text the model typed, because by then both are just characters in the content.
+    The model's own streamed output can: whatever appears here was authored, not
+    applied.
+    """
+    path = os.path.join(captures, f"{exchange}-resp-body")
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    raw = open(path, "rb").read()
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            return None
+    stream = raw.decode("utf-8", "replace")
+    pieces = []
+    for encoded in re.findall(r'"type":"text_delta","text":"((?:[^"\\]|\\.)*)"', stream):
+        try:
+            pieces.append(json.loads('"' + encoded + '"'))
+        except ValueError:
+            return None
+    return "".join(pieces) if pieces else None
+
+
+def marker_was_model_authored(captures, exchange, marker, text):
+    """Whether `marker` on this text was written by the model rather than applied.
+
+    Answered from the model's own response for the exchange that produced the
+    message. Absent evidence the answer is False: a marker change is only
+    dismissible with positive proof that the old marker was never a real tag,
+    because the alternative — a minted tag silently changing value — is a defect.
+    """
+    authored = model_authored_text(captures, exchange)
+    if authored is None:
+        return False
+    prefix = f"\u00a7{marker}\u00a7 "
+    return authored.lstrip().startswith(prefix)
+
+
+def classify_marker_transition(before, after):
+    """Describe how a text block's leading tag marker changed between two passes.
+
+    Three transitions are benign, and each corresponds to a known step in a tag's
+    life. A block is first served with whatever the model wrote; once a tag is
+    minted for it the official marker is applied, replacing any marker-shaped text
+    the model had written itself.
+
+      unchanged  the block did not move.
+      arrival    an unmarked block gained a marker, remainder unchanged.
+      replaced   a marked block's marker VALUE changed, remainder unchanged. Benign
+                 only when the previous marker was model-authored rather than a real
+                 minted tag; the caller must establish that from the model's own
+                 response, since the two are indistinguishable in the request alone.
+
+    Anything else is `altered`: the block's text changed beyond its marker, which no
+    step in the tag lifecycle produces.
+    """
+    if before == after:
+        return "unchanged", None, None
+    old, old_rest = leading_marker(before)
+    new, new_rest = leading_marker(after)
+    if old_rest != new_rest:
+        return "altered", old, new
+    if old is None and new is not None:
+        return "arrival", None, new
+    if old is not None and new is not None:
+        return "replaced", old, new
+    return "altered", old, new
 
 
 def _assert_scanner_can_see_non_ascii():
@@ -218,16 +301,60 @@ def cmd_control(args):
 
     deploy_messages = messages_of(deploy)
     fault_messages = messages_of(fault)
-    check(
-        deploy_messages is not None and fault_messages is not None,
-        "both control captures parse as JSON",
-    )
-    check(
-        deploy_messages == fault_messages,
-        "forwarded messages identical across builds",
-        "the drive-fault build diverges from the deploy candidate with its fault "
-        "arm unset; a later byte-identity failure would be ambiguous until fixed",
-    )
+    if deploy_messages is None or fault_messages is None:
+        check(False, "both control captures parse as JSON")
+        return
+    check(True, "both control captures parse as JSON")
+
+    if args.prefix:
+        # A driven turn cannot be replayed with identical input, so the two builds
+        # cannot produce equal arrays. What they must agree on is the REPLAYED
+        # PREFIX: every message carried over from before the swap has to render
+        # identically, because only the build changed. A divergence anywhere in
+        # that shared region exposes the build variable, which is exactly what a
+        # later byte-identity assertion needs excluded.
+        shared = min(len(deploy_messages), len(fault_messages))
+        identical = 0
+        first_difference = None
+        for index in range(shared):
+            left = json.dumps(deploy_messages[index], sort_keys=True, ensure_ascii=False)
+            right = json.dumps(fault_messages[index], sort_keys=True, ensure_ascii=False)
+            if left == right:
+                identical += 1
+            elif first_difference is None:
+                first_difference = index
+        info(
+            "shared prefix",
+            f"{identical}/{shared} messages identical"
+            + (
+                f", first difference at index {first_difference}"
+                if first_difference is not None
+                else ""
+            ),
+        )
+        # Guard against a comparison that passes because it compared almost nothing.
+        # A handful of matching messages is satisfied by any two conversations that
+        # share an opening, and would report success while proving nothing.
+        check(
+            shared >= args.min_prefix,
+            f"shared prefix is long enough to be meaningful (>= {args.min_prefix})",
+            f"only {shared} overlapping messages; this comparison would pass "
+            "trivially and cannot exclude the build variable",
+        )
+        check(
+            first_difference is None,
+            "replayed prefix identical across builds",
+            "the drive-fault build renders a carried-over message differently with "
+            "its fault arm unset; a later byte-identity failure would be ambiguous "
+            "between a broken recovery and a differing build",
+        )
+    else:
+        check(
+            deploy_messages == fault_messages,
+            "forwarded messages identical across builds",
+            "the drive-fault build diverges from the deploy candidate with its fault "
+            "arm unset; a later byte-identity failure would be ambiguous until fixed",
+        )
     check(
         system_of(deploy) == system_of(fault),
         "forwarded system array identical across builds",
@@ -538,6 +665,19 @@ def main():
     control = sub.add_parser("control")
     control.add_argument("--deploy-exchange", required=True)
     control.add_argument("--fault-exchange", required=True)
+    control.add_argument(
+        "--prefix",
+        action="store_true",
+        help="compare only the shared leading messages, for when the two captures "
+        "are different turns and so cannot have equal arrays",
+    )
+    control.add_argument(
+        "--min-prefix",
+        type=int,
+        default=10,
+        help="reject a prefix comparison shorter than this, since a short overlap "
+        "would pass trivially without excluding the build variable",
+    )
     control.set_defaults(func=cmd_control, needs_disk=True)
 
     arc = sub.add_parser("arc")
