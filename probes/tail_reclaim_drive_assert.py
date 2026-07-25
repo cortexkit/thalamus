@@ -963,6 +963,14 @@ def main():
         for label in failures:
             print(f"  - {label}")
         return 1
+    # A run that asserted nothing is not a run that passed. Reporting success here
+    # would make every unasserted path indistinguishable from a verified one, which
+    # is the failure this harness exists to catch elsewhere.
+    if checks == 0:
+        print("RESULT: NO CHECKS RAN \u2014 this proves nothing")
+        print("  a subcommand that asserts nothing must not report success; pass the")
+        print("  option that selects an expectation, or use a subcommand that asserts")
+        return 2
     print(f"RESULT: all {checks} checks passed")
     return 0
 
