@@ -79,13 +79,17 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      # Every cargo step below passes --locked so the dependency graph is the one in
+      # Cargo.lock rather than whatever resolves freshest here. Without it a patch
+      # release can change a verdict: a type gaining Copy turns a previously required
+      # .clone() into a denied lint, so identical source passes locally and fails here.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Unit + binary tests stay on libtest; only the integration slice moves to
       # nextest (process-per-test isolation for the daemon-spawning e2es).
       - name: Unit + binary tests
-        run: cargo test --workspace --lib --bins
+        run: cargo test --workspace --lib --bins --locked
 
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and
@@ -93,4 +97,4 @@ jobs:
       # stands in for api.anthropic.com, no network/TLS/real Claude Code. Each e2e
       # builds the sibling subc-core binary and binds loopback ports.
       - name: Integration + real-daemon e2e (nextest)
-        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all
+        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
