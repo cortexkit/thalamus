@@ -305,6 +305,57 @@ mod tests {
     use crate::identity::AgentClass;
     use async_trait::async_trait;
 
+    /// Fencing a rewrite must replace the bytes, not merely relabel them.
+    ///
+    /// The whole point of a fence is that the transformed request never reaches the
+    /// provider: something about it could not be trusted, so the client's own request goes
+    /// instead. Asserting only that the outcome is reported as fenced leaves the effect
+    /// itself unchecked, and an implementation that forwarded the untrusted bytes while
+    /// labelling the pass correctly would satisfy every such assertion -- with the label
+    /// then actively misleading anyone reading the record.
+    ///
+    /// So this asserts the absence of the effect: after fencing, the bytes ARE the raw
+    /// request and are NOT the transformed one.
+    #[test]
+    fn fencing_replaces_the_forwarded_bytes_and_not_only_the_label() {
+        let transformed =
+            b"{\"messages\":[{\"role\":\"user\",\"content\":\"rewritten\"}]}".to_vec();
+        let raw = b"{\"messages\":[{\"role\":\"user\",\"content\":\"original\"}]}".to_vec();
+
+        let mut plan = ForwardPlan {
+            bytes: transformed.clone(),
+            scope_key: "s1".to_string(),
+            resolved_scope_key: Some("s1".to_string()),
+            degraded: false,
+            outcome_label: "rewritten",
+            outcome_reason: None,
+            authorized_reduce_tool_name: None,
+            surface_state: TransformSurfaceState::Inactive,
+            row_version: None,
+            send_permit: None,
+            lineage_request: None,
+        };
+        assert!(
+            plan.is_rewritten(),
+            "the plan must start out carrying a rewrite"
+        );
+
+        plan.fence_to_raw(&raw, "fingerprint echo mismatch".to_string());
+
+        assert_eq!(
+            plan.bytes, raw,
+            "a fenced pass must forward the client's own request"
+        );
+        assert_ne!(
+            plan.bytes, transformed,
+            "the untrusted bytes must not survive the fence; reporting the fence while \
+             still forwarding them is the failure this guards"
+        );
+        assert!(!plan.is_rewritten());
+        assert!(plan.degraded);
+        assert_eq!(plan.outcome_label, "raw_only_fence");
+    }
+
     /// A pass that succeeds but takes far too long must be reportable on its own.
     ///
     /// It reaches a normal outcome, so every outcome counter treats it as ordinary, and
