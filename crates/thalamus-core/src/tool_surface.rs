@@ -282,6 +282,68 @@ mod tests {
         }
     }
 
+    /// Drift shapes that ADD to the canonical schema rather than altering what is already
+    /// there.
+    ///
+    /// These are the easiest kind of drift to introduce, because each one reads as a
+    /// harmless annotation on the publishing side: a documentation key, a widened type, a
+    /// convenience spelling of a single-element list. Every one of them changes what the
+    /// declaration permits, so each must be refused as firmly as an outright wrong schema.
+    /// Without a vector apiece, the corresponding checks can be deleted and the suite still
+    /// passes.
+    #[test]
+    fn schema_additions_and_loosenings_fail_closed() {
+        let cases = [
+            // An extra top-level key. Harmless-looking, but it means the declaration says
+            // something this build has never agreed to.
+            json!({
+                "type": "object",
+                "properties": {"drop": {"type": "string"}},
+                "required": ["drop"],
+                "additionalProperties": false,
+                "title": "Reduce context"
+            }),
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {"drop": {"type": "string"}},
+                "required": ["drop"],
+                "additionalProperties": false
+            }),
+            // A root type that is not an object at all.
+            json!({
+                "type": "string",
+                "properties": {"drop": {"type": "string"}},
+                "required": ["drop"],
+                "additionalProperties": false
+            }),
+            // `required` given as a bare string rather than a list. Some generators emit
+            // this for a single required field; it is not the shape that was agreed.
+            json!({
+                "type": "object",
+                "properties": {"drop": {"type": "string"}},
+                "required": "drop",
+                "additionalProperties": false
+            }),
+            json!({
+                "type": "object",
+                "properties": {"drop": {"type": "string"}},
+                "required": null,
+                "additionalProperties": false
+            }),
+        ];
+
+        for schema in cases {
+            let mut tool = canonical_tool();
+            tool["input_schema"] = schema.clone();
+            assert_eq!(
+                authorized_ctx_reduce_tool(&json!({"tools": [tool]})),
+                None,
+                "authorized a non-canonical schema: {schema}"
+            );
+        }
+    }
+
     #[test]
     fn unrelated_malformed_tools_do_not_change_exact_authorization() {
         let request = json!({
