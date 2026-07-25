@@ -64,7 +64,28 @@ pub async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> Fram
     read_until_channel0(stream, corr).await
 }
 
+/// Upper bound on how long a correlated reply may take to arrive.
+///
+/// The per-read timeout only bounds a single frame. The loops below discard frames
+/// that do not match the correlation id they are waiting for, so without a bound
+/// across the whole loop a steady arrival of unrelated frames waits forever while
+/// every individual read succeeds well inside its own limit. This bounds the wait
+/// itself, and is deliberately many times the per-read timeout so it can only trip
+/// when the awaited reply is genuinely never coming.
+const CORRELATED_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A frame seen while waiting, kept only to describe what arrived instead of the
+/// reply if the wait has to give up.
+fn describe(frame: &Frame) -> String {
+    format!(
+        "{{ch={} ty={:?} corr={}}}",
+        frame.header.channel, frame.header.ty, frame.header.corr
+    )
+}
+
 async fn read_until_channel0(stream: &mut TcpStream, corr: u64) -> Frame {
+    let deadline = Instant::now() + CORRELATED_REPLY_TIMEOUT;
+    let mut skipped: Vec<String> = Vec::new();
     loop {
         let frame = read_frame_timeout(stream).await;
         if frame.header.channel == 0
@@ -73,6 +94,14 @@ async fn read_until_channel0(stream: &mut TcpStream, corr: u64) -> Frame {
         {
             return frame;
         }
+        skipped.push(describe(&frame));
+        assert!(
+            Instant::now() < deadline,
+            "no control reply for corr={corr} within {CORRELATED_REPLY_TIMEOUT:?}; \
+             saw {} other frame(s) meanwhile: [{}]",
+            skipped.len(),
+            skipped.join(", ")
+        );
     }
 }
 
@@ -229,6 +258,8 @@ pub async fn raw_route_frame(
     )
     .unwrap();
     write_frame(stream, &frame).await.unwrap();
+    let deadline = Instant::now() + CORRELATED_REPLY_TIMEOUT;
+    let mut skipped: Vec<String> = Vec::new();
     loop {
         let frame = read_frame_timeout(stream).await;
         if frame.header.corr == corr
@@ -236,5 +267,14 @@ pub async fn raw_route_frame(
         {
             return frame;
         }
+        skipped.push(describe(&frame));
+        assert!(
+            Instant::now() < deadline,
+            "no route reply for corr={corr} on channel {} within \
+             {CORRELATED_REPLY_TIMEOUT:?}; saw {} other frame(s) meanwhile: [{}]",
+            route.channel,
+            skipped.len(),
+            skipped.join(", ")
+        );
     }
 }
