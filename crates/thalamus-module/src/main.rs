@@ -475,7 +475,13 @@ struct StatusView {
     value_leg_detail: Mutex<Option<String>>,
     /// Result of the attach-time epoch probe for an installed pipeline. This makes a
     /// clean match distinguishable from a value skew without scraping supervised stderr.
-    attach_epoch_check: Mutex<Option<AttachCheck>>,
+    /// The attach-time epoch verdict, paired with the moment it was reached.
+    ///
+    /// The verdict is recorded once when the transform plane attaches and is never
+    /// re-derived, so it describes the peer as it was then rather than as it is now.
+    /// The timestamp travels with it so a reader can tell how old that observation is
+    /// instead of reading a stale verdict as a current one.
+    attach_epoch_check: Mutex<Option<(AttachCheck, u64)>>,
     /// Filled after HELLO_ACK when the MID state store boot completes.
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
@@ -533,7 +539,7 @@ impl StatusView {
 
     fn set_attach_epoch_check(&self, check: AttachCheck) {
         if let Ok(mut slot) = self.attach_epoch_check.lock() {
-            *slot = Some(check);
+            *slot = Some((check, now_ms_i64().max(0) as u64));
         }
     }
 
@@ -626,22 +632,35 @@ impl StatusView {
                     }),
                 }
             });
+        // The epoch comparison runs once, when the transform plane attaches, and the
+        // decision it drives is deliberately fixed for that connection: a transform must
+        // not switch itself on or off mid-session because a peer's reported epochs moved.
+        // The classification is therefore a record of one past observation rather than a
+        // statement about the peer now. Should that peer restart onto a different build,
+        // this keeps reporting the earlier verdict, phrased identically, with nothing to
+        // suggest it has gone stale.
+        //
+        // Reporting when the observation was taken makes that visible to a reader who
+        // would otherwise need to know the mechanism to suspect it. Anyone relying on
+        // this field can weigh that moment against the peer's uptime, and where the
+        // answer matters, ask the peer directly instead.
         let attach_epoch_check = self
             .attach_epoch_check
             .lock()
             .ok()
             .and_then(|check| check.clone())
-            .map(|check| match check {
-                AttachCheck::Ok => json!({"status": "ok", "detail": null}),
-                AttachCheck::ValueSkew(detail) => {
-                    json!({"status": "value_skew", "detail": detail})
-                }
-                AttachCheck::Unreachable(detail) => {
-                    json!({"status": "unreachable", "detail": detail})
-                }
-                AttachCheck::Structural(detail) => {
-                    json!({"status": "structural", "detail": detail})
-                }
+            .map(|(check, observed_at_ms)| {
+                let (status, detail) = match check {
+                    AttachCheck::Ok => ("ok", None),
+                    AttachCheck::ValueSkew(detail) => ("value_skew", Some(detail)),
+                    AttachCheck::Unreachable(detail) => ("unreachable", Some(detail)),
+                    AttachCheck::Structural(detail) => ("structural", Some(detail)),
+                };
+                json!({
+                    "status": status,
+                    "detail": detail,
+                    "observed_at_ms": observed_at_ms,
+                })
             });
         json!({
             "listen": self.listen,
@@ -2150,6 +2169,38 @@ mod tests {
         assert_eq!(
             snapshot["attach_epoch_check"]["detail"],
             "missing compartment epoch"
+        );
+    }
+
+    /// The verdict is recorded once at attach and never re-derived, so a reader needs to
+    /// know when it was taken to judge whether it still describes the peer. Without the
+    /// timestamp the field reads as a present-tense claim about state nobody is currently
+    /// observing.
+    #[test]
+    fn attach_epoch_result_reports_when_it_was_observed() {
+        let before = now_ms_i64().max(0) as u64;
+        let s = status_with_storage(Some(boot(true, None)));
+        s.set_attach_epoch_check(AttachCheck::ValueSkew(
+            "profile_epoch mine=1 theirs=2".into(),
+        ));
+        let observed = s.snapshot()["attach_epoch_check"]["observed_at_ms"]
+            .as_u64()
+            .expect("the verdict must carry the moment it was taken");
+        assert!(
+            observed >= before,
+            "observed_at_ms {observed} predates the observation itself ({before})"
+        );
+
+        // A later verdict must carry its own moment rather than the first one's, or the
+        // field would describe the wrong observation entirely.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.set_attach_epoch_check(AttachCheck::Ok);
+        let second = s.snapshot()["attach_epoch_check"]["observed_at_ms"]
+            .as_u64()
+            .expect("every verdict carries its own moment");
+        assert!(
+            second > observed,
+            "re-observation kept the earlier timestamp ({second} <= {observed})"
         );
     }
 
