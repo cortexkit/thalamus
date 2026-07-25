@@ -1,0 +1,18 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "elided earlier turn"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_012kq6Py28wzFVTiAdkMFa5D",
+          "content": "elided"
+        }
+      ]
+    }
+  ]
+}
