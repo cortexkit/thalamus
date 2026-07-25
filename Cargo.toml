@@ -16,6 +16,24 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 # durable MID/lineage storage path-deps the sibling commons monorepo, exactly like
 # cortexkit-credentials: cortexkit-store (lease-guarded, migrated SQLite),
 # cortexkit-store-types (the StorageDescriptor wire shape), cortexkit-lease.
+# Panic behaviour is stated rather than inherited, because containment depends on it.
+#
+# Every connection is served in its own task, so unwinding confines a panic to the
+# request that caused it: that task dies, the accept loop and every other in-flight
+# request continue. Aborting would turn each one into a total outage of the gateway,
+# and since this process sits on every request a harness makes, that is the difference
+# between one failed turn and every session failing at once.
+#
+# These are the same values cargo uses by default. They are written down because the
+# alternative is a plausible-looking build-tuning change -- aborting produces smaller,
+# marginally faster binaries -- that would silently convert a contained failure into a
+# fleet-wide one, with no test able to observe the difference.
+[profile.release]
+panic = "unwind"
+
+[profile.dev]
+panic = "unwind"
+
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
 # commit, not local relative paths. Relative `../sibling` paths only resolve when
