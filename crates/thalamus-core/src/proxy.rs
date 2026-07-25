@@ -329,6 +329,13 @@ pub struct ProxyState {
     /// deliberately NOT counted: a parent's first small-prompt turn legitimately
     /// carries no working-directory line, which would false-positive the tripwire.
     pub subagent_parse_miss: Arc<AtomicU64>,
+    /// Requests recognised as the harness asking for a summary of its own conversation.
+    ///
+    /// Such a request is set aside rather than transformed, which leaves no trace in the
+    /// per-turn decision record. Counting it is what makes the skip observable at all, and
+    /// a count that stays flat while conversations are visibly being compacted means the
+    /// instruction text has moved and the requests are being treated as turns again.
+    pub compaction_seen: Arc<AtomicU64>,
     /// The durable per-turn decision log: one JSONL row per compaction-candidate
     /// turn, written off the hot path to a restart-surviving per-launch file. Disabled
     /// (a no-op) when no log directory is configured.
@@ -563,6 +570,7 @@ async fn forward(
     } else {
         None
     };
+
     if let Some(pipeline) = pipeline.as_ref() {
         if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
             // `body_json` was parsed directly from `body_bytes`, and the downstream decoder
@@ -577,7 +585,21 @@ async fn forward(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            if let Some(identity) = extract_identity(header_refs, &body_json) {
+            // The harness's request to summarise its own conversation arrives on this
+            // endpoint and carries this conversation, but it is not a turn in it: nobody
+            // said anything, and the reply is consumed by the harness rather than shown to
+            // anyone.
+            //
+            // It bypasses the transform for reasons of state rather than etiquette. The
+            // instruction rides as an extra part on the last message, so treating it as a
+            // turn changes that message's identity and reissues its stable id; and
+            // rewriting the request would have the summary built from our projection of
+            // the conversation instead of the harness's own history, leaving a turn in the
+            // record nobody ever took. Both are silent, so the request is set aside before
+            // the transform can run rather than compensated for afterwards.
+            if crate::compaction::is_compaction_request(&body_json) {
+                state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(identity) = extract_identity(header_refs, &body_json) {
                 let reduce_surface = classify_ctx_reduce_tool(&body_json);
                 // A refused definition is correct but otherwise silent: the tool is
                 // advertised to the model, reduction never arms, and nothing surfaces.
@@ -1675,6 +1697,7 @@ mod tests {
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -1788,6 +1811,7 @@ mod tests {
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -1954,6 +1978,7 @@ mod tests {
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2000,6 +2025,152 @@ mod tests {
             .expect("upstream received count_tokens request");
         assert_eq!(upstream_path, "/v1/messages/count_tokens?beta=true");
         assert_eq!(upstream_body, raw_body);
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+        let _ = fs::remove_dir_all(failure_dir);
+    }
+
+    /// A request asking for a summary of the conversation must not be treated as a turn.
+    ///
+    /// It arrives on the same endpoint carrying the same conversation, so only its content
+    /// distinguishes it. Letting it reach the transform would change the last message's
+    /// identity and reissue its stable id, and would build the summary from our projection
+    /// of the conversation rather than the harness's own history. Neither leaves a trace,
+    /// so this asserts the absence directly: the transform is never invoked, and the
+    /// request reaches the provider exactly as it arrived.
+    #[tokio::test]
+    async fn a_request_to_summarise_the_conversation_bypasses_the_transform() {
+        use crate::{
+            pipeline::TransformPipeline,
+            transform::{Transform, TransformInput, TransformOutcome, TransformResult},
+        };
+        use async_trait::async_trait;
+        use hyper::body::Incoming;
+        use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        type RecordedExchange = Arc<StdMutex<Option<Vec<u8>>>>;
+
+        let upstream_record: RecordedExchange = Arc::new(StdMutex::new(None));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let record_for_server = Arc::clone(&upstream_record);
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let record = Arc::clone(&record_for_server);
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    *record.lock().unwrap() = Some(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        struct CountingTransform(Arc<AtomicUsize>);
+        #[async_trait]
+        impl Transform for CountingTransform {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(input.body.clone()),
+                    conversation_key: Some("sess-compact".to_string()),
+                    resolved_conversation_key: Some("sess-compact".to_string()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+
+        let transform_calls = Arc::new(AtomicUsize::new(0));
+        let pipeline_slot = empty_pipeline_slot();
+        *pipeline_slot.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(
+            CountingTransform(Arc::clone(&transform_calls)),
+        ))));
+
+        let compaction_seen = Arc::new(AtomicU64::new(0));
+        let failure_dir = temp_capture_dir("compaction-bypass");
+        let upstream = Upstream::http_loopback(upstream_port);
+        let state = ProxyState {
+            upstream: upstream.clone(),
+            client: build_upstream_client(&upstream),
+            capture: CaptureSink::disabled(),
+            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
+            pipeline: pipeline_slot,
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::clone(&compaction_seen),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+        };
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        // The instruction appended to a message that already held a tool result, which is
+        // where it arrives: as a later part, never the first.
+        let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"out"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-compact\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            raw_body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(raw_body).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        assert_eq!(
+            transform_calls.load(Ordering::Relaxed),
+            0,
+            "the transform ran on a summary request; every durable effect it has \
+             (reissuing the last message's identity, folding our projection into the \
+             conversation the summary is built from) happens before anything else can \
+             intervene"
+        );
+        assert_eq!(
+            compaction_seen.load(Ordering::Relaxed),
+            1,
+            "the request was skipped but not counted, leaving the skip unobservable"
+        );
+        let forwarded = upstream_record
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the provider must still receive the request");
+        assert_eq!(
+            forwarded, raw_body,
+            "a bypassed request must reach the provider exactly as it arrived"
+        );
 
         proxy_task.abort();
         let _ = proxy_task.await;
@@ -2165,6 +2336,7 @@ data: {"type":"message_stop"}
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2277,6 +2449,7 @@ data: {"type":"message_stop"}
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
