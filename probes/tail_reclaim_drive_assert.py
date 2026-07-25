@@ -965,8 +965,10 @@ def main():
         return 1
     # A run that asserted nothing is not a run that passed. Reporting success here
     # would make every unasserted path indistinguishable from a verified one, which
-    # is the failure this harness exists to catch elsewhere.
-    if checks == 0:
+    # is the failure this harness exists to catch elsewhere. Recording a baseline is
+    # the exception: it asserts nothing because its job is to capture state for a
+    # later comparison, and it has done that job or raised.
+    if checks == 0 and not getattr(args, "save", None):
         print("RESULT: NO CHECKS RAN \u2014 this proves nothing")
         print("  a subcommand that asserts nothing must not report success; pass the")
         print("  option that selects an expectation, or use a subcommand that asserts")
