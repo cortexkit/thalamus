@@ -24,6 +24,12 @@ use tokio::{
 
 pub const MODULE_ID: &str = "thalamus";
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on a freshly built daemon publishing its connection file.
+///
+/// Longer than the other setup budgets on purpose: the first execution of a newly
+/// linked binary can stall for several seconds on systems that verify executables on
+/// first launch, and that cost lands here rather than at build time.
+pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on establishing a loopback connection in these tests.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

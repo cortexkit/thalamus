@@ -53,7 +53,7 @@ use tokio::{
 
 use common::{
     connect_consumer, proxy_status, route_open, session_resolve, unique_temp_dir, wait_for_catalog,
-    MODULE_ID, SETUP_TIMEOUT,
+    DAEMON_START_TIMEOUT, MODULE_ID, SETUP_TIMEOUT,
 };
 
 /// The module id the mock transform registers under (the proxy is pointed here
@@ -128,15 +128,6 @@ fn build_ck_subc() -> PathBuf {
         .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
         .expect("cargo reported no executable for ck-subc");
     assert!(bin.exists(), "ck-subc binary missing at {}", bin.display());
-    // Absorb macOS first-launch verification before the timed startup window: a
-    // freshly linked binary can sit in _dyld_start for several seconds while the
-    // system verifies it, which would eat the daemon's connection-file deadline.
-    // One throwaway exec caches the verdict for the binary's inode.
-    let _ = std::process::Command::new(&bin)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
     bin
 }
 
@@ -289,11 +280,16 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
 
     let process_group = child.id().expect("spawned daemon must have a process id");
     let connection_file = runtime_dir.join("subc-connection.json");
-    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    // Allow far longer than a daemon needs to publish its connection file. The first
+    // execution of a freshly linked binary can stall for several seconds on systems
+    // that verify executables on first launch, and that delay lands inside this window
+    // rather than at build time. The generous budget absorbs it; a daemon that is
+    // genuinely failing to start still trips the assertion with a clear message.
+    let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
     while !connection_file.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "daemon did not publish a connection file within {SETUP_TIMEOUT:?}"
+            "daemon did not publish a connection file within {DAEMON_START_TIMEOUT:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

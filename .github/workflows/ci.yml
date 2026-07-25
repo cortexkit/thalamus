@@ -88,7 +88,17 @@ jobs:
 
       # Unit + binary tests stay on libtest; only the integration slice moves to
       # nextest (process-per-test isolation for the daemon-spawning e2es).
+      # `if: !cancelled()` on every step from here down is load-bearing, not cosmetic.
+      # Steps skip by default once an earlier one fails, so a failing lint used to mean
+      # the test steps never executed while the job simply reported failure. A reader
+      # then cannot tell "style problem, code fine" from "nothing was verified at all",
+      # and the second is the one worth knowing about. Running them regardless keeps the
+      # cheap check and the did-the-tests-pass answer as separate signals that happen to
+      # share an exit code, rather than letting the cheap one suppress the important one.
+      # The cost is that a lint slip now also pays for the full suite; that is the
+      # intended trade.
       - name: Unit + binary tests
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
 
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
@@ -104,8 +114,10 @@ jobs:
       # cache hit. The command deliberately matches the one the test runs, so both
       # resolve identically and share the same artifacts.
       - name: Pre-build the supervisor the daemon tests spawn
+        if: ${{ !cancelled() }}
         run: cargo build --bin ck-subc
         working-directory: subconscious
 
       - name: Integration + real-daemon e2e (nextest)
+        if: ${{ !cancelled() }}
         run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
