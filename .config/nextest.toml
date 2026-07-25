@@ -5,6 +5,19 @@
 retries = 0
 fail-fast = true
 
+# Bound every test so a hang fails the run instead of stalling it. Without this a
+# wedged daemon handshake or a test waiting on a port that never opens runs until
+# the surrounding CI job hits its own limit, hours later, with no output to explain
+# it.
+#
+# The budget is deliberately far above legitimate work rather than tuned close to
+# it. The real-daemon tests build the sibling supervisor binary on first use, so on
+# a cold cache several of them genuinely exceed the reporting period while that
+# build happens, and they serialize on the shared build lock. A cap tuned to
+# observed durations would turn a slow machine into a failing gate; this one only
+# trips on something that has actually stopped making progress.
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 [test-groups]
 # The real-daemon e2es each build subc-core, spawn a supervised daemon, and bind
 # loopback ports. Cap the process-heavy family so it does not oversubscribe the
