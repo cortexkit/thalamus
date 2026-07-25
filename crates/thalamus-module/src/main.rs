@@ -196,6 +196,23 @@ fn should_abort_proxy_on_control_exit(loop_result: &Result<(), ModuleError>) -> 
     loop_result.is_err()
 }
 
+async fn settle_data_plane_tasks(
+    loop_result: &Result<(), ModuleError>,
+    proxy_task: tokio::task::JoinHandle<()>,
+    sweep_task: tokio::task::JoinHandle<()>,
+) {
+    if should_abort_proxy_on_control_exit(loop_result) {
+        proxy_task.abort();
+        sweep_task.abort();
+        return;
+    }
+
+    // Cleanup protects state owned by the surviving listener, so it must outlive a clean
+    // control-plane exit and stop only after the data plane itself terminates.
+    let _ = proxy_task.await;
+    sweep_task.abort();
+}
+
 async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // Build the shared proxy state (capture + durable failure sink + upstream
     // client) and bind the listener BEFORE registering, so a bind failure is a
@@ -358,14 +375,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     drop(tx);
     // A clean control-plane shutdown must not tear down a healthy data plane: the
     // listener keeps serving (raw pass-through when the pipeline slot is empty).
-    if should_abort_proxy_on_control_exit(&loop_result) {
-        proxy_task.abort();
-    }
-    sweep_task.abort();
-
-    if loop_result.is_ok() {
-        let _ = proxy_task.await;
-    }
+    settle_data_plane_tasks(&loop_result, proxy_task, sweep_task).await;
 
     let writer_result = writer
         .await
@@ -1922,6 +1932,68 @@ mod tests {
     #[test]
     fn clean_control_exit_does_not_abort_proxy_listener() {
         assert!(!should_abort_proxy_on_control_exit(&Ok(())));
+    }
+
+    #[tokio::test]
+    async fn clean_control_exit_keeps_state_cleanup_running_with_listener() {
+        let usage = UsageStore::new();
+        usage.record(
+            "stale",
+            thalamus_core::TransformUsage {
+                current_total_input_tokens: 10,
+                context_limit_tokens: 100,
+            },
+            0,
+            1,
+            true,
+        );
+        let lineages = LineageCohort::new();
+        let _ = lineages.begin("abandoned", 1, 0);
+
+        let (stop_proxy, proxy_stopped) = oneshot::channel::<()>();
+        let proxy_task = tokio::spawn(async move {
+            let _ = proxy_stopped.await;
+        });
+        let (run_sweep, sweep_requested) = oneshot::channel::<()>();
+        let (cleanup_done, cleanup_observed) = oneshot::channel::<()>();
+        let sweep_usage = usage.clone();
+        let sweep_lineages = lineages.clone();
+        let sweep_task = tokio::spawn(async move {
+            if sweep_requested.await.is_err() {
+                return;
+            }
+            sweep_usage.sweep_idle(USAGE_IDLE_TTL_MS + 1, USAGE_IDLE_TTL_MS);
+            sweep_lineages.sweep(thalamus_core::LINEAGE_COHORT_REAP_TTL_MS + 1);
+            let _ = cleanup_done.send(());
+            std::future::pending::<()>().await;
+        });
+
+        run_sweep.send(()).unwrap();
+        let loop_result = Ok(());
+        let lifecycle = settle_data_plane_tasks(&loop_result, proxy_task, sweep_task);
+        tokio::pin!(lifecycle);
+        tokio::select! {
+            biased;
+            _ = &mut lifecycle => panic!("clean control exit stopped the live listener"),
+            observed = tokio::time::timeout(std::time::Duration::from_secs(1), cleanup_observed) => {
+                assert!(
+                    matches!(observed, Ok(Ok(()))),
+                    "state cleanup stopped with the control loop"
+                );
+            }
+        }
+
+        assert!(usage.latest("stale").is_none());
+        let successor = lineages.track(
+            "abandoned",
+            2,
+            thalamus_core::LINEAGE_COHORT_REAP_TTL_MS + 2,
+        );
+        assert!(successor.ticket().idle_at_begin);
+        drop(successor);
+
+        stop_proxy.send(()).unwrap();
+        lifecycle.await;
     }
 
     #[test]
