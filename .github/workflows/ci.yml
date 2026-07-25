@@ -96,5 +96,16 @@ jobs:
       # the value-leg transform e2es are all exercised. Hermetic — a loopback mock
       # stands in for api.anthropic.com, no network/TLS/real Claude Code. Each e2e
       # builds the sibling subc-core binary and binds loopback ports.
+      # Each real-daemon test shells out to `cargo build --bin ck-subc` in the sibling
+      # checkout. On a cold cache that compiles the entire dependency tree from inside
+      # a test, and since several of those tests run concurrently the rest then queue
+      # on the cargo package-cache lock, so a test can spend its whole budget waiting
+      # rather than testing. Building it once here turns every in-test build into a
+      # cache hit. The command deliberately matches the one the test runs, so both
+      # resolve identically and share the same artifacts.
+      - name: Pre-build the supervisor the daemon tests spawn
+        run: cargo build --bin ck-subc
+        working-directory: subconscious
+
       - name: Integration + real-daemon e2e (nextest)
         run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
