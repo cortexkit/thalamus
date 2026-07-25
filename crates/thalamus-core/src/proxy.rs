@@ -2674,6 +2674,169 @@ data: {"type":"message_stop"}
         .to_vec()
     }
 
+    /// A tool declaration this build does not recognise must not arm the destructive path.
+    ///
+    /// The authorizer refuses anything that is not the exact agreed schema, because a
+    /// declaration permitting arguments this build has never agreed to could direct a
+    /// deletion it did not intend. Refusing is only half the job: what matters is that the
+    /// response interception never arms, so a reduction call in the reply is ignored
+    /// rather than carried out.
+    ///
+    /// Asserting the classifier returns its refusal would leave that unchecked — an
+    /// implementation that refused and armed anyway satisfies it, and the destructive
+    /// effect is the one that cannot be undone afterwards. So this drives a request whose
+    /// declaration has drifted, answers it with a well-formed reduction call, and asserts
+    /// that nothing was queued.
+    #[tokio::test]
+    async fn a_declaration_this_build_refuses_cannot_arm_the_destructive_path() {
+        use hyper::body::Incoming;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                let _ = req.into_body().collect().await;
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Full::new(Bytes::from(reduce_sse())))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        let sink = Arc::new(RecordingReduceSink::default());
+        let sink_slot = empty_reduce_sink_slot();
+        *sink_slot.write().unwrap() = Some(sink.clone() as Arc<dyn ReduceSink>);
+        let stats = Arc::new(ReduceStats::default());
+
+        // A transform must be installed for the request to be classified at all, which is
+        // the shape this runs in; without one the declaration is never examined.
+        struct Passthrough;
+        #[async_trait::async_trait]
+        impl crate::transform::Transform for Passthrough {
+            async fn apply(
+                &self,
+                input: &crate::transform::TransformInput,
+            ) -> crate::transform::TransformResult {
+                crate::transform::TransformResult {
+                    outcome: crate::transform::TransformOutcome::Rewritten(input.body.clone()),
+                    conversation_key: Some("sess-drift".to_string()),
+                    resolved_conversation_key: Some("sess-drift".to_string()),
+                    // Active, so everything except the declaration itself permits arming
+                    // and the authorizer is the only thing standing in the way.
+                    surface_state: crate::transform::TransformSurfaceState::Active,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+        let pipeline_slot = empty_pipeline_slot();
+        *pipeline_slot.write().unwrap() = Some(Arc::new(crate::pipeline::TransformPipeline::new(
+            Box::new(Passthrough),
+        )));
+
+        // Usable guidance, for the same reason: without it the request bypasses before the
+        // declaration is consulted and the test would pass whatever the authorizer did.
+        struct UsableGuidance;
+        #[async_trait::async_trait]
+        impl GuidanceProvider for UsableGuidance {
+            async fn resolve_guidance(
+                &self,
+                _session_id: &str,
+                _project_root: Option<&str>,
+                _variant: crate::GuidanceVariant,
+            ) -> GuidanceMaterial {
+                GuidanceMaterial {
+                    hash16: "0123456789abcdef".to_string(),
+                    block: Some(br#"{"type":"text","text":"guidance"}"#.to_vec()),
+                }
+            }
+        }
+        let guidance_slot = empty_guidance_slot();
+        *guidance_slot.write().unwrap() = Some(Arc::new(UsableGuidance));
+
+        let failure_dir = temp_capture_dir("unauthorized-cannot-arm");
+        let upstream = Upstream::http_loopback(upstream_port);
+        let state = ProxyState {
+            upstream: upstream.clone(),
+            client: build_upstream_client(&upstream),
+            capture: CaptureSink::disabled(),
+            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
+            pipeline: pipeline_slot,
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+            guidance: guidance_slot,
+            reduce_sink: sink_slot,
+            reduce_stats: Arc::clone(&stats),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+        };
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        // The agreed schema with one field loosened: it now permits arguments beyond the
+        // single one this build knows how to act on.
+        let drifted = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":true}}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-drift\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            drifted.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(drifted).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        // The parser runs off the hot path after the response completes, so allow it to
+        // finish before concluding it produced nothing.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "a reduction was queued from a declaration this build refuses; refusing while \
+             still arming is the failure this guards, and the effect is irreversible"
+        );
+        assert_eq!(
+            stats.snapshot().intercepted,
+            0,
+            "interception must never arm for an unrecognised declaration"
+        );
+        assert_eq!(
+            stats.snapshot().tool_unauthorized,
+            1,
+            "the refusal must still be counted, so a drifted declaration is visible"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+        let _ = fs::remove_dir_all(failure_dir);
+    }
+
     #[tokio::test]
     async fn clean_gzip_response_queues_reduce_once_under_exact_scope() {
         use flate2::{write::GzEncoder, Compression};
