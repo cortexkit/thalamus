@@ -361,6 +361,24 @@ def cmd_control(args):
     )
 
 
+def applied_drops(messages):
+    """The tag numbers whose content has been replaced by a placeholder.
+
+    This is the durable, comparable part of a projection. Two passes of the same
+    conversation differ constantly — turns arrive, tags mint, the cache marker moves —
+    so the projections themselves cannot be compared across time. Which reductions
+    have been applied is stable, and it is what surviving an outage actually means.
+    """
+    if not messages:
+        return set()
+    return {
+        int(tag)
+        for tag in re.findall(
+            r"\[dropped \u00a7(\d+)\u00a7\]", json.dumps(messages, ensure_ascii=False)
+        )
+    }
+
+
 def cmd_arc(args):
     """The fence/recover assertions, over one contiguous run of exchanges.
 
@@ -453,14 +471,37 @@ def cmd_arc(args):
         exchange = recovery.get("exchange_id")
         baseline = os.path.join(args.captures, f"{args.reapply_baseline}-fwd-body")
         after = os.path.join(args.captures, f"{exchange}-fwd-body")
-        if os.path.exists(baseline) and os.path.exists(after):
-            check(
-                messages_of(baseline) == messages_of(after),
-                f"recovery ex{exchange} reproduces pre-fence projection byte for byte",
-                "durable state did not carry the mutation across the outage",
-            )
-        else:
+        if not (os.path.exists(baseline) and os.path.exists(after)):
             check(False, "reapply baseline and recovery captures present")
+        else:
+            # The claim is that durable state survived the outage, which shows up as the
+            # applied reductions still being applied afterwards. It is NOT that the two
+            # projections match: between them the fenced turn's content arrives, further
+            # turns arrive, tags mint, and the cache marker relocates, so two healthy
+            # passes are never byte-identical even with no fence between them. Comparing
+            # whole arrays would fail on correct behaviour and say nothing about
+            # durability.
+            before_drops = applied_drops(messages_of(baseline))
+            after_drops = applied_drops(messages_of(after))
+            info(
+                "applied reductions",
+                f"before the fence: {sorted(before_drops) or 'none'}; "
+                f"after recovery: {sorted(after_drops) or 'none'}",
+            )
+            check(
+                bool(before_drops),
+                "the pre-fence pass had reductions applied",
+                "no reduction was applied before the fence, so persistence across it "
+                "cannot be demonstrated and the check below would pass vacuously",
+            )
+            if before_drops:
+                lost = sorted(before_drops - after_drops)
+                check(
+                    not lost,
+                    f"recovery ex{exchange} still applies every pre-fence reduction",
+                    f"reductions {lost} were applied before the fence and are absent "
+                    "after it; durable state did not survive the outage",
+                )
 
 
 # The exact tool name the gateway authorizes for reduction calls. Anything else is
