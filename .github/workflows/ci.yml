@@ -42,11 +42,21 @@ jobs:
       # from a sibling subconscious checkout pinned to the same revision as Cargo. The
       # default GITHUB_TOKEN is scoped to this repo, so mint a short-lived token from the
       # org-installed cortexkit-ci GitHub App (Contents: read) for all three repositories.
+      # Pinned to an immutable commit rather than a moving tag so a compromised or
+      # retagged upstream cannot silently change what runs here. The trailing comment
+      # is the human-readable version; update both together.
+      #
+      # This action identifies the app by client id. The older app-id input is
+      # deprecated, and the client id is public metadata rather than a credential, so
+      # it lives in a repository variable while the private key stays a secret. Note
+      # that actionlint's bundled metadata for this action is out of date and will
+      # claim client-id is unknown and app-id is required; that is the linter being
+      # stale, not the workflow being wrong.
       - name: Mint cross-repo read token
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ secrets.CK_CI_APP_ID }}
+          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
           owner: cortexkit
           repositories: subconscious,commons,broca
