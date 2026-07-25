@@ -43,7 +43,12 @@ const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 /// Compatibility pins for the `claude-code-anthropic` profile, plus one frozen legacy
 /// client-prefix member. The expected epochs are checked against Magic Context's status
 /// response at attach; the legacy member preserves the opaque client render identity:
-///   - `PROFILE_EPOCH` (`pe`): the message-composition format version and client member.
+///   - `PROFILE_EPOCH`: the message-composition format version asserted at attach. It is
+///     NOT a wire member: the render config carries `LEGACY_RENDER_CONFIG_PE` instead, so
+///     this pin can track the compaction module's format without changing the bytes that
+///     define the client's render identity. Bumping the two together would force a second,
+///     redundant hard fold on every live session for a format change that is already
+///     self-coordinated on the other side.
 ///   - `EXPECTED_TAGGER_EPOCH`: the off-wire tagger-feature status assertion.
 ///   - `LEGACY_RENDER_CONFIG_TF` (`tf`): the frozen client-prefix member.
 ///   - `MEMORY_RENDER_EPOCH` (`mre`): the m0 memory-block render format version.
@@ -60,7 +65,7 @@ const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 /// content-only recomposition for every version bump, so the served bytes stay correct
 /// and a difference only means this build's expectations are stale and it should be
 /// rebuilt. Change these ONLY in a deploy coordinated with magic-context.
-pub const PROFILE_EPOCH: u32 = 1;
+pub const PROFILE_EPOCH: u32 = 2;
 /// Off-wire compatibility assertion for Magic Context's active tagger feature set.
 pub const EXPECTED_TAGGER_EPOCH: u32 = 3;
 /// Frozen opaque client-prefix member. Do not change this when the status pin changes.
