@@ -829,7 +829,17 @@ async fn drive_cc_request_hdrs(
     body: &[u8],
 ) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    // See `common::CONNECT_TIMEOUT`: an unbounded connect can hang indefinitely rather
+    // than fail when a listener's accept queue is saturated.
+    let mut stream =
+        match tokio::time::timeout(common::CONNECT_TIMEOUT, TcpStream::connect(proxy_addr)).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => panic!(
+                "could not connect to the gateway at {proxy_addr} within {:?} \
+             (session {session_id})",
+                common::CONNECT_TIMEOUT
+            ),
+        };
     let mut headers = format!(
         "POST /v1/messages?beta=true HTTP/1.1\r\n\
          Host: api.anthropic.com\r\n\

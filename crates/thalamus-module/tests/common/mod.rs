@@ -25,6 +25,8 @@ use tokio::{
 pub const MODULE_ID: &str = "thalamus";
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on establishing a loopback connection in these tests.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -39,9 +41,23 @@ pub fn unique_temp_dir(label: &str) -> PathBuf {
 pub async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     let conn = connection_file::read(connection_file_path).unwrap();
     let endpoint = conn.endpoints.first().unwrap();
-    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .unwrap();
+    // Bound the connect. A listener whose accept queue is full does not refuse the
+    // connection on every platform: some silently drop the handshake and leave the
+    // client retrying with exponential backoff, which presents as an indefinite hang
+    // with no error to report. Bounding it turns that into a named failure instead of
+    // a test that stops producing output.
+    let mut stream = match timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+    )
+    .await
+    {
+        Ok(result) => result.unwrap(),
+        Err(_) => panic!(
+            "could not connect to the daemon at {}:{} within {CONNECT_TIMEOUT:?}",
+            endpoint.host, endpoint.port
+        ),
+    };
     authenticate_client(&mut stream, &conn, Duration::from_secs(2))
         .await
         .unwrap();
