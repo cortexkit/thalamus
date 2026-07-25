@@ -851,7 +851,22 @@ async fn drive_cc_request_hdrs(
     stream.write_all(body).await.unwrap();
     stream.flush().await.unwrap();
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
+    // Read to EOF under a bound. The gateway closes the connection when the response
+    // completes, so an unbounded read here waits forever if the response never
+    // finishes, and the test then dies to an outer timeout that cannot say which of
+    // its several requests stalled. The bound converts that into a named failure.
+    // It is far above any legitimate response: every request in these tests is served
+    // by a loopback mock, and the gateway's own transform budget is shorter still.
+    match tokio::time::timeout(Duration::from_secs(90), stream.read_to_end(&mut buf)).await {
+        Ok(result) => {
+            result.unwrap();
+        }
+        Err(_) => panic!(
+            "gateway response never completed within 90s (session {session_id}, \
+             instance {instance_token:?}, agent {agent_id:?}); read {} bytes so far",
+            buf.len()
+        ),
+    }
     buf
 }
 
