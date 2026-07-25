@@ -625,28 +625,195 @@ def cmd_reduce(args):
             )
 
 
-def cmd_skeletons(args):
-    """Assertion 2 support: reduction placeholders survive the encoder."""
-    print("== reduction placeholders in forwarded bytes ==")
+def tool_blocks(messages):
+    """Every tool invocation and result in an array, as (message index, block)."""
+    uses, results = [], []
+    for index, message in enumerate(messages or []):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                uses.append((index, block))
+            elif block.get("type") == "tool_result":
+                results.append((index, block))
+    return uses, results
+
+
+def cmd_skeleton_shape(args):
+    """Assertion 2: skeletonization replaces old tool output and preserves the arcs.
+
+    Counting placeholders shows only that something was replaced, not that the right
+    things were. Two properties are checkable from the wire alone:
+
+      - every tool invocation still has its result present in some form, because a
+        result that vanished entirely would leave an arc the provider rejects;
+      - the replaced results are not among the newest, since recent output is what the
+        model is still working from.
+
+    Protection is expressed in tags, so the second is checked in tag units: the marker
+    on a replaced result must not be one of the newest tag numbers on the wire. Doing
+    it in tool-result units instead silently changes the claim, and in a short array
+    every result falls inside a twenty-wide window, which yields a check that cannot
+    pass rather than one that cannot fail.
+
+    Deliberately NOT checked here: that nothing outside tool results changed. Folding
+    rewrites the array by design, so that comparison fails on healthy passes.
+    """
+    print("== skeletonization shape: arcs intact, newest output preserved ==")
     _assert_scanner_can_see_non_ascii()
-    found = []
+    received = messages_of(os.path.join(args.captures, f"{args.exchange}-req-body"))
+    forwarded = messages_of(os.path.join(args.captures, f"{args.exchange}-fwd-body"))
+    if received is None or forwarded is None:
+        check(False, f"ex{args.exchange} has both a received and a forwarded body")
+        return
+
+    received_uses, _ = tool_blocks(received)
+    forwarded_uses, forwarded_results = tool_blocks(forwarded)
+
+    check(
+        len(forwarded_uses) == len(received_uses),
+        f"every tool invocation survives ({len(received_uses)} sent)",
+        f"{len(received_uses)} sent but {len(forwarded_uses)} forwarded; a dropped "
+        "invocation leaves an arc the provider will reject",
+    )
+
+    forwarded_ids = {
+        block.get("tool_use_id") for _, block in forwarded_results if block.get("tool_use_id")
+    }
+    orphans = [
+        block.get("id")
+        for _, block in forwarded_uses
+        if block.get("id") and block.get("id") not in forwarded_ids
+    ]
+    check(
+        not orphans,
+        "every forwarded invocation still has a result",
+        f"invocations {orphans[:6]} have no result; skeletonization must replace "
+        "result content, never remove the result",
+    )
+
+    skeletonized = [
+        (index, block)
+        for index, block in forwarded_results
+        if PLACEHOLDER in json.dumps(block.get("content"), ensure_ascii=False)
+    ]
+    check(
+        bool(skeletonized),
+        "at least one tool result was replaced",
+        "nothing was replaced, so this pass does not exercise skeletonization and the "
+        "checks below would pass vacuously",
+    )
+    if not skeletonized:
+        return
+    info(
+        "replaced results",
+        f"{len(skeletonized)} of {len(forwarded_results)}, at message indices "
+        f"{[index for index, _ in skeletonized][:12]}",
+    )
+
+    all_markers = sorted(
+        {
+            int(marker)
+            for marker in re.findall(
+                r"\u00a7(\d+)\u00a7", json.dumps(forwarded, ensure_ascii=False)
+            )
+        }
+    )
+    if len(all_markers) <= args.protect:
+        info(
+            "protection window not exercised",
+            f"only {len(all_markers)} tags on the wire, so all of them are inside the "
+            f"newest {args.protect}; nothing is eligible and the window cannot be tested",
+        )
+        return
+
+    protected = set(all_markers[-args.protect :])
+    violations = sorted(
+        {
+            int(marker)
+            for _, block in skeletonized
+            for marker in re.findall(
+                r"\u00a7(\d+)\u00a7", json.dumps(block, ensure_ascii=False)
+            )
+        }
+        & protected
+    )
+    check(
+        not violations,
+        f"replaced results are outside the newest {args.protect} tags",
+        f"tags {violations} are inside the protected window but their results were "
+        "replaced",
+    )
+
+
+def cmd_skeletons(args):
+    """Locate reduction placeholders and say which mechanism produced each.
+
+    Two different reductions leave the same marker text, and conflating them makes
+    either one look like evidence for the other:
+
+      whole-message  the message's entire content becomes the placeholder. This is an
+                     agent-directed drop of a tagged message.
+      tool-output    a tool result's content is replaced while its invocation and the
+                     surrounding message survive. This is reclaim skeletonizing older
+                     output under pressure.
+
+    A bare count cannot tell them apart, so a run exercising only the first would
+    report success for an assertion about the second.
+    """
+    print("== reduction placeholders in forwarded bytes, by mechanism ==")
+    _assert_scanner_can_see_non_ascii()
+    whole_message, tool_output = [], []
     for name in sorted(os.listdir(args.captures)):
         if not name.endswith("-fwd-body"):
             continue
-        path = os.path.join(args.captures, name)
-        messages = messages_of(path)
+        messages = messages_of(os.path.join(args.captures, name))
         if messages is None:
             continue
-        # See the note on ensure_ascii above: keep the serialized form literal so a
-        # non-ASCII needle cannot be silently escaped out of existence.
-        text = json.dumps(messages, ensure_ascii=False)
-        count = text.count(PLACEHOLDER)
-        if count:
-            found.append((name.split("-")[0], count))
-    if found:
-        for exchange, count in found:
-            info(f"ex{exchange}: {count} placeholder(s)")
-    check(bool(found), "at least one forwarded body carries a reduction placeholder")
+        exchange = name.split("-")[0]
+        for index, message in enumerate(messages):
+            content = message.get("content")
+            if isinstance(content, str):
+                if PLACEHOLDER in content:
+                    whole_message.append((exchange, index))
+                continue
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                serialized = json.dumps(block, ensure_ascii=False)
+                if PLACEHOLDER not in serialized:
+                    continue
+                if block.get("type") == "tool_result":
+                    tool_output.append((exchange, index))
+                elif block.get("type") == "text" and PLACEHOLDER in (block.get("text") or ""):
+                    whole_message.append((exchange, index))
+
+    for label, hits in (("whole-message drops", whole_message), ("tool-output skeletons", tool_output)):
+        if hits:
+            shown = ", ".join(f"ex{exchange}[{index}]" for exchange, index in hits[:8])
+            info(f"{label}: {len(hits)}", shown)
+        else:
+            info(f"{label}: none")
+
+    if args.expect == "tool-output":
+        check(
+            bool(tool_output),
+            "a tool result was skeletonized",
+            "only whole-message drops were found; those are a different mechanism and "
+            "do not evidence reclaim skeletonizing tool output",
+        )
+    elif args.expect == "whole-message":
+        check(bool(whole_message), "a message was dropped whole")
+    else:
+        check(
+            bool(whole_message or tool_output),
+            "at least one forwarded body carries a reduction placeholder",
+        )
 
 
 def main():
@@ -693,7 +860,24 @@ def main():
     )
     arc.set_defaults(func=cmd_arc, needs_disk=True)
 
-    sub.add_parser("skeletons").set_defaults(func=cmd_skeletons, needs_disk=True)
+    skeletons = sub.add_parser("skeletons")
+    skeletons.add_argument(
+        "--expect",
+        choices=("whole-message", "tool-output"),
+        default=None,
+        help="require placeholders from a specific mechanism rather than either",
+    )
+    skeletons.set_defaults(func=cmd_skeletons, needs_disk=True)
+
+    shape = sub.add_parser("skeleton-shape")
+    shape.add_argument("--exchange", required=True)
+    shape.add_argument(
+        "--protect",
+        type=int,
+        default=20,
+        help="how many of the newest tool results are expected to be left intact",
+    )
+    shape.set_defaults(func=cmd_skeleton_shape, needs_disk=True)
 
     reduce = sub.add_parser("reduce")
     reduce.add_argument("--save", default=None, help="write the current counters as a baseline")
