@@ -105,13 +105,28 @@ fn subconscious_root() -> PathBuf {
 
 fn build_ck_subc() -> PathBuf {
     let root = subconscious_root();
-    let status = std::process::Command::new(env!("CARGO"))
+    // Ask cargo where it put the binary rather than assuming `target/debug` under the
+    // crate root. That assumption is wrong whenever a target directory is configured
+    // elsewhere, which is common for shared build caches, and it fails as a missing
+    // binary long after the build itself succeeded.
+    let output = std::process::Command::new(env!("CARGO"))
         .current_dir(&root)
-        .args(["build", "--bin", "ck-subc"])
-        .status()
+        .args([
+            "build",
+            "--bin",
+            "ck-subc",
+            "--message-format=json-render-diagnostics",
+        ])
+        .stderr(Stdio::inherit())
+        .output()
         .expect("run cargo build for ck-subc");
-    assert!(status.success(), "building ck-subc failed");
-    let bin = root.join("target/debug/ck-subc");
+    assert!(output.status.success(), "building ck-subc failed");
+    let bin = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["reason"] == "compiler-artifact")
+        .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+        .expect("cargo reported no executable for ck-subc");
     assert!(bin.exists(), "ck-subc binary missing at {}", bin.display());
     // Absorb macOS first-launch verification before the timed startup window: a
     // freshly linked binary can sit in _dyld_start for several seconds while the
