@@ -1260,7 +1260,13 @@ mod tests {
         }
     }
 
-    fn command_test_stores(label: &str) -> (Arc<MidStore>, Arc<DeferredCommandStore>) {
+    fn command_test_stores(
+        label: &str,
+    ) -> (
+        Arc<MidStore>,
+        Arc<DeferredCommandStore>,
+        Arc<cortexkit_store::SqliteStore>,
+    ) {
         let path = std::env::temp_dir().join(format!(
             "thalamus-transform-{label}-{}-{}.sqlite3",
             std::process::id(),
@@ -1276,8 +1282,8 @@ mod tests {
         };
         let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
         let mids = Arc::new(MidStore::from_shared(Arc::clone(&shared)).unwrap());
-        let commands = Arc::new(DeferredCommandStore::from_shared(shared).unwrap());
-        (mids, commands)
+        let commands = Arc::new(DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap());
+        (mids, commands, shared)
     }
 
     #[derive(Debug)]
@@ -1392,7 +1398,25 @@ mod tests {
         Arc<DeferredCommandStore>,
         Arc<RecordingCommandWake>,
     ) {
-        let (mids, commands) = command_test_stores(label);
+        let (transform, commands, wake, _) =
+            transform_and_store_for_apply_test(label, mode, row_versions, test_budget);
+        (transform, commands, wake)
+    }
+
+    /// Builds a transform over a real store, and also hands back that store, for tests
+    /// that need to damage a row underneath it.
+    fn transform_and_store_for_apply_test(
+        label: &str,
+        mode: MockTransformMode,
+        row_versions: RowVersionTracker,
+        test_budget: Option<Duration>,
+    ) -> (
+        SubcTransform,
+        Arc<DeferredCommandStore>,
+        Arc<RecordingCommandWake>,
+        Arc<cortexkit_store::SqliteStore>,
+    ) {
+        let (mids, commands, shared) = command_test_stores(label);
         let wake = Arc::new(RecordingCommandWake::default());
         let consumer: Arc<dyn TransformConsumer> = Arc::new(MockTransformConsumer {
             mode: Mutex::new(Some(mode)),
@@ -1411,7 +1435,7 @@ mod tests {
             response_dump_dir: None,
             test_budget,
         };
-        (transform, commands, wake)
+        (transform, commands, wake, shared)
     }
 
     fn assigned(ords: &[u64]) -> Vec<AssignedMid> {
@@ -1450,6 +1474,82 @@ mod tests {
         assert_eq!(
             atomic_command_bind(&absolute, 2).unwrap().project_root,
             "/absolute/project"
+        );
+    }
+
+    /// A damaged lineage row degrades the request, and does not bring down the gateway.
+    ///
+    /// This process sits on every request, and each connection is served by its own task,
+    /// so an unwinding panic here costs one request. That containment is the reason the
+    /// store's refusals are safe to be strict about -- but it only holds while the refusal
+    /// arrives as a value. A panic on this path is a request the harness never gets an
+    /// answer to, and a refusal that stops describing itself.
+    ///
+    /// The store cannot be asked to demonstrate this, because the property belongs to its
+    /// caller: it is not "the row was refused" but "the refusal was carried". So this
+    /// damages a row underneath a real transform and requires the pass to come back as a
+    /// value that forwards the request unchanged.
+    #[tokio::test]
+    async fn a_damaged_lineage_row_degrades_rather_than_bringing_down_the_gateway() {
+        let (transform, commands, _wake, shared) = transform_and_store_for_apply_test(
+            "damaged-lineage",
+            MockTransformMode::Healthy { row_version: 1 },
+            RowVersionTracker::default(),
+            None,
+        );
+        let (token, _command_id) = enqueue_apply_command(&commands, "damaged-lineage");
+
+        // A first pass, so there is a row to damage.
+        let healthy = transform
+            .apply(&transform_input("session-damaged", token.clone()))
+            .await;
+        assert!(
+            healthy.resolved_conversation_key.is_some(),
+            "the first pass did not resolve, so the row damaged below may not exist"
+        );
+
+        // Two messages given the same identity: impossible to write, so it means the row
+        // was damaged from outside.
+        shared
+            .with_conn(|conn| {
+                let pins: String = conn.query_row(
+                    "SELECT pins_json FROM mid_sidecar WHERE session_id = ?1",
+                    ("session-damaged",),
+                    |r| r.get(0),
+                )?;
+                let mut rows: Vec<serde_json::Value> = serde_json::from_str(&pins).unwrap();
+                assert!(
+                    rows.len() >= 2,
+                    "too few pins to create a duplicate, so this proves nothing: {pins}"
+                );
+                rows[1]["ordinal"] = rows[0]["ordinal"].clone();
+                let forged = serde_json::to_string(&rows).unwrap();
+                let affected = conn.execute(
+                    "UPDATE mid_sidecar SET pins_json = ?2 WHERE session_id = ?1",
+                    ("session-damaged", &forged),
+                )?;
+                assert_eq!(
+                    affected, 1,
+                    "the damage did not apply, so this proves nothing"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // The pass must return. Were the caller to panic instead, this await would unwind
+        // the test rather than yield a result.
+        let degraded = transform
+            .apply(&transform_input("session-damaged", token))
+            .await;
+
+        assert!(
+            matches!(degraded.outcome, TransformOutcome::Unavailable(_)),
+            "a damaged row did not degrade the pass: {:?}",
+            degraded.outcome
+        );
+        assert!(
+            degraded.resolved_conversation_key.is_none(),
+            "a damaged row resolved a lineage anyway, so later state would key off it"
         );
     }
 
