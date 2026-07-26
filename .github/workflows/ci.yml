@@ -94,19 +94,21 @@ jobs:
       # release can change a verdict: a type gaining Copy turns a previously required
       # .clone() into a denied lint, so identical source passes locally and fails here.
       - name: Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Unit + binary tests stay on libtest; only the integration slice moves to
       # nextest (process-per-test isolation for the daemon-spawning e2es).
-      # `if: !cancelled()` on every step from here down is load-bearing, not cosmetic.
-      # Steps skip by default once an earlier one fails, so a failing lint used to mean
-      # the test steps never executed while the job simply reported failure. A reader
-      # then cannot tell "style problem, code fine" from "nothing was verified at all",
-      # and the second is the one worth knowing about. Running them regardless keeps the
-      # cheap check and the did-the-tests-pass answer as separate signals that happen to
-      # share an exit code, rather than letting the cheap one suppress the important one.
-      # The cost is that a lint slip now also pays for the full suite; that is the
-      # intended trade.
+      #
+      # `if: !cancelled()` on every check step is load-bearing, not cosmetic. Steps skip
+      # by default once an earlier one fails, so without it a formatting slip means the
+      # lints never run and a lint failure means the tests never run. The job still
+      # reports one red mark either way, and a reader cannot tell "style problem, code
+      # fine" from "nothing was verified at all" -- the second being the one worth
+      # knowing about. Each check is a separate question that happens to share an exit
+      # code with the others, so each one answers regardless of how the cheaper ones
+      # went. The cost is that a formatting slip now also pays for the full suite; that
+      # is the intended trade.
       - name: Unit + binary tests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
