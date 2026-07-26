@@ -561,7 +561,15 @@ fn load_next_ordinal(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result
             |r| r.get(0),
         )
         .optional()?;
-    Ok(n.unwrap_or(0) as u64)
+    // A negative ordinal cannot come from this code, which only ever counts upward from
+    // zero, so a stored one means the row was damaged from outside. Refused here rather
+    // than downstream: casting it yields the top of the range, and the next assignment
+    // then reports the ordinal space as exhausted, describing a conversation long enough
+    // to run out of identities rather than a damaged row.
+    match n.unwrap_or(0) {
+        stored if stored < 0 => Err(rusqlite::Error::IntegralValueOutOfRange(0, stored)),
+        stored => Ok(stored as u64),
+    }
 }
 
 /// Persist the advanced pin state (active pins + evolved history) for a
@@ -648,7 +656,17 @@ fn load_epoch(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result
             |r| r.get(0),
         )
         .optional()?;
-    Ok(n.unwrap_or(0) as u64)
+    // A negative epoch cannot come from this code: the column is only ever written a
+    // wall-clock millisecond, and the driver refuses anything above the signed range. A
+    // stored negative therefore means the row was damaged from outside -- an interrupted
+    // write, a manual edit, a future migration. Casting it would produce a colossal epoch,
+    // silently relocating the conversation to a lineage holding none of its history, which
+    // reads downstream as a conversation that simply began. Refusing forwards the request
+    // unchanged instead, costing that turn's compaction and nothing more.
+    match n.unwrap_or(0) {
+        stored if stored < 0 => Err(rusqlite::Error::IntegralValueOutOfRange(0, stored)),
+        stored => Ok(stored as u64),
+    }
 }
 
 /// Persist the parent-lineage epoch for a session.
@@ -1385,6 +1403,19 @@ mod tests {
         assert!(store.pins(&switched_key).unwrap().is_empty());
     }
 
+    /// A damaged stored epoch is refused, and nothing downstream is published.
+    ///
+    /// The valuable half is the second assertion: a resolution that fails must leave no
+    /// trace, because the instance mapping is what later requests use to find this
+    /// conversation, and one published for a resolution that did not happen would point at
+    /// a lineage that does not exist.
+    ///
+    /// This once reached the epoch-overflow backstop by storing a negative value, which
+    /// loaded as the top of the range. That value is now refused where it is read, so the
+    /// backstop is no longer reachable from stored state: an epoch is a wall-clock
+    /// millisecond, the driver refuses to write anything above the signed range, and adding
+    /// one to the largest storable value still fits. The backstop stays as a backstop; this
+    /// test asserts the behaviour that actually occurs.
     #[test]
     fn switch_fails_closed_when_the_epoch_is_already_exhausted() {
         let shared = temp_store("epoch-overflow");
@@ -1426,8 +1457,8 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            err.to_string().contains("lineage epoch overflowed"),
-            "an exhausted epoch should fail closed instead of wrapping"
+            err.to_string().contains("-1"),
+            "the refusal must name the offending value so it points at the damaged row: {err}"
         );
         assert_eq!(
             instances.resolve("token"),
@@ -1582,6 +1613,105 @@ mod tests {
         assert_eq!(
             ret.assigned[2].ordinal, 2,
             "old-epoch content never recovers across a switch"
+        );
+    }
+
+    /// A damaged lineage epoch is refused rather than followed.
+    ///
+    /// The column holds a wall-clock millisecond and is only ever written by this code, so
+    /// a negative value means the row was damaged from outside. Following it would relocate
+    /// the conversation to a lineage holding none of its history, which is indistinguishable
+    /// downstream from a conversation that has only just begun -- the damage would be
+    /// invisible precisely because the result looks ordinary. Refusing leaves the request to
+    /// be forwarded unchanged, which loses compaction for that turn and nothing else.
+    ///
+    /// Asserting the error alone would not fence this: the value must not be USED. So the
+    /// test also proves the conversation is still where it was.
+    #[test]
+    fn a_damaged_lineage_epoch_is_refused_rather_than_followed() {
+        let shared = temp_store("damaged-epoch");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let fps = vec![MessageFps {
+            content_fp: "a".into(),
+            identity_fp: None,
+        }];
+        let healthy = store
+            .resolve_and_assign_fps_with_command("sess", None, &fps, 1, None, None)
+            .unwrap()
+            .0;
+
+        // The known-positive: resolution works on this store before the damage.
+        assert_eq!(healthy.conversation_key, "sess");
+
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO lineage_epoch (session_id, current_epoch, updated_at_ms) \
+                     VALUES (?1, -1, 1) \
+                     ON CONFLICT(session_id) DO UPDATE SET current_epoch = -1",
+                    ("sess",),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let result = store.resolve_and_assign_fps_with_command("sess", None, &fps, 2, None, None);
+        assert!(
+            result.is_err(),
+            "a damaged epoch was accepted and produced key {:?}",
+            result.map(|(r, _)| r.conversation_key)
+        );
+
+        // The effect, not the report: nothing was written under a fabricated lineage.
+        let stray = store
+            .pins("sess\u{241f}18446744073709551615")
+            .expect("reading pins must still work");
+        assert!(
+            stray.is_empty(),
+            "the conversation was relocated to a lineage minted from the damaged value"
+        );
+    }
+
+    /// A damaged ordinal high-water mark is refused where it is read.
+    ///
+    /// Unlike the epoch, this value is never silently followed: casting it produces a
+    /// number the rest of the path cannot use, so the request fails either way. What the
+    /// guard buys is the DESCRIPTION. Refused at the read, the error names a value out of
+    /// range; left to fail downstream it surfaces as an arithmetic or conversion failure
+    /// somewhere in assignment, which reads as a conversation of impossible length rather
+    /// than a damaged row, and sends an operator looking for the wrong thing.
+    ///
+    /// So this asserts that the error NAMES THE OFFENDING VALUE. Outcome alone cannot tell
+    /// the two apart, both being failures; the value is what points at the row.
+    #[test]
+    fn a_damaged_ordinal_high_water_is_refused_where_it_is_read() {
+        let shared = temp_store("damaged-ordinal");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let fps = vec![MessageFps {
+            content_fp: "a".into(),
+            identity_fp: None,
+        }];
+        store
+            .resolve_and_assign_fps_with_command("sess", None, &fps, 1, None, None)
+            .unwrap();
+
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE mid_sidecar SET next_ordinal = -1", ())?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = store
+            .resolve_and_assign_fps_with_command("sess", None, &fps, 2, None, None)
+            .expect_err("a damaged ordinal was accepted");
+        let described = format!("{err:?}");
+        assert!(
+            described.contains("-1"),
+            "the error does not name the offending value, so it describes the consequence \
+             rather than the damage: {described}"
         );
     }
 
