@@ -38,10 +38,16 @@ pub fn answer_locally_enabled() -> bool {
 /// byte here is carried for the rest of the session. It says only what its reader needs to
 /// know, since a longer placeholder would be re-read on every subsequent turn without
 /// telling anyone anything more.
-const PLACEHOLDER_SUMMARY: &str =
-    "Earlier turns of this conversation are preserved and will continue to be provided \
-     automatically. No detail has been lost, and nothing needs to be restated or \
-     reconstructed here.";
+///
+/// It is wrapped in the tags the request asks for. The harness looks for a reply carrying
+/// them and otherwise falls back to the last text it received, so an untagged reply is
+/// still accepted -- but only by that fallback, which also catches unrelated replies and is
+/// the first thing a rewrite of that path would drop. Answering in the form the request
+/// asked for keeps this on the path built for it. The tags are unwrapped before the text is
+/// shown, so they cost nothing in the conversation that follows.
+const PLACEHOLDER_SUMMARY: &str = "<summary>\nEarlier turns of this conversation are \
+     preserved and will continue to be provided automatically. No detail has been lost, and \
+     nothing needs to be restated or reconstructed here.\n</summary>";
 
 /// Identifies one synthesized reply, in the shape the harness expects for a message id.
 ///
@@ -157,6 +163,71 @@ fn frame(out: &mut String, event: &str, data: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// The reply survives the extraction the harness performs on it.
+    ///
+    /// The harness does not use the reply verbatim. It strips one pair of tags, unwraps a
+    /// second, and collapses blank lines, and only then stores the result as the whole prior
+    /// conversation. A reply that came through that as nothing would be rejected as empty,
+    /// and one that came through with its tags intact would show them to the model.
+    ///
+    /// The summary text is prose, and prose gets reworded. This reimplements both steps so a
+    /// reword that drops the tags fails here rather than in a live session, where the symptom
+    /// is a refused summary and no indication of why.
+    #[test]
+    fn the_reply_survives_the_extraction_performed_on_it() {
+        let unwrapped = harness_extraction(PLACEHOLDER_SUMMARY);
+
+        assert!(
+            !unwrapped.trim().is_empty(),
+            "extraction left nothing, which the harness refuses as an empty summary"
+        );
+        assert!(
+            !unwrapped.contains("<summary>") && !unwrapped.contains("</summary>"),
+            "tags survived extraction and would be shown to the model: {unwrapped}"
+        );
+        assert!(
+            unwrapped.contains("preserved"),
+            "the substance of the reply did not survive extraction: {unwrapped}"
+        );
+        // The assertions above hold for untagged text as well, so on their own they would
+        // not notice the tags going missing. This is the one that does: only a tagged reply
+        // is rewritten by the unwrap, and an untagged one is returned exactly as sent.
+        assert!(
+            unwrapped.starts_with("Summary: "),
+            "the reply was not recognised as a summary and only came through the fallback \
+             for unrecognised replies: {unwrapped}"
+        );
+
+        // Control on the same helper: untagged input is not treated as a summary and comes
+        // back exactly as sent. This is what makes the check above meaningful -- it shows the
+        // helper distinguishes the two, rather than rewriting whatever it is given.
+        let untagged = harness_extraction("plain text with no tags");
+        assert_eq!(
+            untagged, "plain text with no tags",
+            "the extraction is not behaving as the harness's does"
+        );
+    }
+
+    /// The two transforms the harness applies to a summary before storing it.
+    fn harness_extraction(reply: &str) -> String {
+        let mut text = reply.to_string();
+        if let (Some(open), Some(close)) = (text.find("<analysis>"), text.find("</analysis>")) {
+            if open < close {
+                text.replace_range(open..close + "</analysis>".len(), "");
+            }
+        }
+        if let (Some(open), Some(close)) = (text.find("<summary>"), text.find("</summary>")) {
+            if open < close {
+                let inner = text[open + "<summary>".len()..close].trim().to_string();
+                text.replace_range(
+                    open..close + "</summary>".len(),
+                    &format!("Summary: {inner}"),
+                );
+            }
+        }
+        text.trim().to_string()
+    }
+
     use super::*;
 
     /// The harness reads this with the same parser it uses for real replies, so the reply
