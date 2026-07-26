@@ -1777,6 +1777,98 @@ mod tests {
         );
     }
 
+    /// A message is never given an identity the store does not know it issued.
+    ///
+    /// Recovery exists so a message that leaves its position and returns unchanged keeps
+    /// its original name. It draws candidates from an archive of superseded pins, and a
+    /// damaged archive can offer an identity at or beyond the high-water mark -- one that
+    /// was never durably minted. Handing it out would leave the store free to mint the same
+    /// identity again later for different content, which is the duplicate-identity failure
+    /// arrived at from the other side.
+    ///
+    /// Two separate places refuse such a candidate: the archive loader discards the whole
+    /// archive when any entry sits at or beyond the mark, and recovery bounds each candidate
+    /// it considers. Either alone is sufficient, so this asserts the PROPERTY rather than
+    /// either check -- removing one changes nothing observable, which is what redundancy
+    /// means, while removing both hands out the forged identity.
+    #[test]
+    fn no_message_is_given_an_identity_that_was_never_minted() {
+        let shared = temp_store("unminted-identity");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let base = fps(&["a", "b"]);
+        store
+            .resolve_and_assign_fps("sid", None, &base, 1000)
+            .unwrap();
+
+        // Drop the second message, which archives its pin, then damage the archive. The
+        // order matters: archiving rewrites the column, so damaging it first proves nothing.
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a"]), 2000)
+            .unwrap();
+
+        let forged = serde_json::json!([{
+            "index": 1,
+            "ordinal": 99,
+            "content_fp": base[1].content_fp,
+            "identity_fp": format!("id-{}", base[1].content_fp),
+        }])
+        .to_string();
+        let high_water = shared
+            .with_conn(|conn| {
+                let rows = conn.execute(
+                    "UPDATE mid_sidecar SET history_json = ?2 WHERE session_id = ?1",
+                    ("sid", &forged),
+                )?;
+                assert_eq!(rows, 1, "the damage did not apply, so this proves nothing");
+                let stored: String = conn.query_row(
+                    "SELECT history_json FROM mid_sidecar WHERE session_id = ?1",
+                    ("sid",),
+                    |r| r.get(0),
+                )?;
+                assert!(
+                    stored.contains("99"),
+                    "the forged archive was overwritten before it could be read: {stored}"
+                );
+                let hw: i64 = conn.query_row(
+                    "SELECT next_ordinal FROM mid_sidecar WHERE session_id = ?1",
+                    ("sid",),
+                    |r| r.get(0),
+                )?;
+                Ok(hw as u64)
+            })
+            .unwrap();
+
+        // The message returns unchanged, which is what drives recovery.
+        let resolved = store
+            .resolve_and_assign_fps("sid", None, &base, 3000)
+            .expect("a damaged archive must not fail the pass");
+
+        let issued: Vec<u64> = resolved.assigned.iter().map(|a| a.ordinal).collect();
+        assert_eq!(
+            issued.len(),
+            2,
+            "nothing was assigned, so the bound checked below proves nothing"
+        );
+        assert!(
+            high_water > 0,
+            "the mark was never advanced, so every ordinal would satisfy the bound trivially"
+        );
+        // Every identity handed out must be one the store has actually issued, so none may
+        // sit beyond the mark it had reached before this pass except by being minted now,
+        // in order, from that mark.
+        let mut minted = high_water;
+        for ordinal in issued {
+            assert!(
+                ordinal < high_water || ordinal == minted,
+                "an identity was handed out that the store never minted: {ordinal} against a \
+                 high-water mark of {high_water}"
+            );
+            if ordinal >= high_water {
+                minted += 1;
+            }
+        }
+    }
+
     /// Corrupt history JSON is advisory state: it disables recovery (fresh mint) but
     /// never errors the assignment.
     #[test]
