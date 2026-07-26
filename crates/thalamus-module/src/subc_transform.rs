@@ -1515,6 +1515,57 @@ mod tests {
         assert_eq!(entry.epoch, 0);
     }
 
+    /// An older generation must be WITHHELD, not merely reported as stale.
+    ///
+    /// Generations are admitted in order so a newer projection of a conversation can never
+    /// be overtaken by an older one on its way to the provider. The tracker's own tests
+    /// prove it RECOGNISES an older generation; that says nothing about whether the caller
+    /// acts on the recognition. An implementation that noticed the staleness and forwarded
+    /// the old projection regardless would satisfy every test naming the stale case, while
+    /// the provider silently received a conversation that had already moved on.
+    ///
+    /// So this asserts the outcome carries no rewrite.
+    #[tokio::test]
+    async fn a_stale_generation_is_withheld_and_not_merely_reported() {
+        let row_versions = RowVersionTracker::default();
+        // A newer generation has already been admitted for this lineage, so the response
+        // below arrives out of order.
+        let (_, permit) = row_versions.admit("session-stale-gen", 9).await;
+        drop(permit);
+
+        let (transform, commands, _wake) = transform_for_apply_test(
+            "real-apply-stale-gen",
+            MockTransformMode::Healthy { row_version: 3 },
+            row_versions,
+            None,
+        );
+        let (token, _command_id) = enqueue_apply_command(&commands, "stale-gen");
+        let result = transform
+            .apply(&transform_input("session-stale-gen", token))
+            .await;
+
+        match &result.outcome {
+            TransformOutcome::RawOnlyFence(reason) => {
+                assert!(
+                    reason.contains("stale"),
+                    "fenced for an unrelated reason, so this proves nothing about \
+                     generation ordering: {reason}"
+                );
+            }
+            TransformOutcome::Rewritten(_) => panic!(
+                "the stale generation was carried into a rewrite; recognising it while \
+                 still forwarding it is the failure this guards, and the provider would \
+                 receive a conversation that had already moved on"
+            ),
+            other => panic!("expected a fence for the stale generation, got {other:?}"),
+        }
+        assert_eq!(
+            result.row_version,
+            Some(3),
+            "the rejected generation should still be reported for diagnostics"
+        );
+    }
+
     #[tokio::test]
     async fn real_apply_row_gate_timeout_publishes_before_backstop() {
         let row_versions = RowVersionTracker::default();
