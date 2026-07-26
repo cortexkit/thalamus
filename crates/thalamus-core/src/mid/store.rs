@@ -336,8 +336,8 @@ impl MidStore {
         now_ms: i64,
     ) -> Result<Vec<AssignedMid>, StoreError> {
         self.store.with_conn(|conn| {
-            let prior = load_pins(conn, key)?;
             let next_ordinal = load_next_ordinal(conn, key)?;
+            let prior = load_pins(conn, key, next_ordinal)?;
             let history = load_history(conn, key, next_ordinal);
             let result = assign_mids(&prior, &history, current, next_ordinal)
                 .map_err(assign_error_to_sqlite)?;
@@ -393,8 +393,8 @@ impl MidStore {
 
             let resolved = if let Some(agent_id) = agent_id {
                 let key = conversation_key(session_id, Some(agent_id), epoch);
-                let prior = load_pins(conn, &key)?;
                 let next_ordinal = load_next_ordinal(conn, &key)?;
+                let prior = load_pins(conn, &key, next_ordinal)?;
                 let history = load_history(conn, &key, next_ordinal);
                 let result = assign_mids(&prior, &history, current, next_ordinal)
                     .map_err(assign_error_to_sqlite)?;
@@ -407,8 +407,8 @@ impl MidStore {
                 }
             } else {
                 let key_current = conversation_key(session_id, None, epoch);
-                let prior = load_pins(conn, &key_current)?;
                 let next_ordinal = load_next_ordinal(conn, &key_current)?;
+                let prior = load_pins(conn, &key_current, next_ordinal)?;
                 let history = load_history(conn, &key_current, next_ordinal);
                 let result = assign_mids(&prior, &history, current, next_ordinal)
                     .map_err(assign_error_to_sqlite)?;
@@ -532,12 +532,35 @@ impl MidStore {
     }
 
     /// The pinned entries for a conversation key (for tests / observability).
+    ///
+    /// Reads the high-water mark first so this reports exactly what a resolve would see,
+    /// including refusing the same damaged rows.
     pub fn pins(&self, key: &str) -> Result<Vec<PinnedMid>, StoreError> {
-        self.store.with_conn(|conn| load_pins(conn, key))
+        self.store.with_conn(|conn| {
+            let next_ordinal = load_next_ordinal(conn, key)?;
+            load_pins(conn, key, next_ordinal)
+        })
     }
 }
 
-fn load_pins(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<PinnedMid>> {
+/// Load the active pins for a conversation key, bounded by the high-water mark.
+///
+/// Unlike history, these are AUTHORITATIVE: the prefix-reuse path copies their ordinals
+/// straight through, so an empty result would silently re-mint the whole conversation and
+/// churn every identity. Damage is therefore an error, not a skipped optimisation.
+///
+/// A pin at or above the mark was never durably minted -- pins and mark are written
+/// together, and the mark is always one past the highest ordinal handed out. Reusing one
+/// hands out an identity from beyond the end of the conversation, and because the mark does
+/// not move, the NEXT pass mints below it and the ordinal sequence comes out decreasing.
+/// That is caught, but it refuses EVERY later pass: the conversation is wedged for good
+/// rather than degraded once. Refusing at the read keeps the damage recoverable and names
+/// the offending pin instead of describing its consequence.
+fn load_pins(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    next_ordinal: u64,
+) -> rusqlite::Result<Vec<PinnedMid>> {
     let json: Option<String> = conn
         .query_row(
             "SELECT pins_json FROM mid_sidecar WHERE session_id = ?1",
@@ -550,7 +573,14 @@ fn load_pins(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<
     };
     let rows: Vec<PinRow> = serde_json::from_str(&json)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))?;
-    Ok(rows.into_iter().map(PinnedMid::from).collect())
+    let pins: Vec<PinnedMid> = rows.into_iter().map(PinnedMid::from).collect();
+    if let Some(beyond) = pins.iter().find(|p| p.ordinal >= next_ordinal) {
+        return Err(rusqlite::Error::IntegralValueOutOfRange(
+            0,
+            beyond.ordinal as i64,
+        ));
+    }
+    Ok(pins)
 }
 
 fn load_next_ordinal(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<u64> {
@@ -842,7 +872,7 @@ mod tests {
         let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
         shared
             .with_conn(|conn| {
-                assert!(load_pins(conn, "sid")?.is_empty());
+                assert!(load_pins(conn, "sid", 0)?.is_empty());
                 assert_eq!(load_next_ordinal(conn, "sid")?, 0);
                 assert_eq!(load_epoch(conn, "sid")?, 0);
                 Ok(())
@@ -858,7 +888,7 @@ mod tests {
         shared
             .with_conn(|conn| {
                 conn.execute_batch("DROP TABLE mid_sidecar; DROP TABLE lineage_epoch;")?;
-                assert!(load_pins(conn, "sid").is_err());
+                assert!(load_pins(conn, "sid", 100).is_err());
                 assert!(load_next_ordinal(conn, "sid").is_err());
                 assert!(load_epoch(conn, "sid").is_err());
                 Ok(())
@@ -878,7 +908,7 @@ mod tests {
                      VALUES (?1, ?2, ?3, ?4)",
                     ("sid", 1_i64, "{not valid json", 1000_i64),
                 )?;
-                assert!(load_pins(conn, "sid").is_err());
+                assert!(load_pins(conn, "sid", 100).is_err());
                 Ok(())
             })
             .unwrap();
@@ -1728,6 +1758,65 @@ mod tests {
     ///
     /// The known-positive half runs FIRST on the same store, because "no duplicate
     /// identities were produced" is also true of a store that produced nothing at all.
+    /// An identity the store never minted is refused where the pin is read.
+    ///
+    /// The prefix-reuse path copies pinned ordinals straight through without consulting the
+    /// high-water mark, so a damaged pin beyond it is handed out as though it were real.
+    /// Worse than the wrong identity is what follows: the mark does not move, so the next
+    /// pass mints BELOW the reused ordinal, the sequence comes out decreasing, and every
+    /// later pass is refused. The conversation is wedged permanently rather than degraded
+    /// for one turn, which is why this is refused at the read.
+    ///
+    /// The first assertion is the known-positive: undamaged pins must resolve, or a refusal
+    /// afterwards would prove nothing.
+    #[test]
+    fn an_identity_beyond_the_high_water_mark_is_refused_where_it_is_read() {
+        let store = MidStore::from_shared(temp_store("pins-beyond-mark")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        assert!(
+            store
+                .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1001)
+                .is_ok(),
+            "an undamaged conversation did not resolve, so a later refusal proves nothing"
+        );
+
+        // Stand in for a row damaged from outside: move the active pins beyond the mark
+        // while leaving the mark itself intact, which is the state this refuses.
+        let forged = store
+            .store
+            .with_conn_fenced(|conn| {
+                let pins: String = conn.query_row(
+                    "SELECT pins_json FROM mid_sidecar WHERE session_id='sid'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let bumped = pins
+                    .replace("\"ordinal\":0", "\"ordinal\":90")
+                    .replace("\"ordinal\":1", "\"ordinal\":91");
+                conn.execute(
+                    "UPDATE mid_sidecar SET pins_json=?1 WHERE session_id='sid'",
+                    (&bumped,),
+                )
+            })
+            .unwrap();
+        assert_eq!(forged, 1, "the damage was not written");
+        assert!(
+            store.pins("sid").is_err(),
+            "the damaged pin survived to be read, so the assertion below is meaningless"
+        );
+
+        let refused = store.resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1002);
+        let err = refused.expect_err("an identity the store never minted was handed out");
+        let described = format!("{err:?}");
+        assert!(
+            described.contains("90"),
+            "the error does not name the offending pin, so it describes the consequence \
+             rather than the damage: {described}"
+        );
+    }
+
     #[test]
     fn two_messages_are_never_given_the_same_identity() {
         let shared = temp_store("duplicate-identity");
