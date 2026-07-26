@@ -1251,6 +1251,51 @@ mod tests {
         );
     }
 
+    /// A command already in flight is not handed to a second worker.
+    ///
+    /// Delivery is at-most-once per attempt, and the attempt number is what every later
+    /// decision is keyed on: a result carrying a stale attempt is ignored, and a lease is
+    /// recovered by number. Two live attempts break that accounting -- whichever reports
+    /// first retires the row, and the other's result then applies to a command that has
+    /// already been settled.
+    ///
+    /// Three separate conditions refuse it: the state check, the ready-time check, and the
+    /// claiming update's own ready-time clause. Any one suffices, so this asserts the
+    /// PROPERTY rather than any of them -- removing one changes nothing observable, and
+    /// removing all three hands the same command out twice.
+    ///
+    /// The first two assertions are the known-positive: without a claim that succeeds, a
+    /// refused second claim would prove nothing.
+    #[test]
+    fn a_command_in_flight_is_not_handed_to_a_second_worker() {
+        let (_path, _shared, commands) = store("no-double-claim");
+        enqueue(&commands, "token", "cmd", 10);
+        bind(&commands, "token", "cmd", 11);
+        commands.publish_ready("cmd", 12).unwrap();
+
+        let first = commands.claim("cmd", 12).unwrap();
+        assert!(
+            first.is_some(),
+            "no attempt was claimed, so a refused second claim proves nothing"
+        );
+        assert_eq!(
+            commands.state_and_attempt("cmd"),
+            Some(("in_flight".into(), 1))
+        );
+
+        assert!(
+            commands.claim("cmd", 13).unwrap().is_none(),
+            "the same command was handed to a second worker while the first attempt was \
+             still in flight"
+        );
+        assert_eq!(
+            commands.state_and_attempt("cmd"),
+            Some(("in_flight".into(), 1)),
+            "the refused claim still advanced the attempt, so the first worker's result \
+             will be discarded as stale"
+        );
+    }
+
     #[test]
     fn late_attempt_results_cannot_mutate_the_next_generation() {
         for result in [
