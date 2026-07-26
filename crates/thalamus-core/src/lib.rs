@@ -22,6 +22,7 @@ pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
 pub mod compaction;
+pub mod compaction_response;
 pub mod conversation_key;
 pub mod decision_log;
 pub mod deferred_command;
