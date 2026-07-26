@@ -28,6 +28,13 @@ jobs:
   test:
     name: Test (ubuntu)
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # A stalled step otherwise runs until the platform's own six-hour default, burning
+    # runner time and leaving a red mark that says nothing about what stopped. The
+    # integration slice carries its own per-test cap, but the unit and binary tests run
+    # under libtest, which has none, so nothing bounds them without this. The value is far
+    # above the observed range (a run takes about eighty seconds) so it trips only on
+    # something that has genuinely stopped, never on a slow runner.
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: thalamus
