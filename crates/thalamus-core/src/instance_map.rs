@@ -60,26 +60,39 @@ impl InstanceMap {
         epoch: u64,
         now_ms: i64,
     ) {
-        if let Ok(mut entries) = self.inner.lock() {
-            // MidStore's resolve-publish mutex is the outer lock. This map lock is a
-            // leaf acquired only after the connection mutex is released: local
-            // compare/insert/cap work only, with no await, callback, or MidStore call.
-            if entries
-                .get(instance_token)
-                .is_some_and(|stored| epoch < stored.epoch)
-            {
-                return;
-            }
-            entries.insert(
-                instance_token.to_string(),
-                InstanceEntry {
-                    conversation_key: conversation_key.to_string(),
-                    epoch,
-                    last_traffic_ms: now_ms,
-                },
-            );
-            Self::enforce_cap(&mut entries);
+        // MidStore's resolve-publish mutex is the outer lock. This map lock is a
+        // leaf acquired only after the connection mutex is released: local
+        // compare/insert/cap work only, with no await, callback, or MidStore call.
+        let mut entries = self.entries();
+        if entries
+            .get(instance_token)
+            .is_some_and(|stored| epoch < stored.epoch)
+        {
+            return;
         }
+        entries.insert(
+            instance_token.to_string(),
+            InstanceEntry {
+                conversation_key: conversation_key.to_string(),
+                epoch,
+                last_traffic_ms: now_ms,
+            },
+        );
+        Self::enforce_cap(&mut entries);
+    }
+
+    /// Take the map, including after a thread panicked while holding it.
+    ///
+    /// Each entry is built before it is inserted, so a panic can leave an update missing
+    /// but never half-applied: there is no invariant that refusing the data would protect.
+    /// Refusing it is also not the safe direction. `resolve` reports an unavailable map
+    /// exactly as it reports an unknown token, so every lookup would answer "no such
+    /// instance" while the mapping sat in memory -- and callers treat that answer as
+    /// authoritative, scoping later work to nothing rather than retrying.
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, InstanceEntry>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Drop least-recently-trafficked entries when the map exceeds [`INSTANCE_MAP_CAP`].
@@ -102,18 +115,13 @@ impl InstanceMap {
     /// `None` for an unknown token (magic-context surfaces "launch via the wrapper").
     /// Read-only — never mints.
     pub fn resolve(&self, instance_token: &str) -> Option<InstanceEntry> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|entries| entries.get(instance_token).cloned())
+        self.entries().get(instance_token).cloned()
     }
 
     /// Evict entries whose last parent traffic is older than `idle_ttl_ms` before
     /// `now_ms`. Returns the number of entries evicted.
     pub fn sweep_idle(&self, now_ms: i64, idle_ttl_ms: i64) -> usize {
-        let Ok(mut entries) = self.inner.lock() else {
-            return 0;
-        };
+        let mut entries = self.entries();
         let before = entries.len();
         entries.retain(|_, entry| now_ms.saturating_sub(entry.last_traffic_ms) < idle_ttl_ms);
         before - entries.len()
@@ -121,7 +129,7 @@ impl InstanceMap {
 
     /// The number of tracked instances (for tests / observability).
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|entries| entries.len()).unwrap_or(0)
+        self.entries().len()
     }
 
     /// Whether the map is empty.
@@ -132,6 +140,60 @@ impl InstanceMap {
 
 #[cfg(test)]
 mod tests {
+
+    /// A panic elsewhere does not retire the map.
+    ///
+    /// Every reader here reports an unavailable map exactly as it reports an empty one, so
+    /// declining a poisoned lock would not degrade visibly: `resolve` would answer "no such
+    /// instance" for every token, `len` would report zero, and the sweep would report
+    /// nothing evicted -- a map that looks idle and healthy while still holding live
+    /// mappings. Since a panic can leave an entry missing but never half-written, the data
+    /// is taken instead.
+    ///
+    /// The pre-poison assertions are the known-positive: without them a map that never
+    /// stored anything would satisfy the rest.
+    #[test]
+    fn a_panic_elsewhere_does_not_retire_the_map() {
+        let map = InstanceMap::new();
+        map.upsert_parent("token", "session", 0, 1_000);
+        assert_eq!(
+            map.len(),
+            1,
+            "nothing was stored, so nothing can be survived"
+        );
+        assert!(map.resolve("token").is_some(), "the mapping was not stored");
+
+        let inner = Arc::clone(&map.inner);
+        let panicked = std::thread::spawn(move || {
+            let _held = inner.lock().unwrap();
+            panic!("a request task panicked while holding this map");
+        })
+        .join();
+        assert!(
+            panicked.is_err(),
+            "the thread did not panic, so the lock is not poisoned"
+        );
+        assert!(map.inner.is_poisoned(), "the lock was not left poisoned");
+
+        assert_eq!(
+            map.resolve("token").map(|e| e.conversation_key),
+            Some("session".to_string()),
+            "the mapping became unresolvable, which callers read as an unknown instance"
+        );
+        assert_eq!(
+            map.len(),
+            1,
+            "the map reported itself empty while holding an entry"
+        );
+
+        map.upsert_parent("second", "session-2", 0, 2_000);
+        assert_eq!(map.len(), 2, "later mappings were silently dropped");
+        assert_eq!(
+            map.sweep_idle(9_999_999, 1),
+            2,
+            "the sweep stopped evicting"
+        );
+    }
     use super::*;
 
     #[test]

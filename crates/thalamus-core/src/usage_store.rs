@@ -62,10 +62,21 @@ impl UsageStore {
 
     /// The freshest usage observed for a conversation key, if any.
     pub fn latest(&self, key: &str) -> Option<TransformUsage> {
+        self.entries().get(key).map(|e| e.usage)
+    }
+
+    /// Take the map, including after a thread panicked while holding it.
+    ///
+    /// Every entry here is built before it is inserted, so a panic can leave an update
+    /// missing but never half-applied: there is no invariant that refusing the data would
+    /// protect. Refusing it is also not the safe direction, because these accessors have no
+    /// way to say "unavailable" -- a refused lock reads as an empty store, so the process
+    /// would report no conversations under pressure while continuing to hold them, and
+    /// every later reading would be silently wrong rather than absent.
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, UsageEntry>> {
         self.inner
             .lock()
-            .ok()
-            .and_then(|m| m.get(key).map(|e| e.usage))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record usage with the request's causal state frozen at lineage begin.
@@ -83,41 +94,40 @@ impl UsageStore {
         sequence: u64,
         idle_at_begin: bool,
     ) {
-        if let Ok(mut entries) = self.inner.lock() {
-            let Some(previous) = entries.get(key).copied() else {
-                entries.insert(
-                    key.to_string(),
-                    UsageEntry {
-                        usage,
-                        last_record_ms: now_ms,
-                        sequence,
-                    },
-                );
-                return;
-            };
-
-            let replace = idle_at_begin && sequence >= previous.sequence;
-            let usage = TransformUsage {
-                current_total_input_tokens: if replace {
-                    usage.current_total_input_tokens
-                } else {
-                    usage
-                        .current_total_input_tokens
-                        .max(previous.usage.current_total_input_tokens)
-                },
-                context_limit_tokens: usage
-                    .context_limit_tokens
-                    .max(previous.usage.context_limit_tokens),
-            };
+        let mut entries = self.entries();
+        let Some(previous) = entries.get(key).copied() else {
             entries.insert(
                 key.to_string(),
                 UsageEntry {
                     usage,
                     last_record_ms: now_ms,
-                    sequence: if replace { sequence } else { previous.sequence },
+                    sequence,
                 },
             );
-        }
+            return;
+        };
+
+        let replace = idle_at_begin && sequence >= previous.sequence;
+        let usage = TransformUsage {
+            current_total_input_tokens: if replace {
+                usage.current_total_input_tokens
+            } else {
+                usage
+                    .current_total_input_tokens
+                    .max(previous.usage.current_total_input_tokens)
+            },
+            context_limit_tokens: usage
+                .context_limit_tokens
+                .max(previous.usage.context_limit_tokens),
+        };
+        entries.insert(
+            key.to_string(),
+            UsageEntry {
+                usage,
+                last_record_ms: now_ms,
+                sequence: if replace { sequence } else { previous.sequence },
+            },
+        );
     }
 
     /// Parse a captured response body's `message_start` usage and record it under the
@@ -151,17 +161,15 @@ impl UsageStore {
     /// the instance map's (`last_traffic`) even though they share one sweep loop — so
     /// a change to one policy can never silently move the other. Returns evicted count.
     pub fn sweep_idle(&self, now_ms: i64, idle_ttl_ms: i64) -> usize {
-        let Ok(mut m) = self.inner.lock() else {
-            return 0;
-        };
+        let mut m = self.entries();
         let before = m.len();
-        m.retain(|_, e| now_ms - e.last_record_ms < idle_ttl_ms);
+        m.retain(|_, e| now_ms.saturating_sub(e.last_record_ms) < idle_ttl_ms);
         before - m.len()
     }
 
     /// The number of tracked conversations (for tests / observability).
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|m| m.len()).unwrap_or(0)
+        self.entries().len()
     }
 
     /// Whether the store is empty.
@@ -235,6 +243,62 @@ fn to_transform_usage(usage: Usage, context_limit_tokens: u64) -> TransformUsage
 
 #[cfg(test)]
 mod tests {
+
+    /// A panic elsewhere does not freeze recorded pressure.
+    ///
+    /// `latest` reports an unavailable store exactly as it reports an unseen conversation,
+    /// so declining a poisoned lock would leave every conversation looking new: token
+    /// pressure would read as unknown while the real figures sat in memory, and the request
+    /// budget that depends on them would be chosen from the wrong tier.
+    ///
+    /// The pre-poison assertion is the known-positive.
+    #[test]
+    fn a_panic_elsewhere_does_not_freeze_recorded_pressure() {
+        let store = UsageStore::new();
+        let usage = TransformUsage {
+            current_total_input_tokens: 120_000,
+            context_limit_tokens: 167_000,
+        };
+        store.record("session", usage, 1_000, 1, true);
+        assert_eq!(
+            store.latest("session"),
+            Some(usage),
+            "nothing was recorded to survive"
+        );
+
+        let inner = Arc::clone(&store.inner);
+        let panicked = std::thread::spawn(move || {
+            let _held = inner.lock().unwrap();
+            panic!("a request task panicked while holding this store");
+        })
+        .join();
+        assert!(
+            panicked.is_err(),
+            "the thread did not panic, so the lock is not poisoned"
+        );
+        assert!(store.inner.is_poisoned(), "the lock was not left poisoned");
+
+        assert_eq!(
+            store.latest("session"),
+            Some(usage),
+            "recorded pressure became unreadable, which reads as a conversation never seen"
+        );
+        let newer = TransformUsage {
+            current_total_input_tokens: 150_000,
+            context_limit_tokens: 167_000,
+        };
+        store.record("session", newer, 2_000, 2, true);
+        assert_eq!(
+            store.latest("session"),
+            Some(newer),
+            "later readings were dropped"
+        );
+        assert_eq!(
+            store.sweep_idle(9_999_999, 1),
+            1,
+            "the sweep stopped evicting"
+        );
+    }
     use super::*;
 
     #[test]
