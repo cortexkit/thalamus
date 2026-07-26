@@ -22,12 +22,19 @@ no separator between them, so a marker usually shares its line with its neighbou
 An anchored search over that finds nothing in any build ever made, which is the same false
 alarm this script exists to prevent, arriving through the search rather than the marker.
 
+TWO QUESTIONS, AND THEY MUST NOT BE ASKED OF THE SAME BINARY. "Is this marker usable?" is
+answered against a build whose source certainly contains it. "Is this marker present?" is
+then asked of the deployed file. Ask only the second and an absent marker is ambiguous: it
+means either the deploy is old or the marker never survives, and those call for opposite
+responses. So `--against` takes the reference build and makes the check say which.
+
 Usage:
     probes/deploy_marker_check.py <binary> <marker> [<marker> ...]
+    probes/deploy_marker_check.py <binary> --against <reference> <marker> [...]
 
 Exit codes:
-    0  every marker is usable
-    1  at least one marker is unusable, and must not be used to judge a deploy
+    0  every marker is usable (or, with --against, present in the binary)
+    1  a marker is unusable, or -- with --against -- proven absent from the binary
     2  the check could not run, or could not prove itself able to find anything
 """
 
@@ -73,12 +80,30 @@ def strings_in(binary: Path) -> str:
     return result.stdout
 
 
+def usable_in(blob: str, binary: Path, markers: list[str]) -> list[str]:
+    """The markers that reach `binary`, aborting if the extraction cannot prove itself."""
+    if REACH_CONTROL not in blob:
+        print(f"CANNOT VERIFY: the control {REACH_CONTROL!r} is missing from {binary}.")
+        print("Every absence this run would report is unproven. Fix the check first.")
+        raise SystemExit(2)
+    return [m for m in markers if blob.count(m)]
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 3:
         sys.exit(__doc__)
 
     binary = Path(argv[1])
-    markers = argv[2:]
+    rest = argv[2:]
+    reference: Path | None = None
+    if rest and rest[0] == "--against":
+        if len(rest) < 3:
+            sys.exit(__doc__)
+        reference = Path(rest[1])
+        rest = rest[2:]
+        if not reference.is_file():
+            sys.exit(f"no such reference build: {reference}")
+    markers = rest
     if not binary.is_file():
         sys.exit(f"no such binary: {binary}")
 
@@ -91,12 +116,39 @@ def main(argv: list[str]) -> int:
 
     blob = strings_in(binary)
 
-    # Prove the extraction can find something before trusting it to report absence.
-    if REACH_CONTROL not in blob:
-        print(f"CANNOT VERIFY: the control {REACH_CONTROL!r} is missing from {binary}.")
-        print("Every absence this run would report is unproven. Fix the check first.")
-        return 2
+    if reference is not None:
+        # Settle usability against the reference FIRST, so an absence below can only mean
+        # the binary predates the marker.
+        with reference.open("rb") as handle:
+            if handle.read(4) not in EXECUTABLE_MAGIC:
+                print(f"CANNOT VERIFY: {reference} is not an executable image.")
+                return 2
+        usable = usable_in(strings_in(reference), reference, markers)
+        unusable = [m for m in markers if m not in usable]
+        for marker in unusable:
+            print(f"  UNUSABLE  {marker}  (absent from {reference}, which does contain it)")
+        if unusable:
+            print()
+            print("Those markers cannot judge any deploy. Resolve them before reading the")
+            print("rest of this run.")
+            return 1
 
+        present = usable_in(blob, binary, usable)
+        for marker in usable:
+            if marker in present:
+                print(f"  PRESENT   {marker}")
+            else:
+                print(f"  ABSENT    {marker}  (usable, so {binary.name} predates it)")
+        missing = [m for m in usable if m not in present]
+        print()
+        if missing:
+            print(f"{binary} is missing {len(missing)} of {len(usable)} usable marker(s), so")
+            print("it was built before those changes.")
+            return 1
+        print(f"{binary} carries every one of the {len(usable)} usable marker(s).")
+        return 0
+
+    usable_in(blob, binary, [])  # prove the extraction before reporting any absence
     unusable = []
     for marker in markers:
         count = blob.count(marker)
