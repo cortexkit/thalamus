@@ -48,7 +48,7 @@ pub fn spawn_command_worker(
     tokio::spawn(async move {
         let _keepalive = keepalive;
         let stats = commands.stats();
-        stats.set_reconciler_alive(true);
+        let _liveness = stats.reconciler_running();
         let boot_now = now_ms();
         if let Err(error) = commands.promote_waiting_on_boot(boot_now) {
             stats.record_error(format!("boot promotion: {error:?}"), boot_now);
@@ -89,7 +89,6 @@ pub fn spawn_command_worker(
                 Err(error) => stats.record_error(format!("reconcile scan: {error:?}"), scan_now),
             }
         }
-        stats.set_reconciler_alive(false);
     });
     wake
 }

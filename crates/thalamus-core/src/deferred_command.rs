@@ -179,20 +179,44 @@ pub struct CommandStats {
 
 impl CommandStats {
     pub fn snapshot(&self) -> CommandRuntimeSnapshot {
+        self.record().clone()
+    }
+
+    /// Take the record, including after a thread panicked while holding it.
+    ///
+    /// Substituting a default on a poisoned lock is what this replaces, and the default is
+    /// not a neutral answer: every counter reads zero, the last error reads as no error, and
+    /// the last scan reads as never scanned. That is a plausible record of a store nothing
+    /// has happened to yet, so a reader cannot tell it from one -- and the recorded error it
+    /// discards is likelier to matter than usual, since whatever poisoned the lock is the
+    /// kind of event the record exists to describe. Each field is written whole, so a panic
+    /// can leave an update missing but never half-applied.
+    fn record(&self) -> std::sync::MutexGuard<'_, CommandRuntimeSnapshot> {
         self.inner
             .lock()
-            .map(|value| value.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn update(&self, update: impl FnOnce(&mut CommandRuntimeSnapshot)) {
-        if let Ok(mut inner) = self.inner.lock() {
-            update(&mut inner);
-        }
+        update(&mut self.record());
     }
 
     pub fn set_reconciler_alive(&self, alive: bool) {
         self.update(|snapshot| snapshot.reconciler_alive = alive);
+    }
+
+    /// Mark the reconciler running until the returned value is dropped.
+    ///
+    /// Clearing the flag on the way out of the loop is not enough, because the flag exists
+    /// to report the reconciler dying UNEXPECTEDLY and a panic unwinds straight past that
+    /// line. It would then read as running forever: correct after the clean shutdown nobody
+    /// needs to be told about, wrong in exactly the case it was added for. Tying it to a
+    /// value the runtime drops on every exit path makes the two agree by construction.
+    pub fn reconciler_running(self: &Arc<Self>) -> ReconcilerLiveness {
+        self.set_reconciler_alive(true);
+        ReconcilerLiveness {
+            stats: Arc::clone(self),
+        }
     }
 
     pub fn record_scan(&self, now_ms: i64) {
@@ -206,6 +230,17 @@ impl CommandStats {
             snapshot.last_error = Some(error.into());
             snapshot.last_error_at_ms = Some(now_ms.max(0) as u64);
         });
+    }
+}
+
+/// Clears the reconciler's liveness flag however its task ends.
+pub struct ReconcilerLiveness {
+    stats: Arc<CommandStats>,
+}
+
+impl Drop for ReconcilerLiveness {
+    fn drop(&mut self) {
+        self.stats.set_reconciler_alive(false);
     }
 }
 
@@ -809,6 +844,7 @@ fn retry_delay_ms(attempt_count: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use std::path::PathBuf;
@@ -834,6 +870,90 @@ mod tests {
         let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
         let commands = DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap();
         (path, shared, commands)
+    }
+
+    /// The reconciler's liveness flag clears however its task ends.
+    ///
+    /// The flag answers "is the reconciler running", and the answer that matters is the one
+    /// given after it dies unexpectedly -- a clean shutdown needs no reporting. Clearing it
+    /// on the way out of the loop covers only the second case, since a panic unwinds past
+    /// that line and leaves the flag reading as running.
+    ///
+    /// The first two assertions are the known-positive: without them, a flag that was never
+    /// set would satisfy the rest.
+    #[test]
+    fn the_reconciler_flag_clears_however_its_task_ends() {
+        let (_p, _shared, commands) = store("liveness");
+        let stats = commands.stats();
+
+        {
+            let _running = stats.reconciler_running();
+            assert!(
+                stats.snapshot().reconciler_alive,
+                "the flag was not raised, so its clearing proves nothing"
+            );
+        }
+        assert!(
+            !stats.snapshot().reconciler_alive,
+            "the flag survived an ordinary return"
+        );
+
+        let held = Arc::clone(&stats);
+        let panicked = std::thread::spawn(move || {
+            let _running = held.reconciler_running();
+            assert!(held.snapshot().reconciler_alive, "the flag was not raised");
+            panic!("the reconciler task panicked");
+        })
+        .join();
+        assert!(panicked.is_err(), "the thread did not panic");
+        assert!(
+            !stats.snapshot().reconciler_alive,
+            "the flag reports a running reconciler whose task is gone, which is the one \
+             case it exists to report"
+        );
+    }
+
+    /// A panic elsewhere does not erase the recorded run state.
+    ///
+    /// Substituting a default here would not read as unavailable: every counter would read
+    /// zero, the last error would read as no error, and the last scan as never scanned --
+    /// a plausible record of a store nothing has happened to yet. The discarded error is
+    /// also likelier than usual to matter, since whatever poisoned the lock is the kind of
+    /// event the record exists to describe.
+    #[test]
+    fn a_panic_elsewhere_does_not_erase_the_recorded_run_state() {
+        let (_p, _shared, commands) = store("stats-poison");
+        let stats = commands.stats();
+        stats.record_scan(5_000);
+        stats.record_error("the reason the reconciler stopped", 6_000);
+        assert_eq!(
+            stats.snapshot().last_error.as_deref(),
+            Some("the reason the reconciler stopped"),
+            "nothing was recorded, so nothing can be survived"
+        );
+
+        let held = Arc::clone(&stats);
+        let panicked = std::thread::spawn(move || {
+            let _guard = held.record();
+            panic!("a task panicked while holding the record");
+        })
+        .join();
+        assert!(panicked.is_err(), "the thread did not panic");
+
+        let after = stats.snapshot();
+        assert_eq!(
+            after.last_error.as_deref(),
+            Some("the reason the reconciler stopped"),
+            "the recorded error was replaced by a record of nothing having happened"
+        );
+        assert_eq!(after.last_successful_scan_at_ms, Some(5_000));
+
+        stats.record_scan(9_000);
+        assert_eq!(
+            stats.snapshot().last_successful_scan_at_ms,
+            Some(9_000),
+            "later updates were silently dropped"
+        );
     }
 
     fn enqueue(commands: &DeferredCommandStore, token: &str, id: &str, now: i64) -> EnqueueResult {
