@@ -215,6 +215,14 @@ impl TransformPipeline {
         }
     }
 
+    /// The conversation a request belongs to, without disturbing it.
+    ///
+    /// For callers that need to name a conversation but are not processing a turn in it.
+    /// See [`Transform::conversation_key`].
+    pub fn conversation_key(&self, session_id: &str, agent_id: Option<&str>) -> Option<String> {
+        self.transform.conversation_key(session_id, agent_id)
+    }
+
     pub fn record_final_plan(&self, plan: &ForwardPlan) {
         self.stats.record_plan(plan);
     }

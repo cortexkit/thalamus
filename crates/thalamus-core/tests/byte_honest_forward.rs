@@ -148,6 +148,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf, tokio::tas
         context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
         subagent_parse_miss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         compaction_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        compaction_answered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         decision_log: thalamus_core::DecisionLog::disabled(),
         context_1m_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         connection_semaphore: default_connection_semaphore(),

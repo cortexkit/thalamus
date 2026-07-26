@@ -137,6 +137,24 @@ impl TransformOutcome {
 #[async_trait]
 pub trait Transform: Send + Sync {
     async fn apply(&self, input: &TransformInput) -> TransformResult;
+
+    /// The conversation a request belongs to, without disturbing it.
+    ///
+    /// Read-only by contract: resolving a conversation normally mints message identities
+    /// and can move it onto a new lineage, which is the right behaviour for a turn and the
+    /// wrong behaviour for anything that merely needs to name the conversation. Callers
+    /// that are not processing a turn use this instead.
+    ///
+    /// The returned key includes the conversation's current lineage, so a key taken before
+    /// that lineage forks no longer matches one taken after. Anything correlating a key
+    /// back to stored state depends on this: a key minted before a fork must fail to match
+    /// afterwards rather than resolve onto the superseded lineage's rows.
+    ///
+    /// Returns `None` when the conversation has no history to name yet, or when the
+    /// implementation keeps no such state.
+    fn conversation_key(&self, _session_id: &str, _agent_id: Option<&str>) -> Option<String> {
+        None
+    }
 }
 
 /// The identity transform: healthy, always declines to rewrite. This is the P1

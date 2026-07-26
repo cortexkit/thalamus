@@ -336,6 +336,7 @@ pub struct ProxyState {
     /// a count that stays flat while conversations are visibly being compacted means the
     /// instruction text has moved and the requests are being treated as turns again.
     pub compaction_seen: Arc<AtomicU64>,
+    pub compaction_answered: Arc<AtomicU64>,
     /// The durable per-turn decision log: one JSONL row per compaction-candidate
     /// turn, written off the hot path to a restart-surviving per-launch file. Disabled
     /// (a no-op) when no log directory is configured.
@@ -599,6 +600,19 @@ async fn forward(
             // the transform can run rather than compensated for afterwards.
             if crate::compaction::is_compaction_request(&body_json) {
                 state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+                // Answering it here rather than forwarding it is what lifts the harness's
+                // own history limit: it truncates to whatever comes back, while the
+                // conversation it will actually see keeps arriving in the messages
+                // forwarded on later turns. Off until a real harness has been watched
+                // accepting a locally built reply.
+                if crate::compaction_response::answer_locally_enabled() {
+                    return Ok(answer_compaction_locally(
+                        state,
+                        &header_refs,
+                        &body_json,
+                        wire_message_count,
+                    ));
+                }
             } else if let Some(identity) = extract_identity(header_refs, &body_json) {
                 let reduce_surface = classify_ctx_reduce_tool(&body_json);
                 // A refused definition is correct but otherwise silent: the tool is
@@ -1123,6 +1137,58 @@ fn header_pairs_for_capture(headers: &hyper::HeaderMap) -> Vec<(String, String)>
             (name_str, value_str)
         })
         .collect()
+}
+
+/// Answer the harness's request to summarise its own conversation.
+///
+/// The reply is identified by the conversation it belongs to and by which request within
+/// that conversation it answered. The conversation is read WITHOUT resolving it: resolving
+/// mints identities and can move the conversation onto a new lineage, which is exactly
+/// what a request that is not a turn must not do.
+///
+/// Naming the lineage rather than the bare session is load-bearing downstream. A reply
+/// minted before the conversation forks must fail to match afterwards, so that anything
+/// correlating the reply back to stored state cannot resolve it onto the superseded
+/// lineage's rows.
+fn answer_compaction_locally(
+    state: &ProxyState,
+    headers: &[(&str, &str)],
+    body: &serde_json::Value,
+    wire_message_count: usize,
+) -> Response<ProxyBody> {
+    let key = extract_identity(headers.to_vec(), body)
+        .and_then(|identity| {
+            let agent_id = identity.agent.agent_id().map(str::to_string);
+            state
+                .pipeline
+                .read()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .and_then(|pipeline| {
+                    pipeline.conversation_key(&identity.session_id, agent_id.as_deref())
+                })
+                .or(Some(identity.session_id))
+        })
+        .unwrap_or_default();
+
+    let prompt = crate::compaction::compaction_prompt_bytes(body).unwrap_or_default();
+    let message_id =
+        crate::compaction_response::synthetic_message_id(&key, &prompt, wire_message_count);
+    let model = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("claude-sonnet-5");
+
+    state.compaction_answered.fetch_add(1, Ordering::Relaxed);
+    let mut builder = Response::builder().status(StatusCode::OK);
+    for (name, value) in crate::compaction_response::response_headers() {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(
+            crate::compaction_response::synthesize(model, &message_id),
+        ))))
+        .expect("a response built from constant headers is always valid")
 }
 
 fn gateway_timeout(reason: &str) -> Response<ProxyBody> {
@@ -1698,6 +1764,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -1812,6 +1879,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -1979,6 +2047,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2114,6 +2183,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2165,6 +2235,275 @@ mod tests {
         let _ = proxy_task.await;
         let _ = upstream_task.await;
         let _ = fs::remove_dir_all(failure_dir);
+    }
+
+    /// With the capability off, a summary request still reaches the provider.
+    ///
+    /// The default has to be the old behaviour, because a reply the harness cannot read
+    /// leaves it unable to compact at all. This asserts the provider received the request
+    /// rather than that the code took some branch, since taking the branch and forwarding
+    /// anyway would satisfy the weaker check.
+    #[tokio::test]
+    async fn a_summary_request_is_forwarded_while_answering_is_disabled() {
+        let _capability = AnswerCapability::disabled();
+
+        let (received, upstream_task, port) = recording_upstream().await;
+        let mut state = compaction_test_state(port);
+        install_passthrough_transform(&mut state);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+        send_compaction_request(proxy_port).await;
+
+        assert!(
+            received.lock().unwrap().is_some(),
+            "the provider received nothing; with answering disabled the request must be \
+             forwarded exactly as before"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+    }
+
+    /// With it on, the provider never sees the request and the harness gets a real reply.
+    ///
+    /// Both halves matter and neither implies the other: answering while ALSO forwarding
+    /// would bill a request nobody reads and let the provider's own summary compete with
+    /// the reply; forwarding a malformed answer would leave the harness unable to compact.
+    #[tokio::test]
+    async fn an_answered_summary_request_never_reaches_the_provider() {
+        // Serialised because the capability is read from the environment, which is
+        // process-wide.
+        let _capability = AnswerCapability::enabled();
+
+        let (received, upstream_task, port) = recording_upstream().await;
+        let mut state = compaction_test_state(port);
+        install_passthrough_transform(&mut state);
+        let answered = Arc::clone(&state.compaction_answered);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+        let response = send_compaction_request(proxy_port).await;
+
+        assert!(
+            received.lock().unwrap().is_none(),
+            "the request reached the provider as well as being answered here"
+        );
+        assert_eq!(
+            answered.load(Ordering::Relaxed),
+            1,
+            "the answer must be counted, or an operator cannot tell it from inaction"
+        );
+        assert!(
+            response.contains("message_stop"),
+            "the harness received no terminal frame and would treat the reply as truncated"
+        );
+        assert!(
+            response.contains("text_delta"),
+            "the harness received no summary text to replace its history with"
+        );
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = proxy_task.await;
+    }
+
+    /// With nothing managing the conversation, the request is forwarded even when
+    /// answering is enabled.
+    ///
+    /// Answering tells the harness its earlier turns are preserved and will be supplied
+    /// again. That is true only while something is actually managing them; if the
+    /// transform is not installed, nothing is, and the harness would discard its own
+    /// history on the strength of a promise no one can keep. Forwarding instead costs a
+    /// provider round-trip and keeps the conversation intact.
+    #[tokio::test]
+    async fn a_summary_request_is_forwarded_when_no_transform_is_managing_the_conversation() {
+        let _capability = AnswerCapability::enabled();
+
+        let (received, upstream_task, port) = recording_upstream().await;
+        // Deliberately no transform installed.
+        let state = compaction_test_state(port);
+        let answered = Arc::clone(&state.compaction_answered);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+        send_compaction_request(proxy_port).await;
+
+        assert!(
+            received.lock().unwrap().is_some(),
+            "the request was withheld from the provider while nothing was managing the \
+             conversation, so the harness would truncate history that is genuinely gone"
+        );
+        assert_eq!(answered.load(Ordering::Relaxed), 0);
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = proxy_task.await;
+    }
+
+    /// A transform that changes nothing, so the request reaches the recognition path.
+    fn install_passthrough_transform(state: &mut ProxyState) {
+        use crate::transform::{Transform, TransformInput, TransformOutcome, TransformResult};
+        struct Passthrough;
+        #[async_trait::async_trait]
+        impl Transform for Passthrough {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(input.body.clone()),
+                    conversation_key: Some("sess-compaction".to_string()),
+                    resolved_conversation_key: Some("sess-compaction".to_string()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+        let slot = empty_pipeline_slot();
+        *slot.write().unwrap() = Some(Arc::new(crate::pipeline::TransformPipeline::new(Box::new(
+            Passthrough,
+        ))));
+        state.pipeline = slot;
+    }
+
+    static ANSWER_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets the answer-locally capability for one test and restores it on drop.
+    ///
+    /// The capability is read from the environment, which is process-wide, so tests that
+    /// touch it must serialise. Restoring on drop rather than at the end of the test is
+    /// what keeps a FAILING test from leaking the setting into the next one and making a
+    /// single defect look like three.
+    struct AnswerCapability {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl AnswerCapability {
+        fn enabled() -> Self {
+            let lock = ANSWER_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::env::set_var("AIPROXY_ANSWER_COMPACTION", "1");
+            Self { _lock: lock }
+        }
+
+        fn disabled() -> Self {
+            let lock = ANSWER_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::env::remove_var("AIPROXY_ANSWER_COMPACTION");
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for AnswerCapability {
+        fn drop(&mut self) {
+            std::env::remove_var("AIPROXY_ANSWER_COMPACTION");
+        }
+    }
+
+    /// An upstream that records whether it was called at all.
+    async fn recording_upstream() -> (
+        Arc<Mutex<Option<Vec<u8>>>>,
+        tokio::task::JoinHandle<()>,
+        u16,
+    ) {
+        use hyper::body::Incoming;
+        let record: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let for_server = Arc::clone(&record);
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let record = Arc::clone(&for_server);
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    *record.lock().unwrap() = Some(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"data: {}\n\n")))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        (record, task, port)
+    }
+
+    fn compaction_test_state(upstream_port: u16) -> ProxyState {
+        let upstream = Upstream::http_loopback(upstream_port);
+        ProxyState {
+            upstream: upstream.clone(),
+            client: build_upstream_client(&upstream),
+            capture: CaptureSink::disabled(),
+            failure: Arc::new(Mutex::new(FailureSink::open(
+                temp_capture_dir("compaction-answer").join("f.json"),
+            ))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+        }
+    }
+
+    async fn spawn_proxy(state: ProxyState) -> (tokio::task::JoinHandle<()>, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let _ = run_listener(listener, state).await;
+        });
+        (task, port)
+    }
+
+    /// Sends a request carrying the summary instruction, in the shape the harness sends it:
+    /// appended as a further part on the message the conversation already ended with.
+    async fn send_compaction_request(proxy_port: u16) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = format!(
+            r#"{{"model":"claude-sonnet-5","messages":[{{"role":"user","content":[{{"type":"text","text":"earlier"}},{{"type":"text","text":"{}"}}]}}]}}"#,
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Summarise the conversation. REMINDER: Do NOT call any tools."
+        );
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-compaction\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(body.as_bytes()).await.unwrap();
+        // Bounded: a reply that never ends the connection would otherwise hang here, and
+        // a hang is the symptom the harness would see rather than a test artefact.
+        let mut response = Vec::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await;
+        assert!(
+            read.is_ok(),
+            "the reply never ended: read {} bytes and the connection stayed open, which \
+             is what the harness would experience as a hang",
+            response.len()
+        );
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     /// A request asking for a summary of the conversation must not be treated as a turn.
@@ -2250,6 +2589,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::clone(&compaction_seen),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2472,6 +2812,7 @@ data: {"type":"message_stop"}
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2585,6 +2926,7 @@ data: {"type":"message_stop"}
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2777,6 +3119,7 @@ data: {"type":"message_stop"}
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),

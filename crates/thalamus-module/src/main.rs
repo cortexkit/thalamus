@@ -276,6 +276,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // transformed, so they leave no trace in the per-turn decision record and this counter
     // is the only sign the skip is happening.
     let compaction_seen = Arc::new(AtomicU64::new(0));
+    let compaction_answered = Arc::new(AtomicU64::new(0));
     let row_versions = thalamus_core::RowVersionTracker::default();
     let ingress_allocator = Arc::new(IngressAllocator::new());
     let lineage_cohort = LineageCohort::new();
@@ -291,6 +292,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         context_limit_tokens: config.context_limit_tokens,
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
+        compaction_answered: Arc::clone(&compaction_answered),
         decision_log: decision_log.clone(),
         context_1m_seen: Arc::clone(&context_1m_seen),
         connection_semaphore: thalamus_core::default_connection_semaphore(),
@@ -346,6 +348,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
+        compaction_answered: Arc::clone(&compaction_answered),
         context_1m_seen: Arc::clone(&context_1m_seen),
         reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::clone(&ingress_allocator),
@@ -511,6 +514,7 @@ struct StatusView {
     /// `proxy.status`.
     subagent_parse_miss: Arc<AtomicU64>,
     compaction_seen: Arc<AtomicU64>,
+    compaction_answered: Arc<AtomicU64>,
     /// Shared with the serve loop: the count of requests carrying the `context-1m` beta.
     /// Non-zero means a 1M-window session appeared and is running on the conservative
     /// nominal-window denominator (the cue to derive its true ceiling from live data).
@@ -733,6 +737,7 @@ impl StatusView {
             }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
             "compaction_seen": self.compaction_seen.load(Ordering::Relaxed),
+            "compaction_answered": self.compaction_answered.load(Ordering::Relaxed),
             "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
             "ctx_commands": ctx_commands,
             "ctx_reduce": {
@@ -1815,6 +1820,7 @@ mod tests {
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),

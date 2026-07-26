@@ -87,6 +87,32 @@ pub fn is_compaction_request(body: &Value) -> bool {
     }
 }
 
+/// The instruction text from a request already recognised as a summary request.
+///
+/// Two summary requests in the same conversation differ in this text and in how much
+/// conversation preceded them, so it is the part worth naming a reply by.
+pub fn compaction_prompt_bytes(body: &Value) -> Option<Vec<u8>> {
+    let content = body
+        .as_object()?
+        .get("messages")?
+        .as_array()?
+        .last()?
+        .get("content")?;
+
+    match content {
+        Value::Array(parts) => parts.iter().find_map(|part| {
+            part.as_object()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|part| part.get("text"))
+                .and_then(Value::as_str)
+                .filter(|text| is_compact_instruction(text))
+                .map(|text| text.as_bytes().to_vec())
+        }),
+        Value::String(text) if is_compact_instruction(text) => Some(text.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
 /// Whether one piece of text is the compaction instruction.
 fn is_compact_instruction(text: &str) -> bool {
     text.starts_with(COMPACT_PROMPT_PREFIX) && text.contains(COMPACT_PROMPT_TRAILER)

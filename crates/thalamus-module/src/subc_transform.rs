@@ -580,6 +580,13 @@ fn take_wire_conversation(
 
 #[async_trait]
 impl Transform for SubcTransform {
+    /// Name the conversation without resolving it: no identities minted, no lineage moved.
+    fn conversation_key(&self, session_id: &str, agent_id: Option<&str>) -> Option<String> {
+        self.mids
+            .current_conversation_key(session_id, agent_id)
+            .ok()
+    }
+
     async fn apply(&self, input: &TransformInput) -> TransformResult {
         let agent_id = input.agent_id.as_deref();
 

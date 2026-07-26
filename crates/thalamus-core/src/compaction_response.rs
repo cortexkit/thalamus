@@ -16,6 +16,22 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+/// Opt-in for answering the summary request here instead of forwarding it.
+///
+/// A reply the harness cannot read leaves it unable to compact at all, so until that has
+/// been watched end to end against a real harness the capability is unreachable rather
+/// than merely undeployed: a build reaches production for reasons unrelated to this work,
+/// so "not deployed yet" is a promise about process where this is a property of the code.
+///
+/// Delete this gate once the behaviour is proven, rather than defaulting it on, so
+/// production has one path rather than two.
+const ANSWER_LOCALLY_ENV: &str = "AIPROXY_ANSWER_COMPACTION";
+
+/// Whether to answer a recognised summary request rather than forward it.
+pub fn answer_locally_enabled() -> bool {
+    std::env::var(ANSWER_LOCALLY_ENV).is_ok_and(|value| value == "1")
+}
+
 /// The text handed back as the summary.
 ///
 /// It is short by design: the harness stores it as the entire prior conversation, so every
