@@ -1515,6 +1515,69 @@ mod tests {
         assert_eq!(entry.epoch, 0);
     }
 
+    /// A request that cannot be understood must leave no trace in durable state.
+    ///
+    /// When a request cannot be decoded there is nothing to compact, and the safe answer is
+    /// to forward it untouched. What matters beyond the answer is that the attempt does not
+    /// mint message identities or move the conversation's epoch: those persist, and a
+    /// conversation that gained identities from a request nobody could read would carry
+    /// them forward into every later turn.
+    ///
+    /// Asserting only that the outcome is unavailable would leave that unchecked. But
+    /// asserting an absence proves nothing on its own -- if the storage were never reached
+    /// at all, "no identities were written" would hold for the wrong reason. So this first
+    /// establishes on the SAME store that a readable request DOES write them, and only then
+    /// asserts that an unreadable one does not.
+    #[tokio::test]
+    async fn an_unreadable_request_writes_no_durable_identities() {
+        let (transform, commands, _wake) = transform_for_apply_test(
+            "real-apply-undecodable",
+            MockTransformMode::Healthy { row_version: 1 },
+            RowVersionTracker::default(),
+            None,
+        );
+
+        // The known-positive, on this exact store: a readable request writes identities.
+        let (readable_token, _) = enqueue_apply_command(&commands, "readable");
+        let readable = transform
+            .apply(&transform_input("session-readable", readable_token))
+            .await;
+        let readable_key = readable
+            .resolved_conversation_key
+            .clone()
+            .expect("a readable request resolves its lineage");
+        let written = transform.mids.pins(&readable_key).unwrap();
+        assert!(
+            !written.is_empty(),
+            "the apparatus never wrote identities even for a readable request, so the \
+             absence checked below would prove nothing"
+        );
+
+        // Now the property itself, on that same store: an unreadable request must mint no
+        // identities and leave the epoch where it was.
+        let (unreadable_token, _) = enqueue_apply_command(&commands, "unreadable");
+        let mut input = transform_input("session-unreadable", unreadable_token);
+        input.body =
+            br#"{"messages":[{"role":"conductor","content":"who?"}],"system":"s"}"#.to_vec();
+        input.wire_message_count = 1;
+        let result = transform.apply(&input).await;
+
+        assert!(
+            matches!(&result.outcome, TransformOutcome::Unavailable(reason) if reason.starts_with("decode:")),
+            "expected the undecodable request to degrade, got {:?}",
+            result.outcome
+        );
+        let key = transform
+            .mids
+            .current_conversation_key("session-unreadable", None)
+            .unwrap();
+        assert!(
+            transform.mids.pins(&key).unwrap().is_empty(),
+            "an unreadable request minted durable identities; the conversation would carry \
+             them into every later turn"
+        );
+    }
+
     /// An older generation must be WITHHELD, not merely reported as stale.
     ///
     /// Generations are admitted in order so a newer projection of a conversation can never
