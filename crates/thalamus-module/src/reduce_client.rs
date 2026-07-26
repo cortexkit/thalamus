@@ -60,34 +60,56 @@ pub fn spawn_reduce_sink(
     bind_root: PathBuf,
     stats: Arc<ReduceStats>,
 ) -> Arc<ReduceEnqueueSink> {
-    let (sender, mut receiver) = mpsc::channel::<Work>(REDUCE_QUEUE_CAPACITY);
-    tokio::spawn(async move {
-        while let Some(work) = receiver.recv().await {
-            for call in work.calls {
-                match enqueue_one(
-                    &consumer,
-                    &module_id,
-                    &harness,
-                    &bind_root,
-                    &work.conversation_key,
-                    &call.tool_use_id,
-                    &call.drop_ranges_raw,
-                )
-                .await
-                {
-                    Ok((queued, duplicate)) => stats.record_enqueue_result(queued, duplicate),
-                    Err(error) => {
-                        stats.record_enqueue_failure(1);
-                        eprintln!(
-                            "thalamus ctx_reduce enqueue failed (session={}, tool_use_id={}): {error}",
-                            work.conversation_key, call.tool_use_id
-                        );
-                    }
+    let (sender, receiver) = mpsc::channel::<Work>(REDUCE_QUEUE_CAPACITY);
+    tokio::spawn(drain(receiver, stats, move |conversation_key, call| {
+        let consumer = Arc::clone(&consumer);
+        let module_id = module_id.clone();
+        let harness = harness.clone();
+        let bind_root = bind_root.clone();
+        async move {
+            enqueue_one(
+                &consumer,
+                &module_id,
+                &harness,
+                &bind_root,
+                &conversation_key,
+                &call.tool_use_id,
+                &call.drop_ranges_raw,
+            )
+            .await
+        }
+    }));
+    Arc::new(ReduceEnqueueSink { sender })
+}
+
+/// Deliver every queued call in turn, recording what each attempt reported.
+///
+/// A failed delivery is recorded and the next call is attempted. That continuation is the
+/// point of this loop rather than an incidental property of it: this is the only path by
+/// which an agent's reductions reach the store, nothing restarts the task if it ends, and
+/// the sink it drains reports a closed queue the same way it reports a full one. So a
+/// delivery that ended the drain instead of being recorded would stop every later reduction
+/// for the life of the process, while looking from the outside like ordinary backpressure.
+async fn drain<F, Fut>(mut receiver: mpsc::Receiver<Work>, stats: Arc<ReduceStats>, deliver: F)
+where
+    F: Fn(String, ReduceCall) -> Fut,
+    Fut: std::future::Future<Output = Result<(u64, bool), String>>,
+{
+    while let Some(work) = receiver.recv().await {
+        for call in work.calls {
+            let tool_use_id = call.tool_use_id.clone();
+            match deliver(work.conversation_key.clone(), call).await {
+                Ok((queued, duplicate)) => stats.record_enqueue_result(queued, duplicate),
+                Err(error) => {
+                    stats.record_enqueue_failure(1);
+                    eprintln!(
+                        "thalamus ctx_reduce enqueue failed (session={}, tool_use_id={tool_use_id}): {error}",
+                        work.conversation_key
+                    );
                 }
             }
         }
-    });
-    Arc::new(ReduceEnqueueSink { sender })
+    }
 }
 
 fn enqueue_request_body(
@@ -193,6 +215,72 @@ fn retry_delay(attempt: usize) -> Duration {
 
 #[cfg(test)]
 mod tests {
+
+    /// A failed delivery does not stop the ones behind it.
+    ///
+    /// This drain is the only route an agent's reductions take to the store, and nothing
+    /// restarts it, so ending it early silences every later reduction for the life of the
+    /// process. It would also be near-invisible: the sink reports a closed queue exactly as
+    /// it reports a full one, which is ordinary backpressure.
+    ///
+    /// Two calls, the first failing. The second arriving is the assertion; it doubles as the
+    /// known-positive, since a drain that delivered nothing at all would otherwise satisfy
+    /// any claim about the first call being survived.
+    #[tokio::test]
+    async fn a_failed_delivery_does_not_silence_the_ones_behind_it() {
+        let (sender, receiver) = mpsc::channel::<Work>(8);
+        let stats = Arc::new(ReduceStats::default());
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let seen = Arc::clone(&delivered);
+        let worker = tokio::spawn(drain(receiver, Arc::clone(&stats), move |_key, call| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(call.tool_use_id.clone());
+                match call.tool_use_id.as_str() {
+                    "first" => Err("delivery refused".to_string()),
+                    _ => Ok((1, false)),
+                }
+            }
+        }));
+
+        sender
+            .send(Work {
+                conversation_key: "session".to_string(),
+                calls: vec![
+                    ReduceCall {
+                        tool_use_id: "first".to_string(),
+                        drop_ranges_raw: "1".to_string(),
+                    },
+                    ReduceCall {
+                        tool_use_id: "second".to_string(),
+                        drop_ranges_raw: "2".to_string(),
+                    },
+                ],
+            })
+            .await
+            .expect("the worker stopped before accepting the work");
+        drop(sender);
+        worker.await.expect("the drain did not finish");
+
+        let seen = delivered.lock().unwrap().clone();
+        assert!(
+            seen.contains(&"first".to_string()),
+            "the failing call was never attempted, so nothing was survived: {seen:?}"
+        );
+        assert_eq!(
+            seen,
+            vec!["first".to_string(), "second".to_string()],
+            "a failed delivery stopped the calls behind it"
+        );
+
+        let view = stats.snapshot();
+        assert_eq!(view.enqueue_failed, 1, "the failure was not recorded");
+        assert_eq!(
+            view.server_queued, 1,
+            "the delivery behind it was not recorded"
+        );
+    }
     use super::*;
 
     #[test]
