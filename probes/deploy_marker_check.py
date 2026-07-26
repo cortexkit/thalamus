@@ -14,6 +14,14 @@ Whether a given literal survives is not decidable from the source. In this binar
 the same syntactic position two files away, does. So this asks the only authority that can
 answer -- a build made from source that certainly contains the string.
 
+Match the marker as a SUBSTRING, never as a whole line. Adjacent literals are emitted with
+no separator between them, so a marker usually shares its line with its neighbours:
+
+    mid_latencytransform_configuredtransform_installedvalue_leg...
+
+An anchored search over that finds nothing in any build ever made, which is the same false
+alarm this script exists to prevent, arriving through the search rather than the marker.
+
 Usage:
     probes/deploy_marker_check.py <binary> <marker> [<marker> ...]
 
