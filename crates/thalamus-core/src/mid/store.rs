@@ -1715,6 +1715,68 @@ mod tests {
         );
     }
 
+    /// Two different messages must never be given the same identity.
+    ///
+    /// Identities are stable so that a message keeps one name across turns; the whole
+    /// mechanism is worthless if a name can refer to two different messages, and worse
+    /// than worthless downstream, where a consumer that has seen both will hold a record
+    /// of a message whose content changed under a fixed name.
+    ///
+    /// Reaching that state requires a damaged row -- pins carrying identities at or above
+    /// the high-water mark, so the next mint hands out one that is already in use. The test
+    /// writes exactly that row, then requires the assignment to be refused.
+    ///
+    /// The known-positive half runs FIRST on the same store, because "no duplicate
+    /// identities were produced" is also true of a store that produced nothing at all.
+    #[test]
+    fn two_messages_are_never_given_the_same_identity() {
+        let shared = temp_store("duplicate-identity");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+
+        let healthy = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b"]), 1000)
+            .unwrap();
+        let names: Vec<String> = healthy.assigned.iter().map(|a| a.mid.clone()).collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "the apparatus assigned nothing, so the absence checked below proves nothing"
+        );
+        assert_ne!(names[0], names[1], "healthy assignment reused an identity");
+
+        // Damage: the pins keep identities 0 and 1 while the high-water mark is rewound to
+        // 1, so the next message minted would be handed the identity already held by the
+        // second one.
+        shared
+            .with_conn(|conn| {
+                let rows = conn.execute(
+                    "UPDATE mid_sidecar SET next_ordinal = 1 WHERE session_id = ?1",
+                    ("sid",),
+                )?;
+                assert_eq!(rows, 1, "the damage did not apply, so this proves nothing");
+                Ok(())
+            })
+            .unwrap();
+
+        let result = store.resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 2000);
+        let assigned = result
+            .as_ref()
+            .map(|r| r.assigned.iter().map(|a| a.mid.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut distinct = assigned.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(
+            assigned.len(),
+            distinct.len(),
+            "two messages were given the same identity: {assigned:?}"
+        );
+        assert!(
+            result.is_err(),
+            "a damaged high-water mark was accepted rather than refused"
+        );
+    }
+
     /// Corrupt history JSON is advisory state: it disables recovery (fresh mint) but
     /// never errors the assignment.
     #[test]
