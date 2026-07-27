@@ -4,11 +4,16 @@
 //! next free monotonic ordinal. Owns the module's leased [`SqliteStore`], retaining
 //! the writer lease for its lifetime.
 //!
-//! The pin is first-seen-authoritative: [`MidStore::assign_and_persist`] loads
-//! the prior pins, runs the pure [`assign_mids`] common-prefix match, and writes
-//! the advanced state back in one call, so a message's first-seen `{mid, ordinal}`
-//! survives across passes (the no-churn half of the contract) and retired
-//! ordinals are never reused (the no-reuse half).
+//! The pin is first-seen-authoritative: a resolution loads the prior pins, runs the
+//! pure [`assign_mids`] common-prefix match, and writes the advanced state back in
+//! one call, so a message's first-seen `{mid, ordinal}` survives across passes (the
+//! no-churn half of the contract) and retired ordinals are never reused (the
+//! no-reuse half).
+//!
+//! Requests arrive through [`MidStore::resolve_and_assign_fps_with_command`], which
+//! also resolves the conversation's lineage and, on the same transaction, binds a
+//! queued command and publishes the instance mapping. The narrower entry points
+//! delegate to it, so every path shares one serialized region.
 
 use std::{
     collections::VecDeque,
