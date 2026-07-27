@@ -500,6 +500,12 @@ def cmd_arc(args):
         )
         # The conversation must reach the provider exactly as Claude Code sent
         # it. Guidance rides in `system`, so `messages` is the honest comparison.
+        #
+        # This is the load-bearing check of the two, and not only for the reason above:
+        # it names the property, while the placeholder check below names one way the
+        # property is usually broken. A mutation rendered with any other marker -- a
+        # renamed placeholder, a form this file has not been taught -- passes the second
+        # and fails this one. Do not collapse them into the cheaper string search.
         check(
             received_messages == forwarded_messages,
             f"ex{exchange} forwarded the current conversation unmodified",
@@ -509,6 +515,10 @@ def cmd_arc(args):
         # the default escapes such characters into \uXXXX sequences, so a search for the
         # literal silently finds nothing and reports a clean result rather than an error.
         forwarded_text = json.dumps(forwarded_messages, ensure_ascii=False)
+        # Names the expected marker, so it reports a recognised mutation in terms a
+        # reader acts on immediately. It cannot stand alone: the marker belongs to
+        # another crate, and a rename there would leave this passing on the literal's
+        # absence while the equality check above still catches the mutation itself.
         check(
             PLACEHOLDER not in forwarded_text,
             f"ex{exchange} carries no reduction placeholder",
