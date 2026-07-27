@@ -251,7 +251,8 @@ mod tests {
     /// pressure would read as unknown while the real figures sat in memory, and the request
     /// budget that depends on them would be chosen from the wrong tier.
     ///
-    /// The pre-poison assertion is the known-positive.
+    /// The pre-poison assertion comes first: without it, a store that never recorded
+    /// anything would satisfy everything asserted afterwards.
     #[test]
     fn a_panic_elsewhere_does_not_freeze_recorded_pressure() {
         let store = UsageStore::new();

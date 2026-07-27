@@ -1670,7 +1670,8 @@ mod tests {
             .unwrap()
             .0;
 
-        // The known-positive: resolution works on this store before the damage.
+        // Resolution works on this store before the damage, so a refusal afterwards is
+        // attributable to the damage rather than to a store that never resolved anything.
         assert_eq!(healthy.conversation_key, "sess");
 
         store
@@ -1745,19 +1746,6 @@ mod tests {
         );
     }
 
-    /// Two different messages must never be given the same identity.
-    ///
-    /// Identities are stable so that a message keeps one name across turns; the whole
-    /// mechanism is worthless if a name can refer to two different messages, and worse
-    /// than worthless downstream, where a consumer that has seen both will hold a record
-    /// of a message whose content changed under a fixed name.
-    ///
-    /// Reaching that state requires a damaged row -- pins carrying identities at or above
-    /// the high-water mark, so the next mint hands out one that is already in use. The test
-    /// writes exactly that row, then requires the assignment to be refused.
-    ///
-    /// The known-positive half runs FIRST on the same store, because "no duplicate
-    /// identities were produced" is also true of a store that produced nothing at all.
     /// An identity the store never minted is refused where the pin is read.
     ///
     /// The prefix-reuse path copies pinned ordinals straight through without consulting the
@@ -1767,8 +1755,8 @@ mod tests {
     /// later pass is refused. The conversation is wedged permanently rather than degraded
     /// for one turn, which is why this is refused at the read.
     ///
-    /// The first assertion is the known-positive: undamaged pins must resolve, or a refusal
-    /// afterwards would prove nothing.
+    /// The first assertion resolves an undamaged conversation on the same store, since a
+    /// refusal afterwards would prove nothing if resolution never worked here at all.
     #[test]
     fn an_identity_beyond_the_high_water_mark_is_refused_where_it_is_read() {
         let store = MidStore::from_shared(temp_store("pins-beyond-mark")).unwrap();
@@ -1817,6 +1805,19 @@ mod tests {
         );
     }
 
+    /// Two different messages must never be given the same identity.
+    ///
+    /// Identities are stable so that a message keeps one name across turns; the whole
+    /// mechanism is worthless if a name can refer to two different messages, and worse
+    /// than worthless downstream, where a consumer that has seen both will hold a record
+    /// of a message whose content changed under a fixed name.
+    ///
+    /// Reaching that state requires a damaged row -- pins carrying identities at or above
+    /// the high-water mark, so the next mint hands out one that is already in use. The test
+    /// writes exactly that row, then requires the assignment to be refused.
+    ///
+    /// The undamaged assignment runs FIRST on the same store, because "no duplicate
+    /// identities were produced" is also true of a store that produced nothing at all.
     #[test]
     fn two_messages_are_never_given_the_same_identity() {
         let shared = temp_store("duplicate-identity");
