@@ -5,6 +5,16 @@
 //! guidance, forward over TLS, and stream the response unchanged while teeing a
 //! bounded side copy for diagnostics, usage, and response-tool interception.
 //!
+//! Two classes of request skip the transform entirely and are forwarded unchanged.
+//! Anything that is not a `POST` to `/v1/messages` is not a conversational turn, so it
+//! is forwarded without being planned. A request in which Claude Code asks the model to
+//! summarise the conversation so far leaves even earlier, before its session identity is
+//! resolved: the transform is where this crate writes everything that outlives a single
+//! request, so planning a summary request would advance that stored state as though a
+//! turn had been taken. Both decisions read the body that has already been parsed, and
+//! both happen before the point where an outcome could be recorded, so neither leaves a
+//! row in [`crate::decision_log::DecisionLog`].
+//!
 //! Byte-honesty rules:
 //!   - The request body is forwarded verbatim; only hop-by-hop headers and the
 //!     Host (which the upstream requires) are recomputed. Content-Length is
