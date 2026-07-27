@@ -82,6 +82,7 @@ pub trait ReduceSink: Send + Sync {
 /// Bounded counters for the complete interception and enqueue path.
 #[derive(Debug, Default)]
 pub struct ReduceStats {
+    armed: AtomicU64,
     intercepted: AtomicU64,
     queued: AtomicU64,
     queue_dropped: AtomicU64,
@@ -97,6 +98,15 @@ pub struct ReduceStats {
 /// A point-in-time `proxy.status` view of [`ReduceStats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReduceStatsSnapshot {
+    /// Forwarded requests whose response was watched for reduction calls.
+    ///
+    /// Every counter below this one starts from a reduction call appearing in a response,
+    /// so when they are all zero they cannot say whether any response was watched in the
+    /// first place. Two very different situations produce that same reading: nothing was
+    /// ever watched (reduction is not reaching the response path at all), or everything
+    /// was watched and no reduction was ever requested (ordinary, and not a fault). This
+    /// counter separates them.
+    pub armed: u64,
     pub intercepted: u64,
     pub queued: u64,
     pub queue_dropped: u64,
@@ -171,8 +181,13 @@ impl ReduceStats {
         self.tool_unauthorized.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_armed(&self) {
+        self.armed.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> ReduceStatsSnapshot {
         ReduceStatsSnapshot {
+            armed: self.armed.load(Ordering::Relaxed),
             intercepted: self.intercepted.load(Ordering::Relaxed),
             queued: self.queued.load(Ordering::Relaxed),
             queue_dropped: self.queue_dropped.load(Ordering::Relaxed),

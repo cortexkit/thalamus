@@ -772,6 +772,7 @@ impl StatusView {
             "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
             "ctx_commands": ctx_commands,
             "ctx_reduce": {
+                "armed": reduce.armed,
                 "intercepted": reduce.intercepted,
                 "queued": reduce.queued,
                 "queue_dropped": reduce.queue_dropped,

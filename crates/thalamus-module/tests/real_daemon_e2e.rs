@@ -1117,6 +1117,11 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     assert_eq!(calls[1]["drop"], "3-5,9");
 
     let status = proxy_status(&mut consumer, route_channel, 3).await;
+    // Both requests must report their responses as watched. The counters below start from
+    // a reduction call appearing in a response, so on their own they cannot say whether a
+    // response was watched at all. The opposite case is asserted where the tool authorizer
+    // is tested: a declaration this build refuses must leave this counter at zero.
+    assert_eq!(status["ctx_reduce"]["armed"], 2);
     assert_eq!(status["ctx_reduce"]["intercepted"], 2);
     assert_eq!(status["ctx_reduce"]["queued"], 2);
     assert_eq!(status["ctx_reduce"]["queue_dropped"], 0);

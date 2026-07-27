@@ -925,6 +925,7 @@ async fn forward(
         }
         let resolved_key = plan.resolved_scope_key.as_ref()?;
         let expected_tool_name = plan.authorized_reduce_tool_name.as_ref()?;
+        state.reduce_stats.record_armed();
         state
             .reduce_sink
             .read()
@@ -3172,6 +3173,16 @@ data: {"type":"message_stop"}
             stats.snapshot().tool_unauthorized,
             1,
             "the refusal must still be counted, so a drifted declaration is visible"
+        );
+        // Nothing may report itself watched here. A counter that never counts anything
+        // would satisfy that on its own, so this is only meaningful alongside the daemon
+        // test that drives an accepted declaration and requires the same counter to rise;
+        // no test in this file can do that, because the counter is incremented while
+        // forwarding a request rather than while handling a response.
+        assert_eq!(
+            stats.snapshot().armed,
+            0,
+            "no pass may report itself watched when the declaration was refused"
         );
 
         proxy_task.abort();
