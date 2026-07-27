@@ -508,6 +508,10 @@ def cmd_arc(args):
 # ignored by the interceptor, so scanning for this name applies the same filter the
 # gateway itself does.
 REDUCE_TOOL_NAME = "mcp__subc__magic-context_ctx_reduce"
+COMPACT_PROMPT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
+SUMMARY_OPEN = "<summary>"
+SUMMARY_CLOSE = "</summary>"
+SUMMARY_SOURCE = os.path.join("crates", "thalamus-core", "src", "compaction_response.rs")
 
 
 def reduce_call_identities(captures):
@@ -857,9 +861,158 @@ def cmd_skeletons(args):
         )
 
 
+def served_summary_text(repo):
+    """The reply text the build serves, read from its source.
+
+    Read rather than duplicated: a copy kept here would drift out of agreement with
+    the build silently, and comparing it against this probe's own expectations would
+    pass whatever the build actually sends.
+    """
+    path = os.path.join(repo, SUMMARY_SOURCE)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+    except OSError:
+        return None
+    match = re.search(r"PLACEHOLDER_SUMMARY[^=]*=\s*(.+?);", source, re.S)
+    if not match:
+        return None
+    # The literal spans lines with backslash continuations, so the escape alternative
+    # has to be able to match a backslash-newline pair -- without DOTALL it cannot,
+    # and the search silently finds no text at all.
+    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1), re.S))
+
+
+def cmd_compaction(args):
+    """Assert a summary request was answered here rather than by the provider.
+
+    The harness asks for a summary when its own local history nears the limit it
+    enforces on itself. Answering it here is what lets that history be truncated,
+    so the assertions are: the request was recognised, it never went upstream, the
+    reply carried the summary form the harness looks for, and the conversation's
+    stored identities did not move (a summary request is not a turn).
+
+    Reads the exchange from the capture directory, so it runs after the drive
+    rather than during it.
+    """
+    captures = args.captures or os.path.join(args.rig_root, RIG_DATA_SUBDIR, "aiproxy-dump")
+    if not os.path.isdir(captures):
+        raise SystemExit(f"no capture directory at {captures}")
+
+    if args.exchange:
+        exchanges = [args.exchange]
+    else:
+        # Newest first: the drive's compaction is normally the last thing that ran.
+        seen = {name.split("-", 1)[0] for name in os.listdir(captures) if "-" in name}
+        exchanges = sorted((e for e in seen if e.isdigit()), key=int, reverse=True)[:40]
+
+    found = None
+    for exchange in exchanges:
+        body = os.path.join(captures, f"{exchange}-req-body")
+        if not os.path.exists(body):
+            continue
+        try:
+            request = load_json(body)
+        except (ValueError, OSError):
+            continue
+        if is_compaction_body(request):
+            found = exchange
+            break
+
+    if not check(found is not None, "a summary request is present in the captures",
+                 f"looked at {len(exchanges)} exchange(s) under {captures}"):
+        return
+
+    info(f"summary request at exchange {found}")
+
+    # It must not have been forwarded. The request capture is written before the
+    # decision to answer locally, so the request is always present; a forward body
+    # or an upstream response is what would show it went to the provider anyway.
+    forwarded = os.path.exists(os.path.join(captures, f"{found}-fwd-body"))
+    check(not forwarded, "the summary request was not forwarded upstream",
+          "a fwd-body capture exists, so the provider answered this, not us")
+
+    response_meta = os.path.join(captures, f"{found}-resp-meta.json")
+    check(not os.path.exists(response_meta),
+          "no upstream response was recorded for the summary request",
+          "an upstream response capture exists for this exchange")
+
+    # And the reply must carry the form the harness looks for, read from the source
+    # that serves it rather than from a copy here -- comparing two of this probe's own
+    # constants would assert a property of the probe and pass in every build.
+    served = served_summary_text(args.repo)
+    if served is None:
+        info("could not read the served reply, so its form was not checked")
+    else:
+        check(SUMMARY_OPEN in served and SUMMARY_CLOSE in served,
+              "the reply carries the summary form the harness extracts",
+              f"the served text does not carry {SUMMARY_OPEN}/{SUMMARY_CLOSE}: {served[:80]}")
+
+    # A summary request is not a turn, so it must leave no decision row behind. Rows
+    # carry the exchange they describe, which identifies them exactly -- a time window
+    # would also have to guess which boot's log to read.
+    state_dir = args.state_dir or os.path.join(args.rig_root, RIG_DATA_SUBDIR, "aiproxy-state")
+    directory = os.path.join(state_dir, "decisions")
+    if not os.path.isdir(directory):
+        info(f"no decision log at {directory}, so no row was checked")
+        return
+    rows = []
+    for name in os.listdir(directory):
+        try:
+            with open(os.path.join(directory, name), "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if line:
+                        rows.append(json.loads(line))
+        except (OSError, ValueError):
+            continue
+
+    # A search that could not have found anything proves nothing about this exchange,
+    # so require the log to describe some exchange before reading absence from it.
+    identified = [r for r in rows if r.get("exchange_id") is not None]
+    if not check(identified,
+                 "the decision log covers exchanges, so absence in it means something",
+                 f"{len(rows)} row(s) across every boot, none carrying an exchange"):
+        return
+
+    target = int(found)
+    matching = [r for r in identified if r.get("exchange_id") == target]
+    check(not matching, "the summary request produced no decision row",
+          f"{len(matching)} row(s) name exchange {target}, so it was processed as a turn: "
+          f"{[r.get('outcome') for r in matching][:3]}")
+
+
+def is_compaction_body(request):
+    """Whether a captured request body is a summary request.
+
+    Mirrors the recogniser: the prompt arrives as a text block on the final user
+    message, and is not necessarily the first block on it.
+    """
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return False
+    content = last.get("content")
+    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.startswith(COMPACT_PROMPT_PREFIX):
+            return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rig-root", default=RIG_ROOT)
+    parser.add_argument(
+        "--repo",
+        default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        help="the checkout whose source serves the reply",
+    )
     parser.add_argument("--captures", default=None)
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--connection", default=None)
@@ -919,6 +1072,14 @@ def main():
         help="how many of the newest tool results are expected to be left intact",
     )
     shape.set_defaults(func=cmd_skeleton_shape, needs_disk=True)
+
+    compaction = sub.add_parser("compaction")
+    compaction.add_argument(
+        "--exchange",
+        default=None,
+        help="the exchange to inspect; omit to search the newest captures",
+    )
+    compaction.set_defaults(func=cmd_compaction, needs_disk=True)
 
     reduce = sub.add_parser("reduce")
     reduce.add_argument("--save", default=None, help="write the current counters as a baseline")
