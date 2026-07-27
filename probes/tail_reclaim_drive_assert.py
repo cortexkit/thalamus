@@ -874,9 +874,22 @@ def cmd_skeletons(args):
     """
     print("== reduction placeholders in forwarded bytes, by mechanism ==")
     _assert_scanner_can_see_non_ascii()
+    # A capture directory holds every exchange the instance has ever served, so an
+    # expectation over all of it is satisfied by any earlier run that once produced the
+    # mechanism. Nothing need be wrong for that: the directory simply accumulates, so the
+    # claim degrades from "this run did X" to "this instance has ever done X" and the
+    # output is identical either way. Requiring a lower bound binds the census to the run.
+    if args.expect and args.first is None:
+        print("CANNOT VERIFY: an expectation was given over every capture on disk.")
+        print("These accumulate across runs, so a placeholder from an earlier one would")
+        print("satisfy it. Pass --first with the lowest exchange of this run.")
+        raise SystemExit(2)
     whole_message, tool_output = [], []
     for name in sorted(os.listdir(args.captures)):
         if not name.endswith("-fwd-body"):
+            continue
+        head = name.split("-", 1)[0]
+        if args.first is not None and (not head.isdigit() or int(head) < args.first):
             continue
         messages = messages_of(os.path.join(args.captures, name))
         if messages is None:
@@ -908,19 +921,23 @@ def cmd_skeletons(args):
         else:
             info(f"{label}: none")
 
+    # Name the range every claim covers. Unscoped it is every exchange the instance has
+    # served, and a reader seeing "a tool result was skeletonized" would take it for the
+    # run they just did rather than for anything in the directory's history.
+    scope = f"at or after ex{args.first}" if args.first is not None else "in any capture on disk"
     if args.expect == "tool-output":
         check(
             bool(tool_output),
-            "a tool result was skeletonized",
+            f"a tool result was skeletonized {scope}",
             "only whole-message drops were found; those are a different mechanism and "
             "do not evidence reclaim skeletonizing tool output",
         )
     elif args.expect == "whole-message":
-        check(bool(whole_message), "a message was dropped whole")
+        check(bool(whole_message), f"a message was dropped whole {scope}")
     else:
         check(
             bool(whole_message or tool_output),
-            "at least one forwarded body carries a reduction placeholder",
+            f"a forwarded body carries a reduction placeholder {scope}",
         )
 
 
@@ -1139,6 +1156,12 @@ def main():
         choices=("whole-message", "tool-output"),
         default=None,
         help="require placeholders from a specific mechanism rather than either",
+    )
+    skeletons.add_argument(
+        "--first",
+        type=int,
+        default=None,
+        help="lowest exchange to consider, so an expectation is about this run's traffic",
     )
     skeletons.set_defaults(func=cmd_skeletons, needs_disk=True)
 
