@@ -155,6 +155,7 @@ def _assert_scanner_can_see_non_ascii():
         )
 
 failures = []
+skips = 0
 checks = 0
 
 
@@ -169,6 +170,20 @@ def check(ok, label, detail=""):
             print(f"        {detail}")
         failures.append(label)
     return ok
+
+
+def skipped(label, reason):
+    """Record a check that could not be attempted.
+
+    Distinct from a passing check and from commentary: the evidence it needed was not
+    there, so it neither holds nor fails. Counted, because a run that quietly drops a
+    check reports success over a smaller denominator -- and an operator reading "all
+    checks passed" cannot tell which checks those were.
+    """
+    global skips
+    skips += 1
+    print(f"  SKIP  {label}")
+    print(f"        {reason}")
 
 
 def info(label, detail=""):
@@ -942,7 +957,8 @@ def cmd_compaction(args):
     # constants would assert a property of the probe and pass in every build.
     served = served_summary_text(args.repo)
     if served is None:
-        info("could not read the served reply, so its form was not checked")
+        skipped("the reply carries the summary form the harness extracts",
+                f"could not read the served text from {SUMMARY_SOURCE}")
     else:
         check(SUMMARY_OPEN in served and SUMMARY_CLOSE in served,
               "the reply carries the summary form the harness extracts",
@@ -953,7 +969,8 @@ def cmd_compaction(args):
     # would also have to guess which boot's log to read.
     directory = os.path.join(args.state_dir, "decisions")
     if not os.path.isdir(directory):
-        info(f"no decision log at {directory}, so no row was checked")
+        skipped("the summary request produced no decision row",
+                f"no decision log at {directory} to read")
         return
     rows = []
     for name in os.listdir(directory):
@@ -1155,6 +1172,11 @@ def main():
         print("  a subcommand that asserts nothing must not report success; pass the")
         print("  option that selects an expectation, or use a subcommand that asserts")
         return 2
+    if skips:
+        print(f"RESULT: {checks} checks passed, {skips} COULD NOT BE CHECKED")
+        print("  the evidence those needed was absent, so they neither hold nor fail;")
+        print("  treat this as an incomplete run rather than a verified one")
+        return 3
     print(f"RESULT: all {checks} checks passed")
     return 0
 
