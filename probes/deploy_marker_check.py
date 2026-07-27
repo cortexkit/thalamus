@@ -29,6 +29,15 @@ weeks -- a correct answer to "is it there", and a useless one for "was this depl
 mistakes are easy to make and produce confident output. Before trusting a marker, check it
 is ABSENT from a build made before the change; if it is not, it is not a marker.
 
+PLACING A BINARY CHANGES ITS BYTES, so a whole-file digest is not an identity. Signing
+rewrites the signature inside a Mach-O, and signing after copying is what stops the kernel
+refusing to execute the copy -- so the digest of a deployed file cannot match the artifact
+it came from, and the file size does not match either. A deploy check comparing either one
+reports every correct placement as wrong, which sends the reader to replace a binary that
+was already right. `--against` therefore compares the LINK-TIME IDENTITY first, which
+signing does not touch, and says so when two files are the same build despite differing
+digests.
+
 TWO QUESTIONS, AND THEY MUST NOT BE ASKED OF THE SAME BINARY. "Is this marker usable?" is
 answered against a build whose source certainly contains it. "Is this marker present?" is
 then asked of the deployed file. Ask only the second and an absent marker is ambiguous: it
@@ -86,6 +95,36 @@ def strings_in(binary: Path) -> str:
     except subprocess.CalledProcessError as error:
         sys.exit(f"`strings` failed on {binary}: {error}")
     return result.stdout
+
+
+def build_identity(binary: Path) -> str | None:
+    """The linker's UUID for `binary`, which identifies the build rather than the file.
+
+    Signing rewrites bytes inside a Mach-O, so a whole-file digest distinguishes a
+    re-signed copy from the artifact it was copied from -- and re-signing after placing a
+    binary is exactly what stops the kernel refusing to execute it. A digest taken across
+    that step reports every correct deploy as wrong, and the natural response is to
+    replace a binary that was already right. This value is assigned at link time from the
+    build's own contents and is not touched by signing, so it survives the placement
+    ritual while still differing between genuinely different builds.
+
+    Returns None when the value cannot be read, so a caller can refuse rather than
+    compare two absences and find them equal.
+    """
+    try:
+        result = subprocess.run(
+            ["otool", "-l", str(binary)], capture_output=True, text=True, check=True
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    lines = result.stdout.splitlines()
+    for index, line in enumerate(lines):
+        if "LC_UUID" in line:
+            for following in lines[index : index + 4]:
+                fields = following.split()
+                if len(fields) == 2 and fields[0] == "uuid":
+                    return fields[1]
+    return None
 
 
 def usable_in(blob: str, binary: Path, markers: list[str]) -> list[str]:
@@ -158,6 +197,18 @@ def main(argv: list[str]) -> int:
             print("one that postdates them both. Supply a reference built from source that")
             print("contains the marker.")
             return 2
+
+        # If both builds carry the same link-time identity they are the same build, which
+        # settles the question without consulting markers at all. Refused rather than
+        # assumed when either value is unreadable: two absences compare equal, which would
+        # report the strongest possible agreement from a failed measurement.
+        mine, theirs = build_identity(binary), build_identity(reference)
+        if mine is not None and theirs is not None and mine == theirs:
+            print(f"  SAME BUILD  {binary.name} and {reference.name} share link identity {mine}")
+            print()
+            print("Identical builds, so every usable marker is necessarily present. Note this")
+            print("holds even though their file digests differ, which signing alone explains.")
+            return 0
 
         present = usable_in(blob, binary, usable)
         for marker in usable:
