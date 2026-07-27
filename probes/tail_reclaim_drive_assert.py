@@ -627,6 +627,17 @@ def cmd_reduce(args):
                  while the tool surface has already told the model it was queued.
     """
     print("== reduction delivery counters ==")
+    # Refused before anything is measured, because the arguments alone settle it. These
+    # counters are lifetime totals for the process, so with no baseline the movement
+    # computed below is the absolute total: every expectation is satisfied by any earlier
+    # drive against the same process. The claim silently degrades from "this drive did X"
+    # to "this process has ever done X", the output is identical either way, and the
+    # longer the process has been up the more certainly it passes.
+    if args.expect and not args.since:
+        print("CANNOT VERIFY: an expectation was given with no baseline to measure from.")
+        print("These counters are lifetime totals, so movement cannot be attributed to")
+        print("this drive. Record one with --save before the drive, then pass --since.")
+        raise SystemExit(2)
     if args.identities:
         # Reported rather than asserted: the identity is evidence to compare against
         # what the compaction module recorded, and only the comparison is meaningful.
@@ -658,6 +669,7 @@ def cmd_reduce(args):
             check(False, f"baseline present: {args.since}")
             return
         baseline = load_json(args.since)
+
 
     delta = {
         key: current.get(key, 0) - baseline.get(key, 0)
