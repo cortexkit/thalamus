@@ -895,7 +895,7 @@ def cmd_compaction(args):
     Reads the exchange from the capture directory, so it runs after the drive
     rather than during it.
     """
-    captures = args.captures or os.path.join(args.rig_root, RIG_DATA_SUBDIR, "aiproxy-dump")
+    captures = args.captures
     if not os.path.isdir(captures):
         raise SystemExit(f"no capture directory at {captures}")
 
@@ -951,8 +951,7 @@ def cmd_compaction(args):
     # A summary request is not a turn, so it must leave no decision row behind. Rows
     # carry the exchange they describe, which identifies them exactly -- a time window
     # would also have to guess which boot's log to read.
-    state_dir = args.state_dir or os.path.join(args.rig_root, RIG_DATA_SUBDIR, "aiproxy-state")
-    directory = os.path.join(state_dir, "decisions")
+    directory = os.path.join(args.state_dir, "decisions")
     if not os.path.isdir(directory):
         info(f"no decision log at {directory}, so no row was checked")
         return
