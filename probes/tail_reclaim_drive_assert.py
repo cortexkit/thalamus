@@ -427,6 +427,25 @@ def cmd_arc(args):
         check(False, f"decision rows in exchange range {args.first}..{args.last}")
         return
 
+    # The rows are whatever the log happens to hold, so a pass that was served but never
+    # logged is silent here -- and the more passes go unlogged, the fewer checks run and
+    # the quieter the result. The captures are an independent record of what was served,
+    # so they can say whether the log covers the range being asserted over.
+    served = set()
+    if os.path.isdir(args.captures):
+        for name in os.listdir(args.captures):
+            head = name.split("-", 1)[0]
+            if head.isdigit() and args.first <= int(head) <= args.last:
+                served.add(int(head))
+    logged = {row.get("exchange_id") for row in window}
+    unlogged = sorted(served - logged)
+    if unlogged:
+        skipped(
+            f"every pass served in {args.first}..{args.last} was examined",
+            f"ex{unlogged} left captures but no decision row, so their outcome is "
+            "unknown and the assertions below cover only the rest",
+        )
+
     info(f"{len(window)} passes in range {args.first}..{args.last}")
     for row in window:
         info(
