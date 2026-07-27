@@ -92,6 +92,7 @@ pub struct ReduceStats {
     server_noop: AtomicU64,
     server_duplicate: AtomicU64,
     enqueue_failed: AtomicU64,
+    resolved: AtomicU64,
     tool_unauthorized: AtomicU64,
 }
 
@@ -115,6 +116,20 @@ pub struct ReduceStatsSnapshot {
     pub server_noop: u64,
     pub server_duplicate: u64,
     pub enqueue_failed: u64,
+    /// Queued calls whose delivery reached a verdict, successful or not.
+    ///
+    /// This exists to be subtracted from `queued`, which is the only way to see calls that
+    /// were admitted and then never resolved. The counters beside it cannot answer that:
+    /// `server_noop` and `server_duplicate` fire only on their own shapes, `enqueue_failed`
+    /// only on exhaustion, and an ordinary success raises `server_queued` by the store's own
+    /// count of dropped tags rather than by one per call. So none of them totals the calls
+    /// that finished, and the difference this one makes computable would otherwise be
+    /// invisible rather than merely uncounted.
+    ///
+    /// A small non-zero difference is ordinary in-flight work. A difference that persists
+    /// while nothing is in flight is work the process accepted and lost, which is what a
+    /// restart with a non-empty queue leaves behind.
+    pub resolved: u64,
     /// Requests offering the authorized tool name with a definition this build refused.
     ///
     /// Refusing is correct, but it is otherwise invisible: the tool is advertised to the
@@ -170,11 +185,13 @@ impl ReduceStats {
         } else if queued == 0 {
             self.server_noop.fetch_add(1, Ordering::Relaxed);
         }
+        self.resolved.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_enqueue_failure(&self, count: usize) {
         self.enqueue_failed
             .fetch_add(count as u64, Ordering::Relaxed);
+        self.resolved.fetch_add(count as u64, Ordering::Relaxed);
     }
 
     pub fn record_tool_unauthorized(&self) {
@@ -196,6 +213,7 @@ impl ReduceStats {
             server_noop: self.server_noop.load(Ordering::Relaxed),
             server_duplicate: self.server_duplicate.load(Ordering::Relaxed),
             enqueue_failed: self.enqueue_failed.load(Ordering::Relaxed),
+            resolved: self.resolved.load(Ordering::Relaxed),
             tool_unauthorized: self.tool_unauthorized.load(Ordering::Relaxed),
         }
     }
@@ -423,6 +441,64 @@ mod tests {
         assert_eq!(snapshot.server_duplicate, 1);
         assert_eq!(snapshot.server_noop, 1);
         assert_eq!(snapshot.server_queued, 2);
+    }
+
+    /// Every verdict shape has to raise `resolved`, or the difference from `queued`
+    /// silently stops meaning "admitted and never finished" and starts meaning "admitted
+    /// and not finished in one of the ways this happens to count". So this spans all four
+    /// shapes at once: a success carrying several dropped tags, a success carrying none, a
+    /// durable duplicate, and an exhausted delivery. Asserting the total rather than each
+    /// shape is what makes it fail if any single arm stops counting.
+    #[test]
+    fn every_delivery_verdict_is_counted_so_the_unfinished_remainder_is_computable() {
+        let stats = ReduceStats::default();
+        stats.record_queued(5);
+        // Seven dropped tags on one call, so the tag total and the call count cannot be
+        // confused: an implementation counting tags would read 8 here rather than 4.
+        stats.record_enqueue_result(7, false);
+        stats.record_enqueue_result(0, false);
+        stats.record_enqueue_result(0, true);
+        stats.record_enqueue_failure(1);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.resolved, 4,
+            "a delivery reached a verdict without being counted, so the remainder overstates \
+             what was lost"
+        );
+        assert_eq!(
+            snapshot.queued - snapshot.resolved,
+            1,
+            "the unfinished remainder is wrong: {} admitted against {} resolved",
+            snapshot.queued,
+            snapshot.resolved
+        );
+        // The remainder counts calls, not the tags a call dropped. Pinning the tag total
+        // separately is what keeps the two from being fed from each other.
+        assert_eq!(
+            snapshot.server_queued, 7,
+            "the store's tag total moved unexpectedly"
+        );
+    }
+
+    /// A queue drop is not a verdict. Nothing was delivered and nothing reported back, so
+    /// counting it as resolved would hide exactly the calls this remainder exists to expose.
+    #[test]
+    fn a_dropped_call_never_reaches_a_verdict() {
+        let stats = ReduceStats::default();
+        stats.record_queued(2);
+        stats.record_queue_drop(1);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.resolved, 0,
+            "a call that was never delivered was counted as having finished"
+        );
+        assert_eq!(
+            snapshot.queued - snapshot.resolved,
+            2,
+            "both admitted calls are still unfinished"
+        );
     }
 
     #[test]

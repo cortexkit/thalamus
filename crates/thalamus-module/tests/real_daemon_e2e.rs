@@ -1128,6 +1128,15 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     assert_eq!(status["ctx_reduce"]["server_queued"], 2);
     assert_eq!(status["ctx_reduce"]["server_duplicate"], 0);
     assert_eq!(status["ctx_reduce"]["enqueue_failed"], 0);
+    // Both deliveries finished, so nothing is outstanding. This is the only place the
+    // remainder is read the way an operator reads it -- off the status surface rather than
+    // off the counters directly -- so it is also what catches the count being tracked
+    // correctly and never published.
+    assert_eq!(status["ctx_reduce"]["resolved"], 2);
+    assert_eq!(
+        status["ctx_reduce"]["queued"], status["ctx_reduce"]["resolved"],
+        "a delivered call is still counted as outstanding"
+    );
     let _ = std::fs::remove_dir_all(project_root);
 }
 

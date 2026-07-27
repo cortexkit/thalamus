@@ -782,6 +782,7 @@ impl StatusView {
                 "server_noop": reduce.server_noop,
                 "server_duplicate": reduce.server_duplicate,
                 "enqueue_failed": reduce.enqueue_failed,
+                "resolved": reduce.resolved,
                 "tool_unauthorized": reduce.tool_unauthorized,
             },
         })
