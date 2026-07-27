@@ -962,12 +962,13 @@ def cmd_compaction(args):
     if not os.path.isdir(captures):
         raise SystemExit(f"no capture directory at {captures}")
 
+    seen = {name.split("-", 1)[0] for name in os.listdir(captures) if "-" in name}
+    numbered = sorted((int(e) for e in seen if e.isdigit()), reverse=True)
     if args.exchange:
         exchanges = [args.exchange]
     else:
         # Newest first: the drive's compaction is normally the last thing that ran.
-        seen = {name.split("-", 1)[0] for name in os.listdir(captures) if "-" in name}
-        exchanges = sorted((e for e in seen if e.isdigit()), key=int, reverse=True)[:40]
+        exchanges = [str(e) for e in numbered[:40]]
 
     found = None
     for exchange in exchanges:
@@ -985,6 +986,20 @@ def cmd_compaction(args):
     if not check(found is not None, "a summary request is present in the captures",
                  f"looked at {len(exchanges)} exchange(s) under {captures}"):
         return
+
+    # Scanning newest-first finds ANY compaction in the directory, including one a
+    # previous drive answered correctly. Every assertion below then passes -- about that
+    # older exchange -- and reports success for a drive in which no compaction occurred
+    # at all. The newest exchange is what the drive just produced, so a match further
+    # back means the run is describing something else.
+    if not args.exchange and numbered and int(found) != numbered[0]:
+        newer = len([e for e in numbered if e > int(found)])
+        skipped(
+            "the summary request came from the run being asserted",
+            f"ex{found} is the newest compaction but {newer} exchange(s) follow it, so it "
+            "predates the traffic in this directory; pass --exchange to assert about a "
+            "specific one",
+        )
 
     info(f"summary request at exchange {found}")
 
