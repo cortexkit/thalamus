@@ -783,10 +783,11 @@ def cmd_skeleton_shape(args):
         }
     )
     if len(all_markers) <= args.protect:
-        info(
-            "protection window not exercised",
-            f"only {len(all_markers)} tags on the wire, so all of them are inside the "
-            f"newest {args.protect}; nothing is eligible and the window cannot be tested",
+        skipped(
+            "no replaced result is among the newest on the wire",
+            f"only {len(all_markers)} tags present, so every one of them is inside the "
+            f"newest {args.protect} and nothing is eligible to be replaced; the property "
+            "holds vacuously here rather than being demonstrated",
         )
         return
 
