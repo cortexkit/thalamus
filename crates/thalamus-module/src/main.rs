@@ -107,12 +107,43 @@ const EGRESS_BUFFER: usize = 64;
 
 #[tokio::main]
 async fn main() -> Result<(), ModuleError> {
+    // Help and version are answered here, before any file is read or any socket opened.
+    // Asking a program to explain itself is what someone does when they are unsure what
+    // it will do, so it must not be the invocation that starts a gateway serving live
+    // traffic. Answered later, a help request would fall through into the ordinary
+    // startup path -- reading the connection file, attaching to the daemon, binding the
+    // listener -- and be stopped only by whatever unrelated error happened to come
+    // first, if any did.
+    if help_requested(std::env::args_os().skip(1)) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     if version_requested(std::env::args_os().skip(1)) {
         println!("ck-thalamus {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let config = ModuleConfig::from_env()?;
     run(config).await
+}
+
+/// What this binary is and how it is meant to be started. Deliberately says that the
+/// daemon supervises it: someone running it by hand has usually reached for the wrong
+/// tool, and the environment variables are useless without the connection file the
+/// daemon provides.
+const USAGE: &str = "\
+ck-thalamus - the context gateway, supervised by the ck-subc daemon.
+
+Usage:
+  ck-thalamus --subc <connection-file>    start the gateway (normally the daemon does this)
+  ck-thalamus --version | -V              print the version
+  ck-thalamus --help | -h                 print this
+
+Configuration is read from the environment, not from flags. The names live in
+ModuleConfig::from_env; AIPROXY_LISTEN sets the loopback address, and the rest carry
+their own documentation there.";
+
+fn help_requested(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == "--help" || arg == "-h")
 }
 
 fn version_requested(args: impl IntoIterator<Item = OsString>) -> bool {
@@ -1867,6 +1898,34 @@ mod tests {
         assert!(version_requested([OsString::from("--version")]));
         assert!(version_requested([OsString::from("-V")]));
         assert!(!version_requested([OsString::from("--subc")]));
+    }
+
+    /// Help is recognised wherever it appears, including after a satisfied argument.
+    ///
+    /// The position matters: a probe that only inspects the first argument misses
+    /// `--subc <file> --help`, which is the shape someone types when they have a real
+    /// invocation in front of them and want to know what else it takes. That request
+    /// would then fall through and start the gateway.
+    #[test]
+    fn help_is_recognised_after_an_earlier_argument() {
+        assert!(help_requested([OsString::from("--help")]));
+        assert!(help_requested([OsString::from("-h")]));
+        assert!(help_requested([
+            OsString::from("--subc"),
+            OsString::from("/some/connection.json"),
+            OsString::from("--help"),
+        ]));
+        // The known-positive for the negative below: an ordinary start must be
+        // untouched, or "not help" would be satisfied by the probe never matching.
+        assert!(!help_requested([
+            OsString::from("--subc"),
+            OsString::from("/some/connection.json"),
+        ]));
+        // A value that merely contains the word is not a request for help.
+        assert!(!help_requested([
+            OsString::from("--subc"),
+            OsString::from("/tmp/--help.json"),
+        ]));
     }
 
     #[test]
