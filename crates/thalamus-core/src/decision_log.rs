@@ -60,6 +60,14 @@ pub struct DecisionRow {
     pub wall_ms: u64,
     /// Consecutive degrades for this `resolved_key` INCLUDING this row (0 on a healthy
     /// outcome). The substrate for a persistent-degrade alarm.
+    ///
+    /// Per-key by design, and that bounds what it can see: an outage spreading ACROSS
+    /// lineages gives every row a streak of 1, since each key degrades once before the
+    /// next one starts. So the value falls as a fault widens, and a threshold on it
+    /// alone is quietest when the most sessions are affected. The process-wide outcome
+    /// counters on `proxy.status` are the other half — they count every degrade whatever
+    /// its key — and an alarm wants both: this to say one conversation is stuck, those to
+    /// say many are failing at once.
     pub consecutive_degrades: u32,
     /// Rows dropped so far because the writer channel was full (a wedged/slow writer
     /// costs rows, never latency). Surfaced so a silent drop is itself visible.
