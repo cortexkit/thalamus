@@ -481,8 +481,35 @@ def cmd_arc(args):
             "array, so mutations must exist only in the applied projection",
         )
 
-    if args.reapply_baseline and healthy:
-        recovery = healthy[-1]
+    if args.reapply_baseline:
+        # The recovery pass is a healthy pass that came AFTER the fence. Taking the last
+        # healthy pass in the window instead finds the pre-fence baseline itself when
+        # recovery never happened, and the comparison below then reads one file twice and
+        # reports that every reduction survived -- a pass asserting recovery from a drive
+        # in which recovery is exactly what failed.
+        last_fence = max(
+            (row.get("exchange_id") for row in fenced if row.get("exchange_id") is not None),
+            default=None,
+        )
+        recovered = [
+            row
+            for row in healthy
+            if last_fence is not None
+            and row.get("exchange_id") is not None
+            and row.get("exchange_id") > last_fence
+        ]
+        if not recovered:
+            skipped(
+                "the recovery pass still applies every pre-fence reduction",
+                "no healthy pass follows the last fence, so the transform never recovered "
+                "in this window and there is no recovery pass to compare against",
+            )
+            recovery = None
+        else:
+            recovery = recovered[-1]
+    else:
+        recovery = None
+    if recovery is not None:
         exchange = recovery.get("exchange_id")
         baseline = os.path.join(args.captures, f"{args.reapply_baseline}-fwd-body")
         after = os.path.join(args.captures, f"{exchange}-fwd-body")
