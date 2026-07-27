@@ -1099,10 +1099,32 @@ def main():
     reduce.set_defaults(func=cmd_reduce, needs_disk=False)
 
     args = parser.parse_args()
+    # Two layouts are in use: a rig keeps its data under <root>/data/thalamus, while a
+    # plain instance keeps it directly under <root>. Accept either, so pointing --rig-root
+    # at an instance works rather than reporting a missing directory.
     data_root = os.path.join(args.rig_root, RIG_DATA_SUBDIR)
+    if not os.path.isdir(data_root) and os.path.isdir(os.path.join(args.rig_root, "aiproxy-dump")):
+        data_root = args.rig_root
     args.captures = args.captures or os.path.join(data_root, "aiproxy-dump")
     args.state_dir = args.state_dir or os.path.join(data_root, "aiproxy-state")
     args.connection = args.connection or os.path.join(args.rig_root, "run", "subc-connection.json")
+
+    # Captures and the decision log must describe the same instance. Exchange numbers
+    # are a per-instance counter, so any two instances hold the same numbers for
+    # unrelated conversations -- reading one instance's captures against another's log
+    # silently compares the wrong things, and an assertion that something is absent
+    # would pass by looking somewhere it was never going to appear.
+    if os.path.dirname(os.path.abspath(args.captures)) != os.path.dirname(
+        os.path.abspath(args.state_dir)
+    ):
+        print(
+            "error: captures and state directory belong to different instances:\n"
+            f"  captures:  {args.captures}\n"
+            f"  state dir: {args.state_dir}\n"
+            "exchange numbers are per-instance, so these cannot be compared",
+            file=sys.stderr,
+        )
+        return 2
 
     # Fail loudly on a bad path rather than reporting an empty but passing run:
     # a mistyped root would otherwise look indistinguishable from a drive step
