@@ -22,6 +22,11 @@ const USAGE: &str =
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Every argument is read and validated before the first side effect, so a malformed
+    // or exploratory invocation cannot open a connection. Worth keeping in that order:
+    // this sends live management operations, and the natural way to discover its
+    // arguments is to run it wrongly and read what it says. Interleaving a read or a
+    // connect among the parsing would make that discovery contact the daemon.
     let mut args = std::env::args_os().skip(1);
     let connection_path = args.next().map(PathBuf::from).ok_or(USAGE)?;
     let target_kind = required_utf8(&mut args)?;
