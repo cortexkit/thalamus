@@ -32,7 +32,11 @@ is ABSENT from a build made before the change; if it is not, it is not a marker.
 PLACING A BINARY CHANGES ITS BYTES, so a whole-file digest is not an identity. Signing
 rewrites the signature inside a Mach-O, and signing after copying is what stops the kernel
 refusing to execute the copy -- so the digest of a deployed file cannot match the artifact
-it came from, and the file size does not match either. A deploy check comparing either one
+it came from. The file size can change too: the linker leaves an ad-hoc signature in
+place, and replacing it resizes the file the first time, though not on any signing after
+that. A digest is therefore the reliable disagreement and size only sometimes disagrees,
+which is worse, since a check that usually passes is trusted more than one that never
+does. A deploy check comparing either one
 reports every correct placement as wrong, which sends the reader to replace a binary that
 was already right. `--against` therefore compares the LINK-TIME IDENTITY first, which
 signing does not touch, and says so when two files are the same build despite differing
@@ -97,7 +101,11 @@ def strings_in(binary: Path) -> str:
     return result.stdout
 
 
-def build_identity(binary: Path) -> str | None:
+class CannotMeasure(Exception):
+    """A property could not be read from a file, so no comparison using it is valid."""
+
+
+def build_identity(binary: Path) -> str:
     """The linker's UUID for `binary`, which identifies the build rather than the file.
 
     Signing rewrites bytes inside a Mach-O, so a whole-file digest distinguishes a
@@ -108,15 +116,26 @@ def build_identity(binary: Path) -> str | None:
     build's own contents and is not touched by signing, so it survives the placement
     ritual while still differing between genuinely different builds.
 
-    Returns None when the value cannot be read, so a caller can refuse rather than
-    compare two absences and find them equal.
+    Raises rather than returning a sentinel when the value cannot be read. A sentinel
+    compares equal to itself, so two unreadable files would report the strongest possible
+    agreement from two measurements that did not happen -- and a caller has to remember to
+    guard against that every single time. Refusing at the point of measurement means an
+    unmeasured value cannot reach a comparison at all.
     """
+    try:
+        with binary.open("rb") as handle:
+            if handle.read(4) not in EXECUTABLE_MAGIC:
+                raise CannotMeasure(f"{binary} is not an executable image")
+    except OSError as error:
+        raise CannotMeasure(f"cannot read {binary}: {error}") from error
     try:
         result = subprocess.run(
             ["otool", "-l", str(binary)], capture_output=True, text=True, check=True
         )
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
+    except FileNotFoundError as error:
+        raise CannotMeasure("cannot run `otool`") from error
+    except subprocess.CalledProcessError as error:
+        raise CannotMeasure(f"`otool` failed on {binary}: {error}") from error
     lines = result.stdout.splitlines()
     for index, line in enumerate(lines):
         if "LC_UUID" in line:
@@ -124,7 +143,7 @@ def build_identity(binary: Path) -> str | None:
                 fields = following.split()
                 if len(fields) == 2 and fields[0] == "uuid":
                     return fields[1]
-    return None
+    raise CannotMeasure(f"{binary} carries no link identity")
 
 
 def usable_in(blob: str, binary: Path, markers: list[str]) -> list[str]:
@@ -202,8 +221,14 @@ def main(argv: list[str]) -> int:
         # settles the question without consulting markers at all. Refused rather than
         # assumed when either value is unreadable: two absences compare equal, which would
         # report the strongest possible agreement from a failed measurement.
-        mine, theirs = build_identity(binary), build_identity(reference)
-        if mine is not None and theirs is not None and mine == theirs:
+        try:
+            mine = build_identity(binary)
+            same_build = mine == build_identity(reference)
+        except CannotMeasure:
+            # Fall through to the marker comparison, which reports its own inability to
+            # measure. An identity that could not be read decides nothing either way.
+            mine, same_build = None, False
+        if same_build:
             print(f"  SAME BUILD  {binary.name} and {reference.name} share link identity {mine}")
             print()
             print("Identical builds, so every usable marker is necessarily present. Note this")
