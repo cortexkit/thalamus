@@ -306,6 +306,14 @@ def cmd_control(args):
     property, this proves the wire the later assertions are written against.
     """
     print("== staging 3.5: build control (deploy candidate vs drive-fault, fault unset) ==")
+    # One exchange was produced by one build, so comparing it with itself asserts nothing
+    # about the other -- and every check below would pass, including the one claiming the
+    # two builds agree. Refused rather than checked: there is no correct answer to give,
+    # and a tautological pass here is worse than no run at all.
+    if args.deploy_exchange == args.fault_exchange:
+        print(f"CANNOT VERIFY: both builds given as exchange {args.deploy_exchange}.")
+        print("A capture compared with itself is identical whatever the builds did.")
+        raise SystemExit(2)
     deploy = os.path.join(args.captures, f"{args.deploy_exchange}-fwd-body")
     fault = os.path.join(args.captures, f"{args.fault_exchange}-fwd-body")
 
