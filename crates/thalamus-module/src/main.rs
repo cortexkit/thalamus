@@ -1787,25 +1787,42 @@ fn manifest(module_id: &str) -> ModuleManifest {
     }
 }
 
+/// The connection file, or an error naming what was wrong with the arguments.
+///
+/// Anything unrecognised is refused rather than ignored. This binary takes exactly one
+/// argument, so a second one means the invocation is not what its author thought: a typo,
+/// a flag carried over from a different tool, an option that used to exist. Skipping it
+/// silently would let all three start a gateway — claiming the listener and serving live
+/// traffic — while the operator believes they asked for something else entirely.
+///
+/// Everything is read before the caller opens anything, so a mistaken invocation cannot
+/// reach the connection file or the network. Preserve that: it is what makes running this
+/// wrongly a safe way to discover how to run it rightly.
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
     let mut args = args.into_iter();
+    let mut found: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--subc" {
             let value = args
                 .next()
                 .ok_or_else(|| ModuleError::Message("--subc requires a value".into()))?;
-            return Ok(PathBuf::from(value));
+            found = Some(PathBuf::from(value));
+            continue;
         }
         if let Some(raw) = arg.to_str().and_then(|a| a.strip_prefix("--subc=")) {
             if raw.is_empty() {
                 return Err(ModuleError::Message("--subc= requires a value".into()));
             }
-            return Ok(PathBuf::from(raw));
+            found = Some(PathBuf::from(raw));
+            continue;
         }
+        return Err(ModuleError::Message(format!(
+            "unrecognised argument {:?}; this binary takes only --subc <connection-file>. \
+             Run with --help for the usage.",
+            arg.to_string_lossy()
+        )));
     }
-    Err(ModuleError::Message(
-        "--subc <connection-file> is required".into(),
-    ))
+    found.ok_or_else(|| ModuleError::Message("--subc <connection-file> is required".into()))
 }
 
 #[derive(Debug)]
@@ -1926,6 +1943,42 @@ mod tests {
             OsString::from("--subc"),
             OsString::from("/tmp/--help.json"),
         ]));
+    }
+
+    /// An argument this binary does not take is refused, not ignored.
+    ///
+    /// Ignoring it would let a typo, a flag from a different tool, or an option that no
+    /// longer exists start a gateway that binds the listener and serves live traffic,
+    /// while the operator believes they asked for something else. The refusal has to
+    /// happen here, before any caller opens a file or a socket.
+    #[test]
+    fn an_argument_this_binary_does_not_take_is_refused() {
+        let both = |v: &[&str]| parse_subc_arg(v.iter().map(OsString::from));
+
+        // Known-positive on the same apparatus: the real invocation must still parse, or
+        // the refusals below would be satisfied by the parser rejecting everything.
+        assert_eq!(
+            both(&["--subc", "/c.json"]).expect("the real invocation must parse"),
+            PathBuf::from("/c.json")
+        );
+        assert_eq!(
+            both(&["--subc=/c.json"]).expect("the joined form must parse"),
+            PathBuf::from("/c.json")
+        );
+
+        // Unrecognised alone, and — the shape that falls through — alongside a valid one.
+        for argv in [
+            vec!["--halp"],
+            vec!["--subc", "/c.json", "--dry-run"],
+            vec!["--dry-run", "--subc", "/c.json"],
+        ] {
+            let err = both(&argv).expect_err(&format!("{argv:?} must be refused"));
+            let text = format!("{err:?}");
+            assert!(
+                text.contains("unrecognised argument"),
+                "{argv:?} failed for the wrong reason: {text}"
+            );
+        }
     }
 
     #[test]
