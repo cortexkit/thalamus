@@ -7,6 +7,12 @@
 use serde_json::Value;
 
 /// Provider-visible name produced by Claude Code for SUBC's Magic Context tool.
+///
+/// This embeds the compaction module's id, so the module renaming itself changes this
+/// string. That case classifies as [`ReduceToolSurface::Absent`] and is indistinguishable
+/// here from a harness that offers no reduction tool at all -- the request carries no
+/// evidence that separates them. A rename is therefore a coordinated change: this
+/// constant moves with it, and until it does, reduction is off with nothing to see.
 pub const CTX_REDUCE_TOOL_NAME: &str = "mcp__subc__magic-context_ctx_reduce";
 
 /// How a request's tool array bears on the reduction surface.
@@ -18,7 +24,9 @@ pub const CTX_REDUCE_TOOL_NAME: &str = "mcp__subc__magic-context_ctx_reduce";
 /// without separating them that mismatch is indistinguishable from ordinary absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceToolSurface {
-    /// No tool carrying the authorized name appears in the request.
+    /// No tool carrying the authorized name appears in the request. Covers both a
+    /// harness that offers no reduction tool and one offering it under a different
+    /// name; nothing in the request distinguishes those.
     Absent,
     /// Exactly one definition, matching the canonical shape.
     Authorized(&'static str),
