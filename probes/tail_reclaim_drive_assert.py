@@ -35,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 RIG_ROOT = os.path.expanduser("~/.local/share/cortexkit/ckdev-rig")
 
@@ -42,6 +43,13 @@ RIG_ROOT = os.path.expanduser("~/.local/share/cortexkit/ckdev-rig")
 # capture and state directories are nested rather than sitting directly beneath
 # the rig root. `data/cortexkit/thalamus` is a different directory holding the
 # SQLite store and its lease, and is deliberately not read here.
+# How old a summary request may be and still plausibly belong to the run being
+# asserted. Generous, because the cost of being wrong is asymmetric: too tight and a
+# slow drive is reported as unverifiable, too loose and a previous run's compaction is
+# mistaken for this one. Minutes rather than hours puts it well clear of any single run
+# while excluding anything from a previous sitting.
+STALE_COMPACTION_MS = 90 * 60 * 1000
+
 RIG_DATA_SUBDIR = os.path.join("data", "thalamus")
 
 # A fenced pass forwards the conversation Claude Code just sent. It is NOT a
@@ -1039,19 +1047,31 @@ def cmd_compaction(args):
                  f"looked at {len(exchanges)} exchange(s) under {captures}"):
         return
 
-    # Scanning newest-first finds ANY compaction in the directory, including one a
-    # previous drive answered correctly. Every assertion below then passes -- about that
-    # older exchange -- and reports success for a drive in which no compaction occurred
-    # at all. The newest exchange is what the drive just produced, so a match further
-    # back means the run is describing something else.
-    if not args.exchange and numbered and int(found) != numbered[0]:
-        newer = len([e for e in numbered if e > int(found)])
-        skipped(
-            "the summary request came from the run being asserted",
-            f"ex{found} is the newest compaction but {newer} exchange(s) follow it, so it "
-            "predates the traffic in this directory; pass --exchange to assert about a "
-            "specific one",
-        )
+    # Scanning finds ANY compaction in the directory, including one a previous run
+    # answered correctly, and every assertion below then passes about THAT exchange while
+    # reporting success for a run in which no compaction occurred. Two things could make
+    # the match stale -- newer traffic sitting after it, or simply enough time having
+    # passed -- so compare against the CLOCK rather than against the ordering, which
+    # covers a run that produced no captures at all as well as one that produced some.
+    if not args.exchange:
+        age_ms = None
+        meta_path = os.path.join(captures, f"{found}-req-meta.json")
+        meta = load_json(meta_path) if os.path.exists(meta_path) else None
+        received = (meta or {}).get("received_at_ms")
+        if isinstance(received, int):
+            age_ms = int(time.time() * 1000) - received
+        if age_ms is None:
+            skipped(
+                "the summary request came from the run being asserted",
+                f"ex{found} carries no receive time, so it cannot be told from one an "
+                "earlier run produced; pass --exchange to assert about a specific one",
+            )
+        elif age_ms > STALE_COMPACTION_MS:
+            skipped(
+                "the summary request came from the run being asserted",
+                f"ex{found} was received {age_ms // 60000} minutes ago, so it predates "
+                "this run; pass --exchange to assert about a specific one",
+            )
 
     info(f"summary request at exchange {found}")
 
