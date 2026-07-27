@@ -703,6 +703,22 @@ def cmd_reduce(args):
     if current.get("last_parse_error"):
         info("last_parse_error", str(current["last_parse_error"]))
 
+    # A negative assertion over a counter the surface does not carry is satisfied by its
+    # absence: `.get(name, 0) == 0` cannot tell "nothing failed" from "nothing is
+    # reporting failures". So a rename or removal upstream turns these into checks that
+    # pass whatever happens, and the run gets quieter rather than louder. The status
+    # surface is the authority on which counters exist; require the named ones.
+    expected = {
+        "delivered": ("intercepted", "queued", "server_queued", "enqueue_failed", "queue_dropped"),
+        "lost": ("intercepted", "enqueue_failed", "server_queued"),
+    }.get(args.expect, ())
+    absent = [name for name in expected if name not in current]
+    if absent:
+        print(f"CANNOT VERIFY: proxy.status does not carry {', '.join(absent)}.")
+        print("Assertions naming those counters would pass on their absence rather than")
+        print("on the property. The names have changed; update them before asserting.")
+        raise SystemExit(2)
+
     if args.expect == "delivered":
         check(delta.get("intercepted", 0) > 0, "a reduction call was intercepted")
         check(delta.get("queued", 0) > 0, "the call was handed to the delivery worker")
