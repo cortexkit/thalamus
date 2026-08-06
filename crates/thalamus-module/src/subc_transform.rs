@@ -588,8 +588,28 @@ impl SubcTransform {
         self
     }
 
+    /// Write the exact bytes SENT for a pass, keyed by the array fingerprint so it pairs
+    /// with the response written under the same name.
+    ///
+    /// Without this the only durable record of a pass is what came back, which cannot
+    /// answer what was asked. Anything asserting on what this gateway claimed — which
+    /// conversation a request said it replaced, whether a summary explained it — has to
+    /// read the request, and reconstructing it from the response is not the same
+    /// measurement. Best-effort; never blocks or fails the transform.
+    fn dump_request(&self, key: &str, fingerprint: &str, req_bytes: &[u8]) {
+        let Some(dir) = &self.response_dump_dir else {
+            return;
+        };
+        let fp16 = &fingerprint[..fingerprint.len().min(16)];
+        // Deliberately NOT timestamped like the response: a request and its response share
+        // the fingerprint, and a second timestamp would make the pair hard to find.
+        let path = dir.join(format!("{fp16}.request.json"));
+        let _ = std::fs::write(&path, req_bytes);
+        let _ = key;
+    }
+
     /// Write the raw response bytes for a pass, keyed by the array fingerprint (so it
-    /// pairs with the NNN-module-req.json / the submitted request). Best-effort; never
+    /// pairs with the request written under the same fingerprint). Best-effort; never
     /// blocks or fails the transform. The sidecar carries the conversation key + the
     /// parsed `coverage_ordinal` for a one-look answer to "what boundary did MC return".
     fn dump_response(&self, key: &str, fingerprint: &str, resp_bytes: &[u8]) {
@@ -894,6 +914,12 @@ impl Transform for SubcTransform {
                     }
                 }
             };
+
+            // Written before the call rather than after it, so a pass that never returns
+            // still leaves a record of what was asked.
+            if let Some(fingerprint) = request.full_array_fingerprint {
+                self.dump_request(&key, &fingerprint, &body);
+            }
 
             // Fill-tiered deadline: a wedged transform below emergency fill must fail
             // open fast (raw passthrough is safe there), while the emergency inline fold

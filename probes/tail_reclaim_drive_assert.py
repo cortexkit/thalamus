@@ -30,6 +30,7 @@ any assertion failed, so this can gate a drive step directly.
 
 import argparse
 import gzip
+import glob
 import json
 import os
 import re
@@ -1218,6 +1219,193 @@ def cmd_harvested(args):
           f"found {present[:4]}, which a reader could mistake for a join key")
 
 
+DESCENT_FIELDS = (
+    "lineage_switched",
+    "descent_edge_id",
+    "prior_conversation_key",
+    "prior_epoch",
+    "new_epoch",
+    "constituents",
+    "compaction_observed",
+)
+
+
+def sent_requests(state_dir):
+    """Every request this gateway sent to the context service, oldest first.
+
+    Read from the dump directory rather than the capture directory: captures hold
+    what the harness sent US, which cannot answer what we then claimed. Each entry is
+    (path, body). Keyed by array fingerprint on disk, so ordering comes from write
+    time rather than from any number in the name.
+    """
+    # A sibling of the state directory, not a child of it: the gateway writes its three
+    # directories side by side under one data root.
+    root = os.path.join(os.path.dirname(os.path.abspath(state_dir)), "aiproxy-response-dump")
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for path in sorted(
+        glob.glob(os.path.join(root, "*.request.json")), key=os.path.getmtime
+    ):
+        try:
+            with open(path) as handle:
+                out.append((path, json.load(handle)))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def cmd_descent(args):
+    """Assert what the gateway told the context service about a replaced conversation.
+
+    Reads the module requests the gateway actually sent, so this measures the wire
+    rather than the gateway's own account of it. The two fail differently: a bug in how
+    the descent is composed shows here, while a bug in how it is reported would not.
+    """
+    sent = sent_requests(args.state_dir)
+    following = [
+        (path, body)
+        for path, body in sent
+        if os.path.getmtime(path) >= float(args.since)
+    ]
+
+    if not sent:
+        skipped(
+            "the gateway recorded what it sent",
+            "no request dumps on disk. Either the dump directory is unset on the "
+            "running gateway or this build predates the request record, and without "
+            "it every claim below would rest on the far side's account of what we "
+            "sent rather than on the bytes we sent",
+        )
+        return
+    if not following:
+        skipped(
+            "a request followed the summary request",
+            f"{len(sent)} request(s) on disk, none written since the marker; the turn "
+            "carrying the descent never reached the transform",
+        )
+        return
+
+    carrying = [
+        (path, body) for path, body in following if body.get("lineage_switched") is True
+    ]
+    if not check(
+        bool(carrying),
+        "a request reported replacing an earlier conversation",
+        f"{len(following)} request(s) were sent and none carried lineage_switched; "
+        "either the history was not replaced or the replacement went unreported",
+    ):
+        return
+
+    path, body = carrying[0]
+    print(f"  INFO  descent reported in {os.path.basename(path)}")
+
+    missing = [field for field in DESCENT_FIELDS if field not in body]
+    check(
+        not missing,
+        "the descent carries every field the far side reads",
+        f"absent: {missing}. A field the reader defaults rather than requires is "
+        "indistinguishable from one deliberately set to that default",
+    )
+
+    prior = body.get("prior_conversation_key")
+    check(
+        isinstance(prior, str) and bool(prior),
+        "the replaced conversation is named",
+        f"prior_conversation_key was {prior!r}; without it the earlier conversation's "
+        "history cannot be found again",
+    )
+    check(
+        prior != body.get("session_id"),
+        "the replaced conversation differs from the current one",
+        "a descent whose two ends are the same conversation would have the far side "
+        "copy history onto itself",
+    )
+
+    hops = body.get("constituents")
+    check(
+        isinstance(hops, list) and bool(hops),
+        "the hops travel with the descent",
+        f"constituents was {hops!r}; without them the far side cannot resume from work "
+        "it already holds and must copy from the beginning",
+    )
+    if isinstance(hops, list) and hops:
+        check(
+            len(hops) <= 5,
+            "the hop list stays within its bound",
+            f"{len(hops)} hops travelled; the bound exists so an unanswered run cannot "
+            "grow the request without limit",
+        )
+        shaped = all(
+            isinstance(hop, list) and len(hop) == 3 and isinstance(hop[2], int)
+            for hop in hops
+        )
+        check(
+            shaped,
+            "each hop is a positional triple",
+            f"first hop was {hops[0]!r}; the reader indexes these rather than looking "
+            "up names, so the shape is the contract",
+        )
+        # The consumer walks this list from the declared origin and refuses the whole
+        # descent if it cannot follow it, so matching endpoints are not enough: the
+        # chain has to be continuous at every position.
+        check(
+            hops[0][0] == prior,
+            "the chain starts at the declared origin",
+            f"declared {prior!r} but the first hop starts at {hops[0][0]!r}; the origin "
+            "is unreachable from the list meant to lead to it",
+        )
+        gaps = [(one, two) for one, two in zip(hops, hops[1:]) if one[1] != two[0]]
+        check(
+            not gaps,
+            "the chain has no gap between hops",
+            f"{gaps[0][0]!r} does not continue into {gaps[0][1]!r}" if gaps else "",
+        )
+        rising = [(one, two) for one, two in zip(hops, hops[1:]) if not two[2] > one[2]]
+        check(
+            not rising,
+            "each hop advances past the last",
+            f"{rising[0][0]!r} then {rising[0][1]!r}" if rising else "",
+        )
+        check(
+            hops[-1][1] == body.get("session_id"),
+            "the newest hop ends at the conversation in use",
+            f"last hop ended at {hops[-1][1]!r} but the request is for "
+            f"{body.get('session_id')!r}; a descent that does not reach the current "
+            "conversation can never be answered",
+        )
+
+    observed = body.get("compaction_observed")
+    if args.expect_observed:
+        check(
+            observed is True,
+            "the replacement is reported as explained by a summary request",
+            f"compaction_observed was {observed!r}; the far side reads anything but "
+            "true as a refusal to carry the history forward",
+        )
+    else:
+        check(
+            observed is False,
+            "the replacement is reported as unexplained",
+            f"compaction_observed was {observed!r}; on this leg the history must NOT "
+            "be carried across, and only an explicit false says so",
+        )
+
+    ordinary = [
+        os.path.basename(other_path)
+        for other_path, other in following
+        if other is not body
+        and any(field in other for field in DESCENT_FIELDS)
+        and other.get("lineage_switched") is not True
+    ]
+    check(
+        not ordinary,
+        "ordinary turns carry no descent fields",
+        f"{ordinary} carried descent fields without reporting a replacement; an absent "
+        "group and an explicit denial must stay distinguishable",
+    )
+
+
 def stored_summary_form(request):
     """The harvested summary the harness stored, if this request carries one.
 
@@ -1395,6 +1583,21 @@ def main():
         "looked for in the requests that follow it",
     )
     harvested.set_defaults(func=cmd_harvested, needs_disk=True)
+
+    descent = sub.add_parser("descent")
+    descent.add_argument(
+        "--since",
+        required=True,
+        help="unix timestamp marking the start of this run; requests written before it "
+        "belong to earlier runs and cannot satisfy assertions about this one",
+    )
+    descent.add_argument(
+        "--expect-observed",
+        action="store_true",
+        help="require the descent to report that a summary request explained it; omit "
+        "for the rewind and restart-window legs, where it must NOT",
+    )
+    descent.set_defaults(func=cmd_descent, needs_disk=True)
 
     reduce = sub.add_parser("reduce")
     reduce.add_argument("--save", default=None, help="write the current counters as a baseline")
