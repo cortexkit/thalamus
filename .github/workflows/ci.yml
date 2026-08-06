@@ -5,6 +5,12 @@ on:
     branches: [master]
   pull_request:
   workflow_call:
+  # A run can end without executing a single step when no runner is ever assigned,
+  # which reports as a failure and leaves that commit with no coverage at all. Without
+  # a manual trigger the only way to get a verdict on it is to push another commit,
+  # so the code that was never checked stays unchecked until something unrelated
+  # happens to follow it.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
