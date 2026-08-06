@@ -27,6 +27,7 @@ pub mod compaction_response;
 pub mod conversation_key;
 pub mod decision_log;
 pub mod deferred_command;
+pub mod descent_edge;
 pub mod failure;
 pub mod guidance;
 pub mod identity;
