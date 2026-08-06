@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use subc_client_rs::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use thalamus_core::{
+    compaction_observation::CompactionObservations,
+    descent_edge::{DescentEdgeStore, WireHop},
     AtomicCommandBind, BoundCommand, CommandWakeSink, DeferredCommandStore, LineageSendPermit,
     MidStore, ResponseObservationStore, RowVersionObservation, RowVersionTracker, Transform,
     TransformInput, TransformOutcome, TransformResult, TransformUsage, UsageStore,
@@ -132,6 +134,31 @@ struct TransformRequest<'a> {
     messages: Vec<WireMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<WireUsage>,
+    /// The conversation this request's history replaced, when it replaced one.
+    ///
+    /// Flattened so an ordinary turn sends no descent fields at all rather than a nest
+    /// of nulls, and so a reader that predates them is unaffected.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    descent: Option<WireDescent>,
+}
+
+/// What the far side needs to carry a replaced conversation's history forward.
+#[derive(Debug, Clone, Serialize)]
+struct WireDescent {
+    /// Always true when present. Sent explicitly because the far side's default for an
+    /// absent field is false, and an absent group and an explicit false must mean the
+    /// same thing.
+    lineage_switched: bool,
+    descent_edge_id: u64,
+    prior_conversation_key: String,
+    prior_epoch: u64,
+    new_epoch: u64,
+    /// The replacements this link covers, oldest first, bounded. The far side walks
+    /// them newest-first for one it already holds work against.
+    constituents: Vec<WireHop>,
+    /// Whether every replacement in the run followed a summary request. False means at
+    /// least one is unexplained, and history must not be carried across it.
+    compaction_observed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +184,13 @@ struct TransformResponse {
     surface_state: FieldPresence<WireSurfaceState>,
     #[serde(default)]
     row_version: FieldPresence<u64>,
+    /// The descent link the far side finished with, if it finished one.
+    ///
+    /// Names the exact link, so an answer arriving after a newer replacement retired
+    /// that link matches nothing and is discarded rather than clearing work it never
+    /// covered.
+    #[serde(default)]
+    lineage_switch_consumed_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -417,6 +451,14 @@ pub struct SubcTransform {
     /// cross-boundary inference about what the transform actually served vs what the
     /// proxy forwarded. Off unless a dump dir is configured.
     response_dump_dir: Option<std::path::PathBuf>,
+    /// Summary requests seen but not yet matched to the replacement that followed them.
+    /// Absent when nothing populates it, in which case every replacement is reported as
+    /// unexplained, which is the safe direction.
+    compaction_observations: Option<CompactionObservations>,
+    /// Durable record of replacements awaiting acknowledgement. Absent when the store
+    /// could not be opened, in which case no descent is ever reported and the far side
+    /// starts each replaced conversation fresh.
+    descent_edges: Option<Arc<DescentEdgeStore>>,
     #[cfg(test)]
     test_budget: Option<Duration>,
 }
@@ -445,8 +487,93 @@ impl SubcTransform {
             command_wake: commands.wake,
             response_observations: commands.response_observations,
             response_dump_dir: None,
+            compaction_observations: None,
+            descent_edges: None,
             #[cfg(test)]
             test_budget: None,
+        }
+    }
+
+    /// Supply the two halves of descent reporting: the map of summary requests already
+    /// seen, and the durable record of replacements awaiting acknowledgement.
+    ///
+    /// Both or neither. With only the observations there is nowhere to record what they
+    /// explain; with only the store every replacement records as unexplained, which
+    /// reaches the far side as "do not carry history across this" and is a worse answer
+    /// than not reporting the replacement at all.
+    pub fn with_descent(
+        mut self,
+        observations: CompactionObservations,
+        edges: Arc<DescentEdgeStore>,
+    ) -> Self {
+        self.compaction_observations = Some(observations);
+        self.descent_edges = Some(edges);
+        self
+    }
+
+    /// Record a replacement and compose the link to send, or answer `None` when this
+    /// request replaced nothing.
+    ///
+    /// Subagents read the parent's epoch and never switch, so they never reach the
+    /// recording path; the caller's `prior` is already `None` for them.
+    fn record_descent(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        prior: &Option<thalamus_core::mid::store::PriorLineage>,
+        new_key: &str,
+        new_epoch: u64,
+        request_sequence: Option<u64>,
+    ) -> Option<WireDescent> {
+        let edges = self.descent_edges.as_ref()?;
+        let now = now_ms();
+
+        if let Some(prior) = prior {
+            // Claimed rather than asked about: the hop is being written durably in the
+            // same breath, and an observation left unclaimed would be spent by the next
+            // replacement in a conversation it did not explain.
+            let observed = request_sequence.is_some_and(|sequence| {
+                self.compaction_observations
+                    .as_ref()
+                    .is_some_and(|seen| seen.claim(session_id, agent_id, sequence))
+            });
+            let hop = thalamus_core::descent_edge::Hop {
+                prior_key: prior.conversation_key.clone(),
+                prior_epoch: prior.epoch,
+                new_key: new_key.to_string(),
+                new_epoch,
+                compaction_observed: observed,
+            };
+            if let Err(error) = edges.record_hop(session_id, &hop, now) {
+                // The replacement still happened; only the record of it is lost. Reporting
+                // no descent starts the conversation fresh, which loses history but never
+                // corrupts it.
+                eprintln!("thalamus: recording a lineage descent failed: {error:?}");
+                return None;
+            }
+        } else {
+            // An ordinary turn ends the adjacency: a replacement arriving later was not
+            // caused by a summary request that something else already followed.
+            if let Some(seen) = self.compaction_observations.as_ref() {
+                seen.clear(session_id, agent_id);
+            }
+        }
+
+        match edges.compose_for_delivery(session_id, now) {
+            Ok(Some(edge)) => Some(WireDescent {
+                lineage_switched: true,
+                descent_edge_id: edge.edge_id,
+                prior_conversation_key: edge.root_key,
+                prior_epoch: edge.root_epoch,
+                new_epoch: edge.current_epoch,
+                constituents: edge.constituents,
+                compaction_observed: edge.compaction_observed,
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("thalamus: composing a lineage descent failed: {error:?}");
+                None
+            }
         }
     }
 
@@ -685,6 +812,23 @@ impl Transform for SubcTransform {
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
 
+        // A replacement is only worth carrying history across if a summary request
+        // explained it; anything else is a rewind or a resumed session, where inheriting
+        // would restore content someone deliberately removed. The observation is claimed
+        // here rather than asked about, because the hop is about to be recorded durably
+        // and the two must agree.
+        let descent = self.record_descent(
+            &input.session_id,
+            agent_id,
+            &resolved.prior,
+            &key,
+            resolved.epoch,
+            input
+                .request_stamp
+                .as_ref()
+                .map(|stamp| stamp.request_sequence),
+        );
+
         // Cohort membership starts at exact-lineage resolution and the guard survives
         // every awaited stage. If this future is cancelled or panics before reaching the
         // proxy, dropping the local guard records a dirty terminal automatically.
@@ -732,6 +876,7 @@ impl Transform for SubcTransform {
                     current_total_input_tokens: u.current_total_input_tokens,
                     context_limit_tokens: u.context_limit_tokens,
                 }),
+                descent: descent.clone(),
             };
             let body = match serde_json::to_vec(&request) {
                 Ok(b) => b,
@@ -824,6 +969,26 @@ impl Transform for SubcTransform {
             };
             if remaining_budget(attempt_deadline).is_none() {
                 return absolute_timeout("response decode");
+            }
+
+            // The far side finished carrying a replaced conversation's history forward, so
+            // the record of it can be retired.
+            //
+            // Placed here because several later steps abandon the pass and forward the
+            // request unchanged instead. Retiring after any of them would leave the record
+            // outstanding even though the work was done, and the whole run would be sent
+            // again on the next turn. Retiring here is safe in the other direction too: an
+            // acknowledgement names one exact link, so if a newer replacement has already
+            // retired it, this clears nothing.
+            if let (Some(edges), Some(consumed)) =
+                (self.descent_edges.as_ref(), resp.lineage_switch_consumed_id)
+            {
+                if let Err(error) = edges.acknowledge(&input.session_id, consumed) {
+                    // The run stays outstanding and composes again next pass. The far side
+                    // recognises a repeat and answers without copying twice, so the cost is
+                    // one redundant round trip rather than duplicated work.
+                    eprintln!("thalamus: retiring a lineage descent failed: {error:?}");
+                }
             }
 
             // 5. Admit the durable generation before any local rendering. The owned permit
@@ -1433,6 +1598,8 @@ mod tests {
             command_wake: wake.clone(),
             response_observations: ResponseObservationStore::new(),
             response_dump_dir: None,
+            compaction_observations: None,
+            descent_edges: None,
             test_budget,
         };
         (transform, commands, wake, shared)
@@ -1850,7 +2017,119 @@ mod tests {
             ck_messages: None,
             surface_state: surface_state.map_or(FieldPresence::Missing, FieldPresence::Value),
             row_version: row_version.map_or(FieldPresence::Missing, FieldPresence::Value),
+            lineage_switch_consumed_id: None,
         }
+    }
+
+    fn descent_request(descent: Option<WireDescent>) -> serde_json::Value {
+        let request = TransformRequest {
+            kind: "transform",
+            v: 2,
+            serializer_profile: SERIALIZER_PROFILE,
+            session_id: "s1",
+            render_config: "rc".into(),
+            tool_present: false,
+            prev_response_completed_at_ms: None,
+            request_observed_at_ms: None,
+            full_array_fingerprint: None,
+            messages: Vec::new(),
+            usage: None,
+            descent,
+        };
+        serde_json::to_value(&request).unwrap()
+    }
+
+    /// An ordinary turn must carry no descent keys at all. The far side reads an absent
+    /// group as "nothing was replaced", so a group of nulls on every turn would be a
+    /// different statement from silence and would have to be interpreted rather than
+    /// ignored.
+    #[test]
+    fn an_ordinary_turn_sends_no_descent_fields() {
+        let value = descent_request(None);
+        let object = value.as_object().unwrap();
+        for field in [
+            "lineage_switched",
+            "descent_edge_id",
+            "prior_conversation_key",
+            "prior_epoch",
+            "new_epoch",
+            "constituents",
+            "compaction_observed",
+        ] {
+            assert!(
+                !object.contains_key(field),
+                "an unreplaced conversation sent {field}"
+            );
+        }
+        assert!(
+            object.contains_key("session_id"),
+            "the rest still serializes"
+        );
+    }
+
+    /// The descent group sits alongside the request's own fields rather than nested
+    /// under a key, and every field the far side reads is present under the exact name
+    /// it expects.
+    #[test]
+    fn a_replaced_conversation_sends_the_whole_descent_group_inline() {
+        let value = descent_request(Some(WireDescent {
+            lineage_switched: true,
+            descent_edge_id: 7,
+            prior_conversation_key: "k-old".into(),
+            prior_epoch: 11,
+            new_epoch: 12,
+            constituents: vec![WireHop("k-old".into(), "k-new".into(), 12)],
+            compaction_observed: true,
+        }));
+
+        assert_eq!(value["lineage_switched"], serde_json::json!(true));
+        assert_eq!(value["descent_edge_id"], serde_json::json!(7));
+        assert_eq!(value["prior_conversation_key"], serde_json::json!("k-old"));
+        assert_eq!(value["prior_epoch"], serde_json::json!(11));
+        assert_eq!(value["new_epoch"], serde_json::json!(12));
+        assert_eq!(value["compaction_observed"], serde_json::json!(true));
+        // Hops travel as positional triples, so a reader indexes them rather than
+        // looking up names. Asserted as exact JSON because the shape is the contract.
+        assert_eq!(
+            value["constituents"],
+            serde_json::json!([["k-old", "k-new", 12]])
+        );
+        assert!(
+            value.get("descent").is_none(),
+            "the group is inline, not nested under its own key"
+        );
+    }
+
+    /// An unexplained replacement must say so explicitly rather than by omission: the
+    /// far side reads false as "do not carry history across this", and a missing field
+    /// would read the same as an absent group.
+    #[test]
+    fn an_unexplained_replacement_says_so_rather_than_omitting_the_field() {
+        let value = descent_request(Some(WireDescent {
+            lineage_switched: true,
+            descent_edge_id: 1,
+            prior_conversation_key: "k-old".into(),
+            prior_epoch: 1,
+            new_epoch: 2,
+            constituents: vec![WireHop("k-old".into(), "k-new".into(), 2)],
+            compaction_observed: false,
+        }));
+        assert_eq!(value["compaction_observed"], serde_json::json!(false));
+    }
+
+    /// The acknowledgement is optional on the wire, so a far side that never carries
+    /// history forward is decodable by this build.
+    #[test]
+    fn a_response_without_an_acknowledgement_decodes() {
+        let response: TransformResponse =
+            serde_json::from_value(serde_json::json!({"status": "ok"})).unwrap();
+        assert_eq!(response.lineage_switch_consumed_id, None);
+
+        let acked: TransformResponse = serde_json::from_value(
+            serde_json::json!({"status": "ok", "lineage_switch_consumed_id": 4}),
+        )
+        .unwrap();
+        assert_eq!(acked.lineage_switch_consumed_id, Some(4));
     }
 
     #[test]
@@ -2063,6 +2342,7 @@ mod tests {
             full_array_fingerprint: None,
             messages,
             usage: None,
+            descent: None,
         };
         let bytes = serde_json::to_vec(&request).expect("submit serialization must not fail");
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2220,6 +2500,7 @@ mod tests {
             ck_messages: Some(vec![text(Role::User, "MC OUTPUT", false)]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2246,6 +2527,7 @@ mod tests {
             ck_messages: Some(vec![text(Role::User, "summary", true)]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2272,6 +2554,7 @@ mod tests {
             ck_messages: Some(conversation.clone()),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2297,6 +2580,7 @@ mod tests {
             ck_messages: None,
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2504,6 +2788,7 @@ mod tests {
             ]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
 
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
@@ -2532,6 +2817,7 @@ mod tests {
             ]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -2573,6 +2859,7 @@ mod tests {
             ck_messages: Some(ck_messages),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
@@ -2604,6 +2891,7 @@ mod tests {
             ck_messages: Some(ck_messages),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
@@ -2634,6 +2922,7 @@ mod tests {
             ck_messages: Some(ck_messages.clone()),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let mismatched = TransformResponse {
             boundary_id: Some("ccm-1#0".into()),
@@ -2671,6 +2960,7 @@ mod tests {
             ck_messages: Some(conversation.clone()),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
 
         let outcome = plan_outcome(
@@ -2878,6 +3168,7 @@ mod tests {
             ck_messages: Some(ck_messages),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp);
         match out {
@@ -2918,6 +3209,7 @@ mod tests {
             ]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(
             SYSTEM_AT_1_BODY,
@@ -2945,6 +3237,7 @@ mod tests {
             ck_messages: Some(vec![text(Role::User, "u1", false)]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -2970,6 +3263,7 @@ mod tests {
             ]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -3027,6 +3321,7 @@ mod tests {
             ]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -3049,6 +3344,7 @@ mod tests {
             ck_messages: None,
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", resp),
@@ -3070,6 +3366,7 @@ mod tests {
             ]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         let outcome = plan_outcome(
             &body_with(2),
@@ -3096,6 +3393,7 @@ mod tests {
             ck_messages: Some(vec![]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp),
@@ -3119,6 +3417,7 @@ mod tests {
             ck_messages: Some(vec![unsigned_reasoning, text(Role::User, "m1", false)]),
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
         };
         assert!(matches!(
             plan_outcome(

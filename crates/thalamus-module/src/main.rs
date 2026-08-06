@@ -42,8 +42,10 @@ use serde_json::json;
 use subc_client_rs::{CallError, ConsumerOptions, SubcConsumer};
 use thalamus_core::DecisionLog;
 use thalamus_core::{
-    build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
-    parse_listen_addr,
+    build_upstream_client,
+    compaction_observation::CompactionObservations,
+    descent_edge::DescentEdgeStore,
+    empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot, parse_listen_addr,
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
     run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
     FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidLatencyStats,
@@ -475,9 +477,13 @@ struct InstallFailure {
     attach_check: Option<AttachCheck>,
 }
 
+/// The per-request state the transform shares with the request path: what has been
+/// observed about requests already in flight, and what is queued against their
+/// conversations.
 struct PipelineCommandState {
     commands: Arc<DeferredCommandStore>,
     response_observations: ResponseObservationStore,
+    compaction_observations: CompactionObservations,
 }
 
 impl ValueLeg {
@@ -860,6 +866,11 @@ where
     // The HELLO_ACK carries the managed storage descriptor. Open and migrate the MID
     // sidecar under the daemon-issued single-writer lease. A failure disables only the
     // transform plane; the loopback listener remains a raw fail-open gateway.
+    // Summary requests the gateway recognised, waiting for the turn that follows them.
+    // Shared between the request path, which records them, and the transform, which
+    // claims them when a replacement arrives. In memory: losing them on restart costs a
+    // conversation that starts fresh, which is the safe direction.
+    let compaction_observations = CompactionObservations::new();
     let (boot, mid_store, command_store) = boot_mid_store(&ack, config);
     if !boot.ok {
         if let Some(error) = &boot.error {
@@ -898,6 +909,7 @@ where
             PipelineCommandState {
                 commands,
                 response_observations: response_observations.clone(),
+                compaction_observations: compaction_observations.clone(),
             },
         )
         .await
@@ -1100,6 +1112,7 @@ async fn install_pipeline(
     let PipelineCommandState {
         commands,
         response_observations,
+        compaction_observations,
     } = command_state;
     let consumer = Arc::new(
         SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
@@ -1199,6 +1212,20 @@ async fn install_pipeline(
     // The transform reads token-pressure under the resolved conversation key, so it
     // shares the same usage store the proxy records responses into. The proxy resolves
     // one guidance hash-and-block pair and passes the hash through TransformInput.
+    // Descent reporting shares the module's leased handle, so a replacement and the
+    // record of it live in one database and one lease. A store that will not open leaves
+    // descent off entirely rather than half-armed: the far side then starts each replaced
+    // conversation fresh, which loses history but never carries it across a replacement
+    // nobody explained.
+    let descent_edges = match DescentEdgeStore::from_shared(mids.shared_store()) {
+        Ok(edges) => Some(Arc::new(edges)),
+        Err(error) => {
+            eprintln!(
+                "thalamus descent edge store unavailable (lineage descent OFF, value leg intact): {error:?}"
+            );
+            None
+        }
+    };
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
@@ -1211,6 +1238,9 @@ async fn install_pipeline(
             response_observations,
         },
     );
+    if let Some(edges) = descent_edges {
+        transform = transform.with_descent(compaction_observations, edges);
+    }
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
     // diagnostic drive can capture responses without turning on full wire capture.

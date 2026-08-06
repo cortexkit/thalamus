@@ -117,6 +117,19 @@ impl DescentEdgeStore {
         Ok(Self { store })
     }
 
+    /// Record a replacement.
+    ///
+    /// A convenience over [`Self::record_hop_in_conn`] for callers that do not already
+    /// hold the connection. Prefer the in-connection form where the replacement's own
+    /// transaction is available: recorded separately, this write can be lost while the
+    /// replacement commits, which strands the earlier conversation's history.
+    pub fn record_hop(&self, session_id: &str, hop: &Hop, now_ms: i64) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            Self::record_hop_in_conn(conn, session_id, hop, now_ms)?;
+            Ok(())
+        })
+    }
+
     /// Record a replacement inside the transaction that performed it.
     ///
     /// Taking the caller's connection is what makes the record atomic with the

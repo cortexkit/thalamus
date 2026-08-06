@@ -367,6 +367,7 @@ fn replay_real_captures_emit_module_reqs_and_verify_u0_determinism() {
             full_array_fingerprint: Some(array_fingerprint(&conversation)),
             messages,
             usage: None,
+            descent: None,
         };
         std::fs::write(
             directory.join(format!("{capture:03}-module-req.json")),
