@@ -49,6 +49,11 @@ RIG_ROOT = os.path.expanduser("~/.local/share/cortexkit/ckdev-rig")
 # mistaken for this one. Minutes rather than hours puts it well clear of any single run
 # while excluding anything from a previous sitting.
 STALE_COMPACTION_MS = 90 * 60 * 1000
+# What the harness prefixes a harvested summary with, and the sentence it opens a
+# continued session with. Both are harness vocabulary rather than ours, so they are
+# recognition hints and never the basis of an assertion.
+HARVESTED_PREFIX = "Summary:"
+CONTINUED_MARKER = "This session is being continued from a previous"
 
 RIG_DATA_SUBDIR = os.path.join("data", "thalamus")
 
@@ -1143,6 +1148,124 @@ def cmd_compaction(args):
           f"{[r.get('outcome') for r in matching][:3]}")
 
 
+def cmd_harvested(args):
+    """Report what the harness stored after a summary was answered here.
+
+    The request that follows a compaction is the only place the harvested form can
+    be read: the reply is transformed before it is stored, so what the model goes
+    on to see is not what was served. This reports the array shape and those exact
+    bytes, and asserts the one property the re-anchor contract depends on, that
+    nothing in the stored text can be mistaken for a join key. The join is made
+    from lineage state, so a second weaker key in prose would be a silent hazard.
+    """
+    captures = args.captures
+    if not os.path.isdir(captures):
+        raise SystemExit(f"no capture directory at {captures}")
+
+    after = int(args.after)
+    seen = {name.split("-", 1)[0] for name in os.listdir(captures) if "-" in name}
+    later = sorted(int(e) for e in seen if e.isdigit() and int(e) > after)
+
+    if not check(later, "a request followed the summary request",
+                 f"no exchange after {after} under {captures}; the session ended "
+                 "before the harness sent anything else, so nothing stored it"):
+        return
+
+    found = None
+    stored = None
+    for exchange in later:
+        body = os.path.join(captures, f"{exchange}-req-body")
+        if not os.path.exists(body):
+            continue
+        try:
+            request = load_json(body)
+        except (ValueError, OSError):
+            continue
+        text = stored_summary_form(request)
+        if text is not None:
+            found, stored = exchange, text
+            break
+
+    if not check(found is not None, "the harness stored a summary it can be read from",
+                 f"looked at {len(later)} exchange(s) after {after} and none opens with "
+                 "a harvested summary; the harness may have discarded the reply"):
+        return
+
+    info(f"harvested summary in exchange {found}")
+
+    request = load_json(os.path.join(captures, f"{found}-req-body"))
+    for index, message in enumerate(request.get("messages", [])):
+        content = message.get("content")
+        kinds = (
+            [b.get("type") for b in content if isinstance(b, dict)]
+            if isinstance(content, list)
+            else ["scalar"]
+        )
+        info(f"  [{index}] {message.get('role')} {kinds}")
+    info(f"stored bytes: {stored!r}")
+
+    # The negative control runs first. Asserting that no token is present proves
+    # nothing unless this same search is shown to find one, and the search is the
+    # part most likely to be wrong.
+    planted = token_shaped("msg_ck0123456789abcdef01234567")
+    if not check(planted, "the token search can find a token",
+                 "a planted identifier was not matched, so finding none below would "
+                 "say nothing about the stored text"):
+        return
+
+    present = token_shaped(stored)
+    check(not present, "the stored summary carries nothing token-shaped",
+          f"found {present[:4]}, which a reader could mistake for a join key")
+
+
+def stored_summary_form(request):
+    """The harvested summary the harness stored, if this request carries one.
+
+    The harness does not store the reply as sent. It unwraps the summary tags and
+    prefixes the result, then carries that forward as the whole prior conversation,
+    so the bytes that appear in the next request are the harvested form and not the
+    form served. Returns the text of the first message when it looks harvested.
+    """
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    first = messages[0]
+    if not isinstance(first, dict):
+        return None
+    content = first.get("content")
+    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    text = "".join(
+        block.get("text", "")
+        for block in blocks
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+    if not text:
+        return None
+    harvested = text.lstrip()
+    if harvested.startswith(HARVESTED_PREFIX) or CONTINUED_MARKER in harvested:
+        return text
+    return None
+
+
+def token_shaped(text):
+    """Runs in `text` that could be mistaken for an identifier.
+
+    The re-anchor contract on the other side reads lineage state rather than
+    anything in this text, so a token here would be a second, weaker join key that
+    a reword could silently break. This reports what is present rather than judging
+    it, so the caller can assert absence against a demonstrated positive.
+
+    An eight-letter word spelled from the letters a-f matches too, which is worth
+    knowing before rewording perfectly good prose to satisfy it: the match is shown
+    in the failure, so a reader can see it is a word. Kept deliberately wide, since
+    missing a real identifier costs more than reading one false match.
+    """
+    return [
+        match.group(0)
+        for match in re.finditer(r"\b[0-9a-f]{8,}\b|\bmsg_[A-Za-z0-9]{4,}\b", text)
+    ]
+
+
 def is_compaction_body(request):
     """Whether a captured request body is a summary request.
 
@@ -1247,6 +1370,15 @@ def main():
         help="the exchange to inspect; omit to search the newest captures",
     )
     compaction.set_defaults(func=cmd_compaction, needs_disk=True)
+
+    harvested = sub.add_parser("harvested")
+    harvested.add_argument(
+        "--after",
+        required=True,
+        help="the exchange carrying the summary request; the harvested form is "
+        "looked for in the requests that follow it",
+    )
+    harvested.set_defaults(func=cmd_harvested, needs_disk=True)
 
     reduce = sub.add_parser("reduce")
     reduce.add_argument("--save", default=None, help="write the current counters as a baseline")
