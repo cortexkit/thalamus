@@ -47,6 +47,21 @@ pub struct ResolvedLineage {
     pub assigned: Vec<AssignedMid>,
     pub epoch: u64,
     pub switched: bool,
+    /// The conversation this one replaced, present only on a switch.
+    ///
+    /// A switch abandons the previous key and starts fresh, so without naming it here
+    /// the link between the two is lost the moment the new epoch is minted: the
+    /// previous epoch is overwritten in the same transaction, and nothing else records
+    /// what it was. A consumer that wants to carry the earlier conversation's history
+    /// forward needs both ends, and only this resolution ever holds them together.
+    pub prior: Option<PriorLineage>,
+}
+
+/// The conversation a switch replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorLineage {
+    pub conversation_key: String,
+    pub epoch: u64,
 }
 
 /// Metadata needed to bind a parent command to the lineage resolved by this request.
@@ -409,6 +424,7 @@ impl MidStore {
                     assigned: result.assigned,
                     epoch,
                     switched: false,
+                    prior: None,
                 }
             } else {
                 let key_current = conversation_key(session_id, None, epoch);
@@ -434,6 +450,7 @@ impl MidStore {
                         assigned: result.assigned,
                         epoch,
                         switched: false,
+                        prior: None,
                     }
                 } else {
                     let new_epoch = next_lineage_epoch(epoch, now_ms)?;
@@ -447,6 +464,14 @@ impl MidStore {
                         assigned: fresh.assigned,
                         epoch: new_epoch,
                         switched: true,
+                        // Captured before `key_current` goes out of scope: the epoch it
+                        // was built from has already been overwritten in this same
+                        // transaction, so this is the last point at which the
+                        // conversation being replaced can still be named.
+                        prior: Some(PriorLineage {
+                            conversation_key: key_current,
+                            epoch,
+                        }),
                     }
                 }
             };
@@ -1182,6 +1207,61 @@ mod tests {
             "epoch persisted across passes"
         );
         assert_eq!(epoch_after.conversation_key, format!("sid\u{241f}{now}"));
+    }
+
+    /// A switch is the only moment both ends of the link exist together: the previous
+    /// epoch is overwritten in the same transaction that mints the new one. Whoever
+    /// wants to carry the earlier conversation's history forward has to be handed both
+    /// keys here or reconstruct them from state that no longer exists.
+    #[test]
+    fn a_switch_names_the_conversation_it_replaced() {
+        let store = MidStore::from_shared(temp_store("prior")).unwrap();
+        let first = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c"]), 1000)
+            .unwrap();
+        assert_eq!(first.prior, None, "an ordinary pass replaces nothing");
+
+        let now = 1_783_420_000_000_i64;
+        let switched = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x"]), now)
+            .unwrap();
+
+        let prior = switched.prior.expect("a switch replaced a conversation");
+        assert_eq!(
+            prior.conversation_key, first.conversation_key,
+            "the replaced key is the one the previous pass resolved under"
+        );
+        assert_eq!(prior.epoch, first.epoch);
+        assert_ne!(
+            prior.conversation_key, switched.conversation_key,
+            "the two ends of the link must be different conversations"
+        );
+
+        let extended = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x", "y"]), now + 1)
+            .unwrap();
+        assert_eq!(
+            extended.prior, None,
+            "extending a lineage replaces nothing, so there is no link to report"
+        );
+    }
+
+    /// A subagent reads the parent's epoch and never switches, so it can never report a
+    /// replacement: doing so would offer a parent's conversation as a subagent's
+    /// ancestor.
+    #[test]
+    fn a_subagent_never_reports_a_replacement() {
+        let store = MidStore::from_shared(temp_store("prior-sub")).unwrap();
+        let resolved = store
+            .resolve_and_assign_fps("sid", Some("agent-a"), &fps(&["a"]), 1000)
+            .unwrap();
+        assert_eq!(resolved.prior, None);
+
+        let rewritten = store
+            .resolve_and_assign_fps("sid", Some("agent-a"), &fps(&["z"]), 2000)
+            .unwrap();
+        assert!(!rewritten.switched);
+        assert_eq!(rewritten.prior, None);
     }
 
     #[test]
