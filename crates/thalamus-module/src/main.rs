@@ -316,6 +316,11 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let ingress_allocator = Arc::new(IngressAllocator::new());
     let lineage_cohort = LineageCohort::new();
     let response_observations = ResponseObservationStore::with_cohort(lineage_cohort.clone());
+    // Summary requests the gateway recognises, waiting for the turn that follows them.
+    // Built ONCE here and handed to both halves: the request path records into it and the
+    // transform claims from it, and two separately constructed maps would record and claim
+    // in different places while looking correct from either side.
+    let compaction_observations = CompactionObservations::new();
     let proxy_state = ProxyState {
         client: build_upstream_client(&upstream),
         upstream,
@@ -328,6 +333,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
         compaction_answered: Arc::clone(&compaction_answered),
+        compaction_observations: compaction_observations.clone(),
         transcript_reads_before_compaction: Arc::clone(&transcript_reads_before_compaction),
         transcript_reads_after_compaction: Arc::clone(&transcript_reads_after_compaction),
         decision_log: decision_log.clone(),
@@ -419,6 +425,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         usage_store.clone(),
         row_versions.clone(),
         response_observations,
+        compaction_observations,
     )
     .await;
     drop(tx);
@@ -852,6 +859,7 @@ async fn module_loop<R>(
     usage_store: Option<UsageStore>,
     row_versions: RowVersionTracker,
     response_observations: ResponseObservationStore,
+    compaction_observations: CompactionObservations,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
@@ -866,11 +874,6 @@ where
     // The HELLO_ACK carries the managed storage descriptor. Open and migrate the MID
     // sidecar under the daemon-issued single-writer lease. A failure disables only the
     // transform plane; the loopback listener remains a raw fail-open gateway.
-    // Summary requests the gateway recognised, waiting for the turn that follows them.
-    // Shared between the request path, which records them, and the transform, which
-    // claims them when a replacement arrives. In memory: losing them on restart costs a
-    // conversation that starts fresh, which is the safe direction.
-    let compaction_observations = CompactionObservations::new();
     let (boot, mid_store, command_store) = boot_mid_store(&ack, config);
     if !boot.ok {
         if let Some(error) = &boot.error {

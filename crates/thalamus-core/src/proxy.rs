@@ -347,6 +347,18 @@ pub struct ProxyState {
     /// instruction text has moved and the requests are being treated as turns again.
     pub compaction_seen: Arc<AtomicU64>,
     pub compaction_answered: Arc<AtomicU64>,
+    /// Summary requests recognised here, waiting for the turn that follows them.
+    ///
+    /// The request that replaces a conversation's history arrives AFTER the one asking
+    /// for the summary, so the two halves are separate requests and only the second one
+    /// reaches the transform. Noting the first here is what lets the second say whether a
+    /// compaction caused it, rather than a rewind or a resumed session — a distinction
+    /// that decides whether the earlier conversation's history is carried forward or
+    /// deliberately left behind.
+    ///
+    /// Empty when nothing consumes it, in which case every replacement reports as
+    /// unexplained, which is the safe direction.
+    pub compaction_observations: crate::compaction_observation::CompactionObservations,
     /// Reads by the model of the harness's own conversation transcript, split by whether
     /// the conversation had already been compacted.
     ///
@@ -646,6 +658,24 @@ async fn forward(
             // the transform can run rather than compensated for afterwards.
             if crate::compaction::is_compaction_request(body_json) {
                 state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+                // Noted against the conversation rather than the request, because what
+                // consumes it is the NEXT request: the one whose history the harness has
+                // rebuilt. Identity has not been resolved at this point and cannot be —
+                // resolving it is inside the transform this request is bypassing — so the
+                // session and agent are read from the headers, which is what the claim on
+                // the far side is keyed on too. A subagent's turn cannot consume the
+                // parent's note, and vice versa.
+                if let (Some(identity), Some(stamp)) = (
+                    extract_identity(header_refs.iter().copied(), body_json),
+                    request_stamp.as_ref(),
+                ) {
+                    state.compaction_observations.record(
+                        &identity.session_id,
+                        identity.agent.agent_id(),
+                        stamp.request_sequence,
+                        stamp.request_observed_at_ms as i64,
+                    );
+                }
                 // Answering it here rather than forwarding it is what lifts the harness's
                 // own history limit: it truncates to whatever comes back, while the
                 // conversation it will actually see keeps arriving in the messages
@@ -1811,6 +1841,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -1928,6 +1959,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -2098,6 +2130,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -2236,6 +2269,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -2506,6 +2540,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -2608,6 +2643,7 @@ mod tests {
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::clone(&before),
             transcript_reads_after_compaction: Arc::clone(&after),
@@ -2733,6 +2769,7 @@ mod tests {
         ))));
 
         let compaction_seen = Arc::new(AtomicU64::new(0));
+        let state_observations = crate::compaction_observation::CompactionObservations::new();
         let failure_dir = temp_capture_dir("compaction-bypass");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
@@ -2747,6 +2784,7 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::clone(&compaction_seen),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            compaction_observations: state_observations.clone(),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
@@ -2795,6 +2833,11 @@ mod tests {
             compaction_seen.load(Ordering::Relaxed),
             1,
             "the request was skipped but not counted, leaving the skip unobservable"
+        );
+        assert!(
+            state_observations.would_claim("sess-compact", None, u64::MAX),
+            "the summary request left no note, so the turn that follows it cannot tell a \
+             compaction from a rewind and will decline to carry the history forward"
         );
         let forwarded = upstream_record
             .lock()
@@ -2971,6 +3014,7 @@ data: {"type":"message_stop"}
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -3087,6 +3131,7 @@ data: {"type":"message_stop"}
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
@@ -3282,6 +3327,7 @@ data: {"type":"message_stop"}
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_observations: Default::default(),
             compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
