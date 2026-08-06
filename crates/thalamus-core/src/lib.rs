@@ -41,6 +41,7 @@ pub mod reduce_intercept;
 pub mod response_observation;
 pub mod row_version;
 pub mod tool_surface;
+pub mod transcript_read;
 pub mod transform;
 pub mod usage_store;
 

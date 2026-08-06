@@ -347,6 +347,17 @@ pub struct ProxyState {
     /// instruction text has moved and the requests are being treated as turns again.
     pub compaction_seen: Arc<AtomicU64>,
     pub compaction_answered: Arc<AtomicU64>,
+    /// Reads by the model of the harness's own conversation transcript, split by whether
+    /// the conversation had already been compacted.
+    ///
+    /// The harness stores its summary alongside an instruction naming a transcript file
+    /// for anything the summary does not carry, and that file holds the conversation
+    /// verbatim. A read after compaction is therefore the model restoring the raw history
+    /// the served context replaced; a read before it is odd but harmless. The reads look
+    /// like ordinary file access everywhere else, so these counts are the only place the
+    /// rate is visible, and the guidance against it is otherwise unmeasurable.
+    pub transcript_reads_before_compaction: Arc<AtomicU64>,
+    pub transcript_reads_after_compaction: Arc<AtomicU64>,
     /// The durable per-turn decision log: one JSONL row per compaction-candidate
     /// turn, written off the hot path to a restart-surviving per-launch file. Disabled
     /// (a no-op) when no log directory is configured.
@@ -576,14 +587,39 @@ async fn forward(
     let mut primary_guidance = GuidanceMaterial::none();
     // Only the Messages API owns conversation transformation and guidance. Other
     // endpoints can carry the same JSON shape but must remain byte-verbatim and stateless.
-    let pipeline = if method == hyper::Method::POST && parts.uri.path() == "/v1/messages" {
+    let is_messages_request = method == hyper::Method::POST && parts.uri.path() == "/v1/messages";
+    // Parsed once here and shared by everything below that needs it. Both readers want the
+    // same bytes, and a second parse of a request body that reaches megabytes is a cost
+    // paid on every turn.
+    let messages_body = is_messages_request
+        .then(|| serde_json::from_slice::<serde_json::Value>(&body_bytes).ok())
+        .flatten();
+    // Counted for every conversational request, not only those the transform handles:
+    // this measures what the MODEL does, and a model reads the transcript for the same
+    // reasons whether the transform is installed, degraded, or absent. Reading it only on
+    // the transform path would report zero for exactly the periods worth measuring.
+    if let Some(body_json) = messages_body.as_ref() {
+        let reads = crate::transcript_read::count_transcript_reads(body_json);
+        if reads.before_compaction > 0 {
+            state
+                .transcript_reads_before_compaction
+                .fetch_add(reads.before_compaction, Ordering::Relaxed);
+        }
+        if reads.after_compaction > 0 {
+            state
+                .transcript_reads_after_compaction
+                .fetch_add(reads.after_compaction, Ordering::Relaxed);
+        }
+    }
+
+    let pipeline = if is_messages_request {
         state.pipeline.read().ok().and_then(|g| g.clone())
     } else {
         None
     };
 
     if let Some(pipeline) = pipeline.as_ref() {
-        if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+        if let Some(body_json) = messages_body.as_ref() {
             // `body_json` was parsed directly from `body_bytes`, and the downstream decoder
             // receives that same buffer, so the count and decoded messages describe identical
             // bytes without another JSON parse. A missing array uses `usize::MAX` so the
@@ -608,7 +644,7 @@ async fn forward(
             // the conversation instead of the harness's own history, leaving a turn in the
             // record nobody ever took. Both are silent, so the request is set aside before
             // the transform can run rather than compensated for afterwards.
-            if crate::compaction::is_compaction_request(&body_json) {
+            if crate::compaction::is_compaction_request(body_json) {
                 state.compaction_seen.fetch_add(1, Ordering::Relaxed);
                 // Answering it here rather than forwarding it is what lifts the harness's
                 // own history limit: it truncates to whatever comes back, while the
@@ -619,12 +655,12 @@ async fn forward(
                     return Ok(answer_compaction_locally(
                         state,
                         &header_refs,
-                        &body_json,
+                        body_json,
                         wire_message_count,
                     ));
                 }
-            } else if let Some(identity) = extract_identity(header_refs, &body_json) {
-                let reduce_surface = classify_ctx_reduce_tool(&body_json);
+            } else if let Some(identity) = extract_identity(header_refs, body_json) {
+                let reduce_surface = classify_ctx_reduce_tool(body_json);
                 // A refused definition is correct but otherwise silent: the tool is
                 // advertised to the model, reduction never arms, and nothing surfaces.
                 // Counting it separates "the harness is not offering the tool" from
@@ -733,7 +769,7 @@ async fn forward(
                     // The step reached is encoded in the reason string; the fill is read
                     // under the SAME resolved key the transform decided against.
                     if state.decision_log.is_enabled() {
-                        let (nmsgs, role_system_count) = message_shape(&body_json);
+                        let (nmsgs, role_system_count) = message_shape(body_json);
                         let fill = state
                             .usage_store
                             .as_ref()
@@ -1776,6 +1812,8 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -1891,6 +1929,8 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2059,6 +2099,8 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2195,6 +2237,8 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2463,6 +2507,8 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2515,6 +2561,106 @@ mod tests {
             response.len()
         );
         String::from_utf8_lossy(&response).into_owned()
+    }
+
+    /// A read of the harness's own transcript is counted where the request arrives.
+    ///
+    /// The counting is wired into the request path rather than performed by whatever
+    /// happens to look at a body later, so this drives a real request through the
+    /// listener and reads the counter the status surface publishes. A unit test of the
+    /// counting function alone would still pass if nothing ever called it.
+    #[tokio::test]
+    async fn a_read_of_the_conversation_transcript_is_counted_on_the_request_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let service =
+                hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+
+        let before = Arc::new(AtomicU64::new(0));
+        let after = Arc::new(AtomicU64::new(0));
+        let failure_dir = temp_capture_dir("transcript-read-count");
+        let upstream = Upstream::http_loopback(upstream_port);
+        let state = ProxyState {
+            upstream: upstream.clone(),
+            client: build_upstream_client(&upstream),
+            capture: CaptureSink::disabled(),
+            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
+            pipeline: empty_pipeline_slot(),
+            usage_store: Some(UsageStore::new()),
+            instance_map: None,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+            compaction_seen: Arc::new(AtomicU64::new(0)),
+            compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::clone(&before),
+            transcript_reads_after_compaction: Arc::clone(&after),
+            decision_log: DecisionLog::disabled(),
+            context_1m_seen: Arc::new(AtomicU64::new(0)),
+            connection_semaphore: default_connection_semaphore(),
+            guidance: empty_guidance_slot(),
+            reduce_sink: empty_reduce_sink_slot(),
+            reduce_stats: Arc::new(ReduceStats::default()),
+            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+        };
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        // A compacted conversation whose newest exchange reads the transcript the harness
+        // named, plus an ordinary file read that must not be counted.
+        let raw_body = br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"This session is being continued from a previous conversation.\n\nSummary:\nshort."}]},{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/Users/x/.claude/projects/-p/abc.jsonl"}},{"type":"tool_use","name":"Read","input":{"file_path":"/Users/x/project/notes.txt"}}]}]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-transcript\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            raw_body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(raw_body).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        assert_eq!(
+            after.load(Ordering::Relaxed),
+            1,
+            "the transcript read was not counted, so the rate the guidance against it is \
+             judged by would read zero however often models did it"
+        );
+        assert_eq!(
+            before.load(Ordering::Relaxed),
+            0,
+            "a read in a compacted conversation was counted on the wrong side of the split"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+        let _ = fs::remove_dir_all(failure_dir);
     }
 
     /// A request asking for a summary of the conversation must not be treated as a turn.
@@ -2601,6 +2747,8 @@ mod tests {
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::clone(&compaction_seen),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2824,6 +2972,8 @@ data: {"type":"message_stop"}
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -2938,6 +3088,8 @@ data: {"type":"message_stop"}
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
@@ -3131,6 +3283,8 @@ data: {"type":"message_stop"}
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
             compaction_answered: Arc::new(AtomicU64::new(0)),
+            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             decision_log: DecisionLog::disabled(),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
             connection_semaphore: default_connection_semaphore(),
