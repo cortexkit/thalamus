@@ -307,16 +307,39 @@ fn compose(hops: &[(i64, Hop)], edge_id: u64) -> ComposedEdge {
     let first = &hops[0].1;
     let last = &hops[hops.len() - 1].1;
 
-    // Past the bound the OLDEST hops go. The consumer walks newest-first looking for a
-    // conversation it already holds work against, so the newest are the ones that can
-    // save it repetition; dropping them would leave it to fall back further than it
-    // needed to. Falling back costs a re-copy, never lost work, because the originating
-    // conversation is sent in its own right and is always recognised.
-    let kept = hops.len().min(MAX_CONSTITUENTS);
-    let constituents = hops[hops.len() - kept..]
-        .iter()
-        .map(|(_, hop)| WireHop(hop.prior_key.clone(), hop.new_key.clone(), hop.new_epoch))
-        .collect();
+    // Past the bound the oldest hops are MERGED, never dropped.
+    //
+    // The consumer walks this list checking that each entry continues where the last one
+    // ended, so a list with anything missing from the middle is refused outright. That
+    // makes deletion unusable at any position: dropping the oldest leaves the declared
+    // origin unreachable, and dropping an interior one leaves a hole. Collapsing a run of
+    // adjacent replacements into one entry spanning them keeps the chain unbroken, since
+    // a conversation that went from A to B to C did go from A to C.
+    //
+    // What is lost is the intermediate names: the consumer can no longer resume from one
+    // of them and falls back to an older starting point. That costs repeated work, never
+    // lost work, which is the trade the bound exists to make.
+    let constituents =
+        if hops.len() <= MAX_CONSTITUENTS {
+            hops.iter()
+                .map(|(_, hop)| WireHop(hop.prior_key.clone(), hop.new_key.clone(), hop.new_epoch))
+                .collect()
+        } else {
+            // The oldest run collapses into one entry; the newest survive individually,
+            // because those are the ones the consumer is most likely to already hold.
+            let merged_through = hops.len() - (MAX_CONSTITUENTS - 1);
+            let span_end = &hops[merged_through - 1].1;
+            let mut list = Vec::with_capacity(MAX_CONSTITUENTS);
+            list.push(WireHop(
+                first.prior_key.clone(),
+                span_end.new_key.clone(),
+                span_end.new_epoch,
+            ));
+            list.extend(hops[merged_through..].iter().map(|(_, hop)| {
+                WireHop(hop.prior_key.clone(), hop.new_key.clone(), hop.new_epoch)
+            }));
+            list
+        };
 
     ComposedEdge {
         edge_id,
@@ -558,6 +581,70 @@ mod tests {
 
     /// The wire bound holds however long the run grows. The originating conversation is
     /// sent in its own right, so the consumer can always fall back to it.
+    /// The chain must reach from the declared origin to the conversation in use with no
+    /// gap at any position, however many replacements it covers. A consumer checks that
+    /// each entry continues where the last one ended and refuses the whole descent
+    /// otherwise, so a list that merely CONTAINS the right endpoints is not enough.
+    ///
+    /// This is the case the bound exists for, and the only one where the composed list
+    /// differs from the hops recorded: below the bound they are identical, so a test that
+    /// stays under it cannot see this at all.
+    #[test]
+    fn a_chain_longer_than_the_bound_still_reaches_from_end_to_end() {
+        let edges = DescentEdgeStore::from_shared(store("contiguous")).unwrap();
+
+        // One more replacement than the list can hold, which is where a cap that discards
+        // rather than merges starts leaving something load-bearing out.
+        let count = MAX_CONSTITUENTS + 1;
+        for step in 0..count {
+            edges
+                .record_hop(
+                    "s1",
+                    &Hop {
+                        prior_key: format!("k{step}"),
+                        prior_epoch: step as u64,
+                        new_key: format!("k{}", step + 1),
+                        new_epoch: step as u64 + 1,
+                        compaction_observed: true,
+                    },
+                    1_000 + step as i64,
+                )
+                .unwrap();
+        }
+
+        let edge = edges.compose_for_delivery("s1", 2_000).unwrap().unwrap();
+
+        assert!(
+            edge.constituents.len() <= MAX_CONSTITUENTS,
+            "the list outgrew its bound: {} entries",
+            edge.constituents.len()
+        );
+        assert_eq!(
+            edge.constituents[0].0, edge.root_key,
+            "the first entry must start at the declared origin, or the consumer cannot \
+             reach it"
+        );
+        assert_eq!(
+            edge.constituents[edge.constituents.len() - 1].1,
+            edge.current_key,
+            "the last entry must end at the conversation in use"
+        );
+        for pair in edge.constituents.windows(2) {
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "a gap between {:?} and {:?}: the consumer follows this list and refuses \
+                 anything it cannot walk",
+                pair[0], pair[1]
+            );
+            assert!(
+                pair[1].2 > pair[0].2,
+                "entries must advance: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
     #[test]
     fn the_interior_key_list_stays_bounded() {
         let edges = DescentEdgeStore::from_shared(store("cap")).unwrap();
