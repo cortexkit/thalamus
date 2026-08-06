@@ -1276,14 +1276,23 @@ def token_shaped(text):
 def is_compaction_body(request):
     """Whether a captured request body is a summary request.
 
-    Mirrors the recogniser: the prompt arrives as a text block on the final user
-    message, and is not necessarily the first block on it.
+    Mirrors the recogniser: the prompt arrives as a text block on the newest message
+    the conversation authored, and is not necessarily the first block on it. The
+    harness appends its own reminders after that message on some turns, so the
+    request is not always the array's final element.
     """
     messages = request.get("messages")
     if not isinstance(messages, list) or not messages:
         return False
-    last = messages[-1]
-    if not isinstance(last, dict) or last.get("role") != "user":
+    authored = [
+        message
+        for message in messages
+        if isinstance(message, dict) and message.get("role") != "system"
+    ]
+    if not authored:
+        return False
+    last = authored[-1]
+    if last.get("role") != "user":
         return False
     content = last.get("content")
     blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]

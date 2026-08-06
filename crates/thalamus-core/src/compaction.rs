@@ -59,15 +59,9 @@ pub fn is_compaction_request(body: &Value) -> bool {
         return false;
     };
 
-    // Only the final message can carry the instruction: the harness appends it to whatever
-    // the conversation already ended with, immediately before sending. Finding this text
-    // anywhere earlier means the conversation discussed it, which is not the same thing.
-    let Some(last) = messages.last() else {
+    let Some(last) = newest_authored_message(messages) else {
         return false;
     };
-    if last.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
 
     match last.get("content") {
         // The instruction arrives as one part among several, so every text part is a
@@ -92,12 +86,8 @@ pub fn is_compaction_request(body: &Value) -> bool {
 /// Two summary requests in the same conversation differ in this text and in how much
 /// conversation preceded them, so it is the part worth naming a reply by.
 pub fn compaction_prompt_bytes(body: &Value) -> Option<Vec<u8>> {
-    let content = body
-        .as_object()?
-        .get("messages")?
-        .as_array()?
-        .last()?
-        .get("content")?;
+    let messages = body.as_object()?.get("messages")?.as_array()?;
+    let content = newest_authored_message(messages)?.get("content")?;
 
     match content {
         Value::Array(parts) => parts.iter().find_map(|part| {
@@ -116,6 +106,24 @@ pub fn compaction_prompt_bytes(body: &Value) -> Option<Vec<u8>> {
 /// Whether one piece of text is the compaction instruction.
 fn is_compact_instruction(text: &str) -> bool {
     text.starts_with(COMPACT_PROMPT_PREFIX) && text.contains(COMPACT_PROMPT_TRAILER)
+}
+
+/// The newest message the conversation itself authored, ignoring any reminders the
+/// harness appended after it.
+///
+/// The instruction is appended to whatever the conversation already ended with, so only
+/// the newest authored message can carry it; finding the text earlier means the
+/// conversation discussed it, which is not the same thing. But the harness also appends
+/// its own system reminders after that message, listing available tools and skills, and
+/// those arrive whenever their content changes rather than on any fixed turn. Reading
+/// the array's final element therefore finds a reminder rather than the request on some
+/// turns and not others, which is indistinguishable from the harness not having asked.
+fn newest_authored_message(messages: &[Value]) -> Option<&Value> {
+    let last = messages
+        .iter()
+        .rposition(|message| message.get("role").and_then(Value::as_str) != Some("system"))?;
+    let message = messages.get(last)?;
+    (message.get("role").and_then(Value::as_str) == Some("user")).then_some(message)
 }
 
 #[cfg(test)]
@@ -145,6 +153,53 @@ mod tests {
         assert!(
             is_compaction_request(&body),
             "the instruction is the second part of the message, which is where it always arrives"
+        );
+    }
+
+    /// The harness appends its own reminders after the message it is asking about, so on
+    /// some turns the request is not the array's final element. Reading the last element
+    /// misses these, and a missed request is forwarded upstream and recorded as a turn:
+    /// the exact corruption the bypass exists to prevent.
+    #[test]
+    fn the_instruction_is_recognised_behind_a_trailing_reminder() {
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "summarise this"},
+                {"role": "assistant", "content": [{"type": "text", "text": "a reply"}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "the turn's own content"},
+                    {"type": "text", "text": compact_instruction()}
+                ]},
+                {"role": "system", "content": "<system-reminder>\nAvailable agent types\n</system-reminder>"}
+            ]
+        });
+        assert!(
+            is_compaction_request(&body),
+            "a reminder appended after the request must not hide it"
+        );
+        assert_eq!(
+            compaction_prompt_bytes(&body),
+            Some(compact_instruction().into_bytes()),
+            "the reply is named by the instruction, so it must be found in the same place"
+        );
+    }
+
+    /// Skipping trailing reminders must not reach back into earlier turns. A conversation
+    /// that merely discussed the instruction is an ordinary turn, and answering it locally
+    /// would replace a real answer with a canned summary.
+    #[test]
+    fn an_instruction_in_an_earlier_turn_is_not_a_request() {
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": compact_instruction()}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "a summary"}]},
+                {"role": "user", "content": "what did that mean?"},
+                {"role": "system", "content": "<system-reminder>\nAvailable skills\n</system-reminder>"}
+            ]
+        });
+        assert!(
+            !is_compaction_request(&body),
+            "only the newest authored message can carry the request"
         );
     }
 
