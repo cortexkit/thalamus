@@ -44,6 +44,10 @@ pub const MAX_CONSTITUENTS: usize = 5;
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "
+        CREATE TABLE lineage_descent_seq (
+          session_id TEXT PRIMARY KEY,
+          high_water INTEGER NOT NULL
+        );
         CREATE TABLE lineage_descent_hops (
           session_id           TEXT NOT NULL,
           hop_seq              INTEGER NOT NULL,
@@ -57,7 +61,7 @@ const MIGRATIONS: &[Migration] = &[Migration {
         );
         CREATE TABLE lineage_descent_delivery (
           session_id         TEXT PRIMARY KEY,
-          edge_id            TEXT NOT NULL,
+          edge_id            INTEGER NOT NULL,
           covers_through_seq INTEGER NOT NULL,
           delivered_at_ms    INTEGER NOT NULL
         );
@@ -76,10 +80,15 @@ pub struct Hop {
     pub compaction_observed: bool,
 }
 
+/// One hop as it travels on the wire: the conversation that ended, the one that took
+/// its place, and the epoch the successor was minted under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHop(pub String, pub String, pub u64);
+
 /// An outstanding run of replacements, composed into a single link to send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposedEdge {
-    pub edge_id: String,
+    pub edge_id: u64,
     /// The conversation the run started from. Always sent, never dropped by the cap,
     /// because it is the fallback the consumer is guaranteed to recognise.
     pub root_key: String,
@@ -87,9 +96,10 @@ pub struct ComposedEdge {
     /// The conversation currently in use, which is what makes this link answerable.
     pub current_key: String,
     pub current_epoch: u64,
-    /// Intermediate keys, oldest first, each a point the consumer may already hold work
-    /// against. Bounded by [`MAX_CONSTITUENTS`].
-    pub constituents: Vec<String>,
+    /// The hops this link covers, oldest first. The consumer walks them newest-first
+    /// looking for one it already holds work against, so it can resume from there
+    /// rather than repeating the whole run. Bounded by [`MAX_CONSTITUENTS`].
+    pub constituents: Vec<WireHop>,
     /// True only if EVERY replacement in the run followed a summary request. A run
     /// containing an unexplained replacement cannot claim to be a compaction, since
     /// inheriting across it could restore content that was deliberately removed.
@@ -179,8 +189,8 @@ impl DescentEdgeStore {
                 }
             }
 
-            let edge_id = mint_edge_id(session_id, last.0, now_ms);
-            let composed = compose(&hops, edge_id.clone());
+            let edge_id = mint_edge_id(conn, session_id)?;
+            let composed = compose(&hops, edge_id);
 
             conn.execute(
                 "INSERT INTO lineage_descent_delivery
@@ -190,7 +200,7 @@ impl DescentEdgeStore {
                    edge_id = excluded.edge_id,
                    covers_through_seq = excluded.covers_through_seq,
                    delivered_at_ms = excluded.delivered_at_ms",
-                params![session_id, edge_id, last.0, now_ms],
+                params![session_id, edge_id as i64, last.0, now_ms],
             )?;
 
             let _ = first;
@@ -203,7 +213,7 @@ impl DescentEdgeStore {
     /// Answers only to the exact identifier sent. An answer to a link that a later
     /// replacement already retired matches nothing and is ignored, which is what stops
     /// a slow answer from clearing replacements it never covered.
-    pub fn acknowledge(&self, session_id: &str, edge_id: &str) -> Result<bool, StoreError> {
+    pub fn acknowledge(&self, session_id: &str, edge_id: u64) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             let Some(delivery) = load_delivery(conn, session_id)? else {
                 return Ok(false);
@@ -231,7 +241,7 @@ impl DescentEdgeStore {
 }
 
 struct Delivery {
-    edge_id: String,
+    edge_id: u64,
     covers_through_seq: i64,
 }
 
@@ -241,8 +251,10 @@ fn load_delivery(conn: &Connection, session_id: &str) -> rusqlite::Result<Option
          WHERE session_id = ?1",
         params![session_id],
         |row| {
+            let edge_id: i64 = row.get(0)?;
             Ok(Delivery {
-                edge_id: row.get(0)?,
+                edge_id: u64::try_from(edge_id)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, edge_id))?,
                 covers_through_seq: row.get(1)?,
             })
         },
@@ -278,36 +290,20 @@ fn load_hops(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<(i64, 
 }
 
 /// Build the link that covers an outstanding run.
-fn compose(hops: &[(i64, Hop)], edge_id: String) -> ComposedEdge {
+fn compose(hops: &[(i64, Hop)], edge_id: u64) -> ComposedEdge {
     let first = &hops[0].1;
     let last = &hops[hops.len() - 1].1;
 
-    // Every key the run passed through, oldest first, without repeats: a replacement's
-    // new key is the next one's prior key, so the naive concatenation would list each
-    // intermediate twice.
-    let mut keys: Vec<String> = Vec::with_capacity(hops.len());
-    for (_, hop) in hops {
-        if keys.last() != Some(&hop.prior_key) {
-            keys.push(hop.prior_key.clone());
-        }
-        keys.push(hop.new_key.clone());
-    }
-
-    // The originating and current conversations are sent in their own right, so listing
-    // them again here would spend the bound on keys the consumer already has.
-    let interior: Vec<String> = keys
-        .into_iter()
-        .filter(|key| key != &first.prior_key && key != &last.new_key)
+    // Past the bound the OLDEST hops go. The consumer walks newest-first looking for a
+    // conversation it already holds work against, so the newest are the ones that can
+    // save it repetition; dropping them would leave it to fall back further than it
+    // needed to. Falling back costs a re-copy, never lost work, because the originating
+    // conversation is sent in its own right and is always recognised.
+    let kept = hops.len().min(MAX_CONSTITUENTS);
+    let constituents = hops[hops.len() - kept..]
+        .iter()
+        .map(|(_, hop)| WireHop(hop.prior_key.clone(), hop.new_key.clone(), hop.new_epoch))
         .collect();
-
-    // Past the bound the oldest go first: the newest are the ones most likely to match
-    // work the consumer already holds, and falling back further costs repetition rather
-    // than loss.
-    let constituents = if interior.len() > MAX_CONSTITUENTS {
-        interior[interior.len() - MAX_CONSTITUENTS..].to_vec()
-    } else {
-        interior
-    };
 
     ComposedEdge {
         edge_id,
@@ -328,29 +324,28 @@ fn rebuild(hops: &[(i64, Hop)], delivery: &Delivery) -> ComposedEdge {
         .filter(|(seq, _)| *seq <= delivery.covers_through_seq)
         .cloned()
         .collect();
-    compose(&covered, delivery.edge_id.clone())
+    compose(&covered, delivery.edge_id)
 }
 
-/// A name for a link, ordered after every name used for the replacements it covers.
+/// Mint a name for a link, greater than every name minted for this conversation before.
 ///
-/// The conversation is hashed rather than named so the identifier can be logged and
-/// compared without carrying a session id into places that do not need one.
-fn mint_edge_id(session_id: &str, through_seq: i64, now_ms: i64) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(session_id.as_bytes());
-    format!("de-{:x}-{now_ms}-{through_seq}", ByteSlice(&digest[..4]))
-}
-
-/// Lowercase hex for a short byte run, so the identifier reads as one token.
-struct ByteSlice<'a>(&'a [u8]);
-
-impl std::fmt::LowerHex for ByteSlice<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in self.0 {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
-    }
+/// Strictly increasing per conversation because the consumer discards answers naming a
+/// link it has already moved past, which it can only do if later links sort after
+/// earlier ones. A durable counter rather than a clock: two links minted inside the
+/// same millisecond would collide, and the ordering would silently stop meaning
+/// anything at exactly the moment replacements are arriving fast enough to matter.
+fn mint_edge_id(conn: &Connection, session_id: &str) -> rusqlite::Result<u64> {
+    conn.execute(
+        "INSERT INTO lineage_descent_seq (session_id, high_water) VALUES (?1, 1)
+         ON CONFLICT(session_id) DO UPDATE SET high_water = high_water + 1",
+        params![session_id],
+    )?;
+    let minted: i64 = conn.query_row(
+        "SELECT high_water FROM lineage_descent_seq WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    u64::try_from(minted).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, minted))
 }
 
 #[cfg(test)]
@@ -413,7 +408,11 @@ mod tests {
         let composed = edges.compose_for_delivery("s1", 2_000).unwrap().unwrap();
         assert_eq!(composed.root_key, "k-a");
         assert_eq!(composed.current_key, "k-b");
-        assert!(composed.constituents.is_empty(), "no interior keys exist");
+        assert_eq!(
+            composed.constituents,
+            vec![WireHop("k-a".into(), "k-b".into(), 2)],
+            "the single hop travels so the consumer can match on it"
+        );
         assert!(composed.compaction_observed);
     }
 
@@ -431,8 +430,12 @@ mod tests {
         assert_eq!(composed.current_key, "k-d", "and ends where we are now");
         assert_eq!(
             composed.constituents,
-            vec!["k-b".to_string(), "k-c".to_string()],
-            "the interior keys travel so the consumer can resume from work it holds"
+            vec![
+                WireHop("k-a".into(), "k-b".into(), 2),
+                WireHop("k-b".into(), "k-c".into(), 2),
+                WireHop("k-c".into(), "k-d".into(), 2),
+            ],
+            "every hop travels, oldest first, so the consumer can resume from any of them"
         );
     }
 
@@ -457,7 +460,7 @@ mod tests {
         record(&edges, "s1", &hop("k-a", "k-b", true));
         let composed = edges.compose_for_delivery("s1", 2_000).unwrap().unwrap();
 
-        assert!(edges.acknowledge("s1", &composed.edge_id).unwrap());
+        assert!(edges.acknowledge("s1", composed.edge_id).unwrap());
         assert_eq!(edges.outstanding("s1").unwrap(), 0);
         assert_eq!(edges.compose_for_delivery("s1", 3_000).unwrap(), None);
     }
@@ -474,7 +477,7 @@ mod tests {
         record(&edges, "s1", &hop("k-b", "k-c", true));
 
         assert!(
-            !edges.acknowledge("s1", &first.edge_id).unwrap(),
+            !edges.acknowledge("s1", first.edge_id).unwrap(),
             "the link was retired when the conversation moved on"
         );
         assert_eq!(
@@ -508,7 +511,7 @@ mod tests {
         );
 
         assert!(
-            !edges.acknowledge("s1", &first.edge_id).unwrap(),
+            !edges.acknowledge("s1", first.edge_id).unwrap(),
             "an answer to the superseded link is not an answer to this one"
         );
         assert_eq!(
@@ -518,8 +521,12 @@ mod tests {
         );
 
         assert!(
-            edges.acknowledge("s1", &second.edge_id).unwrap(),
+            edges.acknowledge("s1", second.edge_id).unwrap(),
             "the answer naming the outstanding link is accepted"
+        );
+        assert!(
+            second.edge_id > first.edge_id,
+            "a later link must sort after the one it supersedes"
         );
         assert_eq!(edges.outstanding("s1").unwrap(), 0);
     }
@@ -554,13 +561,18 @@ mod tests {
         assert_eq!(composed.root_key, "k-0", "the fallback is never dropped");
         assert_eq!(composed.current_key, "k-12");
         assert_eq!(
-            composed.constituents.last().map(String::as_str),
-            Some("k-11"),
-            "the newest interior keys are the ones kept"
+            composed.constituents.last(),
+            Some(&WireHop("k-11".into(), "k-12".into(), 2)),
+            "the NEWEST hops are kept: they are the ones that can save the consumer work"
         );
     }
 
     /// Two conversations replaced at the same time must not compose into each other.
+    ///
+    /// Their link names are counted per conversation and so routinely COINCIDE — both
+    /// start at one. That is safe only because an answer is matched within the
+    /// conversation it belongs to, which is what this asserts: the names being equal
+    /// must not let one conversation's answer retire another's work.
     #[test]
     fn separate_conversations_compose_separately() {
         let edges = DescentEdgeStore::from_shared(store("scoped")).unwrap();
@@ -571,7 +583,18 @@ mod tests {
         let two = edges.compose_for_delivery("s2", 2_000).unwrap().unwrap();
         assert_eq!(one.root_key, "a-1");
         assert_eq!(two.root_key, "b-1");
-        assert_ne!(one.edge_id, two.edge_id);
+        assert_eq!(
+            one.edge_id, two.edge_id,
+            "names are counted per conversation, so they coincide across conversations"
+        );
+
+        assert!(edges.acknowledge("s1", one.edge_id).unwrap());
+        assert_eq!(edges.outstanding("s1").unwrap(), 0);
+        assert_eq!(
+            edges.outstanding("s2").unwrap(),
+            1,
+            "the other conversation keeps its work despite sharing the name"
+        );
     }
 
     /// The record has to survive a restart: the link is the one thing that cannot be
