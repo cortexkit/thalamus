@@ -1242,9 +1242,16 @@ def stored_summary_form(request):
     if not text:
         return None
     harvested = text.lstrip()
-    if harvested.startswith(HARVESTED_PREFIX) or CONTINUED_MARKER in harvested:
-        return text
-    return None
+    if not (harvested.startswith(HARVESTED_PREFIX) or CONTINUED_MARKER in harvested):
+        return None
+    # The harness wraps the served text in boilerplate of its own, including a path to
+    # the transcript it wrote. That path contains the session id, so judging the whole
+    # stored message would report identifiers the reply never carried. Narrow to the
+    # served text: everything after the prefix, up to the harness's next paragraph.
+    body = re.search(
+        rf"{re.escape(HARVESTED_PREFIX)}\s*\n?(.*?)(?:\n\n|$)", harvested, re.S
+    )
+    return body.group(1).strip() if body else harvested
 
 
 def token_shaped(text):
