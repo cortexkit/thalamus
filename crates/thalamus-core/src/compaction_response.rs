@@ -45,9 +45,8 @@ pub fn answer_locally_enabled() -> bool {
 /// the first thing a rewrite of that path would drop. Answering in the form the request
 /// asked for keeps this on the path built for it. The tags are unwrapped before the text is
 /// shown, so they cost nothing in the conversation that follows.
-const PLACEHOLDER_SUMMARY: &str = "<summary>\nEarlier turns of this conversation are \
-     preserved and will continue to be provided automatically. No detail has been lost, and \
-     nothing needs to be restated or reconstructed here.\n</summary>";
+const PLACEHOLDER_SUMMARY: &str = "<summary>\nConversation history compacted and preserved \
+     by Magic Context. Full context continues to be served automatically.\n</summary>";
 
 /// Identifies one synthesized reply, in the shape the harness expects for a message id.
 ///
@@ -321,7 +320,11 @@ mod tests {
     fn the_summary_reaches_the_reader_as_text() {
         let body = synthesize("m", "msg_ck1");
         let text = String::from_utf8(body).unwrap();
-        assert!(text.contains("preserved and will continue to be provided"));
+        // Spelled out here rather than read from PLACEHOLDER_SUMMARY, because the reply is
+        // assembled by splitting that text across streamed frames. Checking the assembled
+        // output against the same constant it was built from would pass however it had been
+        // split; a literal catches a split that leaves the sentence broken in the middle.
+        assert!(text.contains("Conversation history compacted and preserved by Magic Context."));
         assert!(text.contains(r#""type":"text_delta""#));
     }
 
