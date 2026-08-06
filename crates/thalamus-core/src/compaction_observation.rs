@@ -88,6 +88,22 @@ impl CompactionObservations {
         );
     }
 
+    /// Whether the observation for this conversation would be claimed by a request at
+    /// `seq`, without consuming it.
+    ///
+    /// Separate from claiming because the answer is needed while deciding what to write
+    /// durably, and the observation must not be spent until that write commits. A
+    /// consumed observation with a rolled-back write would leave the replacement
+    /// recorded as unexplained, which is the one direction that silently loses history.
+    pub fn would_claim(&self, session_id: &str, agent_id: Option<&str>, seq: u64) -> bool {
+        let Ok(map) = self.inner.lock() else {
+            self.reset_poisoned();
+            return false;
+        };
+        map.get(&key(session_id, agent_id))
+            .is_some_and(|observed| seq > observed.seq)
+    }
+
     /// Claim the observation for a conversation whose history was just replaced.
     ///
     /// Answers true only if a summary request was seen for this exact conversation and
@@ -274,6 +290,41 @@ mod tests {
     fn a_replacement_with_no_summary_request_claims_nothing() {
         let seen = CompactionObservations::new();
         assert!(!seen.claim("s1", None, 5));
+    }
+
+    /// Asking does not spend. The durable write that acts on the answer has to be able
+    /// to fail without having consumed the evidence that justified it.
+    #[test]
+    fn asking_whether_an_observation_would_be_claimed_does_not_consume_it() {
+        let seen = CompactionObservations::new();
+        seen.record("s1", None, 10, 1_000);
+
+        assert!(seen.would_claim("s1", None, 11));
+        assert!(
+            seen.would_claim("s1", None, 11),
+            "asking twice gives the same answer"
+        );
+        assert!(
+            seen.claim("s1", None, 11),
+            "and the observation is still there to claim"
+        );
+    }
+
+    /// The two answers have to agree, or a decision made on one and committed on the
+    /// other would record a replacement as unexplained when it was not.
+    #[test]
+    fn asking_and_claiming_agree() {
+        let seen = CompactionObservations::new();
+        seen.record("s1", None, 10, 1_000);
+
+        assert!(
+            !seen.would_claim("s1", None, 9),
+            "too early to be the successor"
+        );
+        assert!(!seen.claim("s1", None, 9));
+
+        assert!(!seen.would_claim("s2", None, 11), "no observation at all");
+        assert!(!seen.claim("s2", None, 11));
     }
 
     /// A conversation abandoned mid-compaction leaves an observation nothing will ever
