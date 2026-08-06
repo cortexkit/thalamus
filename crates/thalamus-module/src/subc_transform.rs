@@ -191,6 +191,17 @@ struct TransformResponse {
     /// covered.
     #[serde(default)]
     lineage_switch_consumed_id: Option<u64>,
+    /// What the far side did with the descent it finished.
+    ///
+    /// The acknowledgement alone cannot say: a link is retired whether its history was
+    /// carried forward or the descent was refused outright, because a refused link must
+    /// not be sent forever. So an acknowledgement without this reads identically in both
+    /// cases, and the favourable reading is the tempting one.
+    ///
+    /// Optional because a peer that predates the field sends nothing, and treating
+    /// silence as either outcome would be inventing the answer.
+    #[serde(default)]
+    lineage_descent_disposition: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1009,6 +1020,13 @@ impl Transform for SubcTransform {
             if let (Some(edges), Some(consumed)) =
                 (self.descent_edges.as_ref(), resp.lineage_switch_consumed_id)
             {
+                // Reported rather than acted on. The link is retired either way — a refused
+                // one must not be sent forever — so this changes nothing about the
+                // retirement, and exists so a refusal is visible here instead of only in
+                // the far side's own records.
+                if let Some(disposition) = resp.lineage_descent_disposition.as_deref() {
+                    eprintln!("thalamus: lineage descent {consumed} finished as {disposition}");
+                }
                 if let Err(error) = edges.acknowledge(&input.session_id, consumed) {
                     // The run stays outstanding and composes again next pass. The far side
                     // recognises a repeat and answers without copying twice, so the cost is
@@ -2044,6 +2062,7 @@ mod tests {
             surface_state: surface_state.map_or(FieldPresence::Missing, FieldPresence::Value),
             row_version: row_version.map_or(FieldPresence::Missing, FieldPresence::Value),
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         }
     }
 
@@ -2141,6 +2160,47 @@ mod tests {
             compaction_observed: false,
         }));
         assert_eq!(value["compaction_observed"], serde_json::json!(false));
+    }
+
+    /// An acknowledgement retires a link whether the history was carried forward or the
+    /// descent was refused, so the two outcomes are indistinguishable without the
+    /// disposition. Reading a refusal as a success is the tempting direction, and the
+    /// only defence is that the field decodes when present and stays absent when not,
+    /// rather than defaulting to either meaning.
+    #[test]
+    fn a_finished_descent_reports_what_became_of_it() {
+        let refused: TransformResponse = serde_json::from_value(serde_json::json!({
+            "status": "ok",
+            "lineage_switch_consumed_id": 6,
+            "lineage_descent_disposition": "cycle_detected",
+        }))
+        .unwrap();
+        assert_eq!(refused.lineage_switch_consumed_id, Some(6));
+        assert_eq!(
+            refused.lineage_descent_disposition.as_deref(),
+            Some("cycle_detected"),
+            "a refusal must be readable here, not only in the far side's records"
+        );
+
+        let carried: TransformResponse = serde_json::from_value(serde_json::json!({
+            "status": "ok",
+            "lineage_switch_consumed_id": 6,
+            "lineage_descent_disposition": "descended",
+        }))
+        .unwrap();
+        assert_eq!(
+            carried.lineage_descent_disposition.as_deref(),
+            Some("descended")
+        );
+
+        // A peer that predates the field sends nothing. Absent must stay absent: reading
+        // it as either outcome would invent an answer the peer never gave.
+        let silent: TransformResponse = serde_json::from_value(serde_json::json!({
+            "status": "ok",
+            "lineage_switch_consumed_id": 6,
+        }))
+        .unwrap();
+        assert_eq!(silent.lineage_descent_disposition, None);
     }
 
     /// The acknowledgement is optional on the wire, so a far side that never carries
@@ -2527,6 +2587,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2554,6 +2615,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2581,6 +2643,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2607,6 +2670,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2815,6 +2879,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
 
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
@@ -2844,6 +2909,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -2886,6 +2952,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
@@ -2918,6 +2985,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
@@ -2949,6 +3017,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let mismatched = TransformResponse {
             boundary_id: Some("ccm-1#0".into()),
@@ -2987,6 +3056,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
 
         let outcome = plan_outcome(
@@ -3195,6 +3265,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp);
         match out {
@@ -3236,6 +3307,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(
             SYSTEM_AT_1_BODY,
@@ -3264,6 +3336,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -3290,6 +3363,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -3348,6 +3422,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -3371,6 +3446,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", resp),
@@ -3393,6 +3469,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         let outcome = plan_outcome(
             &body_with(2),
@@ -3420,6 +3497,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp),
@@ -3444,6 +3522,7 @@ mod tests {
             surface_state: FieldPresence::Missing,
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
         };
         assert!(matches!(
             plan_outcome(
