@@ -36,8 +36,18 @@ driver = subprocess.Popen(
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
 )
 
+# The outage has to be in place BEFORE the call is collected, not after.
+#
+# Delivery follows collection within milliseconds, so waiting to observe collection and
+# only then taking the consumer down means waiting until after the delivery has already
+# succeeded: the hold then runs its full length against work that is finished, and the
+# run reports the budget outlasting an outage it never met.
+#
+# So the trigger is the call appearing on the provider's log, which happens while the
+# response is still streaming. That leaves the question collection would have answered --
+# whether the call was collected at all -- to be settled AFTER the hold, from the counter.
 called = set()
-deadline = time.time() + 180
+deadline = time.time() + 300
 while time.time() < deadline:
     called = m.calls_on_the_wire() - seen
     if called or driver.poll() is not None:
@@ -62,8 +72,12 @@ except subprocess.TimeoutExpired:
     driver.kill()
 print(f"  consumer held down {held_for}s, against a retry budget of about 150s")
 
+# Asked now rather than before the hold, because collection could not be observed without
+# also waiting out the delivery it precedes. A call the gateway never collected was never
+# delivered either, and its absence from the ledger would otherwise read as a delivery
+# that failed.
 if not m.interception_count() > interceptions:
-    print("REFUSED: the call was never collected, so delivery was never involved")
+    print("REFUSED: the call was never collected, so delivery was never attempted")
     raise SystemExit(2)
 
 time.sleep(20)

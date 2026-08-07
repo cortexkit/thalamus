@@ -122,6 +122,17 @@ def main():
     # while the run reported them as sent.
     screen = clean(s.read_until_idle(60))
     transcript.write(screen)
+
+    # A harness that refused to start leaves a terminal that still accepts typing and
+    # still echoes it back, so every later turn reads its own prompt as the reply and the
+    # run reports every turn sent. Nothing downstream can tell the difference: no request
+    # reaches anything, which is indistinguishable from a conversation that stayed small.
+    for failure in ("Invalid MCP configuration", "config file not found", "command not found"):
+        if failure.lower() in screen.lower():
+            print(f"REFUSED: the harness did not start ({failure})", file=sys.stderr)
+            print(screen[-400:], file=sys.stderr)
+            s.close()
+            return 2
     # Spaces are dropped because the harness draws these screens with cursor positioning
     # rather than with the text laid out as written.
     flat = screen.replace(" ", "")
@@ -147,7 +158,24 @@ def main():
     #
     # So each turn asks for a file to be read. The reply is small, the tool result is
     # large, and the conversation grows the way a working session's does.
-    corpus = sorted(glob.glob(os.path.join(args.corpus, "*"))) if args.corpus else []
+    # Files only, found at any depth. A corpus directory holding directories yields turns
+    # that ask for a directory to be read, which the harness answers in a sentence: the
+    # drive runs, every turn succeeds, and the conversation never grows -- so nothing
+    # downstream that needs a large conversation can happen, for a reason that looks
+    # nothing like the shape of the corpus.
+    corpus = (
+        sorted(
+            path
+            for path in glob.glob(os.path.join(args.corpus, "**", "*"), recursive=True)
+            if os.path.isfile(path)
+        )
+        if args.corpus
+        else []
+    )
+    if args.corpus and not corpus:
+        print(f"REFUSED: no files under {args.corpus}, so no turn can grow the conversation")
+        s.close()
+        return 2
 
     sent = 0
     for i in range(args.turns):
@@ -162,6 +190,17 @@ def main():
         transcript.flush()
         sent += 1
         print(f"  turn {i + 1}: {len(out)} bytes")
+        # A reply that merely contains the prompt is the terminal's own echo. It is the
+        # signature of typing into something that is no longer running, and it counts as a
+        # turn under any check that only looks at whether output appeared.
+        if prompt.strip() and prompt.strip() in out and len(out) < len(prompt) + 40:
+            print(
+                f"REFUSED: turn {i + 1} read back only its own prompt, so nothing is "
+                "answering",
+                file=sys.stderr,
+            )
+            s.close()
+            return 2
         # A turn that produced no visible reply did not reach the model. Counting it as
         # sent is how every earlier version of this driver reported a full run while the
         # gateway recorded nothing.

@@ -1,0 +1,114 @@
+#!/bin/bash
+# Run the whole hermetic arc and report what was proven, from a clean container.
+#
+# Everything this needs is here: a real harness, the whole stack, and a fake provider
+# standing in for the model. No credential, no network, and nothing that can reach a real
+# machine's data.
+#
+# Each stage is a claim about behaviour rather than a step in a recipe, and a stage that
+# could not run says so instead of passing. The distinction matters more than usual here:
+# most of these assertions are about something NOT happening, and an arrangement where the
+# subject never existed satisfies them all.
+set -uo pipefail
+
+IMAGE="${IMAGE:-ck-e2e:latest}"
+NAME="${NAME:-ck-e2e-verify}"
+MOUNT="${MOUNT:-/tmp/ck-e2e-verify-mount}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+
+passed=0; failed=0; incomplete=0
+
+stage() {
+  local label="$1"; shift
+  echo
+  echo "--- $label"
+  local out; out="$("$@" 2>&1)"; local code=$?
+  echo "$out" | sed 's/^/    /'
+  case $code in
+    0) echo "  PASS  $label"; passed=$((passed+1)) ;;
+    2|3) echo "  INCOMPLETE  $label (nothing was proven either way)"; incomplete=$((incomplete+1)) ;;
+    *) echo "  FAIL  $label"; failed=$((failed+1)) ;;
+  esac
+}
+
+in_container() { docker exec "$NAME" "$@"; }
+
+cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+# The scripts are assembled into one directory before being mounted. A single file cannot
+# be mounted into a read-only image directory, and the fake provider lives outside this
+# directory in the source tree, so mounting each path separately fails on the file.
+rm -rf "$MOUNT"; mkdir -p "$MOUNT"
+cp "$HERE"/*.py "$HERE"/*.sh "$HERE"/*.jsonc "$HERE"/*.json "$MOUNT/"
+cp "$REPO/probes/fake_anthropic.py" "$MOUNT/"
+chmod +x "$MOUNT"/*.sh
+
+# Named individually rather than trusted to the copy above, because a missing one is not
+# reported by anything that follows: the harness refuses to start, its terminal goes on
+# accepting input, and the driver reads its own typing back as replies.
+for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc; do
+  if [ ! -f "$MOUNT/$required" ]; then
+    echo "REFUSED: $required did not reach the mount directory"
+    exit 2
+  fi
+done
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "REFUSED: no image $IMAGE. Build it first:"
+  echo "  gh auth token > /tmp/tok && chmod 600 /tmp/tok"
+  echo "  DOCKER_BUILDKIT=1 docker build --secret id=gh_token,src=/tmp/tok -f e2e/Dockerfile -t $IMAGE ."
+  exit 2
+fi
+
+cleanup
+docker run -d --name "$NAME" \
+  -v "$MOUNT:/e2e:ro" -v "$REPO/crates:/corpus:ro" \
+  "$IMAGE" sleep infinity >/dev/null
+
+# FAKE_CONTROL is set here rather than by a later test, because the provider reads it once
+# at startup. A test that exports it afterwards arms nothing and looks armed.
+in_container bash -c 'FAKE_CONTROL=/state/fake/control.json nohup /e2e/run.sh > /state/run.log 2>&1 &'
+for _ in $(seq 1 60); do
+  registered=$(in_container bash -c 'grep -c "module registered" /state/run.log 2>/dev/null' || echo 0)
+  [ "${registered:-0}" -ge 4 ] && break
+  sleep 2
+done
+if [ "${registered:-0}" -lt 4 ]; then
+  echo "REFUSED: the stack did not come up (${registered:-0} of 4 modules registered)"
+  in_container bash -c 'tail -20 /state/run.log' | sed 's/^/    /'
+  exit 2
+fi
+echo "stack up: $registered modules registered"
+
+# One stage, deliberately.
+#
+# The outage experiments belong here by subject and are left out on evidence: run after
+# this stage they inverted their verdicts between two runs of identical code, because
+# they inherit a consumer that has already been restarted and routes already re-opened.
+# Each passes from a clean stack and neither is trustworthy after something else has run,
+# so including them would mean a runner whose answers depend on what preceded them --
+# worse than not asking, since the answers look like measurements.
+#
+# Run them one per fresh container until they are made independent of what came before:
+#   assert_outage_survival.py --outage-secs 60 --expect survives
+#   loss_control.py
+stage "a conversation grows, compacts, and the summary request is passed through untouched" \
+  in_container bash -c 'cd /state/work && python3 /e2e/drive.py --turns 14 --corpus /corpus >/dev/null 2>&1; python3 /e2e/assert_compaction.py'
+
+echo
+echo "======================================================================"
+echo "  passed $passed   failed $failed   incomplete $incomplete"
+if [ "$failed" -gt 0 ]; then
+  echo "  VERDICT: something behaved wrongly"
+  exit 1
+fi
+if [ "$incomplete" -gt 0 ] || [ "$passed" -eq 0 ]; then
+  # Reported as its own outcome rather than folded into either. A stage that could not run
+  # says nothing about the behaviour it was written for, and counting it as a pass is how a
+  # suite comes to report success for having done nothing.
+  echo "  VERDICT: incomplete, so this run does not establish the arc"
+  exit 3
+fi
+echo "  VERDICT: the whole arc holds"
