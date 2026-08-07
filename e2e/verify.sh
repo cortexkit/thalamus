@@ -82,20 +82,28 @@ if [ "${registered:-0}" -lt 4 ]; then
 fi
 echo "stack up: $registered modules registered"
 
-# One stage, deliberately.
-#
-# The outage experiments belong here by subject and are left out on evidence: run after
-# this stage they inverted their verdicts between two runs of identical code, because
-# they inherit a consumer that has already been restarted and routes already re-opened.
-# Each passes from a clean stack and neither is trustworthy after something else has run,
-# so including them would mean a runner whose answers depend on what preceded them --
-# worse than not asking, since the answers look like measurements.
-#
-# Run them one per fresh container until they are made independent of what came before:
-#   assert_outage_survival.py --outage-secs 60 --expect survives
-#   loss_control.py
 stage "a conversation grows, compacts, and the summary request is passed through untouched" \
   in_container bash -c 'cd /state/work && python3 /e2e/drive.py --turns 14 --corpus /corpus >/dev/null 2>&1; python3 /e2e/assert_compaction.py'
+
+# The outage stage is genuinely nondeterministic, and belongs here anyway.
+#
+# A delivery completes in milliseconds, so there is a real race between the reduction
+# reaching the wire and the consumer being stopped behind it. When the delivery wins,
+# there is nothing left to interrupt and the run has no outage to report on. That is not
+# fixable from here: it is a property of the system being faster than the fault.
+#
+# What makes it includable is that losing the race is now REFUSED rather than reported.
+# The check proves the work was still outstanding when the outage began, so the two
+# endings are a measurement and an admission, never a wrong verdict. A stage that
+# sometimes says "I could not test this" is worth having; one that sometimes says the
+# wrong thing is not.
+stage "a reduction survives the consumer being replaced mid-delivery" \
+  in_container bash -c 'FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_outage_survival.py --outage-secs 60 --expect survives'
+
+# The loss experiment is left out, and its reason is different from the one above: it
+# holds the consumer down for four minutes and kills every replacement, which leaves the
+# stack unusable for anything after it. It is a last-thing-you-run, not a stage.
+#   loss_control.py
 
 echo
 echo "======================================================================"
