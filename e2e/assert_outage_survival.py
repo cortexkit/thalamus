@@ -6,17 +6,21 @@ that a consumer restarting does not lose the work. Nothing but a real outage tes
 claim. A test can only assert arithmetic over the constants, which stays true if the
 retrying stops working at all.
 
-WHAT THE OUTAGE LENGTH DOES AND DOES NOT CONTROL, measured rather than assumed: the
-supervisor notices an unresponsive module and replaces it about eighty seconds later,
-whichever way the outage was induced. So asking for a longer outage does not hold the
-service away for longer -- past roughly that point a REPLACEMENT answers, and the
-delivery lands however long the request was for. This script therefore measures whether
-a delivery survives A PEER BEING REPLACED, which is the outage that actually happens in
-operation, and it CANNOT reach budget exhaustion by asking for more seconds.
+WHAT THE OUTAGE LENGTH DOES AND DOES NOT CONTROL, measured rather than assumed: while
+the consumer is a module the daemon launched from its config, the daemon notices it has
+stopped answering and replaces it about eighty seconds later. So asking for a longer
+outage does not hold the service away for longer -- past roughly that point a
+REPLACEMENT answers, and the delivery lands however long the request was for. This
+script therefore measures whether a delivery survives A PEER BEING REPLACED, which is
+the outage that happens in operation, and it CANNOT reach budget exhaustion by asking
+for more seconds.
 
-A consequence worth stating, because it makes one intuitive experiment meaningless: an
-outage "too long to survive" cannot be produced this way. Exhausting the budget needs
-the supervisor's healing suppressed, not a bigger number.
+The healing is a property of the consumer being CONFIGURED, not of how the outage was
+induced: a provider that merely connected to the daemon is never relaunched by it,
+because there is no recorded program to run, and there a requested duration means what
+it says. Anywhere the consumer is configured, an outage "too long to survive" cannot be
+produced this way at all -- exhausting the budget needs the healing suppressed rather
+than a bigger number.
 
 Reads its verdict from the consumer's durable ledger rather than from delivery counters,
 since a counter reports what this process believes it did and the ledger records what

@@ -1,9 +1,13 @@
 """Hold the consumer down for longer than the retry budget, and see what is lost.
 
-The supervisor replaces an unresponsive module about eighty seconds after it stops
-answering, so an outage induced by suspending one cannot last longer than that however
-long it is asked for. Reaching the end of the retry budget therefore needs the
-replacement prevented rather than a bigger number.
+A module the daemon launched from its config is replaced about eighty seconds after it
+stops answering, so an outage induced by suspending one cannot last longer than that
+however long it is asked for. Reaching the end of the retry budget therefore needs the
+replacement prevented rather than a bigger number, which is what the loop below does.
+
+Somewhere the consumer is not configured -- a provider that merely connected, which the
+daemon never relaunches because it has no recorded program to run -- none of this is
+necessary, and stopping it once is enough.
 """
 import os, subprocess, sys, time
 sys.path.insert(0, "/e2e")
