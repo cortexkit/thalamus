@@ -202,6 +202,16 @@ struct TransformResponse {
     /// silence as either outcome would be inventing the answer.
     #[serde(default)]
     lineage_descent_disposition: Option<String>,
+    /// The last ordinal used by the conversation this one continues, when it continues
+    /// one.
+    ///
+    /// Present exactly when the far side's ordinals are in the continued numbering, so
+    /// absence is a statement rather than a gap: a conversation with nothing behind it
+    /// counts from the beginning. Without it the two sides can only agree by their
+    /// numbers happening to coincide, which is not the same as agreeing about what the
+    /// numbers mean.
+    #[serde(default)]
+    ordinal_continuation_base: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1255,6 +1265,22 @@ fn plan_outcome(
         }
         None => {}
         Some(coverage) => {
+            // The far side states which numbering its ordinals are in whenever a
+            // conversation continues an earlier one's. Checked before looking the
+            // coverage ordinal up, because a disagreement about the numbering makes
+            // every later comparison meaningless while still producing a plausible
+            // result: the lookup simply fails, and reports a missing message rather
+            // than two sides counting differently.
+            if let Some(base) = resp.ordinal_continuation_base {
+                let first = assigned.first().map(|assigned| assigned.ordinal);
+                if first.is_some_and(|first| first != base.saturating_add(1)) {
+                    return TransformOutcome::RawOnlyFence(format!(
+                        "the response continues from ordinal {base} but this conversation \
+                         starts at {}; the two are counting in different spaces",
+                        first.unwrap_or_default()
+                    ));
+                }
+            }
             let Some(anchor) = assigned
                 .iter()
                 .find(|assigned| assigned.ordinal == coverage)
@@ -2063,6 +2089,7 @@ mod tests {
             row_version: row_version.map_or(FieldPresence::Missing, FieldPresence::Value),
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         }
     }
 
@@ -2588,6 +2615,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2616,6 +2644,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2644,6 +2673,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2671,6 +2701,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2880,6 +2911,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
 
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
@@ -2910,6 +2942,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -2953,12 +2986,86 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("coverage ordinal 3")),
             "a gap watermark must fence to raw, got {out:?}"
+        );
+    }
+
+    /// A response counting in a different space is refused, and says so.
+    ///
+    /// Both sides can be individually correct and still disagree about what their
+    /// numbers mean, which is what happens when one continues a replaced conversation's
+    /// numbering and the other restarts. Without this the mismatch surfaces as a
+    /// coverage lookup that finds nothing, reporting a missing message rather than the
+    /// disagreement that caused it.
+    #[test]
+    fn a_response_counting_from_a_different_place_is_refused_by_name() {
+        let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(55),
+            boundary_id: Some("ccm-55#0".into()),
+            ck_messages: Some(vec![text(Role::User, "SUMMARY", true)]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
+            // The far side continues from 54, so its first message is 55. This
+            // conversation was numbered from zero, so the two cannot be compared.
+            ordinal_continuation_base: Some(54),
+        };
+
+        let out = plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", resp);
+        match out {
+            TransformOutcome::RawOnlyFence(reason) => {
+                assert!(
+                    reason.contains("different spaces"),
+                    "the refusal must name the disagreement rather than a missing \
+                     message, or the next reader hunts the wrong defect: {reason}"
+                );
+            }
+            other => panic!("a divergent numbering must not be applied: {other:?}"),
+        }
+    }
+
+    /// A response that states a numbering this conversation agrees with is applied.
+    ///
+    /// The companion to the refusal above, and the reason both are needed: a check that
+    /// only ever refuses could be satisfied by a far side that stopped stating its
+    /// numbering at all. Stating it and agreeing must pass, or the safest thing for a
+    /// peer to do would be to say nothing.
+    #[test]
+    fn a_response_counting_from_the_same_place_is_accepted() {
+        let conv = vec![
+            text(Role::User, "m55", false),
+            text(Role::User, "m56", false),
+        ];
+        let resp = TransformResponse {
+            status: "ok".into(),
+            full_array_fingerprint: Some("fp".into()),
+            coverage_ordinal: Some(55),
+            boundary_id: Some("ccm-55#0".into()),
+            ck_messages: Some(vec![
+                text(Role::User, "SUMMARY", true),
+                text(Role::User, "m56", false),
+            ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
+            ordinal_continuation_base: Some(54),
+        };
+
+        let out = plan_outcome(&body_with(2), &conv, &assigned(&[55, 56]), "fp", resp);
+        assert!(
+            matches!(out, TransformOutcome::Rewritten(_)),
+            "a conversation continuing from where the response says it continues must fold"
         );
     }
 
@@ -2986,6 +3093,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
 
         let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
@@ -3018,6 +3126,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let mismatched = TransformResponse {
             boundary_id: Some("ccm-1#0".into()),
@@ -3057,6 +3166,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
 
         let outcome = plan_outcome(
@@ -3266,6 +3376,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp);
         match out {
@@ -3308,6 +3419,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(
             SYSTEM_AT_1_BODY,
@@ -3337,6 +3449,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -3364,6 +3477,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
         let TransformOutcome::Rewritten(bytes) = outcome else {
@@ -3423,6 +3537,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -3447,6 +3562,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", resp),
@@ -3470,6 +3586,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         let outcome = plan_outcome(
             &body_with(2),
@@ -3498,6 +3615,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         assert!(matches!(
             plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp),
@@ -3523,6 +3641,7 @@ mod tests {
             row_version: FieldPresence::Missing,
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
         };
         assert!(matches!(
             plan_outcome(
