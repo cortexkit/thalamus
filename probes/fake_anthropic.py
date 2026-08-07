@@ -38,6 +38,9 @@ CEILING = int(os.environ.get("FAKE_USAGE_CEILING", "150000"))
 # only to turn a request's size into a plausible token count.
 BYTES_PER_TOKEN = 5.5
 LOG = os.environ.get("FAKE_LOG", "/tmp/fake-anthropic/requests.jsonl")
+# When set, every reply calls the reduction tool with this argument instead of answering.
+# Waiting for a model to choose to reduce makes the path untestable on demand.
+REDUCE_DROP = os.environ.get("FAKE_REDUCE_DROP", "")
 # The summariser's consumer parses this into compartments and requires the structure
 # below: prose is accepted by the transport and then discarded, leaving compartments that
 # exist with empty bodies, which reads as the summariser having run and produced nothing.
@@ -146,6 +149,36 @@ class Handler(BaseHTTPRequestHandler):
             "model": req.get("model", "fake"), "content": [], "stop_reason": None,
             "usage": {"input_tokens": used, "output_tokens": 1,
                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}))
+        # Calling the reduction tool on request, so a test can exercise the path that
+        # queues a drop without waiting for a model to decide to use it. The name has to
+        # be exactly the one the request advertises: the gateway authorises that string
+        # and treats anything else as a different tool entirely.
+        # Once per turn, not once per request. A tool call is answered by the harness with
+        # a tool result, which arrives as another request; replying to that with the same
+        # call again produces an unbounded loop that looks like a working drive until the
+        # ledger is counted.
+        reduce_name = None
+        if REDUCE_DROP and not _newest_is_tool_result(msgs):
+            reduce_name = _reduce_tool_name(req)
+        if reduce_name:
+            w.write(sse("content_block_start", {
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": f"toolu_red{turn:05d}",
+                                  "name": reduce_name, "input": {}}}))
+            w.write(sse("ping", {"type": "ping"}))
+            w.write(sse("content_block_delta", {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta",
+                          "partial_json": json.dumps({"drop": REDUCE_DROP})}}))
+            w.write(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+            w.write(sse("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                "usage": {"output_tokens": 1}}))
+            w.write(sse("message_stop", {"type": "message_stop"}))
+            w.close()
+            return
+
         # A conversation grows by what tools RETURN. A fake that only ever answers with
         # text produces one that never grows, however many turns are driven, so when the
         # newest message asks for a file the reply is a tool call rather than prose.
@@ -290,6 +323,31 @@ def _looks_like_compaction(msgs):
             return False
         return any(b.startswith("CRITICAL: Respond with TEXT ONLY") for b in _blocks(m))
     return False
+
+
+def _newest_is_tool_result(msgs):
+    """Whether the conversation's newest message is a tool result awaiting a reply."""
+    if not msgs:
+        return False
+    content = msgs[-1].get("content")
+    blocks = content if isinstance(content, list) else []
+    return any(
+        isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks
+    )
+
+
+def _reduce_tool_name(req):
+    """The advertised name of the reduction tool in this request, if it is offered.
+
+    Read from the request rather than written down here: the gateway authorises one exact
+    string, and a fake that guessed it would produce a call the gateway declines to act
+    on while every visible signal says the tool was used.
+    """
+    for tool in req.get("tools") or []:
+        name = tool.get("name", "")
+        if name.endswith("ctx_reduce"):
+            return name
+    return None
 
 
 def _file_requested(msgs):

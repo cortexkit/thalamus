@@ -39,8 +39,12 @@ WORKDIR /src
 
 # One layer per repo so a revision bump only rebuilds what it changes. The credential is
 # mounted for the length of each command and is not present in the resulting layer.
+# --replace-all, because this setting ACCUMULATES: a second `git config` for the same key
+# appends rather than replaces, and git uses the FIRST entry. When a layer below is cached
+# from an earlier build it still holds that build's credential, so a later layer's fresh
+# one is appended and ignored, and git reports the valid token as invalid.
 RUN --mount=type=secret,id=gh_token \
-    git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
+    git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
  && git clone -q https://github.com/cortexkit/subconscious.git subconscious \
  && git -C subconscious checkout -q ${SUBC_REV} \
  && git clone -q https://github.com/cortexkit/commons.git commons \
@@ -53,10 +57,11 @@ RUN --mount=type=secret,id=gh_token \
  && git -C thalamus checkout -q ${THALAMUS_REV}
 
 RUN --mount=type=secret,id=gh_token \
-    git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
+    git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
  && cargo build --release --manifest-path subconscious/Cargo.toml --bin ck-subc \
  && cargo build --release --manifest-path subconscious/Cargo.toml --bin ck-subc-mcp \
  && cargo build --release --manifest-path thalamus/Cargo.toml --bin ck-thalamus \
+ && cargo build --release --manifest-path thalamus/Cargo.toml --example subc-query \
  && cargo build --release --manifest-path magic-context/Cargo.toml \
  && cargo build --release --manifest-path broca/Cargo.toml
 
@@ -70,6 +75,9 @@ RUN apt-get update -qq && apt-get install -y -qq \
 RUN npm install -g @anthropic-ai/claude-code
 
 COPY --from=build /src/*/target/release/ck-* /usr/local/bin/
+# Reads a module's own status surface. Without it the only evidence available inside the
+# container is what the modules wrote to disk, which cannot show a counter.
+COPY --from=build /src/thalamus/target/release/examples/subc-query /usr/local/bin/
 
 # The whole stack runs as one unprivileged user, which is what the harness requires and
 # what the modules already assume.
