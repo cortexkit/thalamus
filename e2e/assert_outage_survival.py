@@ -243,6 +243,24 @@ def main():
         )
         return 2
     began = time.time()
+
+    # The delivery has to still be OUTSTANDING at the moment the outage begins.
+    #
+    # Between the tool call appearing and the consumer stopping there is a real race, and
+    # delivery often wins it: the drop is accepted in milliseconds, so the outage starts
+    # after the work it was meant to interrupt has already finished. Every later step
+    # still runs, the row is present at the end because it was present at the start, and
+    # the run reports the delivery surviving an outage it never met.
+    #
+    # Refused rather than reported, because the two are indistinguishable afterwards: a
+    # row that arrived early and a row that arrived late look identical in the ledger.
+    if ledger_command_ids() - before:
+        signal_consumer(pid, "-CONT")
+        print(
+            "REFUSED: the delivery completed before the outage began, so nothing was "
+            "interrupted; this run cannot say whether the budget covers an outage"
+        )
+        return 2
     print(f"  reduction called ({sorted(called)}), consumer {pid} stopped behind it")
 
     try:
