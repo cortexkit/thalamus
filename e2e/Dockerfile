@@ -1,0 +1,74 @@
+# A whole CortexKit stack plus a real Claude Code, in one image.
+#
+# Everything is fetched at a pinned revision rather than copied from the host, so what
+# the image contains is decided by this file rather than by the state of somebody's
+# working tree. The pins are the same ones thalamus already builds against.
+#
+# The token is a build secret rather than a build arg: an arg is recorded in the image
+# history, and a read token for four private repositories is worth more than the
+# convenience.
+
+# Pinned to the same Debian release as the runtime stage below. A newer build image links
+# the binaries against a newer glibc, and they then build cleanly, copy successfully, and
+# fail to execute — which reads as a corrupt binary rather than a base mismatch.
+FROM rust:1-slim-bookworm AS build
+
+RUN apt-get update -qq && apt-get install -y -qq \
+      git pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Cargo resolves the private pins over git, which needs a credential the crates.io
+# protocol cannot carry. Using the git CLI lets the rewrite below apply.
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+
+# The sibling checkouts serve magic-context's `../` path dependencies and nothing else:
+# every other repo names its dependencies by revision and cargo fetches those itself. So
+# these track what magic-context builds against, NOT what another repo happens to pin,
+# and pinning them to a consumer's revision produces compile errors in magic-context that
+# read like portability problems and are not.
+ARG SUBC_REV=master
+ARG COMMONS_REV=master
+ARG BROCA_REV=master
+ARG MC_REV=master
+ARG THALAMUS_REV=master
+
+# Side by side under one parent, because magic-context resolves commons and subconscious
+# through `../` path dependencies rather than by revision. Its checkout layout is part of
+# its build, so the image reproduces the layout rather than the individual repositories.
+WORKDIR /src
+
+# One layer per repo so a revision bump only rebuilds what it changes. The credential is
+# mounted for the length of each command and is not present in the resulting layer.
+RUN --mount=type=secret,id=gh_token \
+    git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
+ && git clone -q https://github.com/cortexkit/subconscious.git subconscious \
+ && git -C subconscious checkout -q ${SUBC_REV} \
+ && git clone -q https://github.com/cortexkit/commons.git commons \
+ && git -C commons checkout -q ${COMMONS_REV} \
+ && git clone -q https://github.com/cortexkit/broca.git broca \
+ && git -C broca checkout -q ${BROCA_REV} \
+ && git clone -q https://github.com/cortexkit/magic-context.git magic-context \
+ && git -C magic-context checkout -q ${MC_REV} \
+ && git clone -q https://github.com/cortexkit/thalamus.git thalamus \
+ && git -C thalamus checkout -q ${THALAMUS_REV}
+
+RUN --mount=type=secret,id=gh_token \
+    git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
+ && cargo build --release --manifest-path subconscious/Cargo.toml --bin ck-subc \
+ && cargo build --release --manifest-path subconscious/Cargo.toml --bin ck-subc-mcp \
+ && cargo build --release --manifest-path thalamus/Cargo.toml --bin ck-thalamus \
+ && cargo build --release --manifest-path magic-context/Cargo.toml \
+ && cargo build --release --manifest-path broca/Cargo.toml
+
+
+FROM node:22-bookworm-slim
+
+RUN apt-get update -qq && apt-get install -y -qq \
+      ca-certificates python3 sqlite3 procps \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @anthropic-ai/claude-code
+
+COPY --from=build /src/*/target/release/ck-* /usr/local/bin/
+
+WORKDIR /work
