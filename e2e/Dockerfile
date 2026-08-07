@@ -26,6 +26,16 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # these track what magic-context builds against, NOT what another repo happens to pin,
 # and pinning them to a consumer's revision produces compile errors in magic-context that
 # read like portability problems and are not.
+# A branch name is a moving target that the layer cache treats as a fixed one.
+#
+# The clone runs in a single layer, so a rebuild whose inputs are textually identical is
+# served from cache no matter how far the branch has moved. The build then succeeds,
+# reports every layer cached, and produces an image of whatever the branch pointed at when
+# that layer was first created -- which is indistinguishable from a current image until
+# something looks for a symbol that ought to be in it.
+#
+# Pass a commit for anything under test. `make e2e-image` resolves the local head, so the
+# common case cannot silently reuse a stale layer.
 ARG SUBC_REV=master
 ARG COMMONS_REV=master
 ARG BROCA_REV=master

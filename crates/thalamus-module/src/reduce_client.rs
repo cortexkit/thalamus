@@ -230,7 +230,20 @@ async fn enqueue_one(
                 tokio::time::sleep(retry_delay(attempt)).await;
             }
             Ok(Err(error)) => {
-                trace_giving_up(attempt, &error, started, "the error is not retried");
+                // Two different endings arrive here, and naming the wrong one inverts what
+                // the trace says about the budget: an error that is never retried means the
+                // budget did not apply, while the same arm on the final attempt means the
+                // budget ran out. The guard above sends both this way.
+                trace_giving_up(
+                    attempt,
+                    &error,
+                    started,
+                    if retryable(&error) {
+                        "no attempts remain"
+                    } else {
+                        "the error is not retried"
+                    },
+                );
                 return Err(error.to_string());
             }
             Err(_) if attempt + 1 < MAX_ATTEMPTS => {
