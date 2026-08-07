@@ -71,4 +71,17 @@ RUN npm install -g @anthropic-ai/claude-code
 
 COPY --from=build /src/*/target/release/ck-* /usr/local/bin/
 
-WORKDIR /work
+# The whole stack runs as one unprivileged user, which is what the harness requires and
+# what the modules already assume.
+#
+# The harness refuses to skip permission prompts while running as root, so it cannot be
+# root; and the daemon's connection files carry an authentication token and are written
+# readable only by their owner, so a harness under a different user cannot reach the
+# tools. Sharing one user satisfies both without widening a credential's permissions,
+# and matches how the stack runs outside a container.
+RUN useradd -m -u 1001 ck \
+ && mkdir -p /state /run/ck \
+ && chown -R ck:ck /state /run/ck
+
+USER ck
+WORKDIR /state/work

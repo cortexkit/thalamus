@@ -1,0 +1,62 @@
+{
+  // A hermetic supervisor for the end-to-end image: the four modules a Claude Code
+  // session actually exercises, and nothing else.
+  //
+  // Written fresh rather than trimmed from a working machine's config, because a trimmed
+  // copy carries paths and modules whose purpose is not obvious and which are then kept
+  // out of caution. The credential module is deliberately absent: it is a supervised
+  // module like any other, so leaving it out means no vault routes exist rather than
+  // anything refusing, and a fake provider needs no credential.
+  "version": 1,
+  "port": 8933,
+
+  // Modules receive this in the handshake and open their stores under it. Omitting the
+  // key entirely would leave them with no storage descriptor at all, which is a
+  // different arrangement from an empty one.
+  "storage": { "backend": "sqlite", "data_home": "/state/data" },
+
+  // `reserved` costs nothing and is worth setting wherever identity matters: the daemon
+  // then refuses a handshake for that id whose launch nonce does not match the process
+  // it spawned, so a stray or stale process cannot answer as a module.
+  "modules": {
+    "thalamus": {
+      "program": "/usr/local/bin/ck-thalamus",
+      "reserved": true,
+      "env": {
+        "AIPROXY_LISTEN": "127.0.0.1:8377",
+        // Forward to the fake provider over plain HTTP instead of the real endpoint.
+        // Without this the container would need outbound network and a real credential,
+        // which is most of what this arrangement exists to avoid.
+        "AIPROXY_UPSTREAM_HTTP": "127.0.0.1:8899",
+        "AIPROXY_CAPTURE_DIR": "/state/data/thalamus/aiproxy-dump",
+        "AIPROXY_STATE_DIR": "/state/data/thalamus/aiproxy-state",
+        "AIPROXY_RESPONSE_DUMP_DIR": "/state/data/thalamus/aiproxy-response-dump"
+      }
+    },
+
+    "magic-context": {
+      "program": "/usr/local/bin/ck-mc",
+      "reserved": true
+    },
+
+    // The summariser reaches its model through an ordinary base URL, so pointing it at
+    // the fake provider makes compartment content a fixture rather than whatever a model
+    // happened to write. Under a base URL override the model name is sent verbatim and
+    // no catalog is consulted, so the name only has to be non-empty.
+    "broca": {
+      "program": "/usr/local/bin/ck-broca",
+      "reserved": true,
+      "env": {
+        "BROCA_PROVIDER_BASE_URL": "http://127.0.0.1:8899/v1"
+      }
+    },
+
+    // The harness reaches the ctx_ tools through this shim. Its connection file is
+    // separate from the daemon's own and is named again in the harness's MCP config.
+    "subc-mcp": {
+      "program": "/usr/local/bin/ck-subc-mcp",
+      "reserved": true,
+      "args": ["module", "--connection-file", "/run/ck/subc-mcp-connection.json"]
+    }
+  }
+}
