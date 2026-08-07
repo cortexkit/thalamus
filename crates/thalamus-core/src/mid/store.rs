@@ -456,8 +456,17 @@ impl MidStore {
                     let new_epoch = next_lineage_epoch(epoch, now_ms)?;
                     persist_epoch(conn, session_id, new_epoch, now_ms)?;
                     let key_new = conversation_key(session_id, None, new_epoch);
-                    let fresh =
-                        assign_mids(&[], &[], current, 0).map_err(assign_error_to_sqlite)?;
+                    // Counting on from where the replaced conversation stopped, rather than
+                    // restarting at zero.
+                    //
+                    // The messages are new to this conversation, so they carry no pins and no
+                    // history. But a consumer may carry the replaced conversation's state
+                    // forward, and then it holds coverage expressed in the earlier numbering
+                    // while these messages claim numbers the earlier conversation already
+                    // used. Continuing the count keeps one number meaning one message for as
+                    // long as the session lasts, so the two can be compared at all.
+                    let fresh = assign_mids(&[], &[], current, next_ordinal)
+                        .map_err(assign_error_to_sqlite)?;
                     persist_pins(conn, &key_new, &fresh, now_ms)?;
                     ResolvedLineage {
                         conversation_key: key_new,
@@ -1186,10 +1195,12 @@ mod tests {
         assert!(r.switched, "a non-prefix rewrite must switch");
         assert_eq!(r.epoch, now as u64);
         assert_eq!(r.conversation_key, format!("sid\u{241f}{now}"));
-        // The fresh lineage starts at ordinal 0 (nothing carried from the old one).
+        // The replaced conversation used 0, 1 and 2, so the message replacing them is 3.
+        // Restarting at 0 would give two different messages the same name within one
+        // session, which anything holding the earlier numbering cannot then interpret.
         assert_eq!(
             r.assigned.iter().map(|a| a.ordinal).collect::<Vec<_>>(),
-            vec![0]
+            vec![3]
         );
 
         // The old-key pins are untouched: re-resolving the OLD key (epoch 0, i.e.
@@ -1719,16 +1730,80 @@ mod tests {
             .resolve_and_assign_fps("sid", None, &fps(&["x", "y"]), 2000)
             .unwrap();
         assert!(switched.switched);
-        // "a" returns at index 0 under the NEW key: must mint fresh (ordinal 2 on the
-        // new lineage), never recover the old epoch's ordinal 0 pin from history.
+        // The replaced conversation used 0, 1 and 2, so the two messages replacing them
+        // are 3 and 4.
+        assert_eq!(
+            switched
+                .assigned
+                .iter()
+                .map(|a| a.ordinal)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        // "a" was the replaced conversation's first message and now returns as the third
+        // message of this one. It must be treated as new rather than recovering what it
+        // was called before, since the two conversations share no history.
         let ret = store
             .resolve_and_assign_fps("sid", None, &fps(&["x", "y", "a"]), 2001)
             .unwrap();
         assert!(!ret.switched);
         assert_eq!(
-            ret.assigned[2].ordinal, 2,
+            ret.assigned[2].ordinal, 5,
             "old-epoch content never recovers across a switch"
         );
+        assert_ne!(
+            ret.assigned[2].ordinal, 0,
+            "recovering the replaced conversation's name would carry its history across"
+        );
+    }
+
+    /// A replacement continues the session's numbering instead of restarting it.
+    ///
+    /// Both directions are pinned together because they look like the same rule from
+    /// either side alone: a conversation that replaces another counts on from where that
+    /// one stopped, and a conversation with nothing behind it starts at the beginning.
+    /// Restarting in the first case gives two messages the same name within one session,
+    /// which anything holding the earlier numbering reads as a message it already knows.
+    #[test]
+    fn a_replacement_counts_on_and_a_first_conversation_does_not() {
+        let store = MidStore::from_shared(temp_store("switch-base")).unwrap();
+
+        let first = store
+            .resolve_and_assign_fps("sid", None, &fps(&["a", "b", "c", "d"]), 1000)
+            .unwrap();
+        assert!(!first.switched, "nothing precedes the first conversation");
+        assert_eq!(
+            first.assigned.first().map(|a| a.ordinal),
+            Some(0),
+            "a conversation with nothing behind it starts at the beginning"
+        );
+
+        let replaced = store
+            .resolve_and_assign_fps("sid", None, &fps(&["x", "y"]), 2000)
+            .unwrap();
+        assert!(replaced.switched);
+        assert_eq!(
+            replaced
+                .assigned
+                .iter()
+                .map(|a| a.ordinal)
+                .collect::<Vec<_>>(),
+            vec![4, 5],
+            "four messages were used, so the replacement starts at the fifth"
+        );
+        assert!(
+            replaced.assigned.iter().all(|a| a.ordinal >= 4),
+            "no message may reuse a name the replaced conversation already used"
+        );
+
+        // And a second replacement continues from the first one's end rather than from
+        // the original conversation's, so the numbering never goes backwards however
+        // many times the history is replaced.
+        let again = store
+            .resolve_and_assign_fps("sid", None, &fps(&["p"]), 3000)
+            .unwrap();
+        assert!(again.switched);
+        assert_eq!(again.assigned.first().map(|a| a.ordinal), Some(6));
     }
 
     /// A damaged lineage epoch is refused rather than followed.
