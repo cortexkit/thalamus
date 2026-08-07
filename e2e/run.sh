@@ -20,6 +20,23 @@ cp /e2e/magic-context.jsonc "$XDG_CONFIG_HOME/cortexkit/magic-context.jsonc"
 # and no error to explain why.
 cp /e2e/mcp.jsonc "$XDG_CONFIG_HOME/cortexkit/mcp.jsonc"
 
+# The harness asks two startup questions the first time it sees a directory, and both
+# are menus drawn with cursor positioning rather than plain text, so a driver cannot
+# reliably read them and answering them blind types menu digits into whatever has focus.
+# Recording the answers where the harness keeps them means the questions are never
+# asked, which removes the problem instead of automating around it.
+cat > "$HOME/.claude.json" <<JSON
+{
+  "hasCompletedOnboarding": true,
+  "numStartups": 5,
+  "customApiKeyResponses": { "approved": ["fake"], "rejected": [] },
+  "bypassPermissionsModeAccepted": true,
+  "projects": {
+    "/state/work": { "hasTrustDialogAccepted": true, "projectOnboardingSeenCount": 5 }
+  }
+}
+JSON
+
 # The provider the whole stack talks to. Both the harness and the summariser reach it,
 # by different routes and in different wire shapes.
 mkdir -p /state/fake
