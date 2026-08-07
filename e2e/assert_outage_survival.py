@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Drive a reduction across a peer outage and report whether it survived.
+
+The retry budget is a claim about elapsed time: a delivery keeps trying for long enough
+that a consumer restarting does not lose the work. Nothing but a real outage tests that
+claim. A test can only assert arithmetic over the constants, which stays true if the
+retrying stops working at all.
+
+WHAT THE OUTAGE LENGTH DOES AND DOES NOT CONTROL, measured rather than assumed: the
+supervisor notices an unresponsive module and replaces it about eighty seconds later,
+whichever way the outage was induced. So asking for a longer outage does not hold the
+service away for longer -- past roughly that point a REPLACEMENT answers, and the
+delivery lands however long the request was for. This script therefore measures whether
+a delivery survives A PEER BEING REPLACED, which is the outage that actually happens in
+operation, and it CANNOT reach budget exhaustion by asking for more seconds.
+
+A consequence worth stating, because it makes one intuitive experiment meaningless: an
+outage "too long to survive" cannot be produced this way. Exhausting the budget needs
+the supervisor's healing suppressed, not a bigger number.
+
+Reads its verdict from the consumer's durable ledger rather than from delivery counters,
+since a counter reports what this process believes it did and the ledger records what
+arrived.
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+LEDGER = "/state/data/cortexkit/magic-context/store.db"
+
+
+def ledger_command_ids():
+    """The command ids the consumer has durably accepted."""
+    if not os.path.exists(LEDGER):
+        return set()
+    con = sqlite3.connect(f"file:{LEDGER}?mode=ro", uri=True)
+    try:
+        return {row[0] for row in con.execute("select command_id from mc_reduce_command_ledger")}
+    finally:
+        con.close()
+
+
+def calls_on_the_wire():
+    """Reduction tool-use ids the provider was asked for, read from its own log."""
+    log = "/state/fake/requests.jsonl"
+    if not os.path.exists(log):
+        return set()
+    found = set()
+    with open(log) as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("reduce_tool_use_id"):
+                found.add(row["reduce_tool_use_id"])
+    return found
+
+
+def interception_count():
+    """How many reduction calls this gateway has collected from responses."""
+    out = subprocess.run(
+        [
+            "subc-query",
+            "/run/ck/subc-connection.json",
+            "management",
+            "thalamus",
+            json.dumps({"method": "proxy.status"}),
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout
+    try:
+        return int(json.loads(out).get("ctx_reduce", {}).get("intercepted", 0))
+    except (ValueError, TypeError):
+        return 0
+
+
+def intercepted_since(baseline):
+    return interception_count() > baseline
+
+
+def consumer_pid():
+    """The live consumer process, confirmed to exist at the moment it is returned.
+
+    A process name lookup can return a pid that has since exited: modules are restarted
+    by their supervisor, and a stale pid signals nothing while every later step behaves
+    as though the outage began.
+    """
+    out = subprocess.run(
+        ["pgrep", "-f", "ck-mc --subc"], capture_output=True, text=True
+    ).stdout.split()
+    for candidate in out:
+        if os.path.exists(f"/proc/{candidate}"):
+            return int(candidate)
+    return None
+
+
+def process_state(pid):
+    """The kernel's single-letter run state for `pid`, or None if it is gone."""
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def signal_consumer(pid, sig):
+    subprocess.run(["kill", sig, str(pid)], check=False)
+
+
+def suspend_and_confirm(pid):
+    """Suspend the consumer and confirm the kernel actually stopped it.
+
+    Sending the signal is not the same as the outage existing. If it fails, or the
+    process exits first, every later step still runs and the result reads as an outage
+    the delivery survived -- which is exactly the reading this script exists to produce,
+    arrived at without an outage.
+    """
+    signal_consumer(pid, "-STOP")
+    for _ in range(20):
+        if process_state(pid) == "T":
+            return True
+        time.sleep(0.1)
+    return False
+
+
+CONTROL = os.environ.get("FAKE_CONTROL", "/state/fake/control.json")
+
+
+def arm_reduction(drop, turn):
+    """Ask the running provider to call the reduction tool, without restarting it.
+
+    Written to the file it re-reads rather than passed as environment, because it was
+    started before this script and its environment is fixed. Passing it here would arm
+    nothing, the drive would call no reduction, and an outage arm would then report the
+    reduction lost -- confirming a failure that never had a subject.
+    """
+    os.makedirs(os.path.dirname(CONTROL), exist_ok=True)
+    with open(CONTROL, "w") as handle:
+        json.dump({"reduce_drop": drop, "reduce_turn": turn}, handle)
+
+
+def disarm_reduction():
+    if os.path.exists(CONTROL):
+        os.remove(CONTROL)
+
+
+def drive(turns, corpus):
+    return subprocess.run(
+        [sys.executable, "/e2e/drive.py", "--turns", str(turns), "--corpus", corpus],
+        capture_output=True,
+        text=True,
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--outage-secs", type=int, required=True)
+    ap.add_argument("--corpus", default="/corpus")
+    ap.add_argument("--drop", default="3")
+    ap.add_argument("--turns", type=int, default=6)
+    ap.add_argument(
+        "--reduce-turn",
+        type=int,
+        default=4,
+        help="the turn to call the reduction on; must be late enough that interception "
+        "can arm, which the opening passes of a session cannot",
+    )
+    ap.add_argument(
+        "--expect",
+        choices=["survives", "lost"],
+        required=True,
+        help="what this outage should produce. `lost` cannot be reached by a longer "
+        "outage, since the supervisor replaces an unresponsive peer and the "
+        "replacement answers; it needs that healing suppressed",
+    )
+    args = ap.parse_args()
+
+    pid = consumer_pid()
+    if pid is None:
+        print("REFUSED: the consumer is not running, so there is no outage to induce")
+        return 2
+
+    before = ledger_command_ids()
+    interceptions_before = interception_count()
+    print(f"  ledger rows before: {len(before)}")
+
+    # Called on a later turn of a longer session, not on the first turn of a short one.
+    # A session's opening passes deliberately cannot arm interception, so a reduction
+    # called there is never collected: nothing is queued, nothing can be lost to an
+    # outage, and the run reports a loss whose subject never existed.
+    arm_reduction(args.drop, turn=args.reduce_turn)
+
+    # The outage has to begin AFTER the request is served and BEFORE the delivery behind
+    # it is attempted, which is a narrower window than it first appears.
+    #
+    # Suspending the consumer first does not work, and the reason is worth stating: with
+    # the consumer unreachable the transform is unavailable, the pass falls back to the
+    # guidance that cannot arm interception, and the reduction is never collected at all.
+    # Nothing is queued, so nothing can be lost, and the run reports a loss that had no
+    # subject.
+    #
+    # The trigger is the provider's own log. It records the tool call as it streams it,
+    # which is strictly before the harness finishes reading the response and therefore
+    # before the gateway collects the call at the end of it.
+    seen_before = calls_on_the_wire()
+    driver = subprocess.Popen(
+        [sys.executable, "/e2e/drive.py", "--turns", str(args.turns), "--corpus", args.corpus],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    called = set()
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        called = calls_on_the_wire() - seen_before
+        if called:
+            break
+        if driver.poll() is not None:
+            break
+        time.sleep(0.02)
+
+    disarm_reduction()
+    if not called:
+        driver.wait(timeout=60)
+        print("REFUSED: no reduction call on the wire, so there was nothing to lose")
+        return 2
+
+    if not suspend_and_confirm(pid):
+        print(
+            f"REFUSED: the consumer ({pid}) did not stop, so there was no outage; "
+            f"its state is {process_state(pid)!r}"
+        )
+        return 2
+    began = time.time()
+    print(f"  reduction called ({sorted(called)}), consumer {pid} stopped behind it")
+
+    try:
+        driver.wait(timeout=180)
+    except subprocess.TimeoutExpired:
+        driver.kill()
+
+    remaining = args.outage_secs - (time.time() - began)
+    if remaining > 0:
+        time.sleep(remaining)
+    held = time.time() - began
+    signal_consumer(pid, "-CONT")
+    if process_state(pid) == "T":
+        print(f"REFUSED: the consumer ({pid}) did not resume, so nothing could arrive")
+        return 2
+    print(f"  consumer resumed after {held:.0f}s stopped")
+
+    # Long enough for a delivery still inside its budget to land, and to notice one
+    # that has given up.
+    time.sleep(20)
+
+    # A call that was never COLLECTED cannot be lost by delivery, and its absence from
+    # the ledger would otherwise read as a delivery failure.
+    if not intercepted_since(interceptions_before):
+        print(
+            "REFUSED: the reduction was called but never collected, so delivery was "
+            "never involved; drive more turns before the call, or call it later"
+        )
+        return 2
+
+    after = ledger_command_ids()
+    arrived = after - before
+    print(f"  ledger rows after:  {len(after)}  (new: {sorted(arrived)})")
+
+    survived = bool(arrived)
+    expected_survival = args.expect == "survives"
+    if survived == expected_survival:
+        print(f"PASS: the reduction {'survived' if survived else 'was lost'}, as expected")
+        return 0
+
+    if expected_survival:
+        print(
+            f"FAIL: nothing reached the ledger across a {args.outage_secs}s outage, "
+            "so the budget did not cover it"
+        )
+        return 1
+
+    print(
+        f"INCONCLUSIVE: the reduction survived a {args.outage_secs}s outage. A longer "
+        "request does not mean a longer absence -- the supervisor replaces an "
+        "unresponsive peer and the replacement answers -- so this arm cannot show loss "
+        "without that healing suppressed, and says so rather than reporting a defect"
+    )
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

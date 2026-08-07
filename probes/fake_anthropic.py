@@ -46,6 +46,29 @@ LOG = os.environ.get("FAKE_LOG", "/tmp/fake-anthropic/requests.jsonl")
 # leaves nothing whose fate can be followed.
 REDUCE_DROP = os.environ.get("FAKE_REDUCE_DROP", "")
 REDUCE_TURN = int(os.environ.get("FAKE_REDUCE_TURN", "0"))
+# An optional file holding the same two settings, re-read on every request.
+#
+# The environment is fixed when this process starts, and it is usually started by the
+# same script that starts everything else, so a test written later cannot arm the
+# reduction without restarting it. Restarting would reset the per-session usage this
+# process reports, which is what drives the harness toward compacting, so a test of what
+# happens after a reduction would silently also be a test on a rewound conversation.
+CONTROL = os.environ.get("FAKE_CONTROL", "")
+
+
+def reduce_settings():
+    """The drop argument and turn to call the reduction tool on, control file winning."""
+    if CONTROL and os.path.exists(CONTROL):
+        try:
+            with open(CONTROL) as handle:
+                control = json.load(handle)
+            return str(control.get("reduce_drop", "")), int(control.get("reduce_turn", 0))
+        except (OSError, ValueError):
+            # A malformed control file leaves the process as it was started rather than
+            # silently disarming it, so a typo cannot look like a reduction that was
+            # called and lost.
+            pass
+    return REDUCE_DROP, REDUCE_TURN
 # The summariser's consumer parses this into compartments and requires the structure
 # below: prose is accepted by the transport and then discarded, leaving compartments that
 # exist with empty bodies, which reads as the summariser having run and produced nothing.
@@ -162,23 +185,36 @@ class Handler(BaseHTTPRequestHandler):
         # a tool result, which arrives as another request; replying to that with the same
         # call again produces an unbounded loop that looks like a working drive until the
         # ledger is counted.
+        reduce_drop, reduce_turn = reduce_settings()
         reduce_name = None
         if (
-            REDUCE_DROP
+            reduce_drop
             and not _newest_is_tool_result(msgs)
-            and (not REDUCE_TURN or seen == REDUCE_TURN)
+            and (not reduce_turn or seen == reduce_turn)
         ):
             reduce_name = _reduce_tool_name(req)
         if reduce_name:
+            tool_use_id = f"toolu_red{turn:05d}"
+            # Recorded here rather than left to be inferred from the conversation, so a
+            # test can tell "the reduction was called and did not arrive" from "no
+            # reduction was ever called". Those need opposite reactions and look
+            # identical downstream, since both leave the consumer's ledger unchanged.
+            with open(LOG, "a") as fh:
+                fh.write(json.dumps({
+                    "at_ms": int(time.time() * 1000),
+                    "kind": "reduce_call",
+                    "reduce_tool_use_id": tool_use_id,
+                    "drop": reduce_drop,
+                }) + "\n")
             w.write(sse("content_block_start", {
                 "type": "content_block_start", "index": 0,
-                "content_block": {"type": "tool_use", "id": f"toolu_red{turn:05d}",
+                "content_block": {"type": "tool_use", "id": tool_use_id,
                                   "name": reduce_name, "input": {}}}))
             w.write(sse("ping", {"type": "ping"}))
             w.write(sse("content_block_delta", {
                 "type": "content_block_delta", "index": 0,
                 "delta": {"type": "input_json_delta",
-                          "partial_json": json.dumps({"drop": REDUCE_DROP})}}))
+                          "partial_json": json.dumps({"drop": reduce_drop})}}))
             w.write(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
             w.write(sse("message_delta", {
                 "type": "message_delta",
