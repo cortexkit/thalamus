@@ -1921,7 +1921,7 @@ mod tests {
             }
         }
 
-        std::env::set_var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
+        let _timeout_setting = EnvSetting::set(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_port = listener.local_addr().unwrap().port();
@@ -2015,7 +2015,7 @@ mod tests {
         assert!(successor.ticket().idle_at_begin);
         assert_eq!(successor.ticket().prev_clean_completed_at_ms, None);
         let _ = fs::remove_dir_all(capture_dir);
-        std::env::remove_var(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV);
+
     }
 
     #[tokio::test]
@@ -2455,6 +2455,64 @@ mod tests {
 
     static ANSWER_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    const ANSWER_COMPACTION_ENV: &str = "AIPROXY_ANSWER_COMPACTION";
+
+    /// Sets a process-wide setting for one test, restoring whatever was there before.
+    ///
+    /// Every such setting is shared by the whole process while tests run in parallel, so a
+    /// test that writes one without holding a lock can change the premise of a test running
+    /// beside it. The failure surfaces in the OTHER test, describing a mechanism that did
+    /// not break, and it appears only in the combinations that happen to overlap.
+    ///
+    /// One lock covers all of them rather than one lock each. These settings are rare and
+    /// the tests using them are few, so the contention costs nothing measurable, and a
+    /// single guard is one decision to make correctly instead of one per setting.
+    struct EnvSetting {
+        name: &'static str,
+        previous: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvSetting {
+        fn set(name: &'static str, value: &str) -> Self {
+            Self::apply(name, Some(value))
+        }
+
+        /// Holds a setting UNSET for the duration, which is not the same as leaving it
+        /// alone: a test asserting default behaviour needs the default to actually be in
+        /// force, whatever the surrounding run happened to leave behind.
+        fn cleared(name: &'static str) -> Self {
+            Self::apply(name, None)
+        }
+
+        fn apply(name: &'static str, value: Option<&str>) -> Self {
+            let lock = ANSWER_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = std::env::var(name).ok();
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            Self {
+                name,
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvSetting {
+        fn drop(&mut self) {
+            // Restoring the prior value rather than clearing, so a test cannot silently
+            // erase a setting the surrounding run depends on.
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
     /// Sets the answer-locally capability for one test and restores it on drop.
     ///
     /// The capability is read from the environment, which is process-wide, so tests that
@@ -2462,31 +2520,74 @@ mod tests {
     /// what keeps a FAILING test from leaking the setting into the next one and making a
     /// single defect look like three.
     struct AnswerCapability {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _setting: EnvSetting,
     }
 
     impl AnswerCapability {
         fn enabled() -> Self {
-            let lock = ANSWER_ENV_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::env::set_var("AIPROXY_ANSWER_COMPACTION", "1");
-            Self { _lock: lock }
+            Self {
+                _setting: EnvSetting::set(ANSWER_COMPACTION_ENV, "1"),
+            }
         }
 
         fn disabled() -> Self {
-            let lock = ANSWER_ENV_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::env::remove_var("AIPROXY_ANSWER_COMPACTION");
-            Self { _lock: lock }
+            Self {
+                _setting: EnvSetting::cleared(ANSWER_COMPACTION_ENV),
+            }
         }
     }
 
-    impl Drop for AnswerCapability {
-        fn drop(&mut self) {
-            std::env::remove_var("AIPROXY_ANSWER_COMPACTION");
+    /// The guard puts back what it found, rather than clearing.
+    ///
+    /// Restoring is the whole reason it exists, and nothing else in the suite would notice
+    /// if it stopped: a test that clears on the way out still passes, and so does every
+    /// test around it, until one of them is run in an environment where the setting was
+    /// deliberately set and silently loses it.
+    ///
+    /// Both directions are checked, because they fail differently. A value that was there
+    /// must come back, and a value that was NOT there must not be invented.
+    #[test]
+    fn a_held_setting_is_put_back_as_it_was() {
+        const NAME: &str = "AIPROXY_TEST_ENV_GUARD";
+
+        std::env::set_var(NAME, "original");
+        {
+            let _held = EnvSetting::set(NAME, "borrowed");
+            assert_eq!(
+                std::env::var(NAME).as_deref(),
+                Ok("borrowed"),
+                "the guard did not take effect, so restoring it proves nothing"
+            );
         }
+        assert_eq!(
+            std::env::var(NAME).as_deref(),
+            Ok("original"),
+            "a setting that was already present was not put back"
+        );
+
+        std::env::remove_var(NAME);
+        {
+            let _held = EnvSetting::set(NAME, "borrowed");
+        }
+        assert!(
+            std::env::var(NAME).is_err(),
+            "a setting that was absent before was left behind afterwards"
+        );
+
+        std::env::set_var(NAME, "original");
+        {
+            let _held = EnvSetting::cleared(NAME);
+            assert!(
+                std::env::var(NAME).is_err(),
+                "clearing did not take effect, so the default was never actually in force"
+            );
+        }
+        assert_eq!(
+            std::env::var(NAME).as_deref(),
+            Ok("original"),
+            "a setting held cleared was not put back afterwards"
+        );
+        std::env::remove_var(NAME);
     }
 
     /// An upstream that records whether it was called at all.
@@ -3188,7 +3289,7 @@ data: {"type":"message_stop"}
 
     #[tokio::test]
     async fn connection_semaphore_limits_concurrent_handlers() {
-        std::env::set_var(MAX_CONCURRENT_CONNECTIONS_ENV, "1");
+        let _connections_setting = EnvSetting::set(MAX_CONCURRENT_CONNECTIONS_ENV, "1");
         let sem = default_connection_semaphore();
         let permit1 = sem.clone().acquire_owned().await.unwrap();
         let wait =
@@ -3198,7 +3299,6 @@ data: {"type":"message_stop"}
             "second connection should wait on the semaphore"
         );
         drop(permit1);
-        std::env::remove_var(MAX_CONCURRENT_CONNECTIONS_ENV);
     }
 
     #[derive(Default)]
