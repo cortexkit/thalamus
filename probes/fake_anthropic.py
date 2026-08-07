@@ -27,6 +27,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 USAGE_STEP = int(os.environ.get("FAKE_USAGE_STEP", "0"))
 CEILING = int(os.environ.get("FAKE_USAGE_CEILING", "150000"))
 LOG = os.environ.get("FAKE_LOG", "/tmp/fake-anthropic/requests.jsonl")
+# Carries the message count it was built from, so a test can distinguish a summary of
+# one span from a summary of another and a stale one cannot pass as fresh.
+SUMMARY_TEXT = os.environ.get(
+    "FAKE_SUMMARY", "Fake summary of {n} messages. Deterministic test content."
+)
 
 # Counted per conversation rather than per process: the harness compares its total
 # against a window, so a counter shared across sessions would report a new session as
@@ -59,6 +64,13 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(raw)
         except ValueError:
             req = {}
+
+        # The summariser reaches its model through a different wire family than the
+        # harness does, so one fake serves both only by answering both shapes: the
+        # harness streams events from /v1/messages, the summariser posts and reads one
+        # JSON body from /chat/completions.
+        if self.path.rstrip("/").endswith("/chat/completions"):
+            return self._chat_completion(req)
 
         msgs = req.get("messages") or []
         state["turns"] += 1
@@ -131,6 +143,47 @@ class _Chunked:
     def close(self):
         self.raw.write(b"0\r\n\r\n")
         self.raw.flush()
+
+
+def _chat_completion(self, req):
+    """Answer the summariser in the OpenAI-Chat shape, non-streaming.
+
+    The text is derived from the request rather than fixed, so a test can tell which
+    span a summary was built from and a stale summary cannot pass as a fresh one.
+    """
+    msgs = req.get("messages") or []
+    marker = f"{len(msgs)}"
+    body = json.dumps({
+        "id": "chatcmpl-fake",
+        "object": "chat.completion",
+        "model": req.get("model", "fake"),
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": SUMMARY_TEXT.replace("{n}", marker),
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+    }).encode()
+
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps({
+            "at_ms": int(time.time() * 1000),
+            "kind": "chat_completion",
+            "messages": len(msgs),
+            "bytes": len(body),
+        }) + "\n")
+
+    self.send_response(200)
+    self.send_header("content-type", "application/json")
+    self.send_header("content-length", str(len(body)))
+    self.end_headers()
+    self.wfile.write(body)
+
+
+Handler._chat_completion = _chat_completion
 
 
 def _blocks(m):
