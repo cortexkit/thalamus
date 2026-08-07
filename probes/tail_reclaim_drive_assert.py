@@ -1255,6 +1255,31 @@ def sent_requests(state_dir):
     return out
 
 
+def compaction_exchanges_since(captures, since_epoch):
+    """The exchanges in `captures` that carry a summary request, written since `since_epoch`.
+
+    Used to tell "no descent because nothing was replaced" apart from "no descent
+    because the replacement went unreported". Those need opposite reactions, and the
+    wire alone cannot distinguish them.
+    """
+    if not os.path.isdir(captures):
+        return []
+    found = []
+    seen = {name.split("-", 1)[0] for name in os.listdir(captures) if "-" in name}
+    for exchange in sorted(int(e) for e in seen if e.isdigit()):
+        path = os.path.join(captures, f"{exchange}-req-body")
+        if not os.path.exists(path) or os.path.getmtime(path) < since_epoch:
+            continue
+        try:
+            with open(path) as handle:
+                request = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if is_compaction_body(request):
+            found.append(exchange)
+    return found
+
+
 def cmd_descent(args):
     """Assert what the gateway told the context service about a replaced conversation.
 
@@ -1289,11 +1314,30 @@ def cmd_descent(args):
     carrying = [
         (path, body) for path, body in following if body.get("lineage_switched") is True
     ]
+
+    # Absent descent only means something once a summary request has been seen. A run
+    # where the harness never compacted has nothing to descend from, so calling that a
+    # failure would send a reader hunting a defect that cannot exist, and would do it on
+    # exactly the quiet runs where nothing went wrong.
+    if not carrying:
+        compactions = compaction_exchanges_since(args.captures, float(args.since))
+        if not compactions:
+            skipped(
+                "a request reported replacing an earlier conversation",
+                f"{len(following)} request(s) were sent and none of them was a summary "
+                "request, so no history was replaced and there is nothing to report; "
+                "drive a compaction before asserting a descent",
+            )
+            return
+        print(
+            f"  INFO  {len(compactions)} summary request(s) in range: {compactions}"
+        )
+
     if not check(
         bool(carrying),
         "a request reported replacing an earlier conversation",
-        f"{len(following)} request(s) were sent and none carried lineage_switched; "
-        "either the history was not replaced or the replacement went unreported",
+        f"{len(following)} request(s) were sent and none carried lineage_switched, "
+        "though the harness did ask for a summary; the replacement went unreported",
     ):
         return
 
