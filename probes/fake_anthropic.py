@@ -38,9 +38,14 @@ CEILING = int(os.environ.get("FAKE_USAGE_CEILING", "150000"))
 # only to turn a request's size into a plausible token count.
 BYTES_PER_TOKEN = 5.5
 LOG = os.environ.get("FAKE_LOG", "/tmp/fake-anthropic/requests.jsonl")
-# When set, every reply calls the reduction tool with this argument instead of answering.
+# When set, a reply calls the reduction tool with this argument instead of answering.
 # Waiting for a model to choose to reduce makes the path untestable on demand.
+#
+# FAKE_REDUCE_TURN limits it to one turn, which is what a test of what happens AFTER a
+# drop needs: calling on every turn buries the one command under later duplicates and
+# leaves nothing whose fate can be followed.
 REDUCE_DROP = os.environ.get("FAKE_REDUCE_DROP", "")
+REDUCE_TURN = int(os.environ.get("FAKE_REDUCE_TURN", "0"))
 # The summariser's consumer parses this into compartments and requires the structure
 # below: prose is accepted by the transport and then discarded, leaving compartments that
 # exist with empty bodies, which reads as the summariser having run and produced nothing.
@@ -158,7 +163,11 @@ class Handler(BaseHTTPRequestHandler):
         # call again produces an unbounded loop that looks like a working drive until the
         # ledger is counted.
         reduce_name = None
-        if REDUCE_DROP and not _newest_is_tool_result(msgs):
+        if (
+            REDUCE_DROP
+            and not _newest_is_tool_result(msgs)
+            and (not REDUCE_TURN or seen == REDUCE_TURN)
+        ):
             reduce_name = _reduce_tool_name(req)
         if reduce_name:
             w.write(sse("content_block_start", {
