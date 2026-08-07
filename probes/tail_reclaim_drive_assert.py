@@ -1294,6 +1294,18 @@ def cmd_descent(args):
         if os.path.getmtime(path) >= float(args.since)
     ]
 
+    # A conversation the run is not driving can still send: an unacknowledged descent
+    # stays outstanding and re-offers itself on any pass of the conversation it belongs
+    # to. Selecting by time alone excludes those only for as long as nobody touches that
+    # conversation, which is a circumstance rather than a property, and the reading it
+    # produces is true about the wrong subject.
+    if args.session:
+        following = [
+            (path, body)
+            for path, body in following
+            if str(body.get("session_id", "")).split("\u241f")[0] == args.session
+        ]
+
     if not sent:
         skipped(
             "the gateway recorded what it sent",
@@ -1640,6 +1652,12 @@ def main():
         action="store_true",
         help="require the descent to report that a summary request explained it; omit "
         "for the rewind and restart-window legs, where it must NOT",
+    )
+    descent.add_argument(
+        "--session",
+        help="the conversation being driven. An earlier conversation's descent can "
+        "still be outstanding and re-offer itself at any time, so without this the "
+        "run reports on whichever descent it happens to find",
     )
     descent.set_defaults(func=cmd_descent, needs_disk=True)
 
