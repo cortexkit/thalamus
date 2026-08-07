@@ -2707,6 +2707,13 @@ mod tests {
     /// of the conversation rather than the harness's own history. Neither leaves a trace,
     /// so this asserts the absence directly: the transform is never invoked, and the
     /// request reaches the provider exactly as it arrived.
+    ///
+    /// Reaching the provider is only the expected outcome while answering locally is off,
+    /// and that capability is read from the environment, which the whole process shares.
+    /// Holding it off for the duration is therefore part of the fixture rather than a
+    /// precaution: without it a neighbouring test can switch the capability on midway, the
+    /// request is answered here instead of forwarded, and the resulting failure describes a
+    /// bypass that did not break.
     #[tokio::test]
     async fn a_request_to_summarise_the_conversation_bypasses_the_transform() {
         use crate::{
@@ -2717,6 +2724,8 @@ mod tests {
         use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _capability = AnswerCapability::disabled();
 
         type RecordedExchange = Arc<StdMutex<Option<Vec<u8>>>>;
 
