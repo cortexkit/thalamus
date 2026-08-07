@@ -11,7 +11,18 @@ use thalamus_core::{ReduceCall, ReduceQueueError, ReduceSink, ReduceStats};
 use tokio::sync::mpsc;
 
 const REDUCE_QUEUE_CAPACITY: usize = 1024;
-const MAX_ATTEMPTS: usize = 3;
+/// Attempts per call, spread over minutes rather than seconds by [`retry_delay`].
+///
+/// The outage this exists for is a peer module restarting, which routinely outlives a
+/// budget measured in seconds. Delivery holds nothing durable, so a call that exhausts its
+/// attempts is discarded and the reduction the agent asked for silently never happens.
+/// Widening the budget is what makes an ordinary restart survivable without giving the
+/// queue a disk.
+///
+/// Repeating an attempt is safe because every one carries the same command identifier,
+/// which the consumer treats as the command's durable identity: a redelivery of one that
+/// already landed is recognised rather than applied a second time.
+const MAX_ATTEMPTS: usize = 10;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const METHOD: &str = "agent_drops.append";
 
@@ -206,11 +217,18 @@ fn retryable_module_code(code: &str) -> bool {
     )
 }
 
+/// How long to wait before the next attempt, doubling and then holding at a ceiling.
+///
+/// The early waits are short because the common recovery is immediate. The later ones are
+/// long because an outage that reaches them is a process coming back, which takes as long
+/// as it takes and is not hurried by asking again sooner. The ceiling matters as much as
+/// the growth: without it a large attempt number waits effectively forever, and the calls
+/// queued behind this one wait with it.
 fn retry_delay(attempt: usize) -> Duration {
-    match attempt {
-        0 => Duration::from_millis(100),
-        _ => Duration::from_millis(250),
-    }
+    const BASE_MS: u64 = 250;
+    const CEILING: Duration = Duration::from_secs(60);
+    let doubled = BASE_MS.saturating_mul(1u64 << attempt.min(16));
+    Duration::from_millis(doubled).min(CEILING)
 }
 
 #[cfg(test)]
@@ -282,6 +300,56 @@ mod tests {
         );
     }
     use super::*;
+
+    /// The budget outlasts a peer module restarting, and still ends.
+    ///
+    /// Both bounds carry a cost, which is why neither is left implicit. Too short and a
+    /// call is discarded for an outage that was always going to end, losing a reduction the
+    /// agent believes is queued. Too long and the calls behind it wait through an outage
+    /// that is not going to end, since deliveries are drained one at a time.
+    #[test]
+    fn the_retry_budget_outlasts_a_restart_and_still_ends() {
+        let waiting: Duration = (0..MAX_ATTEMPTS - 1).map(retry_delay).sum();
+        let worst_case = waiting + ATTEMPT_TIMEOUT * MAX_ATTEMPTS as u32;
+
+        assert!(
+            waiting >= Duration::from_secs(90),
+            "too short to outlast a module restart: {waiting:?}"
+        );
+        assert!(
+            worst_case <= Duration::from_secs(300),
+            "one undeliverable call holds every call behind it for {worst_case:?}"
+        );
+    }
+
+    /// Waits grow and then stop growing, so neither end of the budget is accidental.
+    ///
+    /// Without the ceiling the doubling reaches hours, and the queue behind a single
+    /// undeliverable call stops for that long while every surface still reports health.
+    #[test]
+    fn retry_delays_grow_to_a_ceiling() {
+        assert!(
+            retry_delay(0) < Duration::from_secs(1),
+            "the first retry should be prompt, since the common recovery is immediate"
+        );
+        for attempt in 0..MAX_ATTEMPTS {
+            assert!(
+                retry_delay(attempt) <= retry_delay(attempt + 1),
+                "the wait shrank between attempts {attempt} and {}",
+                attempt + 1
+            );
+        }
+        assert_eq!(
+            retry_delay(40),
+            retry_delay(41),
+            "the wait never stops growing, so a large attempt number waits without bound"
+        );
+        assert!(
+            retry_delay(usize::MAX) <= Duration::from_secs(60),
+            "the ceiling does not hold: {:?}",
+            retry_delay(usize::MAX)
+        );
+    }
 
     #[test]
     fn retry_codes_are_narrow_and_explicit() {
