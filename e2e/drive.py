@@ -9,6 +9,7 @@ Prompts are sent one at a time and each reply is waited for, because the harness
 input while it is still answering and would otherwise interleave turns.
 """
 import argparse
+import glob
 import json
 import os
 import pty
@@ -55,7 +56,16 @@ class Session:
         return out
 
     def send(self, text):
-        os.write(self.fd, text.encode() + b"\r")
+        """Type text, then submit it as a separate keystroke.
+
+        The harness treats a burst of input arriving in one read as pasted content, and a
+        newline inside pasted content is a line break rather than a submit. Sending the
+        two together works for short prompts and silently stops working as they grow: the
+        text appears in the input box, the driver moves on, and the turn is never sent.
+        """
+        os.write(self.fd, text.encode())
+        time.sleep(0.3)
+        os.write(self.fd, b"\r")
 
     def close(self):
         try:
@@ -73,6 +83,12 @@ def clean(raw):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--turns", type=int, default=12)
+    ap.add_argument(
+        "--corpus",
+        default="",
+        help="directory of files to have the harness read, one per turn, to grow the "
+        "conversation by tool results rather than by typed input",
+    )
     ap.add_argument("--gateway", default="http://127.0.0.1:8377")
     ap.add_argument("--mcp-config", default="/e2e/mcp.json")
     ap.add_argument("--model", default="sonnet")
@@ -124,15 +140,36 @@ def main():
             s.close()
             return 2
 
+    # Conversations grow by what TOOLS return, not by what is typed. A turn of typed text
+    # large enough to matter cannot be delivered anyway: a terminal accepts input a
+    # keystroke at a time, so the harness is still receiving one prompt while the driver
+    # believes it has sent the next.
+    #
+    # So each turn asks for a file to be read. The reply is small, the tool result is
+    # large, and the conversation grows the way a working session's does.
+    corpus = sorted(glob.glob(os.path.join(args.corpus, "*"))) if args.corpus else []
+
     sent = 0
     for i in range(args.turns):
-        prompt = f"Turn {i + 1}: reply with the single word ok."
+        if corpus:
+            target = corpus[i % len(corpus)]
+            prompt = f"Read {target} in full and reply with only the word ok."
+        else:
+            prompt = f"Turn {i + 1}: reply with the single word ok."
         s.send(prompt)
         out = clean(s.read_until_idle(120))
         transcript.write(f"\n--- turn {i + 1} ---\n{out}")
         transcript.flush()
         sent += 1
         print(f"  turn {i + 1}: {len(out)} bytes")
+        # A turn that produced no visible reply did not reach the model. Counting it as
+        # sent is how every earlier version of this driver reported a full run while the
+        # gateway recorded nothing.
+        if len(out) < 40:
+            print(f"  turn {i + 1} produced no reply; the harness did not send it",
+                  file=sys.stderr)
+            s.close()
+            return 2
         if "Context limit reached" in out:
             print("  harness refused to send; stopping")
             break

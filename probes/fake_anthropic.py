@@ -24,13 +24,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Grows by this much per turn, so the harness's own accounting crosses its limit on a
 # predictable turn rather than whenever real text happens to add up.
+#
+# A step alone cannot drive a conversation THROUGH a compaction, only up to one: it keeps
+# climbing after the harness has discarded its history, so the next request is small and
+# still reported as over the limit, and the harness compacts again immediately. Set
+# FAKE_USAGE_INFLATE instead to report a multiple of what was actually sent, which falls
+# when a compaction shortens the conversation the way a real provider's count does.
 USAGE_STEP = int(os.environ.get("FAKE_USAGE_STEP", "0"))
+INFLATE = float(os.environ.get("FAKE_USAGE_INFLATE", "0"))
 CEILING = int(os.environ.get("FAKE_USAGE_CEILING", "150000"))
+
+# Bytes per token, measured against a real provider's own counts on this traffic. Used
+# only to turn a request's size into a plausible token count.
+BYTES_PER_TOKEN = 5.5
 LOG = os.environ.get("FAKE_LOG", "/tmp/fake-anthropic/requests.jsonl")
-# Carries the message count it was built from, so a test can distinguish a summary of
-# one span from a summary of another and a stale one cannot pass as fresh.
+# The summariser's consumer parses this into compartments and requires the structure
+# below: prose is accepted by the transport and then discarded, leaving compartments that
+# exist with empty bodies, which reads as the summariser having run and produced nothing.
+#
+# `{n}` carries the message count the summary was built from, so a test can distinguish a
+# summary of one span from a summary of another and a stale one cannot pass as fresh.
+# `{end}` closes the covered range, and the marker after it states where unprocessed
+# history resumes.
 SUMMARY_TEXT = os.environ.get(
-    "FAKE_SUMMARY", "Fake summary of {n} messages. Deterministic test content."
+    "FAKE_SUMMARY",
+    '<output><compartments>'
+    '<compartment start="0" end="{end}" title="Fake summary of {n} messages" '
+    'episode_type="feature" importance="50">'
+    "<p1>Fake summary of {n} messages. Deterministic test content, long form.</p1>"
+    "<p2>Fake summary of {n} messages, short form.</p2>"
+    "<p3>Fake summary of {n} messages.</p3>"
+    "<p4 /></compartment>"
+    "</compartments><meta><unprocessed_from>{next}</unprocessed_from></meta></output>",
 )
 
 # Counted per conversation rather than per process: the harness compares its total
@@ -98,9 +123,13 @@ class Handler(BaseHTTPRequestHandler):
         state["per_session"][sid] = seen
 
         text = _reply_for(msgs)
+        if INFLATE:
+            used = int(len(raw) / BYTES_PER_TOKEN * INFLATE)
+        else:
+            used = 1000 + USAGE_STEP * seen
         # Held below the provider's own ceiling: past that the harness stops sending
         # entirely, which looks like a stall rather than the compaction being tested.
-        used = min(1000 + USAGE_STEP * seen, CEILING)
+        used = min(used, CEILING)
 
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -117,6 +146,29 @@ class Handler(BaseHTTPRequestHandler):
             "model": req.get("model", "fake"), "content": [], "stop_reason": None,
             "usage": {"input_tokens": used, "output_tokens": 1,
                       "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}))
+        # A conversation grows by what tools RETURN. A fake that only ever answers with
+        # text produces one that never grows, however many turns are driven, so when the
+        # newest message asks for a file the reply is a tool call rather than prose.
+        wants = _file_requested(msgs)
+        if wants:
+            w.write(sse("content_block_start", {
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": f"toolu_fake{turn:05d}",
+                                  "name": "Read", "input": {}}}))
+            w.write(sse("ping", {"type": "ping"}))
+            w.write(sse("content_block_delta", {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta",
+                          "partial_json": json.dumps({"file_path": wants})}}))
+            w.write(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+            w.write(sse("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                "usage": {"output_tokens": 1}}))
+            w.write(sse("message_stop", {"type": "message_stop"}))
+            w.close()
+            return
+
         w.write(sse("content_block_start", {"type": "content_block_start", "index": 0,
                                             "content_block": {"type": "text", "text": ""}}))
         w.write(sse("ping", {"type": "ping"}))
@@ -146,13 +198,26 @@ class _Chunked:
 
 
 def _chat_completion(self, req):
-    """Answer the summariser in the OpenAI-Chat shape, non-streaming.
+    """Answer the summariser in the OpenAI-Chat shape.
 
-    The text is derived from the request rather than fixed, so a test can tell which
-    span a summary was built from and a stale summary cannot pass as a fresh one.
+    Streamed when the caller asks for it: a client that requested a stream reads the reply
+    as a sequence of events and reports an empty result if handed a single JSON body,
+    which surfaces as the summariser having produced nothing rather than as a shape
+    mismatch.
+
+    The text is derived from the request rather than fixed, so a test can tell which span
+    a summary was built from and a stale summary cannot pass as a fresh one.
     """
     msgs = req.get("messages") or []
     marker = f"{len(msgs)}"
+    # The covered range is stated in terms of what was sent, so the reply is coherent with
+    # its own request rather than carrying a fixed span that may not exist.
+    covered = max(len(msgs) - 1, 0)
+    summary = (
+        SUMMARY_TEXT.replace("{n}", marker)
+        .replace("{end}", str(covered))
+        .replace("{next}", str(covered + 1))
+    )
     body = json.dumps({
         "id": "chatcmpl-fake",
         "object": "chat.completion",
@@ -161,7 +226,7 @@ def _chat_completion(self, req):
             "index": 0,
             "message": {
                 "role": "assistant",
-                "content": SUMMARY_TEXT.replace("{n}", marker),
+                "content": summary,
             },
             "finish_reason": "stop",
         }],
@@ -175,6 +240,28 @@ def _chat_completion(self, req):
             "messages": len(msgs),
             "bytes": len(body),
         }) + "\n")
+
+    if req.get("stream"):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        w = _Chunked(self.wfile)
+        chunk = {
+            "id": "chatcmpl-fake",
+            "object": "chat.completion.chunk",
+            "model": req.get("model", "fake"),
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": summary},
+                         "finish_reason": None}],
+        }
+        w.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        done = dict(chunk)
+        done["choices"] = [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        w.write(f"data: {json.dumps(done)}\n\n".encode())
+        w.write(b"data: [DONE]\n\n")
+        w.close()
+        return
 
     self.send_response(200)
     self.send_header("content-type", "application/json")
@@ -203,6 +290,29 @@ def _looks_like_compaction(msgs):
             return False
         return any(b.startswith("CRITICAL: Respond with TEXT ONLY") for b in _blocks(m))
     return False
+
+
+def _file_requested(msgs):
+    """The path the newest message asks to have read, if it asks for one.
+
+    Answered only when the request is the newest thing in the conversation: once the file
+    has been read its own text is in the transcript, and matching that would make the fake
+    ask for the same file forever.
+    """
+    if not msgs:
+        return None
+    last = msgs[-1]
+    if last.get("role") != "user":
+        return None
+    content = last.get("content")
+    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        match = re.search(r"Read (/\S+) in full", str(block.get("text", "")))
+        if match:
+            return match.group(1)
+    return None
 
 
 def _reply_for(msgs):
