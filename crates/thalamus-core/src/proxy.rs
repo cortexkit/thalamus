@@ -2015,7 +2015,6 @@ mod tests {
         assert!(successor.ticket().idle_at_begin);
         assert_eq!(successor.ticket().prev_clean_completed_at_ms, None);
         let _ = fs::remove_dir_all(capture_dir);
-
     }
 
     #[tokio::test]
