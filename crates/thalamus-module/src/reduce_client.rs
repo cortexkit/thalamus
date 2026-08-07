@@ -1,7 +1,8 @@
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -25,6 +26,12 @@ const REDUCE_QUEUE_CAPACITY: usize = 1024;
 const MAX_ATTEMPTS: usize = 10;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const METHOD: &str = "agent_drops.append";
+/// Set to report each exhausted attempt with the elapsed time when it failed.
+///
+/// The budget is a claim about how long delivery keeps trying, and the only visible
+/// evidence is one line saying it gave up: an attempt that consumes more than its share,
+/// or a loop that stops early, produces the same line as one that ran the whole budget.
+const TRACE_ENV: &str = "AIPROXY_TRACE_REDUCE_ATTEMPTS";
 
 struct Work {
     conversation_key: String,
@@ -138,6 +145,37 @@ fn enqueue_request_body(
     .map_err(|error| format!("encode request: {error}"))
 }
 
+/// Records one exhausted attempt when tracing is on, and always allows the retry.
+///
+/// Called from a match guard so the trace covers exactly the attempts that actually
+/// retried, rather than the ones a reader believes retried. It returns true so the guard
+/// it sits in decides nothing.
+/// Records why the loop stopped, which the failure it returns does not say.
+///
+/// Running out of attempts and declining to retry an error produce the same discarded
+/// work and nearly the same message, but they mean opposite things about the budget: one
+/// says the outage outlasted it, the other says it never applied.
+fn trace_giving_up(attempt: usize, error: &impl fmt::Display, started: Instant, why: &str) {
+    if std::env::var(TRACE_ENV).is_ok() {
+        eprintln!(
+            "thalamus ctx_reduce gave up after attempt {} at {}ms ({why}): {error}",
+            attempt + 1,
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+fn trace_attempt(attempt: usize, error: &impl fmt::Display, started: Instant) -> bool {
+    if std::env::var(TRACE_ENV).is_ok() {
+        eprintln!(
+            "thalamus ctx_reduce attempt {} failed at {}ms: {error}",
+            attempt + 1,
+            started.elapsed().as_millis()
+        );
+    }
+    true
+}
+
 async fn enqueue_one(
     consumer: &SubcConsumer,
     module_id: &str,
@@ -156,6 +194,7 @@ async fn enqueue_one(
         session: conversation_key.to_string(),
     };
     let body = enqueue_request_body(conversation_key, command_id, drop_ranges_raw)?;
+    let started = Instant::now();
 
     for attempt in 0..MAX_ATTEMPTS {
         let options = CallOptions {
@@ -175,7 +214,11 @@ async fn enqueue_one(
                 }
                 return Ok((response.queued, response.duplicate));
             }
-            Ok(Err(error)) if attempt + 1 < MAX_ATTEMPTS && retryable(&error) => {
+            Ok(Err(error))
+                if attempt + 1 < MAX_ATTEMPTS
+                    && retryable(&error)
+                    && trace_attempt(attempt, &error, started) =>
+            {
                 if matches!(&error, CallError::Module(body) if body.code == "route_unbound") {
                     let close = consumer.close_route(
                         target.clone(),
@@ -186,15 +229,29 @@ async fn enqueue_one(
                 }
                 tokio::time::sleep(retry_delay(attempt)).await;
             }
-            Ok(Err(error)) => return Err(error.to_string()),
+            Ok(Err(error)) => {
+                trace_giving_up(attempt, &error, started, "the error is not retried");
+                return Err(error.to_string());
+            }
             Err(_) if attempt + 1 < MAX_ATTEMPTS => {
+                trace_attempt(
+                    attempt,
+                    &"no answer within the attempt's own limit",
+                    started,
+                );
                 tokio::time::sleep(retry_delay(attempt)).await;
             }
             Err(_) => {
+                trace_giving_up(
+                    attempt,
+                    &"no answer within the attempt's own limit",
+                    started,
+                    "no attempts remain",
+                );
                 return Err(format!(
                     "agent_drops.append timed out after {}ms",
                     ATTEMPT_TIMEOUT.as_millis()
-                ))
+                ));
             }
         }
     }
