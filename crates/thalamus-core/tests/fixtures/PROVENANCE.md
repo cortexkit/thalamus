@@ -5,35 +5,50 @@ stale one. Nothing in the test suite can detect the difference: a fixture encodi
 the provider has since changed keeps passing while describing a provider that no longer
 exists.
 
-## merged_reasoning_refused.json / merged_reasoning_accepted.json
+All bodies here are trimmed extracts of real requests. Payload text inside blocks is
+replaced with `(trimmed)`, but every field that decides the shape is untouched: roles,
+block types and order, reasoning signatures, and tool ids.
 
-Trimmed extracts of two real request bodies from one conversation, sent minutes apart, with
-the verdicts observed by replaying each body against the live API using the exact headers
-the harness had sent.
+## Verify the bytes that are vendored, not the body they came from
 
-| | verdict |
-|---|---|
-| `merged_reasoning_refused.json` | HTTP 400 — ``​`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.`` |
-| `merged_reasoning_accepted.json` | HTTP 200 |
+A trim can introduce a shape the original never had. Both merged-reasoning fixtures below
+were first cut at a window boundary that left a `tool_result` whose `tool_use` fell outside
+the window — an invalid request in its own right, carrying a verdict inherited from a body
+that did not contain the defect. It went unnoticed until a later check refused the fixture
+that was supposed to be the accepted one.
 
-Recorded 2026-08-08 against the Anthropic Messages API, `anthropic-version: 2023-06-01`,
-with the beta set the harness sends (including `interleaved-thinking-2025-05-14` and
-`redact-thinking-2026-02-12`).
+So a verdict recorded here belongs to the exact file in this directory. When re-trimming,
+re-verify; do not carry the old verdict across.
 
-The refusal was isolated to one message by a four-arm comparison on the same body: as sent
-(400), minus the offending message (200), with the same blocks merged into a single message
-(400, same error), and with a different message removed instead (400, a different error).
-The third arm is what identified the mechanism — the provider combines consecutive
-same-role messages into one turn, so merging reproduces the shape without removing
-anything.
+## Recorded verdicts
 
-Both files are trimmed to a six-message window around the seam and carry a placeholder
-system block. The reasoning blocks retain their original signatures, and the surrounding
-tool arcs are intact, because both are load-bearing for the shape under test.
+Observed by replaying each file against the Anthropic Messages API with
+`anthropic-version: 2023-06-01` and the beta set the harness sends (including
+`interleaved-thinking-2025-05-14` and `redact-thinking-2026-02-12`), on 2026-08-08.
 
-### What would make them wrong
+| file | verdict | verified as vendored |
+|---|---|---|
+| `orphaned_tool_result.json` | HTTP 400 — ``unexpected `tool_use_id` found in `tool_result` blocks … Each `tool_result` block must have a corresponding `tool_use`.`` | yes |
+| `paired_tool_arcs.json` | HTTP 200 expected | not yet — see below |
+| `merged_reasoning_refused.json` | HTTP 400 — ``​`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.`` | not yet — see below |
+| `merged_reasoning_accepted.json` | HTTP 200 expected | not yet — see below |
+
+The three marked "not yet" carry verdicts observed on the untrimmed bodies they were cut
+from. Re-verification of the trimmed bytes was rate-limited at the time of writing and is
+outstanding. Given the trap described above, treat those three as expected rather than
+established until someone replays them.
+
+## How the merged-reasoning mechanism was isolated
+
+A four-arm comparison on one body: as sent (400), minus the offending message (200), with
+the same blocks merged into a single message (400, same error), and with a different
+message removed instead (400, a different error). The third arm identified the mechanism —
+the provider combines consecutive same-role messages into one turn, so merging reproduces
+the shape without removing anything.
+
+## What would make these wrong
 
 They encode the provider's refusal criteria at one moment. The provider does not publish
 those criteria, so there is no producer to compare against and no way to detect drift from
-inside the suite. If a future reader suspects these have aged, the check is to replay both
-bodies against the live API again and confirm the verdicts still split the same way.
+inside the suite. If a future reader suspects these have aged, the check is to replay each
+file against the live API and confirm the verdicts still split the same way.

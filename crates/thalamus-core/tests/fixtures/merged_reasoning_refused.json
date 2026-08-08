@@ -12,9 +12,8 @@
    "role": "user",
    "content": [
     {
-     "type": "tool_result",
-     "tool_use_id": "toolu_012StsbTvCjj5tsq6gchPX5q",
-     "content": "\u00a742\u00a7 Task #8 created successfully: Persist everything"
+     "type": "text",
+     "text": "(trimmed)"
     }
    ]
   },
@@ -26,8 +25,7 @@
      "id": "toolu_01HTbjABJTxE6sJxnTZSByDF",
      "name": "TaskUpdate",
      "input": {
-      "status": "completed",
-      "taskId": "2"
+      "trimmed": true
      }
     }
    ]
@@ -65,8 +63,7 @@
      "id": "toolu_01Kr46HovEzAjJ2C42vNj5b1",
      "name": "mcp__subc__aft_grep",
      "input": {
-      "path": "src/model.rs",
-      "pattern": "pub fn |pub struct|pub enum|^impl "
+      "trimmed": true
      }
     }
    ]
@@ -80,7 +77,7 @@
      "content": [
       {
        "type": "text",
-       "text": "\u00a746\u00a7 src/model.rs\n16: pub enum Priority {\n25: impl Priority {\n26:     pub fn all() -> [Priority; 4] {\n30:     pub fn label(&self) -> &'static str {\n41:     pub fn color(&self) -> gpui::Rgba {\n... and 75 more matches\n\nFound 80 match across 1 file"
+       "text": "(trimmed)"
       }
      ]
     }

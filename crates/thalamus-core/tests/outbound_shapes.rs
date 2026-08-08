@@ -49,6 +49,78 @@ fn accepts_the_body_the_provider_accepted() {
         .expect("this body was accepted by the provider and must still pass");
 }
 
+/// A tool_result naming an invocation the request does not contain.
+///
+/// Arises when an array is rebuilt from parts and a tool arc is split: the invocation is
+/// summarised into the prefix while its result survives in the live tail, leaving a result
+/// pointing at nothing. The provider refuses it by name.
+#[test]
+fn refuses_a_tool_result_whose_invocation_is_missing() {
+    let error = validate_anthropic_outbound(&fixture("orphaned_tool_result.json"))
+        .expect_err("this body drew a refusal from the provider and must not be sent");
+    assert!(
+        error.contains("no tool_use in this request invokes"),
+        "refused for the wrong reason: {error}"
+    );
+}
+
+/// The same window with the orphan removed, so every arc is whole.
+///
+/// Present because the rule above could otherwise be satisfied by refusing any request
+/// containing tool blocks at all, which describes nearly every real request.
+#[test]
+fn accepts_the_same_window_once_every_arc_is_whole() {
+    validate_anthropic_outbound(&fixture("paired_tool_arcs.json"))
+        .expect("a request whose tool arcs are all paired must pass");
+}
+
+/// The arc fixtures differ in whether every tool_result names a tool_use that is present,
+/// rather than in unrelated message or block content.
+///
+/// Both were trimmed from real bodies by hand, and a trim is exactly how the distinguishing
+/// property gets lost: cutting a window that starts mid-arc introduces a stranded result,
+/// which would make the pair agree while both tests still passed.
+#[test]
+fn the_arc_fixtures_differ_in_the_property_under_test() {
+    fn orphan_count(bytes: &[u8]) -> usize {
+        let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let invoked: Vec<&str> = messages
+            .iter()
+            .flat_map(|m| {
+                m["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            })
+            .filter(|b| b["type"] == "tool_use")
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        messages
+            .iter()
+            .flat_map(|m| {
+                m["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            })
+            .filter(|b| b["type"] == "tool_result")
+            .filter_map(|b| b["tool_use_id"].as_str())
+            .filter(|id| !invoked.contains(id))
+            .count()
+    }
+    assert_eq!(
+        orphan_count(&fixture("orphaned_tool_result.json")),
+        1,
+        "the refused fixture no longer carries the shape it exists to demonstrate"
+    );
+    assert_eq!(
+        orphan_count(&fixture("paired_tool_arcs.json")),
+        0,
+        "the paired fixture has acquired the shape it exists to contrast with"
+    );
+}
+
 /// The two fixtures differ in the property under test rather than incidentally.
 ///
 /// Both were trimmed from real bodies by hand, and a trim that accidentally removed the

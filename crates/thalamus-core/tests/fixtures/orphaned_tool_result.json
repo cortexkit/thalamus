@@ -1,0 +1,81 @@
+{
+ "model": "claude-opus-5",
+ "max_tokens": 1,
+ "system": [
+  {
+   "type": "text",
+   "text": "trimmed fixture"
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "(trimmed)",
+     "cache_control": {
+      "type": "ephemeral",
+      "ttl": "1h"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "(no new content since last materialization)"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_01N9t1EcjMrmh8v8cJNen4Go",
+     "content": [
+      {
+       "type": "text",
+       "text": "(trimmed)"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "\u00a781\u00a7 Now add LABELS and REPEAT sections to the detail pane."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_016TLZs9cvMubKXXjuAwsdjj",
+     "name": "mcp__subc__aft_edit",
+     "input": {
+      "trimmed": true
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_016TLZs9cvMubKXXjuAwsdjj",
+     "content": [
+      {
+       "type": "text",
+       "text": "(trimmed)"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

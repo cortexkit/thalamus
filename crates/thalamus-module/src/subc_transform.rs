@@ -3516,8 +3516,20 @@ mod tests {
         }
     }
 
+    /// A returned array is applied without re-litigating the transform's own boundary
+    /// choices, but not when the result is a request the provider refuses.
+    ///
+    /// Complete-array apply deliberately retired this crate's local rules about where an
+    /// arc may be cut: the transform owns the array, and a gateway second-guessing its
+    /// summarisation would defeat the point. Provider validity is a different question. An
+    /// array whose invocation was summarised while its result survived is refused by name
+    /// on arrival, and the recovery — resending the original — is what the transform
+    /// existed to avoid on a conversation near the context limit.
+    ///
+    /// So the outcome here is a fence rather than a rewrite: the same bytes are forwarded
+    /// either way, one round trip earlier and counted rather than silent.
     #[test]
-    fn full_array_apply_ignores_retired_local_arc_boundary_rules() {
+    fn a_summarised_invocation_that_strands_its_result_is_fenced() {
         let conversation = vec![
             tool_call(Role::Assistant, "tc-1", true),
             tool_call(Role::Tool, "tc-1", false),
@@ -3531,6 +3543,46 @@ mod tests {
             ck_messages: Some(vec![
                 text(Role::Assistant, "SUMMARY", true),
                 tool_call(Role::Tool, "tc-1", false),
+                text(Role::User, "m2", false),
+            ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
+        };
+        let outcome = plan_outcome(
+            &body_with(3),
+            &conversation,
+            &assigned(&[0, 1, 2]),
+            "fp",
+            response,
+        );
+        match outcome {
+            TransformOutcome::RawOnlyFence(reason) => assert!(
+                reason.contains("no tool_use in this request invokes"),
+                "fenced for the wrong reason: {reason}"
+            ),
+            other => panic!("expected a fence, got {other:?}"),
+        }
+    }
+
+    /// The same fold with the arc kept whole still applies, so the rule above is about the
+    /// stranded result rather than about summarising an invocation at all.
+    #[test]
+    fn a_fold_that_keeps_an_arc_whole_still_applies() {
+        let conversation = vec![
+            tool_call(Role::Assistant, "tc-1", true),
+            tool_call(Role::Tool, "tc-1", false),
+            text(Role::User, "m2", false),
+        ];
+        let response = TransformResponse {
+            status: "ok".to_string(),
+            full_array_fingerprint: Some("fp".to_string()),
+            coverage_ordinal: Some(0),
+            boundary_id: Some("ccm-0#0".into()),
+            ck_messages: Some(vec![
+                text(Role::Assistant, "SUMMARY", true),
                 text(Role::User, "m2", false),
             ]),
             surface_state: FieldPresence::Missing,

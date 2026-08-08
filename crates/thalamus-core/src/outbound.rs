@@ -43,12 +43,77 @@ pub fn validate_anthropic_outbound(bytes: &[u8]) -> Result<(), String> {
     }
 
     reject_merged_reasoning_turns(messages)?;
+    reject_split_tool_arcs(messages)?;
 
     let markers = anthropic_cache_control_count_value(&value);
     if markers > 4 {
         return Err(format!(
             "{markers} cache_control markers exceed the cap of 4"
         ));
+    }
+    Ok(())
+}
+
+/// Reject a tool arc whose two halves are not both present and adjacent.
+///
+/// The provider requires every `tool_result` to name a `tool_use` in the same request, and
+/// every `tool_use` to be answered by the message straight after it. Both halves are its
+/// own rules, each observed as a refusal naming the offending id.
+///
+/// The shape arises when an array is rebuilt from parts: an arc whose invocation is
+/// summarised away while its result survives leaves a result pointing at nothing, and the
+/// reverse leaves an invocation nothing answers. Neither is visible one message at a time,
+/// which is why this looks across the array rather than validating messages in isolation.
+fn reject_split_tool_arcs(messages: &[serde_json::Value]) -> Result<(), String> {
+    fn blocks(message: &serde_json::Value) -> &[serde_json::Value] {
+        message
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    fn ids_of(message: &serde_json::Value, kind: &str, field: &str) -> Vec<String> {
+        blocks(message)
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some(kind))
+            .filter_map(|block| {
+                block
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    let invoked: std::collections::HashSet<String> = messages
+        .iter()
+        .flat_map(|message| ids_of(message, "tool_use", "id"))
+        .collect();
+
+    for (index, message) in messages.iter().enumerate() {
+        for id in ids_of(message, "tool_result", "tool_use_id") {
+            if !invoked.contains(&id) {
+                return Err(format!(
+                    "messages[{index}] holds a tool_result for '{id}', which no tool_use in \
+                     this request invokes"
+                ));
+            }
+        }
+
+        let called = ids_of(message, "tool_use", "id");
+        if called.is_empty() {
+            continue;
+        }
+        let answered: std::collections::HashSet<String> = messages
+            .get(index + 1)
+            .map(|next| ids_of(next, "tool_result", "tool_use_id"))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if let Some(missing) = called.iter().find(|id| !answered.contains(*id)) {
+            return Err(format!(
+                "messages[{index}] invokes '{missing}', which the next message does not answer"
+            ));
+        }
     }
     Ok(())
 }
@@ -337,8 +402,15 @@ mod tests {
                 "name":"x",
                 "input_schema":{"properties":{"cache_control":{"type":"string"}}}
             }],
+            // A whole invocation-and-result pair rather than a lone invocation, so the
+            // request is structurally valid and reaches the cache_control counting this
+            // test is about. The shape rules run first and would otherwise reject it
+            // before a single marker was counted.
             "messages":[{
                 "role":"user",
+                "content":[{"type":"text","text":"go"}]
+            },{
+                "role":"assistant",
                 "content":[{
                     "type":"tool_use",
                     "id":"t",
@@ -346,6 +418,9 @@ mod tests {
                     "input":{"cache_control":{},"nested":{"cache_control":{}}},
                     "cache_control":{}
                 }]
+            },{
+                "role":"user",
+                "content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]
             }]
         });
         validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap();
@@ -434,6 +509,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encoded_messages_cache_control_count(&[message]).unwrap(), 1);
+    }
+
+    /// An invocation the following message does not answer.
+    ///
+    /// The provider requires the answer to arrive in the message straight after, so a cut
+    /// that ends an array on an invocation leaves a request it refuses by name.
+    #[test]
+    fn refuses_an_invocation_the_next_message_does_not_answer() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"n","input":{}}]}
+        ]}"#;
+        let error = validate_anthropic_outbound(body).unwrap_err();
+        assert!(
+            error.contains("which the next message does not answer"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// The same invocation, answered where the provider expects it.
+    ///
+    /// Without this the rule above could be satisfied by refusing every request that
+    /// contains an invocation at all.
+    #[test]
+    fn allows_an_invocation_answered_by_the_next_message() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"n","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
+        ]}"#;
+        validate_anthropic_outbound(body).unwrap();
+    }
+
+    /// An answer that arrives a message late is still a refusal, because the provider
+    /// requires adjacency rather than mere presence. Pins the rule to the position, which a
+    /// whole-array membership check would miss.
+    #[test]
+    fn refuses_an_answer_that_does_not_immediately_follow() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"n","input":{}}]},
+            {"role":"assistant","content":[{"type":"text","text":"aside"}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
+        ]}"#;
+        let error = validate_anthropic_outbound(body).unwrap_err();
+        assert!(
+            error.contains("which the next message does not answer"),
+            "unexpected error: {error}"
+        );
     }
 
     /// The shape a provider refuses: two assistant messages side by side, each holding a

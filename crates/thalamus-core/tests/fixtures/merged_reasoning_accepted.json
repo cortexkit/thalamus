@@ -12,9 +12,8 @@
    "role": "user",
    "content": [
     {
-     "type": "tool_result",
-     "tool_use_id": "toolu_012StsbTvCjj5tsq6gchPX5q",
-     "content": "\u00a742\u00a7 Task #8 created successfully: Persist everything"
+     "type": "text",
+     "text": "(trimmed)"
     }
    ]
   },
@@ -26,8 +25,7 @@
      "id": "toolu_01HTbjABJTxE6sJxnTZSByDF",
      "name": "TaskUpdate",
      "input": {
-      "status": "completed",
-      "taskId": "2"
+      "trimmed": true
      }
     }
    ]
@@ -55,10 +53,7 @@
      "id": "toolu_01WPjK9AcTcJrT1gL5seZsvo",
      "name": "mcp__subc__aft_outline",
      "input": {
-      "target": [
-       "src/model.rs",
-       "src/search.rs"
-      ]
+      "trimmed": true
      }
     }
    ]
@@ -72,7 +67,7 @@
      "content": [
       {
        "type": "text",
-       "text": "\u00a745\u00a7 src/\n  model.rs\n    E enum Priority 15:23\n    E st   Project 67:73\n    E st   Label 85:93\n    E enum Recurrence 113:130\n    E fn   weekday_from_index 215:226\n    E fn   weekday_name 228:238\n    E fn   next_weekday_after 240:246\n    - fn   add_months 248:256\n    - fn   days_in_month 258:264\n    E st   Task 266:288\n    E enum View 312:325\n    E enum SortKey 348:359\n    E enum GroupBy 383:392\n    E st   Prefs 416:427\n    E st   Data 429:440\n    E st   TaskGroup 442:448\n    - st   Snapshot 450:455\n    E st   Store 462:472\n    - fn   priority_rgb 975:982\n    - fn   smart_key 984:992\n    - fn   due_bucket 994:1003\n    E fn   format_due 1005:1018\n    - fn   store 1024:1028\n    - fn   task 1030:1035\n    - fn   day 1037:1039\n    - fn   saving_reports_no_error_on_a_writable_path 1041:1046\n    - fn   inbox_holds_only_projectless_incomplete_tasks 1048:1065\n    - fn   today_includes_overdue_but_upcoming_stops_at_a_week 1067:1078\n    - fn   ordering_puts_dated_before_undated_then_priority 1080:1094\n    - fn   sort_preference_changes_the_order 1096:1117\n    - fn   search_matches_title_and_notes_case_insensitively 1119:1130\n    - fn   search_view_reaches_completed_tasks_that_other_views_hide 1132:1140\n    - fn   completed_view_is_most_recent_first 1142:1157\n    - fn   deleting_a_project_moves_its_tasks_to_the_inbox 1159:1170\n    - fn   toggling_completion_sets_and_clears_the_timestamp 1172:1181\n    - fn   overdue_ignores_completed_tasks 1183:1190\n    - fn   completing_a_recurring_task_reschedules_instead_of_finishing_it 1194:1207\n    - fn   a_missed_recurrence_catches_up_to_the_future_rather_than_replaying 1209:1220\n    - fn   weekday_recurrence_skips_the_weekend 1222:1230\n    - fn   monthly_recurrence_clamps_to_the_short_month 1232:1239\n    - fn   every_n_days_and_named_weekday_advance_correctly 1241:1253\n    - fn   labels_are_created_on_demand_and_reused_by_name 1257:1264\n    - fn   deleting_a_label_detaches_it_from_every_task 1266:1276\n    - fn   label_view_filters_to_tagged_tasks 1278:1289\n    - fn   setting_labels_from_text_creates_and_replaces 1291:1301\n    - fn   undo_restores_a_deleted_task_and_redo_removes_it_again 1305:1317\n    - fn   undo_walks_back_several_steps 1319:1333\n    - fn   a_new_action_invalidates_the_redo_future 1335:1345\n    - fn   undo_leaves_view_preferences_alone 1347:1360\n    - fn   undoing_a_recurring_completion_puts_the_due_date_back 1362:1374\n    - fn   grouping_is_off_by_default_and_yields_one_flat_section 1378:1388\n    - fn   grouping_by_project_puts_inbox_first 1390:1406\n    - fn   grouping_by_due_orders_sections_from_overdue_to_undated 1408:1422\n    - fn   a_task_with_two_labels_appears_under_both 1424:1437\n    - fn   grouped_order_matches_the_flat_order_the_cursor_indexes_into 1439:1457\n    - fn   show_completed_preference_reveals_finished_work_in_place 1459:1468\n  search.rs\n    E enum DueFilter 21:29\n    E st   Query 44:58\n    - fn   fixtures 207:212\n    - fn   store 214:219\n    - fn   today 221:223\n    - fn   plain_words_are_text_terms 225:231\n    - fn   operators_are_recognised 233:243\n    - fn   unknown_names_fall_back_to_text_rather_than_matching_nothing 245:253\n    - fn   text_terms_all_have_to_match 255:265\n    - fn   filters_narrow_independently 267:280\n    - fn   structural_filters_find_the_gaps 282:292\n    - fn   recurring_filter_splits_repeating_from_one_off 294:304\n"
+       "text": "(trimmed)"
       }
      ]
     }
@@ -91,9 +86,23 @@
      "id": "toolu_01Kr46HovEzAjJ2C42vNj5b1",
      "name": "mcp__subc__aft_grep",
      "input": {
-      "path": "src/model.rs",
-      "pattern": "pub fn |pub struct|pub enum|^impl "
+      "trimmed": true
      }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_01Kr46HovEzAjJ2C42vNj5b1",
+     "content": [
+      {
+       "type": "text",
+       "text": "(trimmed)"
+      }
+     ]
     }
    ]
   }
