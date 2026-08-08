@@ -859,9 +859,10 @@ async fn forward(
     let connection_nominated = connection_nominated_headers(&parts.headers);
     let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
         // Capture the exact bytes going upstream (post-transform, post-guidance) when
-        // capture is enabled — the only on-disk view of the outbound wire. On a
-        // raw-retry this is called again with the original body, so the last write is
-        // what actually reached the provider.
+        // capture is enabled — the only on-disk view of the outbound wire. On a raw
+        // retry this is called again with the original body; the sink keeps the refused
+        // bytes alongside rather than replacing them, since a body the provider rejected
+        // exists nowhere else and is the only way to find out why.
         if let Some(id) = exchange_id {
             state.capture.write_forwarded(id, &body);
         }

@@ -118,12 +118,22 @@ impl CaptureSink {
     /// the `-req-body` which is what the harness SENT. This is the only on-disk view of
     /// the outbound wire, so a reviewer can prove the forwarded bytes byte-for-byte
     /// (e.g. that the guidance block is present as the leading system block, or that a
-    /// degrade forwarded the original array). Written once per exchange; on a raw-retry
-    /// the last write wins (the bytes that actually went upstream).
+    /// degrade forwarded the original array).
+    ///
+    /// A second write for the same exchange keeps BOTH: the newer bytes take the usual
+    /// name and the previous ones move aside under `-fwd-body-rejected`. That only
+    /// happens when the provider refused the first attempt and it is retried with the
+    /// original array, which is precisely the case where the superseded bytes are the
+    /// evidence -- overwriting them destroys the only copy of a body the provider
+    /// rejected, leaving the accepted retry behind and nothing to explain the refusal.
     pub fn write_forwarded(&self, exchange_id: u64, body: &[u8]) {
         let Some(inner) = &self.inner else { return };
         let stem = format!("{exchange_id:03}");
-        let _ = std::fs::write(inner.dir.join(format!("{stem}-fwd-body")), body);
+        let path = inner.dir.join(format!("{stem}-fwd-body"));
+        if path.exists() {
+            let _ = std::fs::rename(&path, inner.dir.join(format!("{stem}-fwd-body-rejected")));
+        }
+        let _ = std::fs::write(path, body);
     }
 
     /// Persist a response's metadata + verbatim body bytes.
@@ -317,12 +327,36 @@ mod tests {
             std::fs::read(dir.join("000-fwd-body")).unwrap(),
             b"forwarded-with-guidance"
         );
-        // A raw-retry rewrites the forwarded file (last write wins).
+        // A raw retry keeps both: the retry takes the usual name and the rejected bytes
+        // move aside. Asserting the rejected copy specifically, because it is the one a
+        // reader needs and the one an overwrite destroys -- the retry's own bytes are
+        // reconstructible from the request, while the refused body exists nowhere else.
         sink.write_forwarded(id, b"raw-retry-original");
         assert_eq!(
             std::fs::read(dir.join("000-fwd-body")).unwrap(),
             b"raw-retry-original"
         );
+        assert_eq!(
+            std::fs::read(dir.join("000-fwd-body-rejected")).unwrap(),
+            b"forwarded-with-guidance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exchange_that_was_never_retried_leaves_no_rejected_copy() {
+        // Without this, a rejected copy appearing on every exchange would satisfy the
+        // test above while making the file meaningless: its presence is the signal that
+        // the provider refused something, so it must be absent on an ordinary pass.
+        let dir = tmp_dir("fwd-once");
+        let sink = CaptureSink::to_dir(&dir);
+        let id = sink.next_exchange().unwrap();
+        sink.write_forwarded(id, b"only-attempt");
+        assert_eq!(
+            std::fs::read(dir.join("000-fwd-body")).unwrap(),
+            b"only-attempt"
+        );
+        assert!(!dir.join("000-fwd-body-rejected").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
