@@ -137,7 +137,7 @@ def suspend_and_confirm(pid):
 CONTROL = os.environ.get("FAKE_CONTROL", "/state/fake/control.json")
 
 
-def arm_reduction(drop, turn):
+def arm_reduction(drop, turn, stall_ms):
     """Ask the running provider to call the reduction tool, without restarting it.
 
     Written to the file it re-reads rather than passed as environment, because it was
@@ -147,12 +147,30 @@ def arm_reduction(drop, turn):
     """
     os.makedirs(os.path.dirname(CONTROL), exist_ok=True)
     with open(CONTROL, "w") as handle:
-        json.dump({"reduce_drop": drop, "reduce_turn": turn}, handle)
+        json.dump(
+            {"reduce_drop": drop, "reduce_turn": turn, "reduce_stall_ms": stall_ms},
+            handle,
+        )
 
 
 def disarm_reduction():
     if os.path.exists(CONTROL):
         os.remove(CONTROL)
+
+
+# How long the provider holds a reduction reply open after the tool call is on the wire.
+#
+# This is what makes the outage reachable. The call is collected when the response
+# completes and delivered immediately after, so against a fast reply the two are
+# microseconds apart and a fault triggered by seeing the call usually lands too late. The
+# hold widens that gap to something a script can act inside, and it does so by slowing the
+# PROVIDER: the gateway takes the same path it would against any slow model.
+#
+# It improves the odds rather than removing the race, so the guard below still stands. A
+# run with no hold at all can still win by luck, which is why a single passing run is not
+# evidence the hold is working; what it buys is that the usual outcome is a measurement
+# instead of an admission.
+STALL_MS = int(os.environ.get("FAKE_REDUCE_STALL_MS", "8000"))
 
 
 def drive(turns, corpus):
@@ -199,7 +217,7 @@ def main():
     # A session's opening passes deliberately cannot arm interception, so a reduction
     # called there is never collected: nothing is queued, nothing can be lost to an
     # outage, and the run reports a loss whose subject never existed.
-    arm_reduction(args.drop, turn=args.reduce_turn)
+    arm_reduction(args.drop, turn=args.reduce_turn, stall_ms=STALL_MS)
 
     # The outage has to begin AFTER the request is served and BEFORE the delivery behind
     # it is attempted, which is a narrower window than it first appears.

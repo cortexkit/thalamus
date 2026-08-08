@@ -56,21 +56,33 @@ REDUCE_TURN = int(os.environ.get("FAKE_REDUCE_TURN", "0"))
 CONTROL = os.environ.get("FAKE_CONTROL", "")
 # Where to write summariser requests verbatim, for working out what the caller asked for.
 DUMP = os.environ.get("FAKE_HISTORIAN_DUMP", "")
+# How long to hold a reduction reply open after the tool call is fully on the wire.
+# Zero everywhere except a test that needs to act between the call and its delivery.
+REDUCE_STALL_MS = int(os.environ.get("FAKE_REDUCE_STALL_MS", "0"))
 
 
 def reduce_settings():
-    """The drop argument and turn to call the reduction tool on, control file winning."""
+    """Drop argument, turn to call on, and reply hold, with the control file winning.
+
+    The hold travels with the other two rather than through the environment for the same
+    reason they do: this process is started before any test runs, so its environment is
+    fixed by then and a test that exports a value arms nothing while appearing armed.
+    """
     if CONTROL and os.path.exists(CONTROL):
         try:
             with open(CONTROL) as handle:
                 control = json.load(handle)
-            return str(control.get("reduce_drop", "")), int(control.get("reduce_turn", 0))
+            return (
+                str(control.get("reduce_drop", "")),
+                int(control.get("reduce_turn", 0)),
+                int(control.get("reduce_stall_ms", REDUCE_STALL_MS)),
+            )
         except (OSError, ValueError):
             # A malformed control file leaves the process as it was started rather than
             # silently disarming it, so a typo cannot look like a reduction that was
             # called and lost.
             pass
-    return REDUCE_DROP, REDUCE_TURN
+    return REDUCE_DROP, REDUCE_TURN, REDUCE_STALL_MS
 # The summariser's consumer parses this into compartments and requires the structure
 # below: prose is accepted by the transport and then discarded, leaving compartments that
 # exist with empty bodies, which reads as the summariser having run and produced nothing.
@@ -187,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
         # a tool result, which arrives as another request; replying to that with the same
         # call again produces an unbounded loop that looks like a working drive until the
         # ledger is counted.
-        reduce_drop, reduce_turn = reduce_settings()
+        reduce_drop, reduce_turn, reduce_stall_ms = reduce_settings()
         reduce_name = None
         if (
             reduce_drop
@@ -222,6 +234,19 @@ class Handler(BaseHTTPRequestHandler):
                 "type": "message_delta",
                 "delta": {"stop_reason": "tool_use", "stop_sequence": None},
                 "usage": {"output_tokens": 1}}))
+
+            # Held before the terminal event, which is what lets a test act between this
+            # call and the delivery it produces. The call is collected when the response
+            # completes and delivered immediately after, so with a reply this short the
+            # two are microseconds apart, and an outage triggered by seeing the call
+            # always arrives after the work it was meant to interrupt.
+            #
+            # Slowing the provider rather than delaying the delivery: the gateway behaves
+            # exactly as it would against any slow model, so what a test observes is the
+            # real path meeting a real outage.
+            if reduce_stall_ms:
+                time.sleep(reduce_stall_ms / 1000.0)
+
             w.write(sse("message_stop", {"type": "message_stop"}))
             w.close()
             return
