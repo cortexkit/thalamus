@@ -126,6 +126,20 @@ pub struct TransformStats {
     /// someone already suspects a problem.
     slow_passes: AtomicU64,
     last_slow_pass: Mutex<Option<SlowPass>>,
+    /// Passes the provider refused, which were then re-sent with the original array.
+    ///
+    /// Invisible everywhere else, and the outcome counters actively say otherwise: the
+    /// decision row is written before the send, so a pass that was refused and re-sent is
+    /// recorded as a successful rewrite and stays that way. The retry returns 200, so no
+    /// error surfaces either. Without this the only trace is a line in the failure sink,
+    /// which reports a count and the newest message rather than a per-pass history.
+    ///
+    /// Worth a counter of its own because the retry is not a free recovery: it forwards a
+    /// different array than the one whose prefix the provider has cached, so the cache is
+    /// rebuilt, and on a conversation near the context limit the original array is the
+    /// one the transform existed to shrink.
+    raw_retries: AtomicU64,
+    last_raw_retry_status: AtomicU64,
 }
 
 impl TransformStats {
@@ -164,6 +178,25 @@ impl TransformStats {
         self.slow_passes.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut slot) = self.last_slow_pass.lock() {
             *slot = Some(SlowPass { wall_ms, outcome });
+        }
+    }
+
+    /// Record that the provider refused a rewritten pass and it was re-sent as raw.
+    pub fn record_raw_retry(&self, status: u16) {
+        self.raw_retries.fetch_add(1, Ordering::Relaxed);
+        self.last_raw_retry_status
+            .store(u64::from(status), Ordering::Relaxed);
+    }
+
+    pub fn raw_retries(&self) -> u64 {
+        self.raw_retries.load(Ordering::Relaxed)
+    }
+
+    /// The status the provider last refused a rewritten body with, if it ever has.
+    pub fn last_raw_retry_status(&self) -> Option<u16> {
+        match self.last_raw_retry_status.load(Ordering::Relaxed) {
+            0 => None,
+            status => u16::try_from(status).ok(),
         }
     }
 

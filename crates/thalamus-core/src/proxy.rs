@@ -929,6 +929,9 @@ async fn forward(
             no_reduce_guidance.block.as_deref(),
         ));
         forwarded_bytes_len = raw_retry_bytes.len() as u64;
+        if let Some(pipeline) = pipeline.as_ref() {
+            pipeline.stats().record_raw_retry(status);
+        }
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(
                 "upstream rejected rewritten body with {status}; retrying once with original bytes"
@@ -3126,7 +3129,7 @@ data: {"type":"message_stop"}
             response_observations.clone(),
         ))));
         let slot = empty_pipeline_slot();
-        *slot.write().unwrap() = Some(pipeline);
+        *slot.write().unwrap() = Some(pipeline.clone());
 
         let capture_dir = temp_capture_dir("retry-proxy");
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","description":"reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}],"messages":[{"role":"user","content":"hi"}]}"#;
@@ -3224,6 +3227,16 @@ data: {"type":"message_stop"}
             "a raw-retry response must not enqueue ctx_reduce"
         );
         assert_eq!(reduce_stats.snapshot().intercepted, 0);
+        // The retry is counted, and counted as what it was. Every other durable record of
+        // this pass says it succeeded: the decision row is written before the send and
+        // still reads "rewritten", and the retry itself returned 200. Without this counter
+        // a provider refusing our rewrites leaves no per-pass trace at all.
+        assert_eq!(
+            pipeline.stats().raw_retries(),
+            1,
+            "a rejected rewrite that was re-sent as raw must be counted"
+        );
+        assert_eq!(pipeline.stats().last_raw_retry_status(), Some(400));
         let _ = fs::remove_dir_all(capture_dir);
     }
 

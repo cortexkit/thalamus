@@ -778,6 +778,8 @@ impl StatusView {
                         "wall_ms": p.wall_ms,
                         "outcome": p.outcome,
                     })),
+                    "raw_retries": s.raw_retries(),
+                    "last_raw_retry_status": s.last_raw_retry_status(),
                 })
             }),
             "deadline_trips": self.deadline_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
