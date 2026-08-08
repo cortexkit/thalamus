@@ -54,6 +54,8 @@ REDUCE_TURN = int(os.environ.get("FAKE_REDUCE_TURN", "0"))
 # process reports, which is what drives the harness toward compacting, so a test of what
 # happens after a reduction would silently also be a test on a rewound conversation.
 CONTROL = os.environ.get("FAKE_CONTROL", "")
+# Where to write summariser requests verbatim, for working out what the caller asked for.
+DUMP = os.environ.get("FAKE_HISTORIAN_DUMP", "")
 
 
 def reduce_settings():
@@ -80,7 +82,7 @@ def reduce_settings():
 SUMMARY_TEXT = os.environ.get(
     "FAKE_SUMMARY",
     '<output><compartments>'
-    '<compartment start="0" end="{end}" title="Fake summary of {n} messages" '
+        '<compartment start="{start}" end="{end}" title="Fake summary of {n} messages" '
     'episode_type="feature" importance="50">'
     "<p1>Fake summary of {n} messages. Deterministic test content, long form.</p1>"
     "<p2>Fake summary of {n} messages, short form.</p2>"
@@ -275,6 +277,32 @@ class _Chunked:
         self.raw.flush()
 
 
+# Ordinals as the summariser's prompt writes them: `[4]` for one message, `[4-5]` for a
+# run that shares a turn.
+NEW_ORDINAL = re.compile(r"\[(\d+)(?:-(\d+))?\]")
+
+
+def _span_requested(msgs, fallback):
+    """The ordinal range the caller is asking to have summarised.
+
+    The prompt carries already-summarised spans as references and the ones awaiting a
+    summary under a heading of their own; only the latter are this call's subject. Reading
+    ordinals from the whole prompt instead would restate a span that is already covered,
+    which reads downstream as duplicated history rather than as a fake misreading its
+    instructions.
+    """
+    text = "\n".join(str(m.get("content", "")) for m in msgs)
+    start = text.find("<new_messages>")
+    if start < 0:
+        return 0, fallback
+    end = text.find("</new_messages>", start)
+    found = NEW_ORDINAL.findall(text[start : end if end > 0 else len(text)])
+    if not found:
+        return 0, fallback
+    ordinals = [int(a) for a, _ in found] + [int(b) for _, b in found if b]
+    return min(ordinals), max(ordinals)
+
+
 def _chat_completion(self, req):
     """Answer the summariser in the OpenAI-Chat shape.
 
@@ -288,11 +316,23 @@ def _chat_completion(self, req):
     """
     msgs = req.get("messages") or []
     marker = f"{len(msgs)}"
-    # The covered range is stated in terms of what was sent, so the reply is coherent with
-    # its own request rather than carrying a fixed span that may not exist.
-    covered = max(len(msgs) - 1, 0)
+
+    # Kept for inspection: the summariser's prompt states which span it wants covered, and
+    # a reply that ignores it produces one compartment spanning everything however many
+    # folds occur -- which reads as the system not accumulating history.
+    if DUMP:
+        os.makedirs(DUMP, exist_ok=True)
+        with open(os.path.join(DUMP, f"historian-{int(time.time()*1000)}.json"), "w") as fh:
+            json.dump(req, fh, indent=1)
+
+    # The covered range is read from the span the caller asked about, not from the size of
+    # the request. Answering `start="0"` every time makes each summary supersede the last,
+    # so a session accumulates exactly ONE compartment however many times it folds -- which
+    # looks like the system failing to accumulate history rather than the fake refusing to.
+    first, covered = _span_requested(msgs, fallback=max(len(msgs) - 1, 0))
     summary = (
         SUMMARY_TEXT.replace("{n}", marker)
+        .replace("{start}", str(first))
         .replace("{end}", str(covered))
         .replace("{next}", str(covered + 1))
     )

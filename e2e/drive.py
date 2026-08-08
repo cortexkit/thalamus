@@ -92,6 +92,13 @@ def main():
     ap.add_argument("--gateway", default="http://127.0.0.1:8377")
     ap.add_argument("--mcp-config", default="/e2e/mcp.json")
     ap.add_argument("--model", default="sonnet")
+    ap.add_argument(
+        "--continue-session",
+        action="store_true",
+        dest="continue_session",
+        help="resume the most recent conversation instead of starting a new one, so "
+        "several invocations compose into one long session",
+    )
     ap.add_argument("--transcript", default="/state/work/drive-transcript.txt")
     args = ap.parse_args()
 
@@ -108,6 +115,13 @@ def main():
         "--mcp-config", args.mcp_config, "--strict-mcp-config",
         "--dangerously-skip-permissions",
     ]
+    # Continuing the previous conversation rather than starting one, so a run made of
+    # several invocations is ONE session. Without it each invocation is a fresh
+    # conversation that folds its own history from nothing, and no amount of driving
+    # accumulates: the compartment count per session stays at one however many turns
+    # are sent, while the totals across the run keep rising and look like progress.
+    if args.continue_session:
+        argv.append("--continue")
 
     s = Session(argv, env, args.transcript)
     transcript = open(args.transcript, "w")
