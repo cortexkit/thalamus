@@ -48,7 +48,8 @@ chmod +x "$MOUNT"/*.sh
 # Named individually rather than trusted to the copy above, because a missing one is not
 # reported by anything that follows: the harness refuses to start, its terminal goes on
 # accepting input, and the driver reads its own typing back as replies.
-for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc; do
+for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc \
+                assert_compartments.py assert_long_session.py; do
   if [ ! -f "$MOUNT/$required" ]; then
     echo "REFUSED: $required did not reach the mount directory"
     exit 2
@@ -63,8 +64,14 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 cleanup
+# The usage the provider reports is set HERE, at container start, because the provider
+# reads it once when it starts and a stage that exports it later arms nothing while
+# looking armed. Reporting a multiple of what was actually sent, rather than a fixed step
+# per turn, is what lets a session fold repeatedly: a fixed step keeps climbing after the
+# harness discards its history, so the conversation compacts forever and never rebuilds.
 docker run -d --name "$NAME" \
   -v "$MOUNT:/e2e:ro" -v "$REPO/crates:/corpus:ro" \
+  -e FAKE_USAGE_INFLATE=4.0 -e FAKE_USAGE_STEP=0 -e FAKE_USAGE_CEILING=165000 \
   "$IMAGE" sleep infinity >/dev/null
 
 # FAKE_CONTROL is set here rather than by a later test, because the provider reads it once
@@ -84,6 +91,11 @@ echo "stack up: $registered modules registered"
 
 stage "a conversation grows, compacts, and the summary request is passed through untouched" \
   in_container bash -c 'cd /state/work && python3 /e2e/drive.py --turns 14 --corpus /corpus >/dev/null 2>&1; python3 /e2e/assert_compaction.py'
+
+# Placed before the outage stage because it is the slowest thing here and the only one
+# that needs a healthy consumer for its whole duration.
+stage "a long session accumulates many compartments without corrupting the older ones" \
+  in_container bash -c 'python3 /e2e/assert_long_session.py --rounds 5 --turns 10 --min-compartments 10'
 
 # The outage stage is genuinely nondeterministic, and belongs here anyway.
 #
