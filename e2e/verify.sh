@@ -97,24 +97,23 @@ stage "a conversation grows, compacts, and the summary request is passed through
 stage "a long session accumulates many compartments without corrupting the older ones" \
   in_container bash -c 'python3 /e2e/assert_long_session.py --rounds 5 --turns 10 --min-compartments 10'
 
-# The outage stage is genuinely nondeterministic, and belongs here anyway.
+# The outage stage races the system it is testing, and usually wins now.
 #
 # A delivery completes in milliseconds, so there is a real race between the reduction
-# reaching the wire and the consumer being stopped behind it. When the delivery wins,
-# there is nothing left to interrupt and the run has no outage to report on. That is not
-# fixable from here: it is a property of the system being faster than the fault.
+# reaching the wire and the consumer being stopped behind it. When the delivery wins there
+# is nothing left to interrupt. The odds are shortened by holding the provider's reply
+# open, which widens the gap the fault has to land in, but the race is still a race.
 #
-# What makes it includable is that losing the race is now REFUSED rather than reported.
-# The check proves the work was still outstanding when the outage began, so the two
-# endings are a measurement and an admission, never a wrong verdict. A stage that
-# sometimes says "I could not test this" is worth having; one that sometimes says the
-# wrong thing is not.
+# What makes it includable is that losing is REFUSED rather than reported. The check
+# proves the work was still outstanding when the outage began, so the two endings are a
+# measurement and an admission, never a wrong verdict. A stage that sometimes says "I
+# could not test this" is worth having; one that sometimes says the wrong thing is not.
 stage "a reduction survives the consumer being replaced mid-delivery" \
   in_container bash -c 'FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_outage_survival.py --outage-secs 60 --expect survives'
 
-# The loss experiment is left out, and its reason is different from the one above: it
-# holds the consumer down for four minutes and kills every replacement, which leaves the
-# stack unusable for anything after it. It is a last-thing-you-run, not a stage.
+# The loss experiment is left out for an unrelated reason: it holds the consumer down for
+# four minutes and kills every replacement, which leaves the stack unusable for anything
+# after it. It is a last-thing-you-run, not a stage.
 #   loss_control.py
 
 echo
