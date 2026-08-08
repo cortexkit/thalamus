@@ -42,11 +42,71 @@ pub fn validate_anthropic_outbound(bytes: &[u8]) -> Result<(), String> {
         }
     }
 
+    reject_merged_reasoning_turns(messages)?;
+
     let markers = anthropic_cache_control_count_value(&value);
     if markers > 4 {
         return Err(format!(
             "{markers} cache_control markers exceed the cap of 4"
         ));
+    }
+    Ok(())
+}
+
+/// Reject adjacent assistant messages that together carry more than one reasoning block.
+///
+/// The provider combines consecutive same-role messages into a single turn, and refuses a
+/// turn whose reasoning blocks differ from the ones it originally produced. So a run of
+/// assistant messages holding two reasoning blocks between them is rejected on arrival,
+/// even though every message in it is individually well formed and no single block is
+/// wrong. Nothing further down can see the problem, because the shape that violates the
+/// rule only exists after a merge performed at the far end.
+///
+/// Written against the merge rule rather than against the way the shape tends to arise
+/// (an assistant message that keeps its reasoning while losing the tool call beside it):
+/// the provider refuses the merged turn however the run came to be, so a check keyed to
+/// one cause would pass the same invalid request reached another way.
+fn reject_merged_reasoning_turns(messages: &[serde_json::Value]) -> Result<(), String> {
+    fn reasoning_blocks(message: &serde_json::Value) -> usize {
+        message
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| {
+                        matches!(
+                            block.get("type").and_then(serde_json::Value::as_str),
+                            Some("thinking") | Some("redacted_thinking")
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    let mut run_start = 0usize;
+    let mut run_reasoning = 0usize;
+    for (index, message) in messages.iter().enumerate() {
+        let is_assistant =
+            message.get("role").and_then(serde_json::Value::as_str) == Some("assistant");
+        if !is_assistant {
+            run_start = index + 1;
+            continue;
+        }
+        // Reset here rather than when the run ends: this is the single point where a new
+        // run begins, so the count cannot survive into one it does not belong to.
+        if index == run_start {
+            run_reasoning = 0;
+        }
+        run_reasoning += reasoning_blocks(message);
+        if run_reasoning > 1 && index > run_start {
+            return Err(format!(
+                "messages[{run_start}..={index}] are adjacent assistant messages carrying \
+                 {run_reasoning} reasoning blocks; the provider merges them into one turn \
+                 and refuses reasoning it did not produce"
+            ));
+        }
     }
     Ok(())
 }
@@ -374,5 +434,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encoded_messages_cache_control_count(&[message]).unwrap(), 1);
+    }
+
+    /// The shape a provider refuses: two assistant messages side by side, each holding a
+    /// reasoning block. Neither message is wrong on its own, which is why this needs a
+    /// check spanning the pair rather than a stricter per-message rule.
+    #[test]
+    fn refuses_adjacent_assistant_messages_that_merge_into_two_reasoning_blocks() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"a"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"b"},{"type":"text","text":"hi"}]}
+        ]}"#;
+        let error = validate_anthropic_outbound(body).unwrap_err();
+        assert!(
+            error.contains("adjacent assistant messages"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// One reasoning block spread across an adjacent pair is legal, so the check has to key
+    /// on how many the merged turn ends up holding rather than on the adjacency itself.
+    /// Without this, the rule above could be satisfied by refusing every adjacent pair.
+    #[test]
+    fn allows_adjacent_assistant_messages_holding_one_reasoning_block_between_them() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"a"}]},
+            {"role":"assistant","content":[{"type":"text","text":"hi"}]}
+        ]}"#;
+        validate_anthropic_outbound(body).unwrap();
+    }
+
+    /// A long conversation reaches two reasoning blocks over many separated turns, which is
+    /// ordinary and must stay legal. This pins the counter to the RUN rather than the array,
+    /// the mistake that would reject almost every real request.
+    #[test]
+    fn allows_many_reasoning_blocks_when_the_assistant_turns_are_separated() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"a"}]},
+            {"role":"user","content":[{"type":"text","text":"next"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"b"}]},
+            {"role":"user","content":[{"type":"text","text":"more"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"c"}]}
+        ]}"#;
+        validate_anthropic_outbound(body).unwrap();
+    }
+
+    /// An adjacent pair late in a conversation is judged on its OWN reasoning blocks, not on
+    /// what earlier turns accumulated. This is the case that catches a counter which is never
+    /// reset: the pair here holds one block and is legal, while the conversation as a whole
+    /// holds two.
+    #[test]
+    fn judges_an_adjacent_pair_by_its_own_blocks_not_the_conversation_total() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"a"}]},
+            {"role":"user","content":[{"type":"text","text":"next"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"b"}]},
+            {"role":"assistant","content":[{"type":"text","text":"done"}]}
+        ]}"#;
+        validate_anthropic_outbound(body).unwrap();
+    }
+
+    /// A single assistant message may carry several reasoning blocks when the provider
+    /// produced them that way, so the check must not fire without adjacency.
+    #[test]
+    fn allows_one_assistant_message_carrying_several_reasoning_blocks() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"","signature":"a"},
+                {"type":"thinking","thinking":"","signature":"b"},
+                {"type":"text","text":"hi"}]}
+        ]}"#;
+        validate_anthropic_outbound(body).unwrap();
+    }
+
+    /// Redacted reasoning is the same block to the provider and must count the same, or the
+    /// rule is bypassed by whichever form a session happens to carry.
+    #[test]
+    fn counts_redacted_reasoning_the_same_as_reasoning() {
+        let body = br#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"redacted_thinking","data":"x"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"b"}]}
+        ]}"#;
+        let error = validate_anthropic_outbound(body).unwrap_err();
+        assert!(
+            error.contains("adjacent assistant messages"),
+            "unexpected error: {error}"
+        );
     }
 }
