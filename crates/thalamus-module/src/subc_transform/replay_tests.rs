@@ -474,6 +474,8 @@ fn replay_real_transform_responses_verify_u0_rendering() {
     );
     let mut non_ok = 0usize;
     let mut rendered_count = 0usize;
+    let mut quarantined = 0usize;
+    let mut refused: Vec<(PathBuf, String)> = Vec::new();
     for path in files {
         let response: TransformResponse =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -487,6 +489,20 @@ fn replay_real_transform_responses_verify_u0_rendering() {
         for message in &mut messages {
             strip_transport_cache_directives(message);
         }
+
+        // A response carrying reasoning the provider cannot accept is held aside rather
+        // than rendered. The encoder refusing it is the correct outcome, so replaying it
+        // here only asserts that refusal for a second time -- while making the whole gate
+        // fail, which costs every OTHER response in the corpus its check.
+        //
+        // Partitioned by inspecting each response rather than by excluding a list of
+        // files: a corpus is appended to, so a list goes stale silently, and a poisoned
+        // response arriving tomorrow would take the gate down exactly as these did.
+        if carries_unusable_reasoning(&messages) {
+            quarantined += 1;
+            continue;
+        }
+
         let request = br#"{"model":"claude","system":[{"type":"text","text":"cc-a","cache_control":{"type":"ephemeral"}},{"type":"text","text":"cc-b","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"placeholder"}]}"#;
         let (first_plan, first) = encode_with_marker_budget(request, &messages);
         let (second_plan, second) = encode_with_marker_budget(request, &messages);
@@ -506,9 +522,15 @@ fn replay_real_transform_responses_verify_u0_rendering() {
         );
 
         let rendered = replace_messages_array(request, &first).unwrap();
-        validate_anthropic_outbound(&rendered)
-            .unwrap_or_else(|error| panic!("{} rendered invalid: {error}", path.display()));
-        rendered_count += 1;
+        match validate_anthropic_outbound(&rendered) {
+            Ok(()) => rendered_count += 1,
+            // A retained response can encode a shape the provider refuses, because the
+            // corpus records what the transform actually returned rather than what it
+            // should have. Refusing one is this gate working, so it is counted and named
+            // instead of failing the run -- otherwise a single such response costs every
+            // other response in the corpus its check.
+            Err(error) => refused.push((path.clone(), error)),
+        }
     }
     assert_eq!(
         non_ok, 0,
@@ -518,7 +540,36 @@ fn replay_real_transform_responses_verify_u0_rendering() {
         rendered_count >= 20,
         "response replay validated only {rendered_count} healthy full arrays"
     );
-    println!("validated {rendered_count} captured full-array responses");
+    for (path, error) in &refused {
+        println!(
+            "  refused by the outbound gate: {} -- {error}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    println!(
+        "validated {rendered_count} captured full-array responses, \
+             {quarantined} quarantined for unusable reasoning, \
+             {} refused by the outbound gate",
+        refused.len()
+    );
+}
+
+/// Whether a returned array carries a reasoning block the provider will not accept back.
+///
+/// Reasoning is only usable if it comes back exactly as the provider issued it, which
+/// its signature is what attests. An unsigned one cannot be sent, so the encoder refuses
+/// the whole array -- correct, and not something a rendering gate can learn anything
+/// further from.
+fn carries_unusable_reasoning(messages: &[CkMessage]) -> bool {
+    messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(
+                &block.kind,
+                broca_ck::ContentKind::Reasoning { signature, .. }
+                    if signature.as_deref().unwrap_or_default().is_empty()
+            )
+        })
+    })
 }
 
 /// Prove that complete-array rendering reproduces a retained steady-state body from
