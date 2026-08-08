@@ -31,6 +31,12 @@ struct UsageEntry {
     /// Sequence of the latest causally replaceable record. Overlapping or older
     /// completions MAX-combine usage without advancing this fence.
     sequence: u64,
+    /// Bytes forwarded on the pass that produced `usage`, when it is known.
+    ///
+    /// Kept beside the token count and moved with it, so the pair always describes one
+    /// pass. A ratio built from one pass's bytes and another's tokens would be a
+    /// plausible number describing nothing.
+    forwarded_bytes: Option<u64>,
 }
 
 /// Causal ingress facts carried from lineage begin to response recording.
@@ -38,6 +44,21 @@ struct UsageEntry {
 pub struct UsageRecordCausality {
     pub sequence: u64,
     pub idle_at_begin: bool,
+}
+
+/// What a forwarding pass was, carried to the point where its response is recorded.
+///
+/// Grouped rather than passed alongside each other because these describe ONE pass and
+/// only mean anything together: the token count a response reports is the cost of the
+/// bytes named here, under the limit named here. Separate parameters invite a caller to
+/// supply them from different passes, which yields a plausible ratio describing nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservedPass {
+    /// The model's context window: the denominator for this conversation's fill.
+    pub context_limit_tokens: u64,
+    /// Bytes actually forwarded upstream, when known.
+    pub forwarded_bytes: Option<u64>,
+    pub causality: UsageRecordCausality,
 }
 
 /// A cloneable handle to the per-conversation usage map, keyed on the conversation
@@ -63,6 +84,29 @@ impl UsageStore {
     /// The freshest usage observed for a conversation key, if any.
     pub fn latest(&self, key: &str) -> Option<TransformUsage> {
         self.entries().get(key).map(|e| e.usage)
+    }
+
+    /// Estimate what a body of `bytes` would cost this conversation in tokens.
+    ///
+    /// Anchored on this conversation's own most recent pass rather than on a constant.
+    /// A fixed bytes-per-token figure cannot carry the load: across real traffic the
+    /// ratio ranges from about 1.4 to 4.5 depending on what a session holds, so a
+    /// constant is wrong by up to three times and a decision resting on it would refuse
+    /// healthy requests. Within one conversation the ratio barely moves between
+    /// consecutive passes, because the content that sets it is mostly the same content.
+    ///
+    /// Returns `None` when the conversation has no anchor yet, which is a real answer:
+    /// the first pass of a session has nothing to compare against, and a caller must
+    /// treat "unknown" as its own case rather than substituting a default.
+    pub fn estimate_tokens_for(&self, key: &str, bytes: u64) -> Option<u64> {
+        let entry = self.entries().get(key).copied()?;
+        let observed_bytes = entry.forwarded_bytes?;
+        let observed_tokens = entry.usage.current_total_input_tokens;
+        if observed_bytes == 0 || observed_tokens == 0 {
+            return None;
+        }
+        let ratio = observed_bytes as f64 / observed_tokens as f64;
+        Some((bytes as f64 / ratio).round() as u64)
     }
 
     /// Take the map, including after a thread panicked while holding it.
@@ -94,6 +138,20 @@ impl UsageStore {
         sequence: u64,
         idle_at_begin: bool,
     ) {
+        self.record_with_forwarded_bytes(key, usage, now_ms, sequence, idle_at_begin, None)
+    }
+
+    /// As [`Self::record`], also retaining the byte size of the pass that produced this
+    /// usage so [`Self::estimate_tokens_for`] has an anchor.
+    pub fn record_with_forwarded_bytes(
+        &self,
+        key: &str,
+        usage: TransformUsage,
+        now_ms: i64,
+        sequence: u64,
+        idle_at_begin: bool,
+        forwarded_bytes: Option<u64>,
+    ) {
         let mut entries = self.entries();
         let Some(previous) = entries.get(key).copied() else {
             entries.insert(
@@ -102,6 +160,7 @@ impl UsageStore {
                     usage,
                     last_record_ms: now_ms,
                     sequence,
+                    forwarded_bytes,
                 },
             );
             return;
@@ -126,6 +185,11 @@ impl UsageStore {
                 usage,
                 last_record_ms: now_ms,
                 sequence: if replace { sequence } else { previous.sequence },
+                // Carried with the token count it was measured against: kept on a
+                // replace, dropped when the tokens came from a MAX-combine, since the
+                // combined figure belongs to no single pass and pairing it with either
+                // pass's byte size would invent a ratio neither one had.
+                forwarded_bytes: if replace { forwarded_bytes } else { None },
             },
         );
     }
@@ -141,17 +205,17 @@ impl UsageStore {
         key: &str,
         body: &[u8],
         content_encoding: Option<&str>,
-        context_limit_tokens: u64,
         now_ms: i64,
-        causality: UsageRecordCausality,
+        pass: ObservedPass,
     ) {
         if let Ok(Some(usage)) = usage_from_response_prefix(body, content_encoding) {
-            self.record(
+            self.record_with_forwarded_bytes(
                 key,
-                to_transform_usage(usage, context_limit_tokens),
+                to_transform_usage(usage, pass.context_limit_tokens),
                 now_ms,
-                causality.sequence,
-                causality.idle_at_begin,
+                pass.causality.sequence,
+                pass.causality.idle_at_begin,
+                pass.forwarded_bytes,
             );
         }
     }
@@ -405,11 +469,14 @@ mod tests {
             "s1",
             &gz,
             Some("gzip"),
-            200_000,
             1000,
-            UsageRecordCausality {
-                sequence: 1,
-                idle_at_begin: true,
+            ObservedPass {
+                context_limit_tokens: 200_000,
+                forwarded_bytes: None,
+                causality: UsageRecordCausality {
+                    sequence: 1,
+                    idle_at_begin: true,
+                },
             },
         );
         let u = s.latest("s1").unwrap();
@@ -425,11 +492,14 @@ mod tests {
             "s1",
             b"event: ping\ndata: {}\n\n",
             None,
-            200_000,
             1000,
-            UsageRecordCausality {
-                sequence: 1,
-                idle_at_begin: true,
+            ObservedPass {
+                context_limit_tokens: 200_000,
+                forwarded_bytes: None,
+                causality: UsageRecordCausality {
+                    sequence: 1,
+                    idle_at_begin: true,
+                },
             },
         );
         assert_eq!(s.latest("s1"), None);
@@ -454,11 +524,14 @@ mod tests {
             "s1",
             truncated,
             Some("gzip"),
-            200_000,
             1000,
-            UsageRecordCausality {
-                sequence: 1,
-                idle_at_begin: true,
+            ObservedPass {
+                context_limit_tokens: 200_000,
+                forwarded_bytes: None,
+                causality: UsageRecordCausality {
+                    sequence: 1,
+                    idle_at_begin: true,
+                },
             },
         );
         let usage = s.latest("s1").unwrap();
@@ -558,5 +631,82 @@ mod tests {
         let result = usage_from_gzip_prefix(&gz);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), None);
+    }
+
+    /// The estimate scales with the body being asked about, using the conversation's own
+    /// last pass as the anchor.
+    #[test]
+    fn estimates_a_body_from_this_conversations_own_ratio() {
+        let store = UsageStore::new();
+        store.record_with_forwarded_bytes(
+            "k",
+            TransformUsage {
+                current_total_input_tokens: 100_000,
+                context_limit_tokens: 167_000,
+            },
+            1,
+            1,
+            true,
+            Some(300_000),
+        );
+        // 3 bytes per token on this conversation's last pass.
+        assert_eq!(store.estimate_tokens_for("k", 300_000), Some(100_000));
+        assert_eq!(store.estimate_tokens_for("k", 600_000), Some(200_000));
+    }
+
+    /// Two conversations with different content have different ratios, and each must be
+    /// judged by its own. A shared constant would be wrong for both: measured across real
+    /// traffic the ratio spans roughly 1.4 to 4.5 bytes per token.
+    #[test]
+    fn estimates_each_conversation_by_its_own_ratio() {
+        let store = UsageStore::new();
+        let usage = |tokens| TransformUsage {
+            current_total_input_tokens: tokens,
+            context_limit_tokens: 167_000,
+        };
+        store.record_with_forwarded_bytes("dense", usage(100_000), 1, 1, true, Some(150_000));
+        store.record_with_forwarded_bytes("sparse", usage(100_000), 1, 1, true, Some(450_000));
+        assert_eq!(store.estimate_tokens_for("dense", 300_000), Some(200_000));
+        assert_eq!(store.estimate_tokens_for("sparse", 300_000), Some(66_667));
+    }
+
+    /// Without an anchor there is no estimate, and saying so is the point: a caller must
+    /// be able to tell "this conversation is under the limit" from "nothing is known about
+    /// it yet", which is the state every session's first pass is in.
+    #[test]
+    fn refuses_to_estimate_without_an_anchor_from_this_conversation() {
+        let store = UsageStore::new();
+        assert_eq!(store.estimate_tokens_for("never-seen", 300_000), None);
+
+        // Recorded through the plain path, which carries no byte size.
+        store.record(
+            "no-bytes",
+            TransformUsage {
+                current_total_input_tokens: 100_000,
+                context_limit_tokens: 167_000,
+            },
+            1,
+            1,
+            true,
+        );
+        assert_eq!(store.estimate_tokens_for("no-bytes", 300_000), None);
+    }
+
+    /// A MAX-combined token count belongs to no single pass, so pairing it with either
+    /// pass's byte size would invent a ratio neither one had. The anchor is dropped rather
+    /// than carried, and the estimate goes unavailable until a clean pass restores it.
+    #[test]
+    fn drops_the_anchor_when_the_token_count_no_longer_describes_one_pass() {
+        let store = UsageStore::new();
+        let usage = |tokens| TransformUsage {
+            current_total_input_tokens: tokens,
+            context_limit_tokens: 167_000,
+        };
+        store.record_with_forwarded_bytes("k", usage(100_000), 1, 5, true, Some(300_000));
+        assert!(store.estimate_tokens_for("k", 300_000).is_some());
+
+        // An overlapping turn: not idle at begin, so the counts MAX-combine.
+        store.record_with_forwarded_bytes("k", usage(120_000), 2, 6, false, Some(600_000));
+        assert_eq!(store.estimate_tokens_for("k", 300_000), None);
     }
 }

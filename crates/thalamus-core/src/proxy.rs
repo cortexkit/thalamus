@@ -70,7 +70,7 @@ use crate::{
     pipeline::{ForwardPlan, TransformPipeline},
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
     tool_surface::{classify_ctx_reduce_tool, ReduceToolSurface},
-    usage_store::{UsageRecordCausality, UsageStore},
+    usage_store::{ObservedPass, UsageRecordCausality, UsageStore},
 };
 
 /// The default fill denominator for the transform's usage signal
@@ -892,6 +892,10 @@ async fn forward(
         .as_mut()
         .and_then(ForwardPlan::take_send_permit);
     let timeout = upstream_response_header_timeout();
+    // Which body actually reached the provider, in bytes. Set here and reassigned by the
+    // raw retry below, so it always names the bytes a later estimate should be anchored
+    // on rather than the ones this pass intended to send.
+    let mut forwarded_bytes_len = forward_bytes.len() as u64;
     let mut upstream_resp = match tokio::time::timeout(
         timeout,
         state.client.request(build_upstream(forward_bytes.clone())?),
@@ -924,6 +928,7 @@ async fn forward(
             &body_bytes,
             no_reduce_guidance.block.as_deref(),
         ));
+        forwarded_bytes_len = raw_retry_bytes.len() as u64;
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(
                 "upstream rejected rewritten body with {status}; retrying once with original bytes"
@@ -987,13 +992,14 @@ async fn forward(
         forward_plan.as_ref().and_then(|plan| {
             let resolved_key = plan.resolved_scope_key.as_ref()?;
             let lineage = plan.lineage_request()?;
-            Some((
-                store.clone(),
-                resolved_key.clone(),
-                request_context_limit,
-                lineage.sequence(),
-                lineage.ticket().idle_at_begin,
-            ))
+            Some(UsageRecord {
+                store: store.clone(),
+                scope_key: resolved_key.clone(),
+                context_limit: request_context_limit,
+                sequence: lineage.sequence(),
+                idle_at_begin: lineage.ticket().idle_at_begin,
+                forwarded_bytes: forwarded_bytes_len,
+            })
         })
     });
     let reduce_record = accepted_plan.and_then(|plan| {
@@ -1341,12 +1347,14 @@ pub struct TeeBody<B = Incoming> {
     status: u16,
     resp_headers: Vec<(String, String)>,
     flushed: bool,
-    /// When set, the accumulated body's `message_start` usage is recorded under the
-    /// conversation SCOPE KEY on end-of-stream (the transform's fold pressure signal),
-    /// using the third element as the context-limit denominator. Keying on the scope
-    /// key (not the bare session-id) is what keeps a subagent's / a post-`/clear`
-    /// lineage's fill separate from the parent's.
-    usage_record: Option<(UsageStore, String, u64, u64, bool)>,
+    /// When set, the token usage the provider reports for this turn is recorded at
+    /// end-of-stream. That figure is how the transform knows a conversation's pressure
+    /// and therefore when to fold, so it is read from the response rather than estimated.
+    ///
+    /// Recorded under the resolved scope key, which identifies one lineage rather than
+    /// one session: a subagent and a conversation resumed after `/clear` each carry their
+    /// own pressure, and keying on the bare session id would pool them with the parent's.
+    usage_record: Option<UsageRecord>,
     /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
     /// EOF. The module worker performs all daemon IPC asynchronously.
     reduce_record: Option<ReduceRecord>,
@@ -1361,9 +1369,26 @@ enum StreamOutcome {
 }
 
 struct ResponseRecords {
-    usage: Option<(UsageStore, String, u64, u64, bool)>,
+    usage: Option<UsageRecord>,
     reduce: Option<ReduceRecord>,
     lineage: Option<LineageRequest>,
+}
+
+/// What is needed at end-of-stream to record a turn's usage against its conversation.
+///
+/// Named rather than a tuple because `forwarded_bytes` has to travel beside the tokens
+/// it was measured with: the two together are what let a later pass estimate a body's
+/// cost from this conversation's own history, and a positional field silently attaching
+/// to the wrong neighbour is exactly how that pairing would break.
+#[derive(Clone)]
+struct UsageRecord {
+    store: UsageStore,
+    scope_key: String,
+    context_limit: u64,
+    sequence: u64,
+    idle_at_begin: bool,
+    /// Bytes actually forwarded upstream for this turn, including any raw retry.
+    forwarded_bytes: u64,
 }
 
 impl<B> TeeBody<B> {
@@ -1483,19 +1508,20 @@ impl<B> TeeBody<B> {
         // Record usage before removing cohort membership. Otherwise a successor could
         // begin from an idle lineage and read the previous turn's stale pressure value.
         if clean {
-            if let Some((store, scope_key, context_limit, sequence, idle_at_begin)) =
-                &self.usage_record
-            {
+            if let Some(record) = &self.usage_record {
                 let enc = self.content_encoding().map(str::to_string);
-                store.record_from_response(
-                    scope_key,
+                record.store.record_from_response(
+                    &record.scope_key,
                     &self.accumulated,
                     enc.as_deref(),
-                    *context_limit,
                     i64::try_from(terminal_ms).unwrap_or(i64::MAX),
-                    UsageRecordCausality {
-                        sequence: *sequence,
-                        idle_at_begin: *idle_at_begin,
+                    ObservedPass {
+                        context_limit_tokens: record.context_limit,
+                        forwarded_bytes: Some(record.forwarded_bytes),
+                        causality: UsageRecordCausality {
+                            sequence: record.sequence,
+                            idle_at_begin: record.idle_at_begin,
+                        },
                     },
                 );
             }
@@ -3910,13 +3936,14 @@ data: {"type":"message_stop"}
             200,
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             ResponseRecords {
-                usage: Some((
-                    usage_store.clone(),
-                    scope_key.to_string(),
-                    DEFAULT_CONTEXT_LIMIT_TOKENS,
-                    1,
-                    true,
-                )),
+                usage: Some(UsageRecord {
+                    store: usage_store.clone(),
+                    scope_key: scope_key.to_string(),
+                    context_limit: DEFAULT_CONTEXT_LIMIT_TOKENS,
+                    sequence: 1,
+                    idle_at_begin: true,
+                    forwarded_bytes: 1_000,
+                }),
                 reduce: None,
                 lineage: Some(lineage_request),
             },
