@@ -619,3 +619,47 @@ fn replay_pre_u0_defer_is_byte_identical_under_full_array_apply() {
         );
     }
 }
+
+/// Reconstruct the exact bytes an exchange forwarded upstream, from its request and the
+/// array Magic Context returned for it.
+///
+/// The provider occasionally refuses a rewritten body, and the retry that follows used to
+/// replace the captured copy, so the refused bytes were the one artifact missing whenever
+/// they were the question. Both inputs that produced them do survive, and rendering is
+/// deterministic, so the body can be rebuilt offline and inspected.
+///
+/// Reports rather than asserts: what it rebuilds is the pass that already reached the
+/// provider, so a failing assertion here would only restate that the outbound gate passed.
+/// The value is in reading the bytes, which nothing else can show.
+#[test]
+#[ignore]
+fn rebuild_forwarded_body_from_request_and_response() {
+    let request_path = std::env::var("AIPROXY_REBUILD_REQUEST")
+        .expect("set AIPROXY_REBUILD_REQUEST to a NNN-req-body path");
+    let response_path = std::env::var("AIPROXY_REBUILD_RESPONSE")
+        .expect("set AIPROXY_REBUILD_RESPONSE to the matching MC .response.json");
+
+    let request = std::fs::read(&request_path).unwrap();
+    let response: TransformResponse =
+        serde_json::from_slice(&std::fs::read(&response_path).unwrap()).unwrap();
+    let mut messages = response
+        .ck_messages
+        .expect("response carries no ck_messages");
+    for message in &mut messages {
+        strip_transport_cache_directives(message);
+    }
+
+    let (plan, encoded) = encode_with_marker_budget(&request, &messages);
+    let rendered = replace_messages_array(&request, &encoded).unwrap();
+
+    println!("rebuilt {} bytes from {}", rendered.len(), request_path);
+    println!("marker plan: {plan:?}");
+    match validate_anthropic_outbound(&rendered) {
+        Ok(()) => println!("outbound gate: PASSES (so the refusal is something it does not check)"),
+        Err(error) => println!("outbound gate: REJECTS -> {error}"),
+    }
+    if let Ok(out) = std::env::var("AIPROXY_REBUILD_OUT") {
+        std::fs::write(&out, &rendered).unwrap();
+        println!("written to {out}");
+    }
+}
