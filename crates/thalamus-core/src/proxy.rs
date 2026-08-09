@@ -837,6 +837,21 @@ async fn forward(
                         });
                     }
 
+                    // A degrade means no folded array was produced for a turn that needs
+                    // one. Forwarding the harness's own array here is what this refuses:
+                    // it is a different conversation, not a larger one.
+                    if plan.degraded {
+                        pipeline.stats().record_refusal();
+                        let detail = plan
+                            .outcome_reason
+                            .clone()
+                            .unwrap_or_else(|| plan.outcome_label.to_string());
+                        if let Ok(mut sink) = state.failure.lock() {
+                            sink.fail(format!("refused turn: {detail}"));
+                        }
+                        return Ok(transform_unavailable(plan.outcome_label));
+                    }
+
                     forward_bytes = Bytes::from(plan.bytes.clone());
                     forward_plan = Some(plan);
                 }
@@ -892,11 +907,11 @@ async fn forward(
         .as_mut()
         .and_then(ForwardPlan::take_send_permit);
     let timeout = upstream_response_header_timeout();
-    // Which body actually reached the provider, in bytes. Set here and reassigned by the
-    // raw retry below, so it always names the bytes a later estimate should be anchored
-    // on rather than the ones this pass intended to send.
-    let mut forwarded_bytes_len = forward_bytes.len() as u64;
-    let mut upstream_resp = match tokio::time::timeout(
+    // Which body reached the provider, in bytes. One send per turn now that a refused
+    // rewrite is not re-sent, so this always describes the bytes a later token estimate
+    // is anchored on.
+    let forwarded_bytes_len = forward_bytes.len() as u64;
+    let upstream_resp = match tokio::time::timeout(
         timeout,
         state.client.request(build_upstream(forward_bytes.clone())?),
     )
@@ -918,50 +933,28 @@ async fn forward(
         }
     };
 
-    let mut accepted_plan = forward_plan.as_ref();
+    let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
-    let should_raw_retry = forward_plan
+    // The provider refusing our array was previously recovered by re-sending the
+    // harness's own. That recovery is the same substitution refused above, reached from
+    // the other direction, and it is worst where it was most tempting: the array it falls
+    // back to is the one the transform existed to shrink, so on a conversation near the
+    // window the retry succeeds and leaves the harness holding a size it cannot come back
+    // from. Refusing keeps the damage to a single turn.
+    let rewrite_refused = forward_plan
         .as_ref()
         .is_some_and(|p| p.outcome_label == "rewritten" && matches!(status, 400 | 422));
-    if should_raw_retry {
-        let raw_retry_bytes = Bytes::from(append_guidance_to_body(
-            &body_bytes,
-            no_reduce_guidance.block.as_deref(),
-        ));
-        forwarded_bytes_len = raw_retry_bytes.len() as u64;
+    if rewrite_refused {
         if let Some(pipeline) = pipeline.as_ref() {
             pipeline.stats().record_raw_retry(status);
+            pipeline.stats().record_refusal();
         }
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(
-                "upstream rejected rewritten body with {status}; retrying once with original bytes"
+                "upstream rejected rewritten body with {status}; refused the turn"
             ));
         }
-        upstream_resp = match tokio::time::timeout(
-            timeout,
-            state
-                .client
-                .request(build_upstream(raw_retry_bytes.clone())?),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
-                return Err(ForwardError::Upstream(format!(
-                    "upstream raw retry to {}: {e}",
-                    state.upstream.host
-                )));
-            }
-            Err(_) => {
-                return Err(ForwardError::Upstream(format!(
-                    "upstream raw retry timed out after {}s on {}",
-                    timeout.as_secs(),
-                    state.upstream.host
-                )));
-            }
-        };
-        // A raw retry must not authorize destructive response effects.
-        accepted_plan = None;
+        return Ok(transform_unavailable("rewritten body rejected upstream"));
     }
 
     // The provider has accepted request headers (and any required raw retry) in the
@@ -1294,6 +1287,36 @@ fn bad_gateway(reason: &str) -> Response<ProxyBody> {
         .header(HeaderName::from_static("content-type"), "text/plain")
         .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
         .expect("static bad-gateway response is always valid")
+}
+
+/// Refuse a turn the context transform could not produce an array for.
+///
+/// The alternative is forwarding the harness's own array, which is not the same
+/// conversation: content the agent removed comes back, the overlay tags and history
+/// block are absent, and the system prompt carries a different guidance variant. Serving
+/// that silently substitutes a different conversation for the one the agent has been
+/// working in, so the turn is refused instead.
+///
+/// The status and body shape are chosen from measured harness behaviour rather than
+/// convention. 503 is retried with backoff, so a transform that returns within the retry
+/// window costs the user nothing at all; and this body shape is rendered verbatim in the
+/// interactive UI beside the retry countdown, which is what lets the reason reach a human
+/// rather than surfacing as a bare failure.
+fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
+    let message = format!(
+        "Context management is unavailable, so this turn was not sent. \
+         Your conversation is intact and retrying usually clears it. ({detail})"
+    );
+    let body = serde_json::json!({
+        "type": "error",
+        "error": { "type": "overloaded_error", "message": message },
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(HeaderName::from_static("content-type"), "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static service-unavailable response is always valid")
 }
 
 /// The response body type the proxy returns: either a streaming tee of the
@@ -2216,16 +2239,13 @@ mod tests {
         let _ = fs::remove_dir_all(failure_dir);
     }
 
-    /// A rewrite the provider would reject must not reach the provider.
+    /// A rewrite the provider would reject reaches nobody: not the provider, and not the
+    /// harness as its own array.
     ///
-    /// The final gate exists to catch a transformed body that is structurally invalid, and
-    /// the point of catching it is that the client's own request goes instead. Asserting
-    /// only that the pass is labelled as fenced leaves the sending unchecked: an
-    /// implementation that reported the fence and forwarded the invalid body anyway would
-    /// satisfy that assertion, and the record would then claim a refusal that did not
-    /// happen.
-    ///
-    /// So this reads what the provider actually received.
+    /// Asserting only that the pass is labelled as fenced leaves the sending unchecked --
+    /// an implementation that reported the fence and forwarded anyway would satisfy that,
+    /// and the record would claim a refusal that did not happen. So this reads what the
+    /// provider actually received, and that it received nothing at all.
     #[tokio::test]
     async fn a_rewrite_the_provider_would_reject_is_not_sent_to_the_provider() {
         use crate::{
@@ -2334,23 +2354,27 @@ mod tests {
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
 
-        let forwarded = upstream_record
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the provider must receive a request");
         assert!(
-            !String::from_utf8_lossy(&forwarded).contains(r#""role":"system""#),
-            "the rejected rewrite reached the provider; reporting the refusal while still \
-             sending the body is the failure this guards"
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503"),
+            "a turn with no valid array must be refused: {}",
+            String::from_utf8_lossy(&response)
+                .lines()
+                .next()
+                .unwrap_or("")
         );
-        assert_eq!(
-            forwarded, raw_body,
-            "a withheld rewrite must be replaced by the client's own request"
+        assert!(
+            upstream_record.lock().unwrap().is_none(),
+            "something was forwarded for a turn the transform could not produce an array \
+             for; whether it was the invalid rewrite or the harness's own array, the \
+             conversation the provider saw is not the one the agent is working in"
         );
 
         proxy_task.abort();
         let _ = proxy_task.await;
+        // Aborted rather than awaited: the upstream is still blocked on accept, because
+        // nothing was sent to it. That is the result this test asserts, so awaiting the
+        // task here would hang on success.
+        upstream_task.abort();
         let _ = upstream_task.await;
         let _ = fs::remove_dir_all(failure_dir);
     }
@@ -3104,8 +3128,14 @@ mod tests {
         let _ = fs::remove_dir_all(failure_dir);
     }
 
+    /// A rewrite the provider rejects is refused, not re-sent as the harness's own array.
+    ///
+    /// Re-sending looks like free recovery and is the opposite: the array it falls back to
+    /// is the one the transform existed to shrink, and it is a different conversation --
+    /// no overlay tags, no history block, content the agent dropped restored, and a
+    /// different guidance variant in the system prompt.
     #[tokio::test]
-    async fn rewritten_upstream_400_retries_once_with_raw_body() {
+    async fn rewritten_upstream_400_refuses_rather_than_resending_the_harness_array() {
         use crate::{
             pipeline::TransformPipeline,
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
@@ -3304,49 +3334,58 @@ data: {"type":"message_stop"}
             buf.extend_from_slice(&tmp[..n]);
         }
         let head = String::from_utf8_lossy(&buf);
-        assert!(head.starts_with("HTTP/1.1 200"), "status: {head}");
+        assert!(
+            head.starts_with("HTTP/1.1 503"),
+            "a turn whose array the provider rejected must be refused, not served: {head}"
+        );
         let bodies = calls.1.lock().unwrap().clone();
         assert_eq!(
             bodies.len(),
-            2,
-            "expected rewritten then raw upstream calls"
+            1,
+            "the harness's own array was re-sent after the rewrite was rejected"
         );
         assert!(
             String::from_utf8_lossy(&bodies[0]).contains(r#""content":"rewritten""#),
             "a query string must not prevent /v1/messages transformation"
         );
-        assert_ne!(bodies[0], expected_raw_retry);
-        assert_eq!(bodies[1], expected_raw_retry);
+        assert!(
+            !bodies.contains(&expected_raw_retry),
+            "the exact bytes the transform existed to replace reached the provider"
+        );
         assert_eq!(
             *gate_was_held.lock().unwrap(),
-            vec![true, true],
-            "the exact-lineage gate must cover both the rejected rewrite and raw retry"
+            vec![true],
+            "the exact-lineage gate must cover the rejected rewrite"
         );
-        let successor = response_observations
-            .begin_request("sess-retry", 2, i64::MAX)
-            .unwrap();
-        assert!(successor.ticket().prev_clean_completed_at_ms.is_some());
-        let usage = usage_store
-            .latest("sess-retry")
-            .expect("the accepted raw retry must record usage");
-        assert_eq!(usage.current_total_input_tokens, 22_020);
-        assert_eq!(usage.context_limit_tokens, DEFAULT_CONTEXT_LIMIT_TOKENS);
+        // The property that makes refusing safe at any conversation size: the harness
+        // records its context size from the usage in a successful response, so a refused
+        // turn teaches it nothing. Serving the oversized array instead is what leaves a
+        // conversation believing a size it cannot come back from.
+        assert!(
+            usage_store.latest("sess-retry").is_none(),
+            "a refused turn recorded usage, so refusing can still advance what the \
+             harness believes about this conversation"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             reduce_sink.0.lock().unwrap().is_empty(),
-            "a raw-retry response must not enqueue ctx_reduce"
+            "a refused turn must not enqueue ctx_reduce"
         );
         assert_eq!(reduce_stats.snapshot().intercepted, 0);
-        // The retry is counted, and counted as what it was. Every other durable record of
-        // this pass says it succeeded: the decision row is written before the send and
-        // still reads "rewritten", and the retry itself returned 200. Without this counter
-        // a provider refusing our rewrites leaves no per-pass trace at all.
+        // Both counters move, and they answer different questions: one says the provider
+        // refused our array, the other says a user was told. A gap between them would mean
+        // a rejected rewrite reached someone by a path that does not refuse.
         assert_eq!(
             pipeline.stats().raw_retries(),
             1,
-            "a rejected rewrite that was re-sent as raw must be counted"
+            "a rejected rewrite must still be counted as one"
         );
         assert_eq!(pipeline.stats().last_raw_retry_status(), Some(400));
+        assert_eq!(
+            pipeline.stats().refusals(),
+            1,
+            "the refusal is invisible on the status surface"
+        );
         let _ = fs::remove_dir_all(capture_dir);
     }
 

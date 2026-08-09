@@ -140,6 +140,13 @@ pub struct TransformStats {
     /// one the transform existed to shrink.
     raw_retries: AtomicU64,
     last_raw_retry_status: AtomicU64,
+    /// Turns refused because no folded array could be produced for them.
+    ///
+    /// Counts what would previously have been served as a raw forward. The two readings
+    /// answer different questions and are both worth having: a degrade counter says the
+    /// transform failed, while this says a user was told so. A gap between them means a
+    /// degrade reached the provider by some path that does not refuse.
+    refusals: AtomicU64,
 }
 
 impl TransformStats {
@@ -186,6 +193,15 @@ impl TransformStats {
         self.raw_retries.fetch_add(1, Ordering::Relaxed);
         self.last_raw_retry_status
             .store(u64::from(status), Ordering::Relaxed);
+    }
+
+    /// Record a turn refused rather than served with the harness's own array.
+    pub fn record_refusal(&self) {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn refusals(&self) -> u64 {
+        self.refusals.load(Ordering::Relaxed)
     }
 
     pub fn raw_retries(&self) -> u64 {

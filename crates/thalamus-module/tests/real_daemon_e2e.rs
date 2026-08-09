@@ -892,10 +892,11 @@ async fn drive_cc_request_hdrs(
 }
 
 /// The module's consumer routes to a real transform over subc. Healthy output is
-/// forwarded, while transform unavailability always fails open to the current raw request.
+/// forwarded; when the transform cannot produce an array the turn is refused rather than
+/// served from the harness's own.
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
+async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() {
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
 
@@ -991,66 +992,44 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
         "no degrade has happened yet"
     );
 
-    // Now flip the transform UNAVAILABLE. Even this previously rewritten request must
-    // forward the current raw messages, never cached transform output.
+    // Now flip the transform UNAVAILABLE. A conversation that has been folded knows only
+    // the projection we served it, so forwarding the harness's own array would silently
+    // substitute a different conversation: no overlay tags, no history block, and content
+    // the agent removed restored. The turn is refused instead.
     unavailable.store(true, Ordering::SeqCst);
     *upstream_record.lock().unwrap() = None;
-    let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
-    let degraded = upstream_record
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("upstream received the degraded forward");
-    let degraded_json: serde_json::Value = serde_json::from_slice(&degraded).unwrap();
-    let raw_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        degraded_json["messages"], raw_json["messages"],
-        "transform-down must forward current raw messages, not an earlier rewrite"
-    );
-
-    // A different request under the same session also degrades to raw passthrough. The
-    // raw request bytes are forwarded verbatim EXCEPT that guidance rides as a trailing
-    // system block on every forward uniformly (fold / passthrough / degrade alike), so
-    // the transform-down path carries the same appended guidance as a healthy one — the
-    // system field must not oscillate on transform-health flips.
-    let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
-    *upstream_record.lock().unwrap() = None;
-    let _ = drive_cc_request(&bound_addr, "sess-p2", &body2).await;
-    let passthrough = upstream_record
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("upstream received the raw passthrough");
-    let pv: serde_json::Value = serde_json::from_slice(&passthrough).unwrap();
-    let b2v: serde_json::Value = serde_json::from_slice(&body2).unwrap();
-    // Every non-system field is byte-identical to the raw request (messages verbatim).
-    assert_eq!(
-        pv["messages"], b2v["messages"],
-        "transform-down must pass through the raw messages verbatim"
-    );
-    // CC's own system blocks stay at the head, byte- and position-identical...
-    let orig_system = b2v["system"].as_array().unwrap();
-    let fwd_system = pv["system"].as_array().unwrap();
-    assert_eq!(
-        &fwd_system[..orig_system.len()],
-        &orig_system[..],
-        "CC's authored system blocks must ride verbatim at the head (enforcement-safe)"
-    );
-    // ...and guidance is the single trailing block appended after them.
-    assert_eq!(
-        fwd_system.len(),
-        orig_system.len() + 1,
-        "exactly one guidance block appended"
+    let refused = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body).await)
+        .into_owned();
+    assert!(
+        refused.starts_with("HTTP/1.1 503"),
+        "a turn with no transform must be refused rather than served from the harness's \
+         own array: {}",
+        refused.lines().next().unwrap_or("")
     );
     assert!(
-        fwd_system.last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .contains("GUIDANCE"),
-        "the trailing system block is the appended guidance"
+        upstream_record.lock().unwrap().is_none(),
+        "the harness's own array reached the provider while the transform was down"
     );
 
-    // Telemetry shows both raw fail-open passes as unavailable, distinct from the rewrite.
+    // The same holds for a request this session has never seen. An earlier form of this
+    // rule exempted conversations with no fold yet; that is wrong, because the guidance
+    // variant differs between the transform path and a raw forward, so even a first pass
+    // would be served a different system prompt than every later one.
+    let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
+    *upstream_record.lock().unwrap() = None;
+    let refused2 = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body2).await)
+        .into_owned();
+    assert!(
+        refused2.starts_with("HTTP/1.1 503"),
+        "an unseen request with the transform down must also be refused: {}",
+        refused2.lines().next().unwrap_or("")
+    );
+    assert!(
+        upstream_record.lock().unwrap().is_none(),
+        "a never-folded request was still forwarded raw"
+    );
+
+    // Both refusals stay visible: as degrades, and as turns somebody was told about.
     let status_deg = proxy_status(&mut consumer, route_channel, 6).await;
     assert_eq!(
         status_deg["transform"]["rewritten"], 1,
@@ -1059,6 +1038,10 @@ async fn transform_pipeline_forwards_transformed_and_degrades_to_current_raw() {
     assert_eq!(
         status_deg["transform"]["unavailable"], 2,
         "both degrades counted as unavailable"
+    );
+    assert_eq!(
+        status_deg["transform"]["refusals"], 2,
+        "a refused turn must be visible on the status surface"
     );
 
     let _ = std::fs::remove_dir_all(&project_root);
