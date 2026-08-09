@@ -281,12 +281,20 @@ def main():
         return 2
     print(f"  reduction called ({sorted(called)}), consumer {pid} stopped behind it")
 
+    # The outage lasts what was asked for, not however long the driver happens to take.
+    #
+    # Waiting for the driver first made the real outage max(requested, driver_time), which
+    # is a coupling rather than a wait: turns driven while the transform is down are
+    # refused, the harness retries a refusal with backoff, and the driver then takes
+    # minutes. Measured on one build, requesting 60s produced outages between 99s and 180s,
+    # and the long ones exceeded the delivery budget, so the run reported a lost delivery
+    # while naming the requested duration and describing a much longer one.
+    deadline = began + args.outage_secs
     try:
-        driver.wait(timeout=180)
+        driver.wait(timeout=max(0.0, deadline - time.time()))
     except subprocess.TimeoutExpired:
         driver.kill()
-
-    remaining = args.outage_secs - (time.time() - began)
+    remaining = deadline - time.time()
     if remaining > 0:
         time.sleep(remaining)
     held = time.time() - began
