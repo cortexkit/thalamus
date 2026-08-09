@@ -2457,6 +2457,116 @@ mod tests {
         let _ = proxy_task.await;
     }
 
+    /// A relayed request carrying a shape we would refuse to produce is not recorded as
+    /// our own fence.
+    ///
+    /// The provider-validity gate exists to stop US sending an invalid array, and it runs
+    /// only where a rewrite was planned. The harness composes its own requests and is
+    /// entitled to shapes this gateway would never emit, so a request we merely relay is
+    /// not ours to judge.
+    ///
+    /// What judging it would cost is worth stating precisely, because the obvious guess is
+    /// wrong: the request would still reach the provider. Fencing sets the forwarded bytes
+    /// to the raw request, and on a relayed pass those are the bytes already being sent, so
+    /// nothing is blocked. The damage is to the record and the reply — the pass is counted
+    /// as an integrity failure of OUR making, and the guidance is downgraded. A fence
+    /// counter that also counts the client's own shapes cannot answer the question it
+    /// exists for, which is whether this gateway is producing bad arrays.
+    ///
+    /// Pinned because the gate reads like a check that belongs on every outbound body, so
+    /// hoisting it out of the rewrite branch looks like a tidy-up and costs nothing
+    /// visible at the wire.
+    #[tokio::test]
+    async fn a_relayed_request_carrying_a_refused_shape_is_not_counted_as_our_fence() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (received, upstream_task, port) = recording_upstream().await;
+        let mut state = compaction_test_state(port);
+        install_declining_transform(&mut state);
+        let stats = state
+            .pipeline
+            .read()
+            .unwrap()
+            .as_ref()
+            .expect("the transform must be installed for this pass to be judged at all")
+            .clone();
+        // snapshot() is (rewritten, passthrough, unavailable, raw_only_fence).
+        let fence_count = move || stats.stats().snapshot().3;
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+        // Carries a working-directory line so the request is treated as compactable and
+        // actually reaches the gate. Without it the pass takes the not-compactable bypass
+        // and the assertions below hold for a reason unrelated to what they claim.
+        //
+        // The tool_use nothing answers is the shape under test: refused by the gate, and
+        // legal for a client to send.
+        let body = r#"{"model":"claude-sonnet-5","system":[{"type":"text","text":"- Primary working directory: /tmp/relay"}],"messages":[{"role":"user","content":[{"type":"text","text":"go"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"n","input":{}}]}]}"#;
+        assert!(
+            validate_anthropic_outbound(body.as_bytes()).is_err(),
+            "this body no longer carries a shape the gate refuses, so relaying it proves \
+             nothing about the gate's scope"
+        );
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-relay\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await;
+
+        let forwarded = received
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the provider received nothing; a relayed request must still be sent");
+        assert_eq!(
+            forwarded,
+            body.as_bytes(),
+            "the client's own bytes were altered or withheld; the gate judges what this \
+             gateway produces, not what the harness composes"
+        );
+        assert_eq!(
+            fence_count(),
+            0,
+            "relaying the client's own shape was counted as an integrity fence of ours, \
+             which is what makes the counter unable to answer whether THIS gateway is \
+             producing bad arrays"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+    }
+
+    /// A healthy transform that declines to change the request, as on an ordinary
+    /// no-fold pass.
+    fn install_declining_transform(state: &mut ProxyState) {
+        use crate::transform::{Transform, TransformInput, TransformOutcome, TransformResult};
+        struct Declines;
+        #[async_trait::async_trait]
+        impl Transform for Declines {
+            async fn apply(&self, _input: &TransformInput) -> TransformResult {
+                TransformResult {
+                    outcome: TransformOutcome::Passthrough,
+                    conversation_key: Some("sess-relay".to_string()),
+                    resolved_conversation_key: Some("sess-relay".to_string()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+        *state.pipeline.write().unwrap() =
+            Some(Arc::new(TransformPipeline::new(Box::new(Declines))));
+    }
+
     /// A transform that changes nothing, so the request reaches the recognition path.
     fn install_passthrough_transform(state: &mut ProxyState) {
         use crate::transform::{Transform, TransformInput, TransformOutcome, TransformResult};
