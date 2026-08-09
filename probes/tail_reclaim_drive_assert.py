@@ -275,6 +275,56 @@ def query_status(connection, module):
     return parsed.get("result", parsed)
 
 
+def cmd_shape_fences(args):
+    """Post-deploy signal for the provider-shape fixes: are we still emitting bad arrays?
+
+    Reads two counters as a PAIR, which is the whole point. raw_retries alone cannot
+    distinguish "nothing has been refused" from "nothing has been served" -- and it resets
+    with the process, so a deploy leaves it reading zero exactly as an untested surface
+    does. rewritten is the denominator that separates the two.
+
+    Non-vacuous by construction: a run with no traffic REFUSES rather than reporting the
+    zero as a pass, because that zero is what a clean fleet and a dead one both look like.
+    """
+    status = query_status(args.connection, args.module)
+    transform = status.get("transform", status)
+
+    absent = [k for k in ("rewritten", "raw_retries") if transform.get(k) is None]
+    if absent:
+        skipped(
+            "provider-shape refusals since this process started",
+            f"proxy.status does not carry {', '.join(absent)}; a renamed counter reads "
+            "exactly like a clean one",
+        )
+        return
+
+    rewritten = transform["rewritten"]
+    retries = transform["raw_retries"]
+    fences = transform.get("raw_only_fence", 0)
+    print(f"  rewritten     {rewritten}")
+    print(f"  raw_retries   {retries}   last={transform.get('last_raw_retry_status')}")
+    print(f"  fences        {fences}")
+
+    if rewritten == 0:
+        skipped(
+            "provider-shape refusals since this process started",
+            "no rewritten pass yet, so a zero here means the path was never exercised "
+            "rather than that it held",
+        )
+        return
+
+    check(
+        retries == 0,
+        f"no rewritten body was refused by the provider, over {rewritten} served passes",
+        f"{retries} raw retries, last status {transform.get('last_raw_retry_status')}",
+    )
+    check(
+        fences == 0,
+        f"no pass fenced to raw on an integrity failure, over {rewritten} served passes",
+        f"{fences} fences",
+    )
+
+
 def cmd_skew(args):
     """Assertion 1 precondition.
 
@@ -1566,6 +1616,7 @@ def main():
     # Only the checks that read recorded evidence need the directories to exist;
     # the status-backed ones work against a gateway that has served no traffic yet.
     sub.add_parser("skew").set_defaults(func=cmd_skew, needs_disk=False)
+    sub.add_parser("shape-fences").set_defaults(func=cmd_shape_fences, needs_disk=False)
 
     control = sub.add_parser("control")
     control.add_argument("--deploy-exchange", required=True)
