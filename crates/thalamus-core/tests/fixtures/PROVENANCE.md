@@ -34,9 +34,15 @@ Observed by replaying each file against the Anthropic Messages API with
 | `merged_reasoning_accepted.json` | HTTP 200 expected | not yet — see below |
 
 The three marked "not yet" carry verdicts observed on the untrimmed bodies they were cut
-from. Re-verification of the trimmed bytes was rate-limited at the time of writing and is
-outstanding. Given the trap described above, treat those three as expected rather than
-established until someone replays them.
+from. Given the trap described above, treat them as expected rather than established until
+someone replays the vendored bytes themselves.
+
+Re-verification has been attempted repeatedly and is blocked on quota rather than untried:
+ten replays across several hours returned 429 for all three. The throttling is intermittent
+rather than absolute -- one replay in that run did get through, which is how
+`orphaned_tool_result.json` reached "yes" -- so the remaining three need only a quieter
+window, not a different approach. Retry them one at a time rather than as a batch, since a
+batch spends the window on whichever file happens to go first.
 
 ## How the merged-reasoning mechanism was isolated
 
