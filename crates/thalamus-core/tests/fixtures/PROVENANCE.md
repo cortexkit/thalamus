@@ -20,29 +20,37 @@ that was supposed to be the accepted one.
 So a verdict recorded here belongs to the exact file in this directory. When re-trimming,
 re-verify; do not carry the old verdict across.
 
+## Replay these the way the harness sends them, or the answer is about a different API
+
+A replay is only evidence if it reproduces the conditions the verdict was recorded under.
+Three request properties silently change the answer, and each one makes a refused body come
+back `200` — the direction that reads as "the fixture is wrong" rather than "the probe is":
+
+- **`model`.** Use the model the body was captured from (`claude-opus-5` for these). A
+  different model does not enforce the same reasoning rules.
+- **`thinking`.** Send the mode the body carried (`{"type":"adaptive"}` here). Without a
+  thinking config the reasoning blocks are not validated at all.
+- **`system`.** Include a Claude Code identity block. OAuth-authed traffic without one draws
+  a `429` that carries no `ratelimit-*` headers — shape enforcement wearing the appearance
+  of a quota limit, which is how this was misread as "blocked on quota" for several hours.
+
+The control that settles it: replace every `signature` with the string `GARBAGE`. Under the
+right conditions that is refused; if it comes back `200`, the request is not exercising
+reasoning validation and no verdict from that run means anything.
+
 ## Recorded verdicts
 
-Observed by replaying each file against the Anthropic Messages API with
-`anthropic-version: 2023-06-01` and the beta set the harness sends (including
-`interleaved-thinking-2025-05-14` and `redact-thinking-2026-02-12`), on 2026-08-08.
+Observed on 2026-08-09 by replaying each file against the Anthropic Messages API with
+`anthropic-version: 2023-06-01`, beta `oauth-2025-04-20,interleaved-thinking-2025-05-14`,
+model `claude-opus-5`, and `thinking: {"type":"adaptive"}`. All four verdicts belong to the
+exact bytes in this directory.
 
 | file | verdict | verified as vendored |
 |---|---|---|
-| `orphaned_tool_result.json` | HTTP 400 — ``unexpected `tool_use_id` found in `tool_result` blocks … Each `tool_result` block must have a corresponding `tool_use`.`` | yes |
-| `paired_tool_arcs.json` | HTTP 200 expected | not yet — see below |
-| `merged_reasoning_refused.json` | HTTP 400 — ``​`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.`` | not yet — see below |
-| `merged_reasoning_accepted.json` | HTTP 200 expected | not yet — see below |
-
-The three marked "not yet" carry verdicts observed on the untrimmed bodies they were cut
-from. Given the trap described above, treat them as expected rather than established until
-someone replays the vendored bytes themselves.
-
-Re-verification has been attempted repeatedly and is blocked on quota rather than untried:
-ten replays across several hours returned 429 for all three. The throttling is intermittent
-rather than absolute -- one replay in that run did get through, which is how
-`orphaned_tool_result.json` reached "yes" -- so the remaining three need only a quieter
-window, not a different approach. Retry them one at a time rather than as a batch, since a
-batch spends the window on whichever file happens to go first.
+| `orphaned_tool_result.json` | HTTP 400 — ``messages.0.content.2: unexpected `tool_use_id` found in `tool_result` blocks … Each `tool_result` block must have a corresponding `tool_use`.`` | yes |
+| `paired_tool_arcs.json` | HTTP 200 | yes |
+| `merged_reasoning_refused.json` | HTTP 400 — ``messages.1.content.3: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.`` | yes |
+| `merged_reasoning_accepted.json` | HTTP 200 | yes |
 
 ## How the merged-reasoning mechanism was isolated
 
