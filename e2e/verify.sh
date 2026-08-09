@@ -78,11 +78,16 @@ docker run -d --name "$NAME" \
 # at startup. A test that exports it afterwards arms nothing and looks armed.
 in_container bash -c 'FAKE_CONTROL=/state/fake/control.json nohup /e2e/run.sh > /state/run.log 2>&1 &'
 for _ in $(seq 1 60); do
-  registered=$(in_container bash -c 'grep -c "module registered" /state/run.log 2>/dev/null' || echo 0)
-  [ "${registered:-0}" -ge 4 ] && break
+  # grep -c exits non-zero when it counts nothing, so a `|| echo 0` fallback appends a
+  # SECOND line and the comparison below is handed "0\n0" — which errors rather than
+  # compares. That fails toward proceeding: the error makes the readiness `if` false, so a
+  # dead stack skips the refusal and every later assertion runs against nothing.
+  registered=$(in_container bash -c 'grep -c "module registered" /state/run.log 2>/dev/null')
+  registered=$(printf '%s' "${registered:-}" | tr -dc '0-9')
+  [ -n "$registered" ] && [ "$registered" -ge 4 ] && break
   sleep 2
 done
-if [ "${registered:-0}" -lt 4 ]; then
+if [ -z "$registered" ] || [ "$registered" -lt 4 ]; then
   echo "REFUSED: the stack did not come up (${registered:-0} of 4 modules registered)"
   in_container bash -c 'tail -20 /state/run.log' | sed 's/^/    /'
   exit 2
