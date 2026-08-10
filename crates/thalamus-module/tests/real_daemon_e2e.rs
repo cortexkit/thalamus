@@ -1015,6 +1015,13 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
     // rule exempted conversations with no fold yet; that is wrong, because the guidance
     // variant differs between the transform path and a raw forward, so even a first pass
     // would be served a different system prompt than every later one.
+    //
+    // A second refusal on the same session also shows that refusals compose: they arrive
+    // in runs, because refusing is what makes the harness retry. It does NOT prove the
+    // guards were released, which was the first claim written here -- an unavailable
+    // transform never acquired a permit, so there is nothing for this arm to leak. The
+    // release is proven where a permit actually exists, over a rewrite fenced by the
+    // outbound gate, in a_rewrite_the_provider_would_reject_is_not_sent_to_the_provider.
     let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
     *upstream_record.lock().unwrap() = None;
     let refused2 = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body2).await)

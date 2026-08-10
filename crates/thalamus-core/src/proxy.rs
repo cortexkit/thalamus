@@ -2284,26 +2284,34 @@ mod tests {
 
         /// Produces a body the provider rejects: an in-array system message followed by a
         /// user message, which its placement rule forbids.
-        struct InvalidRewrite;
+        ///
+        /// Carries a send permit, as every real rewrite does. That is what makes this the
+        /// leak-prone shape rather than a simpler degrade: the permit is acquired before
+        /// the body is judged, so a rewrite fenced by the outbound gate reaches the
+        /// refusal still holding one, and the refusal returns early.
+        struct InvalidRewrite(crate::RowVersionTracker);
         #[async_trait]
         impl Transform for InvalidRewrite {
             async fn apply(&self, _input: &TransformInput) -> TransformResult {
+                let (_, send_permit) = self.0.admit("sess-invalid", 1).await;
                 let invalid = br#"{"model":"m","messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]}"#.to_vec();
                 TransformResult {
                     outcome: TransformOutcome::Rewritten(invalid),
                     conversation_key: Some("sess-invalid".to_string()),
                     resolved_conversation_key: Some("sess-invalid".to_string()),
                     surface_state: crate::transform::TransformSurfaceState::Inactive,
-                    row_version: None,
-                    send_permit: None,
+                    row_version: Some(1),
+                    send_permit: Some(send_permit),
                     lineage_request: None,
                 }
             }
         }
 
+        let row_versions = crate::RowVersionTracker::default();
         let pipeline_slot = empty_pipeline_slot();
-        *pipeline_slot.write().unwrap() =
-            Some(Arc::new(TransformPipeline::new(Box::new(InvalidRewrite))));
+        *pipeline_slot.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(
+            InvalidRewrite(row_versions.clone()),
+        ))));
 
         let failure_dir = temp_capture_dir("invalid-rewrite-withheld");
         let upstream = Upstream::http_loopback(upstream_port);
@@ -2367,6 +2375,20 @@ mod tests {
             "something was forwarded for a turn the transform could not produce an array \
              for; whether it was the invalid rewrite or the harness's own array, the \
              conversation the provider saw is not the one the agent is working in"
+        );
+        // The lineage gate is free again, so the harness's retries can proceed.
+        //
+        // This is the shape that can actually leak: the permit is taken before the body is
+        // judged, so a rewrite the outbound gate rejects arrives at the refusal still
+        // holding one. A permit left behind would not fail the retries, it would HANG
+        // them, and refusing is precisely what causes a run of retries on this lineage.
+        assert!(
+            row_versions
+                .send_gate("sess-invalid")
+                .try_lock_owned()
+                .is_ok(),
+            "the send permit outlived the refused turn, so every retry the refusal \
+             provokes would block on a gate nothing will release"
         );
 
         proxy_task.abort();
@@ -3385,6 +3407,22 @@ data: {"type":"message_stop"}
             pipeline.stats().refusals(),
             1,
             "the refusal is invisible on the status surface"
+        );
+        // The lineage gate is free again once the turn is refused.
+        //
+        // Load-bearing because of what refusing causes: the harness answers a refusal by
+        // retrying, about twelve times, and every one of those arrives on this lineage. A
+        // permit left behind would not fail them, it would HANG them -- the retry blocks
+        // on a gate nobody will release, and an outage that should resolve itself becomes
+        // a wedged conversation. Both guards release through Drop, which is exactly the
+        // kind of correctness that survives until someone adds an early return.
+        assert!(
+            row_versions
+                .send_gate("sess-retry")
+                .try_lock_owned()
+                .is_ok(),
+            "the send permit outlived the refused turn, so the harness's retries would \
+             block on a gate nothing will release"
         );
         let _ = fs::remove_dir_all(capture_dir);
     }
