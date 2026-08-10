@@ -28,10 +28,20 @@ DECISIONS = "/state/data/thalamus/aiproxy-state/decisions"
 
 
 def compaction_requests():
-    """Request bodies carrying the harness's summary instruction.
+    """Request bodies that ask the harness's summary question.
 
     Keyed on the instruction text rather than on a counter, because the counter says a
     request was recognised and this needs to know one was SENT.
+
+    Three conditions, and the last two exist because searching for the instruction
+    anywhere finds it in ordinary turns: this repository's own source quotes it, so a
+    turn where the model READS one of those files carries it inside a tool result. Such a
+    request is a normal turn that the gateway is right to forward, and counting it as a
+    compaction reports the gateway forwarding summaries it never saw.
+
+    So the instruction must be the AUTHOR's, not quoted material: on the newest authored
+    message (trailing system reminders skipped, since the harness appends them after),
+    from a user, and at the START of its block rather than anywhere within it.
     """
     found = []
     for path in sorted(glob.glob(f"{CAPTURES}/*-req-body")):
@@ -43,10 +53,12 @@ def compaction_requests():
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             continue
-        # The instruction rides as a block on the newest message, and not always the
-        # first one, so every block is examined rather than the joined text.
-        for block in messages[-1].get("content") or []:
-            if isinstance(block, dict) and "Respond with TEXT ONLY" in (block.get("text") or ""):
+        authored = [m for m in messages if m.get("role") != "system"]
+        if not authored or authored[-1].get("role") != "user":
+            continue
+        for block in authored[-1].get("content") or []:
+            text = block.get("text") if isinstance(block, dict) else None
+            if text and text.lstrip().startswith("CRITICAL: Respond with TEXT ONLY"):
                 found.append(os.path.basename(path).split("-")[0])
                 break
     return found
@@ -86,9 +98,12 @@ def main():
 
     before = set(compaction_requests())
 
+    # One invocation drives all the turns into a single session, so there is nothing to
+    # continue: --continue-session chains SEPARATE invocations, and asking to continue
+    # when no session exists fails before a turn is sent.
     driver = subprocess.run(
         [sys.executable, "/e2e/drive.py", "--turns", str(args.turns),
-         "--corpus", args.corpus, "--continue-session"],
+         "--corpus", args.corpus],
         capture_output=True, text=True, cwd="/state/work", timeout=1500,
     )
     if driver.returncode != 0:

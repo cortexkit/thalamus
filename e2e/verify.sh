@@ -50,7 +50,7 @@ chmod +x "$MOUNT"/*.sh
 # accepting input, and the driver reads its own typing back as replies.
 for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc \
                 assert_compartments.py assert_long_session.py \
-                assert_refusal_is_retried.py; do
+                assert_refusal_is_retried.py assert_local_compaction_reply.py; do
   if [ ! -f "$MOUNT/$required" ]; then
     echo "REFUSED: $required did not reach the mount directory"
     exit 2
@@ -124,6 +124,14 @@ stage "a long session accumulates many compartments without corrupting the older
 # change it and nothing in this repository would notice. Checked here rather than
 # remembered from the last time someone measured it. Placed before the outage stage
 # because it is quick.
+# The harness stores whatever survives its tag-stripping as its ENTIRE prior
+# conversation, so a reply it cannot read leaves it unable to compact at all. A unit test
+# reimplements that stripping, but only a real harness can say whether the reply is
+# accepted, which is what decides whether this gateway answers the request or pays the
+# provider to answer it.
+stage "the harness accepts a summary this gateway wrote itself" \
+  in_container bash -c 'cd /state/work && FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_local_compaction_reply.py --turns 20'
+
 stage "a refused turn is retried by the harness rather than surfaced immediately" \
   in_container bash -c 'FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_refusal_is_retried.py'
 
