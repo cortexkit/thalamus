@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Assert that summary requests crossed the gateway untouched and left no state.
+"""Assert that a summary request left no durable state behind.
 
-Run inside the container after a drive. The claim is narrow and mechanical: a request
-carrying the harness's summary instruction must be forwarded exactly as received and must
-not appear in the decision log, because every durable effect the gateway has sits behind
-that log.
+Run inside the container after a drive. The invariant is that a request carrying the
+harness's summary instruction never appears in the decision log, because every durable
+effect the gateway has sits behind that log. A summary request is not a turn, and treating
+it as one reissues message identities and folds our own projection into the summary.
+
+How the request LEAVES is a separate question with two correct answers, and this checks
+whichever applies rather than pinning one: forwarded byte-identical when the gateway is
+not answering summaries itself, or not forwarded at all when it is. Requiring the first
+unconditionally makes this stage fail by design the moment local answering is enabled,
+which is what it did -- the earlier version reported no summary requests at all, because
+it only considered requests that had been forwarded.
 
 Each check reports what it examined, so a run that found nothing to check says so instead
 of passing. A count of zero compactions is the answer to a different question than a
@@ -69,11 +76,16 @@ def main():
     for request in sorted(glob.glob(os.path.join(CAPTURES, "*-req-body"))):
         exchange = os.path.basename(request).split("-")[0]
         forwarded = os.path.join(CAPTURES, f"{exchange}-fwd-body")
-        if not os.path.exists(forwarded):
-            continue
-        (compactions if is_compaction(request) else ordinary).append(
-            (int(exchange), digest(request), digest(forwarded))
-        )
+        sent = os.path.exists(forwarded)
+        if is_compaction(request):
+            # Kept whether or not it was forwarded: an answered summary request has no
+            # forwarded copy, and skipping it here is what made every compaction
+            # invisible to this stage.
+            compactions.append(
+                (int(exchange), digest(request), digest(forwarded) if sent else None)
+            )
+        elif sent:
+            ordinary.append((int(exchange), digest(request), digest(forwarded)))
 
     if not compactions:
         print("NO CHECKS RAN: no summary request in these captures")
@@ -82,8 +94,13 @@ def main():
 
     logged = logged_exchanges()
 
+    answered = 0
     for exchange, received, forwarded in compactions:
-        if received != forwarded:
+        if forwarded is None:
+            # Answered here: the provider never saw it, so there is nothing to compare.
+            # The durable-state check below still applies and is the point of the stage.
+            answered += 1
+        elif received != forwarded:
             failures.append(
                 f"ex{exchange}: summary request was modified in flight "
                 f"(received {received}, forwarded {forwarded})"
@@ -91,7 +108,9 @@ def main():
         if exchange in logged:
             failures.append(f"ex{exchange}: summary request was recorded as a turn")
 
-    print(f"PASS  {len(compactions)} summary request(s) forwarded unmodified and unlogged"
+    passed_through = len(compactions) - answered
+    print(f"PASS  {len(compactions)} summary request(s) left no durable state "
+          f"({answered} answered here, {passed_through} forwarded unmodified)"
           if not failures else "FAIL")
     for f in failures:
         print(f"  {f}")
