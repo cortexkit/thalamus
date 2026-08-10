@@ -12,9 +12,10 @@
 //! - The writer rotates the file at a size cap (keeping one prior segment), so the
 //!   on-disk footprint is bounded regardless of session length.
 //! - A per-conversation consecutive-degrade counter is tracked (reset on a healthy
-//!   outcome) so a persistent-degrade alarm can read it — with `DISABLE_COMPACT` the
-//!   value leg is the only compaction net, and a silent degrade streak rides to the
-//!   provider's context cliff.
+//!   outcome) so a persistent-degrade alarm can read it. A degrade streak means this
+//!   gateway has stopped reclaiming for that conversation; the harness compacts itself
+//!   as a backstop, but only by discarding history into a summary, which is the outcome
+//!   the transform exists to postpone.
 
 use std::{
     collections::HashMap,

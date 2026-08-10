@@ -76,15 +76,20 @@ use crate::{
 /// The default fill denominator for the transform's usage signal
 /// (`current_total_input_tokens / context_limit`) on a 200k-window model.
 ///
-/// This is NOT the raw 200k window: Claude Code (with `DISABLE_COMPACT` set, as the
-/// ck-claude wrapper does) HARD-BLOCKS the conversation with "Context limit reached"
-/// at ~83.5% of the model window — it reserves a ~33k buffer it would otherwise spend
-/// on native compaction. So the effective input ceiling for a 200k model is
-/// `round(0.835 * 200_000) = 167_000`, verified from a live drive (last successful
-/// request 163,654 tokens, CC blocked before the next turn crossed ~167k). Using the
-/// raw 200k here made magic-context's emergency-fold trigger (>=95% = 190k) structurally
-/// UNREACHABLE — past CC's 167k death — so a low-substance file-read session hard-stopped
-/// with no fold. At 167k the normal ~80% trigger lands at ~133k, real headroom.
+/// This is NOT the raw 200k window. Claude Code reserves roughly a 33k buffer against
+/// the model window, so the effective input ceiling for a 200k model is
+/// `round(0.835 * 200_000) = 167_000` — measured on a live drive whose last successful
+/// request was 163,654 tokens. Using the raw 200k here made magic-context's
+/// emergency-fold trigger (>=95% = 190k) structurally unreachable, so a low-substance
+/// session climbed past the point of no return without ever folding. At 167k the normal
+/// ~80% trigger lands at ~133k, which is real headroom.
+///
+/// The buffer is what the harness spends on compacting itself. It used to be denied that
+/// chance (the wrapper disabled native compaction), and then the ceiling was a wall: a
+/// session that reached it refused to send anything further. Compaction is enabled now,
+/// so the same number is the point where the harness compacts rather than where it dies.
+/// The denominator is unchanged either way — it describes when this gateway should fold,
+/// and folding before the harness has to is still the outcome worth having.
 ///
 /// Overridable via `ProxyState.context_limit_tokens` (env `AIPROXY_CONTEXT_LIMIT_TOKENS`)
 /// so a bounded fold-demonstration drive can scale the DENOMINATOR down (the measured
