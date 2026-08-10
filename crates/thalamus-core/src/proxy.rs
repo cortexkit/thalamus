@@ -879,10 +879,11 @@ async fn forward(
     let connection_nominated = connection_nominated_headers(&parts.headers);
     let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
         // Capture the exact bytes going upstream (post-transform, post-guidance) when
-        // capture is enabled — the only on-disk view of the outbound wire. On a raw
-        // retry this is called again with the original body; the sink keeps the refused
-        // bytes alongside rather than replacing them, since a body the provider rejected
-        // exists nowhere else and is the only way to find out why.
+        // capture is enabled — the only on-disk view of the outbound wire.
+        //
+        // One send per turn: a body the provider rejects is no longer re-sent, so this
+        // runs once and the file keeps its ordinary name. What marks a rejected body is
+        // written where the refusal is decided, since only there is the verdict known.
         if let Some(id) = exchange_id {
             state.capture.write_forwarded(id, &body);
         }
@@ -953,6 +954,17 @@ async fn forward(
         if let Some(pipeline) = pipeline.as_ref() {
             pipeline.stats().record_raw_retry(status);
             pipeline.stats().record_refusal();
+        }
+        // Mark the captured body as the one the provider refused.
+        //
+        // Every other durable record of this pass says it succeeded: the decision row is
+        // written before the send and still reads "rewritten", and the forwarded capture
+        // carries the ordinary name. Without this the only trace is a counter, and a
+        // refusal found the next morning has no bytes attached to explain it -- which is
+        // exactly the pass whose bytes are worth having, since the provider rejected them
+        // and nothing else on disk holds a copy.
+        if let Some(id) = exchange_id {
+            state.capture.mark_forwarded_rejected(id, status);
         }
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(

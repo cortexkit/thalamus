@@ -121,11 +121,9 @@ impl CaptureSink {
     /// degrade forwarded the original array).
     ///
     /// A second write for the same exchange keeps BOTH: the newer bytes take the usual
-    /// name and the previous ones move aside under `-fwd-body-rejected`. That only
-    /// happens when the provider refused the first attempt and it is retried with the
-    /// original array, which is precisely the case where the superseded bytes are the
-    /// evidence -- overwriting them destroys the only copy of a body the provider
-    /// rejected, leaving the accepted retry behind and nothing to explain the refusal.
+    /// name and the previous ones move aside under `-fwd-body-rejected`. Kept for the
+    /// same reason as the marking below -- a body the provider refused exists nowhere
+    /// else, so an overwrite destroys the only copy.
     pub fn write_forwarded(&self, exchange_id: u64, body: &[u8]) {
         let Some(inner) = &self.inner else { return };
         let stem = format!("{exchange_id:03}");
@@ -134,6 +132,29 @@ impl CaptureSink {
             let _ = std::fs::rename(&path, inner.dir.join(format!("{stem}-fwd-body-rejected")));
         }
         let _ = std::fs::write(path, body);
+    }
+
+    /// Mark an already-captured forwarded body as the one the provider refused.
+    ///
+    /// A refused rewrite is no longer re-sent, so nothing overwrites its capture and the
+    /// file keeps the ordinary name. Every other durable record of that pass reads as a
+    /// success -- the decision row is written before the send and says `rewritten` -- so
+    /// without this the refusal is a bare counter with no bytes attached, and the bytes
+    /// are the whole diagnosis.
+    ///
+    /// Renames rather than copies: one filesystem operation, and the body is large.
+    pub fn mark_forwarded_rejected(&self, exchange_id: u64, status: u16) {
+        let Some(inner) = &self.inner else { return };
+        let stem = format!("{exchange_id:03}");
+        let from = inner.dir.join(format!("{stem}-fwd-body"));
+        if !from.exists() {
+            return;
+        }
+        let _ = std::fs::rename(&from, inner.dir.join(format!("{stem}-fwd-body-rejected")));
+        let _ = std::fs::write(
+            inner.dir.join(format!("{stem}-fwd-refusal.json")),
+            format!("{{\"upstream_status\":{status},\"outcome\":\"refused\"}}\n"),
+        );
     }
 
     /// Persist a response's metadata + verbatim body bytes.
