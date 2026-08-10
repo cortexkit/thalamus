@@ -61,6 +61,38 @@ DUMP = os.environ.get("FAKE_HISTORIAN_DUMP", "")
 REDUCE_STALL_MS = int(os.environ.get("FAKE_REDUCE_STALL_MS", "0"))
 
 
+def refuse_settings():
+    """How many of the next replies to refuse, and with what status.
+
+    Read from the control file on every request for the same reason the reduction
+    settings are: this process starts before any test runs, so a value exported later
+    arms nothing while looking armed.
+
+    Counted in the server's own state rather than by wall clock, so a test asserts on a
+    number of refusals rather than on a duration that varies with machine speed. The
+    count RESETS whenever the control file changes, which is what makes arming
+    repeatable: without it the tally is cumulative across every arming in the process's
+    life, so a second test finds the budget already spent, sees fewer refusals than it
+    asked for, and reports the client giving up early when nothing refused it.
+    """
+    if CONTROL and os.path.exists(CONTROL):
+        try:
+            with open(CONTROL) as handle:
+                body = handle.read()
+            control = json.loads(body)
+            if body != state.get("control_seen"):
+                state["control_seen"] = body
+                state["refused"] = 0
+            return (
+                int(control.get("refuse_count", 0)),
+                int(control.get("refuse_status", 503)),
+                str(control.get("refuse_message", "")),
+            )
+        except (OSError, ValueError):
+            pass
+    return 0, 503, ""
+
+
 def reduce_settings():
     """Drop argument, turn to call on, and reply hold, with the control file winning.
 
@@ -106,7 +138,7 @@ SUMMARY_TEXT = os.environ.get(
 # Counted per conversation rather than per process: the harness compares its total
 # against a window, so a counter shared across sessions would report a new session as
 # already full and it would refuse to send rather than compacting.
-state = {"turns": 0, "per_session": {}}
+state = {"turns": 0, "per_session": {}, "refused": 0, "control_seen": None}
 
 
 def sse(kind, payload):
@@ -145,6 +177,33 @@ class Handler(BaseHTTPRequestHandler):
         msgs = req.get("messages") or []
         state["turns"] += 1
         turn = state["turns"]
+
+        # Refuse the first N replies when a test asks for it, so the harness's own
+        # response to a refusal can be observed rather than assumed.
+        refuse_count, refuse_status, refuse_message = refuse_settings()
+        if refuse_count and state["refused"] < refuse_count:
+            state["refused"] += 1
+            with open(LOG, "a") as fh:
+                fh.write(json.dumps({
+                    "turn": turn,
+                    "at_ms": int(time.time() * 1000),
+                    "refused_with": refuse_status,
+                    "refusal_number": state["refused"],
+                    "session": self.headers.get("x-claude-code-session-id"),
+                }) + "\n")
+            body = json.dumps({
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "message": refuse_message or "refused by the test provider",
+                },
+            }).encode()
+            self.send_response(refuse_status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
 
         # Record what arrived, so a test can assert on the bytes the gateway forwarded
         # rather than only on what the harness displayed.

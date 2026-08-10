@@ -49,7 +49,8 @@ chmod +x "$MOUNT"/*.sh
 # reported by anything that follows: the harness refuses to start, its terminal goes on
 # accepting input, and the driver reads its own typing back as replies.
 for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc \
-                assert_compartments.py assert_long_session.py; do
+                assert_compartments.py assert_long_session.py \
+                assert_refusal_is_retried.py; do
   if [ ! -f "$MOUNT/$required" ]; then
     echo "REFUSED: $required did not reach the mount directory"
     exit 2
@@ -113,6 +114,19 @@ stage "a long session accumulates many compartments without corrupting the older
 # proves the work was still outstanding when the outage began, so the two endings are a
 # measurement and an admission, never a wrong verdict. A stage that sometimes says "I
 # could not test this" is worth having; one that sometimes says the wrong thing is not.
+# When the gateway cannot shrink a conversation for a turn, it answers that turn with an
+# error instead of passing the conversation through unshrunk. That is only cheap for the
+# user while the harness responds to the error by trying again: if it retries, a brief
+# outage is invisible and the user just waits; if it gives up, every request during the
+# outage is a failure they see.
+#
+# Whether it retries is the harness's behaviour, not ours, so a harness upgrade could
+# change it and nothing in this repository would notice. Checked here rather than
+# remembered from the last time someone measured it. Placed before the outage stage
+# because it is quick.
+stage "a refused turn is retried by the harness rather than surfaced immediately" \
+  in_container bash -c 'FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_refusal_is_retried.py'
+
 stage "a reduction survives the consumer being replaced mid-delivery" \
   in_container bash -c 'FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_outage_survival.py --outage-secs 60 --expect survives'
 
