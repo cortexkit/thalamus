@@ -125,6 +125,16 @@ def classify(captures, previous, exchange):
     if older is None or newer is None:
         return "unmeasurable", "a forwarded body is missing or unparseable"
 
+    # A side request -- the harness naming a conversation or checking a quota -- carries
+    # one message, and its first message differs entirely from the one a real turn opens
+    # with. Compared against a real turn the whole cached prefix appears to have been
+    # rewritten, so it would be announced as the largest fold on record, and the next real
+    # turn as a second fold changing it back.
+    for parsed, which in ((older, "predecessor"), (newer, "this pass")):
+        if len(parsed.get("messages") or []) < 2:
+            return "side request", (f"{which} is a single-message harness call, not a turn; "
+                                    "a cold cache here costs nothing and means nothing")
+
     before, after = m0_shape(older), m0_shape(newer)
     if after["compartments"] > before["compartments"] or after["bytes"] != before["bytes"]:
         return "fold", (f"history moved into m0 ({before['compartments']} -> "

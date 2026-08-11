@@ -111,15 +111,22 @@ def forwarded(captures, exchange):
 def conversational_passes(captures, limit):
     """Exchanges that carried a real conversation, newest last.
 
-    Liveness probes and any pass with no forwarded copy are excluded: they have no prefix
-    to speak of and would appear as spurious divergences between neighbours.
+    Excludes liveness probes, passes with no forwarded copy, and SIDE REQUESTS -- the
+    single-message calls the harness makes to name a conversation or check a quota. A side
+    request carries a completely different m0, so a neighbour comparison reads it as the
+    prefix being rewritten and then rewritten back. That produced twelve phantom
+    zero-stable folds in a measurement of how much survives a fold, which is precisely the
+    population that would have argued against acting on it.
+
+    A real turn always carries at least m0 and one more message, which is the cheapest
+    discriminator that does not depend on the harness's current probe shapes.
     """
     found = []
     for path in sorted(glob.glob(os.path.join(captures, "*-fwd-body")),
                        key=os.path.getmtime):
         exchange = os.path.basename(path).split("-")[0]
         raw, body = forwarded(captures, exchange)
-        if body is None or not (body.get("messages") or []):
+        if body is None or len(body.get("messages") or []) < 2:
             continue
         found.append(exchange)
     return found[-limit:] if limit else found
