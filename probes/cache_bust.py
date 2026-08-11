@@ -565,6 +565,28 @@ def cmd_survey(args):
     return 0
 
 
+def harness_build(body):
+    """Which harness build sent this request, from the billing header it carries.
+
+    The id sits in the first system block, so an update changes the very first bytes of
+    the request and expires anything cached from that point on. What survives is whatever
+    the provider matched EARLIER in its own ordering, which reads tools before system --
+    measured across one update: tools byte-identical and still read, all four system
+    blocks unchanged except the first, and 72,865 tokens read anyway.
+
+    So an update is a real boundary but a partial one, and it is invisible in every other
+    signal: nothing in the gateway's counters or the module's decisions mentions it.
+    Recorded so a later reader sees where it fell rather than averaging across it.
+    """
+    blocks = (body or {}).get("system")
+    if not isinstance(blocks, list) or not blocks:
+        return None
+    first = blocks[0]
+    text = first.get("text", "") if isinstance(first, dict) else ""
+    found = re.search(r"cc_version=([\w.]+)", text)
+    return found.group(1) if found else None
+
+
 def conversation_keys(decisions):
     """Which conversation each exchange belonged to, from the gateway's decision log.
 
@@ -651,6 +673,7 @@ def cmd_resumes(args):
             "m0": m0_text(body) if body else "",
             "usage": usage_of(args.captures, exchange),
             "key": keys.get(exchange),
+            "build": harness_build(body),
         })
 
     threshold = args.gap_minutes * 60
@@ -694,6 +717,10 @@ def cmd_resumes(args):
         created = usage.get("created")
         read = usage.get("read")
         print(f"  ex{current['exchange']}  after {gap / 60:.0f} min idle")
+        if previous["build"] and current["build"] and previous["build"] != current["build"]:
+            print(f"    the harness updated across this gap"
+                  f" ({previous['build']} -> {current['build']}),"
+                  " which moves the cached prefix for reasons of its own")
         if same_key:
             print(f"    prefix rebuilt on the way back: {'yes' if rebuilt else 'no'}"
                   f"   compartments {previous['compartments']}"
