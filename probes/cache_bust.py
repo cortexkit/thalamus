@@ -26,6 +26,7 @@ tokens across 45 passes was first written off here as expected cost.
 """
 import argparse
 import glob
+import hashlib
 import gzip
 import json
 import os
@@ -587,6 +588,68 @@ def harness_build(body):
     return found.group(1) if found else None
 
 
+def prefix_blocks(body):
+    """A hash per cacheable prefix section, in the order the provider matches them.
+
+    Tools first, then each system block. That order is the provider's, not the request's:
+    the body serialises messages, then system, then tools, so reading these in body order
+    would name the wrong section as the one that broke.
+
+    Recorded on every pass rather than reconstructed on demand. When a prefix stops
+    matching, the question is always WHICH section moved, and answering it afterwards
+    means hand-diffing two captures -- which is how a 102-byte block hid inside an
+    otherwise identical 167KB prefix until someone went looking for it.
+    """
+    body = body or {}
+    sections = [("tools", body.get("tools"))]
+    for index, block in enumerate(body.get("system") or []):
+        sections.append((f"system[{index}]", block))
+    hashed = []
+    for name, value in sections:
+        raw = json.dumps(value, sort_keys=True).encode()
+        hashed.append((name, hashlib.sha256(raw).hexdigest()[:10], len(raw)))
+    return hashed
+
+
+def cmd_prefix(args):
+    """Which part of the cached prefix changed, pass to pass.
+
+    Reports only the sections that moved, in provider match order, since a prefix stops
+    matching at the FIRST section that differs and everything after it is a consequence
+    rather than a cause.
+    """
+    passes = conversational_passes(args.captures, args.limit)
+    if len(passes) < 2:
+        print(f"  only {len(passes)} conversational pass(es) on disk; nothing to compare")
+        return 2
+
+    rows = []
+    for exchange in passes:
+        _, body = forwarded(args.captures, exchange)
+        rows.append((exchange, prefix_blocks(body), usage_of(args.captures, exchange)))
+
+    changes = 0
+    for (older, before, _), (newer, after, usage) in zip(rows, rows[1:]):
+        moved = [(name, was, now, size)
+                 for (name, was, _), (_, now, size) in zip(before, after)
+                 if was != now]
+        if not moved:
+            continue
+        changes += 1
+        read = usage["read"] if usage else None
+        line = f"  ex{older} -> ex{newer}"
+        if read is not None:
+            line += f"   cache read {read:,}"
+        print(line)
+        for name, was, now, size in moved:
+            print(f"    {name:<12} {was} -> {now}   ({size:,}B)")
+    if not changes:
+        print(f"  the prefix held across all {len(rows)} passes")
+        print("  (sections compared: "
+              + ", ".join(name for name, _, _ in rows[0][1]) + ")")
+    return 0
+
+
 def conversation_keys(decisions):
     """Which conversation each exchange belonged to, from the gateway's decision log.
 
@@ -788,6 +851,11 @@ def main():
                        help="cache writes that the following pass never read back")
     p.add_argument("--limit", type=int, default=40)
     p.set_defaults(func=cmd_chain)
+
+    p = sub.add_parser("prefix",
+                       help="which part of the cached prefix changed, pass to pass")
+    p.add_argument("--limit", type=int, default=60)
+    p.set_defaults(func=cmd_prefix)
 
     p = sub.add_parser("resumes",
                        help="what the first pass after a long idle gap cost")
