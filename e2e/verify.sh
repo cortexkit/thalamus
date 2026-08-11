@@ -50,7 +50,8 @@ chmod +x "$MOUNT"/*.sh
 # accepting input, and the driver reads its own typing back as replies.
 for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc \
                 assert_compartments.py assert_long_session.py \
-                assert_refusal_is_retried.py assert_local_compaction_reply.py; do
+                assert_refusal_is_retried.py assert_local_compaction_reply.py \
+                assert_post_descent_survives.py; do
   if [ ! -f "$MOUNT/$required" ]; then
     echo "REFUSED: $required did not reach the mount directory"
     exit 2
@@ -131,6 +132,19 @@ stage "a long session accumulates many compartments without corrupting the older
 # provider to answer it.
 stage "the harness accepts a summary this gateway wrote itself" \
   in_container bash -c 'cd /state/work && FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_local_compaction_reply.py --turns 20'
+
+# The other stages stop once a compaction is acknowledged, so none of them can see a
+# failure that begins afterwards. There is such a failure: a conversation that inherits
+# its predecessor's history can be accepted at the descent, run normally for roughly
+# thirteen to twenty-one turns, and then refuse every turn from that point on. The moment
+# the other stages check is the one moment that fault looks healthy.
+#
+# So this drives well past the descent and asserts on what happens after. It has been
+# shown to discriminate rather than merely pass: run against a consumer build carrying
+# that fault it fails with the same error the fault produces in production, and against
+# the fixed build it completes 58 post-descent turns cleanly.
+stage "a descended conversation keeps composing long after the descent" \
+  in_container bash -c 'cd /state/work && FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_post_descent_survives.py --turns 40 --min-post-descent 25'
 
 stage "a refused turn is retried by the harness rather than surfaced immediately" \
   in_container bash -c 'FAKE_CONTROL=/state/fake/control.json python3 /e2e/assert_refusal_is_retried.py'
