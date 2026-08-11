@@ -445,9 +445,19 @@ mod tests {
 
         // The newest slow pass replaces the previous one, so the report describes the
         // latest occurrence rather than the first one ever seen.
+        //
+        // The second outcome differs from the first deliberately. Asserting one recorded
+        // outcome only proves the field is populated, which a surface reporting the same
+        // value for every pass would satisfy -- and that surface is indistinguishable from
+        // a working one until someone reads it during an incident.
         stats.record_wall(9_000, "passthrough");
         assert_eq!(stats.slow_passes(), 2);
-        assert_eq!(stats.last_slow_pass().expect("recorded").wall_ms, 9_000);
+        let slow = stats.last_slow_pass().expect("recorded");
+        assert_eq!(slow.wall_ms, 9_000);
+        assert_eq!(
+            slow.outcome, "passthrough",
+            "a slow pass must name its own outcome, not the previous one's"
+        );
     }
 
     struct FixedTransform {
