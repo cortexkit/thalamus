@@ -333,11 +333,38 @@ def cmd_explain(args):
     return 0
 
 
-def reclaim_counts(body):
-    """Reclaimed members the array carries: agent drops and superseded tool inputs."""
-    blob = json.dumps(body.get("messages") or [])
-    shells = blob.count('"reduced":true') + blob.count('"reduced": true')
-    return blob.count("[dropped"), shells
+def reclaimed_members(body):
+    """Which members are reclaimed, identified rather than counted.
+
+    Counting conflates two different events. When a message leaves the array -- absorbed
+    by a fold, or replaced when the since-materialization block fills in -- every member
+    it carried vanishes from the count, and a count-based reader scores that as the lane
+    removing something. It did not act at all.
+
+    So members are keyed by the tool_use id they sit on, and the ids present on the whole
+    array are tracked alongside. That separates the lane acting from the array changing
+    underneath it, and catches a third case a count cannot express: a member that is still
+    present but no longer reduced, which would mean something un-reduced it.
+    """
+    shells, drops, present = set(), set(), set()
+    for index, message in enumerate(body.get("messages") or []):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            identity = block.get("id") or block.get("tool_use_id") or f"@{index}"
+            present.add(identity)
+            if block.get("type") == "tool_use":
+                supplied = block.get("input")
+                if isinstance(supplied, dict) and supplied.get("reduced") is True:
+                    shells.add(identity)
+            text = block.get("text") or (block.get("content")
+                                         if isinstance(block.get("content"), str) else "")
+            if isinstance(text, str) and text.startswith("[dropped"):
+                drops.add(identity)
+    return {"shells": shells, "drops": drops, "present": present}
 
 
 def cmd_reclaim(args):
@@ -354,44 +381,63 @@ def cmd_reclaim(args):
     """
     passes = conversational_passes(args.captures, args.limit)
     previous = None
-    changes = self_caused = spent = 0
+    applications = self_caused = spent = departures = 0
 
     for exchange in passes:
         _, body = forwarded(args.captures, exchange)
         if body is None:
             continue
-        counts = reclaim_counts(body)
+        members = reclaimed_members(body)
         m0 = describe_m0(body)
-        if previous is not None and counts != previous[0]:
-            changes += 1
-            usage = usage_of(args.captures, exchange)
-            created = usage["created"] if usage else 0
-            pct = usage["pct"] if usage else 0.0
-            spent += created
-            alone = (m0["bytes"] == previous[1]["bytes"]
-                     and m0["compartments"] == previous[1]["compartments"])
-            if alone:
-                self_caused += 1
-            step = ""
-            if counts[0] != previous[0][0]:
-                step = "drops {}->{}".format(previous[0][0], counts[0])
-            if counts[1] != previous[0][1]:
-                joiner = " " if step else ""
-                step += "{}shells {}->{}".format(joiner, previous[0][1], counts[1])
-            verdict = "SELF-CAUSED" if alone else "rode another change"
-            print("  ex{}  {:<26} {:5.1f}%  created={:>6}  {}".format(
-                exchange, step, pct, created, verdict))
-        previous = (counts, m0)
+        if previous is not None:
+            before, prior_m0 = previous
+            # Count a member as newly reclaimed only when it is still in the array. If a
+            # member disappeared together with the message carrying it, the array changed
+            # underneath rather than anything reclaiming it -- an earlier version scored
+            # those disappearances as reclaim activity and reported a violation on a pass
+            # where the only event was messages leaving.
+            applied = ((members["shells"] - before["shells"])
+                       | (members["drops"] - before["drops"]))
+            gone = (((before["shells"] - members["shells"])
+                     | (before["drops"] - members["drops"]))
+                    - members["present"])
+            unreduced = (((before["shells"] - members["shells"])
+                          | (before["drops"] - members["drops"]))
+                         & members["present"])
+            if gone:
+                departures += 1
+            if applied or unreduced:
+                applications += 1
+                usage = usage_of(args.captures, exchange)
+                created = usage["created"] if usage else 0
+                pct = usage["pct"] if usage else 0.0
+                spent += created
+                alone = (m0["bytes"] == prior_m0["bytes"]
+                         and m0["compartments"] == prior_m0["compartments"])
+                if alone:
+                    self_caused += 1
+                step = "+{} reclaimed".format(len(applied)) if applied else ""
+                if unreduced:
+                    step += "{}{} UN-REDUCED".format(" " if step else "", len(unreduced))
+                verdict = "SELF-CAUSED" if alone else "rode another change"
+                print("  ex{}  {:<26} {:5.1f}%  created={:>6}  {}".format(
+                    exchange, step, pct, created, verdict))
+        previous = (members, m0)
 
-    if not changes:
-        print("  no reclaim-set changes in {} pass(es)".format(len(passes)))
+    if departures:
+        print("  ({} pass(es) also lost members with their messages, which is the array"
+              .format(departures))
+        print("   changing rather than the lane acting, and is not counted below)")
+
+    if not applications:
+        print("  no member was reclaimed in {} pass(es)".format(len(passes)))
         print("  NOTE: a zero is only meaningful if the workload could have triggered one.")
         print("  Supersession needs repeated edits to the same files, so a session that")
         print("  never did that proves nothing about whether the lane is gated.")
         return 0
 
-    print("\n  {} reclaim-set change(s) across {} passes, {} cache-creation tokens".format(
-        changes, len(passes), spent))
+    print("\n  {} pass(es) applied a reclaim across {} passes, {} cache-creation tokens"
+          .format(applications, len(passes), spent))
     print("  self-caused (the reclaim was the only divergence): {}".format(self_caused))
     if self_caused:
         print("  Expected below an execute-class threshold: ZERO. Members are supposed to")
