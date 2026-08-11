@@ -318,6 +318,7 @@ mod tests {
         for (index, outcome) in outcomes.iter().enumerate() {
             let mut r = row("k", outcome, index as u32 + 1);
             r.exchange_id = index as u64;
+            r.reason = Some(format!("because {outcome}"));
             log.record(r);
         }
         drop(log);
@@ -338,6 +339,48 @@ mod tests {
         assert_eq!(
             recorded, outcomes,
             "the log did not report the outcomes it was given, in order"
+        );
+
+        // The exchange id is what joins a row to the bytes that produced it. Reading a
+        // decision without being able to open the request it describes is most of the
+        // value gone: the row says a turn was refused, and the capture says what was in
+        // it. A log where every row named the same exchange would still be well-formed,
+        // still pass a shape check, and point every reader at one arbitrary request.
+        let joined: Vec<u64> = content
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("each line is JSON")
+                    ["exchange_id"]
+                    .as_u64()
+                    .expect("exchange_id is a number")
+            })
+            .collect();
+        assert_eq!(
+            joined,
+            (0..outcomes.len() as u64).collect::<Vec<_>>(),
+            "rows must name the exchange they describe, not a shared one"
+        );
+
+        // And the reason, which is what a refused row is opened for. An outcome says a
+        // turn did not go out; the reason says whether that was a fingerprint mismatch, a
+        // marker overflow or a peer that was simply down -- three different mornings for
+        // whoever reads it.
+        let reasons: Vec<Option<String>> = content
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("each line is JSON")
+                    ["reason"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            outcomes
+                .iter()
+                .map(|o| Some(format!("because {o}")))
+                .collect::<Vec<_>>(),
+            "rows must carry the reason they were given"
         );
     }
 }
