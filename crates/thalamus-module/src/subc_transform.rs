@@ -42,6 +42,28 @@ use crate::ck_map::{
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
 const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 
+/// The provider of record for every model this gateway forwards to.
+///
+/// The compaction module keys per-model configuration on `provider/model`, matching the
+/// form the OpenCode leg sends, so the two legs resolve the same user configuration for
+/// the same model. The provider segment names who bills for the model rather than the
+/// harness that asked for it.
+const MODEL_KEY_PROVIDER: &str = "anthropic";
+
+/// Build the per-model configuration key from the model id in the request body.
+///
+/// The model id is passed through verbatim apart from case: the consumer resolves a key
+/// by stripping dash segments progressively, so a dated id like
+/// `claude-sonnet-5-20260101` falls back to `claude-sonnet-5` on its own. Aliasing or
+/// trimming here would hide the real id from that walk and from anyone reading a capture.
+fn model_key(wire_model_id: &str) -> Option<String> {
+    let id = wire_model_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!("{MODEL_KEY_PROVIDER}/{}", id.to_ascii_lowercase()))
+}
+
 /// Compatibility pins for the `claude-code-anthropic` profile, plus one frozen legacy
 /// client-prefix member. The expected epochs are checked against Magic Context's status
 /// response at attach; the legacy member preserves the opaque client render identity:
@@ -125,6 +147,16 @@ struct TransformRequest<'a> {
     session_id: &'a str,
     render_config: String,
     tool_present: bool,
+    /// The `provider/model` this turn is bound for, so the consumer can resolve the
+    /// user's per-model thresholds and cache TTL instead of falling back to defaults.
+    ///
+    /// Absent on any request that is not a conversational turn. A harness side request --
+    /// naming a conversation, probing a quota -- carries a model field of its own, and
+    /// letting one through would re-key the whole session's configuration from a call the
+    /// user never made. Absent and null both mean "unknown model, use defaults", which is
+    /// the behaviour that predates this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prev_response_completed_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -909,6 +941,12 @@ impl Transform for SubcTransform {
                 session_id: &key,
                 render_config: build_render_config(guidance_hash16, input.tool_present),
                 tool_present: input.tool_present,
+                // Only a real turn may carry configuration. `conversation` is the wire
+                // messages array with the system projection removed, so a single-message
+                // side request cannot reach the threshold below.
+                model_key: (conversation.len() >= 2)
+                    .then(|| model_key(&decoded.wire_model_id))
+                    .flatten(),
                 prev_response_completed_at_ms,
                 request_observed_at_ms,
                 full_array_fingerprint: Some(fingerprint.clone()),
@@ -1532,6 +1570,9 @@ mod tests {
     #[derive(Debug)]
     struct MockTransformConsumer {
         mode: Mutex<Option<MockTransformMode>>,
+        /// The request bodies this consumer was actually sent, so a test can assert what
+        /// crossed the wire rather than what a struct literal in the test itself said.
+        seen: Mutex<Vec<serde_json::Value>>,
     }
 
     #[async_trait]
@@ -1554,6 +1595,7 @@ mod tests {
                 return Ok(b"not-json".to_vec());
             }
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            self.seen.lock().unwrap().push(request.clone());
             let ck_messages: Vec<serde_json::Value> = request["messages"]
                 .as_array()
                 .unwrap()
@@ -1655,6 +1697,7 @@ mod tests {
         let wake = Arc::new(RecordingCommandWake::default());
         let consumer: Arc<dyn TransformConsumer> = Arc::new(MockTransformConsumer {
             mode: Mutex::new(Some(mode)),
+            seen: Mutex::new(Vec::new()),
         });
         let transform = SubcTransform {
             consumer,
@@ -1788,6 +1831,57 @@ mod tests {
             degraded.resolved_conversation_key.is_none(),
             "a damaged row resolved a lineage anyway, so later state would key off it"
         );
+    }
+
+    /// A turn carries the model key; a side request does not.
+    ///
+    /// The guard is what matters here rather than the field. The consumer stores the key
+    /// and resolves the user's thresholds from it, so a harness side request -- naming a
+    /// conversation, probing a quota, none of which the user asked for -- must not be able
+    /// to re-key a whole session's configuration by carrying a model of its own. Both
+    /// halves are asserted against what actually reached the consumer, because a field
+    /// that is built correctly and never sent looks identical here to one that is sent.
+    #[tokio::test]
+    async fn only_a_conversational_turn_carries_the_model_key() {
+        for (label, messages, expected) in [
+            ("turn", 2usize, Some("anthropic/claude-sonnet-5")),
+            ("side-request", 1usize, None),
+        ] {
+            let (mids, commands, _shared) = command_test_stores(&format!("model-key-{label}"));
+            let consumer = Arc::new(MockTransformConsumer {
+                mode: Mutex::new(Some(MockTransformMode::Healthy { row_version: 1 })),
+                seen: Mutex::new(Vec::new()),
+            });
+            let transform = SubcTransform {
+                consumer: Arc::clone(&consumer) as Arc<dyn TransformConsumer>,
+                module_id: "mock-transform".into(),
+                call_opts: CallOptions::default(),
+                mids,
+                usage_store: UsageStore::new(),
+                row_versions: RowVersionTracker::default(),
+                deadline_stats: Arc::new(DeadlineStats::default()),
+                commands,
+                command_wake: Arc::new(RecordingCommandWake::default()),
+                response_observations: ResponseObservationStore::new(),
+                response_dump_dir: None,
+                compaction_observations: None,
+                descent_edges: None,
+                test_budget: None,
+            };
+
+            let mut input = transform_input(&format!("session-{label}"), format!("tok-{label}"));
+            input.body = body_with_model(messages, "claude-sonnet-5");
+            input.wire_message_count = messages;
+            let _ = transform.apply(&input).await;
+
+            let sent = consumer.seen.lock().unwrap();
+            let request = sent.first().expect("the consumer was never called");
+            assert_eq!(
+                request.get("model_key").and_then(|v| v.as_str()),
+                expected,
+                "{label} sent the wrong model key"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2014,10 +2108,18 @@ mod tests {
     }
 
     fn body_with(n: usize) -> Vec<u8> {
+        body_with_model(n, "claude-sonnet-5")
+    }
+
+    fn body_with_model(n: usize, model: &str) -> Vec<u8> {
         let msgs: Vec<String> = (0..n)
             .map(|i| format!(r#"{{"role":"user","content":"m{i}"}}"#))
             .collect();
-        format!(r#"{{"messages":[{}],"system":"s"}}"#, msgs.join(",")).into_bytes()
+        format!(
+            r#"{{"model":"{model}","messages":[{}],"system":"s"}}"#,
+            msgs.join(",")
+        )
+        .into_bytes()
     }
 
     #[test]
@@ -2101,6 +2203,7 @@ mod tests {
             session_id: "s1",
             render_config: "rc".into(),
             tool_present: false,
+            model_key: None,
             prev_response_completed_at_ms: None,
             request_observed_at_ms: None,
             full_array_fingerprint: None,
@@ -2109,6 +2212,27 @@ mod tests {
             descent,
         };
         serde_json::to_value(&request).unwrap()
+    }
+
+    /// A model key names the provider that bills for the model, and passes the id through
+    /// otherwise. The consumer resolves a key by stripping dash segments, so a dated id
+    /// must arrive whole for that walk to fall back correctly.
+    #[test]
+    fn a_model_key_names_the_billing_provider_and_keeps_the_id_whole() {
+        assert_eq!(
+            model_key("claude-sonnet-5").as_deref(),
+            Some("anthropic/claude-sonnet-5")
+        );
+        assert_eq!(
+            model_key("Claude-Sonnet-5-20260101").as_deref(),
+            Some("anthropic/claude-sonnet-5-20260101"),
+            "a dated id must survive whole, so the consumer's own fallback can shorten it"
+        );
+        // A body with no model is not a model named "": absent means "use defaults", and
+        // sending a key with an empty id would ask the consumer to resolve a model that
+        // does not exist.
+        assert_eq!(model_key(""), None);
+        assert_eq!(model_key("   "), None);
     }
 
     /// An ordinary turn must carry no descent keys at all. The far side reads an absent
@@ -2450,6 +2574,7 @@ mod tests {
             session_id: "s1",
             render_config: "p\u{241f}claude-code".into(),
             tool_present: false,
+            model_key: None,
             prev_response_completed_at_ms: None,
             request_observed_at_ms: None,
             full_array_fingerprint: None,

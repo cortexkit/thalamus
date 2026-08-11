@@ -362,6 +362,7 @@ fn replay_real_captures_emit_module_reqs_and_verify_u0_determinism() {
             session_id: &resolved.conversation_key,
             render_config: build_render_config("0", false),
             tool_present: false,
+            model_key: None,
             prev_response_completed_at_ms: None,
             request_observed_at_ms: None,
             full_array_fingerprint: Some(array_fingerprint(&conversation)),
