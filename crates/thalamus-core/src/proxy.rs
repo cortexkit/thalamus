@@ -118,6 +118,24 @@ pub const CONTEXT_WINDOW_1M_NOMINAL: u64 = 1_000_000;
 /// fill denominator onto the 1M-nominal path.
 const CONTEXT_1M_BETA: &str = "context-1m";
 
+/// The `anthropic-beta` token that makes a one-hour cache marker legal.
+///
+/// The provider's marker vocabulary is `5m` and `1h`, but `1h` is gated: without this
+/// token an hour-long ttl is refused, and a refused rewritten body costs the turn. Claude
+/// Code sends the token on every request today, which is the only reason this leg holds
+/// hour-long caches at all -- so it is read per request rather than assumed, and a release
+/// that stopped sending it degrades the ttl instead of breaking the session.
+const EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl";
+
+/// Whether this request may carry a marker with an extended (one hour) ttl.
+pub fn extended_cache_ttl_offered(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("anthropic-beta")
+            && v.split(',')
+                .any(|tok| tok.trim().starts_with(EXTENDED_CACHE_TTL_BETA))
+    })
+}
+
 /// Resolve the fill denominator for a single request from the configured limit and
 /// the request headers. Returns `(denominator, is_1m)`.
 ///
@@ -770,6 +788,7 @@ async fn forward(
                             &identity,
                             &requested_guidance.hash16,
                             request_reduce_tool_name,
+                            extended_cache_ttl_offered(&req_headers),
                             request_stamp.clone(),
                             exact_instance_token.clone(),
                             state.instance_map.clone(),
@@ -1746,6 +1765,30 @@ mod tests {
         let (limit, is_1m) = context_limit_for_request(167_000, &hdr(&[("x-other", "v")]));
         assert_eq!(limit, 167_000);
         assert!(!is_1m);
+    }
+
+    /// The extended-ttl beta is read from the request, not assumed.
+    ///
+    /// An hour-long cache marker is legal only when the harness offers this token, and a
+    /// marker the provider refuses costs the turn under the refusal posture. So the
+    /// negative case is the one that matters: a request without the token must report
+    /// false even though every other Claude Code beta is present.
+    #[test]
+    fn the_extended_ttl_beta_is_detected_only_when_the_request_offers_it() {
+        let with = "claude-code-20250219,oauth-2025-04-20,extended-cache-ttl-2025-04-11";
+        assert!(extended_cache_ttl_offered(&hdr(&[("anthropic-beta", with)])));
+        assert!(extended_cache_ttl_offered(&hdr(&[(
+            "Anthropic-Beta",
+            "extended-cache-ttl-2025-04-11"
+        )])));
+
+        let without = "claude-code-20250219,oauth-2025-04-20,context-management-2025-06-27";
+        assert!(!extended_cache_ttl_offered(&hdr(&[(
+            "anthropic-beta",
+            without
+        )])));
+        assert!(!extended_cache_ttl_offered(&hdr(&[("x-other", "v")])));
+        assert!(!extended_cache_ttl_offered(&[]));
     }
 
     #[test]

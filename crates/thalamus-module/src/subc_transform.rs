@@ -35,8 +35,8 @@ use thalamus_core::{
 };
 
 use crate::ck_map::{
-    apply_cc_cache_markers, content_fingerprint_ck, identity_fingerprint_ck,
-    strip_transport_cache_directives,
+    apply_cc_cache_markers, content_fingerprint_ck, decide_ttl, identity_fingerprint_ck,
+    marker_policy_for, strip_transport_cache_directives, TtlDecision,
 };
 
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
@@ -244,6 +244,15 @@ struct TransformResponse {
     /// numbers mean.
     #[serde(default)]
     ordinal_continuation_base: Option<u64>,
+    /// The cache lifetime the compaction module wants on the markers this gateway places.
+    ///
+    /// Three states, and the third is why this is not a bare string: ABSENT means the
+    /// module expresses no policy and the harness's own authored policy is kept; `""`
+    /// means the module explicitly wants the provider default; a value means place it.
+    /// Collapsing absent and `""` would let a future module change silently take over a
+    /// leg that was deliberately left inheriting.
+    #[serde(default)]
+    cache_ttl: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -302,6 +311,44 @@ const MAX_EMERGENCY_REQUEST_BUDGET: Duration = Duration::from_secs(1500);
 /// proxy's tier selection and magic-context's emergency determination agree by
 /// construction.
 const EMERGENCY_PERCENTAGE: f64 = 95.0;
+
+/// What happened to the compaction module's cache-lifetime policy on each pass.
+///
+/// `rejected` is the load-bearing one. A module that sends a value this gateway cannot
+/// render leaves the leg on the harness's authored policy -- which is exactly what a
+/// module sending NOTHING produces, so without this counter a broken policy and an absent
+/// one are the same observation. `last_rejected` names the disagreement so it can be
+/// fixed rather than merely noticed.
+#[derive(Debug, Default)]
+pub struct TtlStats {
+    pub authored: AtomicU64,
+    pub provider_default: AtomicU64,
+    pub inherited: AtomicU64,
+    pub rejected: AtomicU64,
+    last_rejected: std::sync::Mutex<Option<String>>,
+}
+
+impl TtlStats {
+    fn record(&self, decision: TtlDecision) {
+        let counter = match decision {
+            TtlDecision::Authored(_) => &self.authored,
+            TtlDecision::ProviderDefault => &self.provider_default,
+            TtlDecision::Inherit => &self.inherited,
+            TtlDecision::Rejected(reason) => {
+                if let Ok(mut slot) = self.last_rejected.lock() {
+                    *slot = Some(reason.to_string());
+                }
+                &self.rejected
+            }
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The reason the most recent unrenderable policy was refused, if there was one.
+    pub fn last_rejected(&self) -> Option<String> {
+        self.last_rejected.lock().ok().and_then(|slot| slot.clone())
+    }
+}
 
 /// Per-tier deadline-trip counters for `proxy.status`. A trip in the NONEMERGENCY
 /// tier is a wedge caught (working as designed — a below-emergency request should
@@ -494,6 +541,8 @@ pub struct SubcTransform {
     usage_store: UsageStore,
     row_versions: RowVersionTracker,
     deadline_stats: Arc<DeadlineStats>,
+    /// What became of the compaction module's cache-lifetime policy, for `proxy.status`.
+    ttl_stats: Arc<TtlStats>,
     commands: Arc<DeferredCommandStore>,
     command_wake: Arc<dyn CommandWakeSink>,
     response_observations: ResponseObservationStore,
@@ -536,6 +585,7 @@ impl SubcTransform {
             usage_store,
             row_versions,
             deadline_stats: Arc::new(DeadlineStats::default()),
+            ttl_stats: Arc::new(TtlStats::default()),
             commands: commands.commands,
             command_wake: commands.wake,
             response_observations: commands.response_observations,
@@ -703,6 +753,11 @@ impl SubcTransform {
     /// The shared per-tier deadline-trip counters (for `proxy.status`).
     pub fn deadline_stats(&self) -> Arc<DeadlineStats> {
         Arc::clone(&self.deadline_stats)
+    }
+
+    /// The shared cache-lifetime policy counters (for `proxy.status`).
+    pub fn ttl_stats(&self) -> Arc<TtlStats> {
+        Arc::clone(&self.ttl_stats)
     }
 
     fn publish_ready_epilogue(
@@ -1151,7 +1206,15 @@ impl Transform for SubcTransform {
                 return absolute_timeout("row-version admission");
             }
 
-            let outcome = plan_outcome(&input.body, &conversation, &assigned, &fingerprint, resp);
+            let outcome = plan_outcome(
+                &input.body,
+                &conversation,
+                &assigned,
+                &fingerprint,
+                resp,
+                input.extended_cache_ttl_offered,
+                &self.ttl_stats,
+            );
             if remaining_budget(attempt_deadline).is_none() {
                 drop(send_permit);
                 return absolute_timeout("local response rendering");
@@ -1262,6 +1325,8 @@ fn plan_outcome(
     assigned: &[thalamus_core::AssignedMid],
     sent_fingerprint: &str,
     resp: TransformResponse,
+    extended_cache_ttl_offered: bool,
+    ttl_stats: &TtlStats,
 ) -> TransformOutcome {
     if resp.status != "ok" {
         return TransformOutcome::RawOnlyFence(format!(
@@ -1402,10 +1467,17 @@ fn plan_outcome(
             }
         };
     let existing_markers = preserved_markers.saturating_add(opaque_markers);
+    // Whose cache policy the markers carry. The module decides the lifetime it wants;
+    // this gateway decides whether this request can express it, and records a
+    // disagreement rather than resolving it silently -- a value we cannot render is
+    // indistinguishable from a value nobody sent unless it is counted.
+    let ttl_decision = decide_ttl(resp.cache_ttl.as_deref(), extended_cache_ttl_offered);
+    ttl_stats.record(ttl_decision);
+    let marker_policy = marker_policy_for(ttl_decision, authored_message_policy.as_ref());
     let applied_markers = match apply_cc_cache_markers(
         &mut rendered,
         existing_markers,
-        authored_message_policy.as_ref(),
+        marker_policy.as_ref(),
     ) {
         Ok(applied) => applied,
         Err(error) => {
@@ -1655,6 +1727,7 @@ mod tests {
             agent_id: None,
             guidance_hash16: "0".into(),
             tool_present: false,
+            extended_cache_ttl_offered: true,
             request_stamp: Some(thalamus_core::RequestStamp {
                 boot_id: Arc::from("boot"),
                 request_sequence: 1,
@@ -1707,6 +1780,7 @@ mod tests {
             usage_store: UsageStore::new(),
             row_versions,
             deadline_stats: Arc::new(DeadlineStats::default()),
+            ttl_stats: Arc::new(TtlStats::default()),
             commands: Arc::clone(&commands),
             command_wake: wake.clone(),
             response_observations: ResponseObservationStore::new(),
@@ -1737,6 +1811,7 @@ mod tests {
             project_root: Some("relative/project".into()),
             guidance_hash16: "0".into(),
             tool_present: false,
+            extended_cache_ttl_offered: true,
             request_stamp: Some(thalamus_core::RequestStamp {
                 boot_id: Arc::from("boot"),
                 request_sequence: 1,
@@ -1860,6 +1935,7 @@ mod tests {
                 usage_store: UsageStore::new(),
                 row_versions: RowVersionTracker::default(),
                 deadline_stats: Arc::new(DeadlineStats::default()),
+            ttl_stats: Arc::new(TtlStats::default()),
                 commands,
                 command_wake: Arc::new(RecordingCommandWake::default()),
                 response_observations: ResponseObservationStore::new(),
@@ -2192,6 +2268,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         }
     }
 
@@ -2682,7 +2759,7 @@ mod tests {
             &fingerprint[..fingerprint.len().min(16)]
         );
 
-        let outcome = plan_outcome(&body, &conversation, &assigned, &fingerprint, resp);
+        let outcome = plan_outcome(&body, &conversation, &assigned, &fingerprint, resp, true, &TtlStats::default());
         match &outcome {
             TransformOutcome::Rewritten(bytes) => {
                 let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -2727,6 +2804,79 @@ mod tests {
         }
     }
 
+    /// The compaction module's cache lifetime reaches the markers, and a lifetime this
+    /// request cannot carry changes nothing.
+    ///
+    /// Asserted on the FORWARDED BYTES rather than on the decision, because the whole
+    /// failure this defends against is a policy that is resolved correctly and never
+    /// applied. The rejection case is the same assertion from the other side: an hour-long
+    /// marker on a request whose harness did not offer the extended-ttl beta is a body the
+    /// provider refuses, and a refused rewrite costs the turn.
+    #[test]
+    fn the_modules_cache_lifetime_reaches_the_markers_or_is_refused() {
+        // The harness authors a 30-minute marker in this fixture, and that is what makes
+        // the table discriminating. With no authored policy, "the module has no opinion"
+        // and "the module wants the provider default" both produce a marker with no ttl --
+        // so a fixture without one cannot distinguish the two states the wire encoding
+        // exists to keep apart, and every mutation collapsing them passes.
+        let authored = br#"{"model":"claude-sonnet-5","messages":[{"role":"user","content":[{"type":"text","text":"m0","cache_control":{"type":"ephemeral","ttl":"30m"}}]}],"system":"s"}"#;
+        for (label, requested, extended_offered, expect_ttl, expect_rejected) in [
+            ("authored 1h", Some("1h"), true, Some("\"ttl\":\"1h\""), 0),
+            ("authored 5m", Some("5m"), true, Some("\"ttl\":\"5m\""), 0),
+            // Explicitly the provider default: the harness's 30m must be DROPPED.
+            ("provider default", Some(""), true, None, 0),
+            // No opinion: the harness's own 30m must SURVIVE untouched.
+            ("no opinion", None, true, Some("\"ttl\":\"30m\""), 0),
+            // Refused values leave the leg exactly as it was, which is the harness's 30m.
+            ("1h without the beta", Some("1h"), false, Some("\"ttl\":\"30m\""), 1),
+            ("unrenderable", Some("300m"), true, Some("\"ttl\":\"30m\""), 1),
+        ] {
+            let conversation = vec![text(Role::User, "raw", false)];
+            let response = TransformResponse {
+                status: "ok".to_string(),
+                full_array_fingerprint: Some("fp".to_string()),
+                coverage_ordinal: None,
+                boundary_id: Some(String::new()),
+                ck_messages: Some(vec![text(Role::User, "MC OUTPUT", false)]),
+                surface_state: FieldPresence::Missing,
+                row_version: FieldPresence::Missing,
+                lineage_switch_consumed_id: None,
+                lineage_descent_disposition: None,
+                ordinal_continuation_base: None,
+                cache_ttl: requested.map(str::to_string),
+            };
+            let stats = TtlStats::default();
+            let outcome = plan_outcome(
+                authored,
+                &conversation,
+                &assigned(&[0]),
+                "fp",
+                response,
+                extended_offered,
+                &stats,
+            );
+            let TransformOutcome::Rewritten(bytes) = outcome else {
+                panic!("{label}: a healthy response must rewrite: {outcome:?}");
+            };
+            let wire = String::from_utf8(bytes).unwrap();
+            match expect_ttl {
+                Some(fragment) => assert!(
+                    wire.contains(fragment),
+                    "{label}: the forwarded markers do not carry {fragment}"
+                ),
+                None => assert!(
+                    !wire.contains("\"ttl\""),
+                    "{label}: the forwarded markers carry a ttl they should not"
+                ),
+            }
+            assert_eq!(
+                stats.rejected.load(Ordering::Relaxed),
+                expect_rejected,
+                "{label}: the disagreement was not counted"
+            );
+        }
+    }
+
     #[test]
     fn healthy_no_coverage_response_applies_full_array() {
         let conversation = vec![text(Role::User, "raw", false)];
@@ -2741,6 +2891,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2748,6 +2899,8 @@ mod tests {
             &assigned(&[0]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("healthy no-coverage response must apply ck_messages: {outcome:?}");
@@ -2770,6 +2923,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             &body_with(1),
@@ -2777,6 +2931,8 @@ mod tests {
             &assigned(&[0]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         assert!(matches!(
             outcome,
@@ -2799,6 +2955,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2807,6 +2964,8 @@ mod tests {
                 &assigned(&[0]),
                 "fp",
                 response,
+                true,
+                &TtlStats::default(),
             ),
             TransformOutcome::RawOnlyFence(reason)
                 if reason.contains("missing full_array_fingerprint")
@@ -2827,6 +2986,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -2835,6 +2995,8 @@ mod tests {
                 &assigned(&[0]),
                 "fp",
                 response,
+                true,
+                &TtlStats::default(),
             ),
             TransformOutcome::RawOnlyFence(_)
         ));
@@ -3037,9 +3199,10 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
 
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
+        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response, true, &TtlStats::default());
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("representative full-array response must rewrite: {outcome:?}");
         };
@@ -3068,6 +3231,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -3075,6 +3239,8 @@ mod tests {
             &assigned(&[0, 1, 2]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("expected complete rewrite, got {outcome:?}");
@@ -3112,9 +3278,10 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp, true, &TtlStats::default());
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("coverage ordinal 3")),
             "a gap watermark must fence to raw, got {out:?}"
@@ -3144,9 +3311,10 @@ mod tests {
             // The far side continues from 54, so its first message is 55. This
             // conversation was numbered from zero, so the two cannot be compared.
             ordinal_continuation_base: Some(54),
+            cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", resp);
+        let out = plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", resp, true, &TtlStats::default());
         match out {
             TransformOutcome::RawOnlyFence(reason) => {
                 assert!(
@@ -3185,9 +3353,10 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: Some(54),
+            cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(2), &conv, &assigned(&[55, 56]), "fp", resp);
+        let out = plan_outcome(&body_with(2), &conv, &assigned(&[55, 56]), "fp", resp, true, &TtlStats::default());
         assert!(
             matches!(out, TransformOutcome::Rewritten(_)),
             "a conversation continuing from where the response says it continues must fold"
@@ -3219,9 +3388,10 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp);
+        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp, true, &TtlStats::default());
         assert!(
             matches!(out, TransformOutcome::Rewritten(_)),
             "an exact assigned-ordinal watermark must still fold"
@@ -3252,6 +3422,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let mismatched = TransformResponse {
             boundary_id: Some("ccm-1#0".into()),
@@ -3259,7 +3430,7 @@ mod tests {
         };
         assert!(
             matches!(
-                plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", matching),
+                plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", matching, true, &TtlStats::default()),
                 TransformOutcome::Rewritten(_)
             ),
             "the exact final content position must validate"
@@ -3271,6 +3442,8 @@ mod tests {
             &assigned(&[0, 1, 2]),
             "fp",
             mismatched,
+            true,
+            &TtlStats::default(),
         );
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("boundary_id mismatch")),
@@ -3292,6 +3465,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
 
         let outcome = plan_outcome(
@@ -3300,6 +3474,8 @@ mod tests {
             &assigned(&[0]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         assert!(
             matches!(&outcome, TransformOutcome::RawOnlyFence(reason) if reason.contains("without coverage_ordinal")),
@@ -3331,6 +3507,7 @@ mod tests {
             project_root: Some("/tmp/project".into()),
             guidance_hash16: "0".into(),
             tool_present: false,
+            extended_cache_ttl_offered: true,
             request_stamp: None,
             instance_token: None,
             instance_map: None,
@@ -3502,8 +3679,9 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
-        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp);
+        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp, true, &TtlStats::default());
         match out {
             TransformOutcome::Rewritten(bytes) => {
                 let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3545,6 +3723,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             SYSTEM_AT_1_BODY,
@@ -3552,6 +3731,8 @@ mod tests {
             &assigned(&[0, 1, 2]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         assert!(matches!(
             outcome,
@@ -3575,8 +3756,9 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
+        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response, true, &TtlStats::default());
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("MC's non-empty full output is authoritative: {outcome:?}");
         };
@@ -3603,8 +3785,9 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response);
+        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response, true, &TtlStats::default());
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("whole-array apply must not index-copy the raw input: {outcome:?}");
         };
@@ -3675,6 +3858,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -3682,6 +3866,8 @@ mod tests {
             &assigned(&[0, 1, 2]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         match outcome {
             TransformOutcome::RawOnlyFence(reason) => assert!(
@@ -3715,6 +3901,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             &body_with(3),
@@ -3722,6 +3909,8 @@ mod tests {
             &assigned(&[0, 1, 2]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         assert!(matches!(outcome, TransformOutcome::Rewritten(_)));
     }
@@ -3740,9 +3929,10 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         assert!(matches!(
-            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", resp),
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "fp", resp, true, &TtlStats::default()),
             TransformOutcome::RawOnlyFence(reason) if reason.contains("missing ck_messages")
         ));
     }
@@ -3764,6 +3954,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         let outcome = plan_outcome(
             &body_with(2),
@@ -3771,6 +3962,8 @@ mod tests {
             &assigned(&[0, 1]),
             "fp",
             response,
+            true,
+            &TtlStats::default(),
         );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("full-array output mutation must be delivered: {outcome:?}");
@@ -3793,9 +3986,10 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         assert!(matches!(
-            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp),
+            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp, true, &TtlStats::default()),
             TransformOutcome::RawOnlyFence(_)
         ));
     }
@@ -3819,6 +4013,7 @@ mod tests {
             lineage_switch_consumed_id: None,
             lineage_descent_disposition: None,
             ordinal_continuation_base: None,
+            cache_ttl: None,
         };
         assert!(matches!(
             plan_outcome(
@@ -3827,6 +4022,8 @@ mod tests {
                 &assigned(&[0, 1]),
                 "fp",
                 response,
+                true,
+                &TtlStats::default(),
             ),
             TransformOutcome::RawOnlyFence(reason)
                 if reason.contains("encode full CK messages")

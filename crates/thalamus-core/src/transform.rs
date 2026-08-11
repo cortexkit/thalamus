@@ -44,6 +44,12 @@ pub struct TransformInput {
     /// Whether this exact provider request advertises one canonical `ctx_reduce`
     /// definition. Missing or malformed tool surfaces fail closed to false.
     pub tool_present: bool,
+    /// Whether this exact request may carry a one-hour cache marker.
+    ///
+    /// The provider gates the extended ttl behind an `anthropic-beta` token the harness
+    /// sends. Read per request rather than assumed, so a harness release that stops
+    /// sending it degrades the marker rather than producing a body the provider refuses.
+    pub extended_cache_ttl_offered: bool,
     /// Ingress timing and causal sequence allocated before body collection.
     pub request_stamp: Option<crate::RequestStamp>,
     /// Exactly one valid wrapper instance header, or `None` for duplicates and invalid values.
@@ -196,6 +202,7 @@ mod tests {
                 project_root: Some("/w/p".to_string()),
                 guidance_hash16: "0".to_string(),
                 tool_present: false,
+                extended_cache_ttl_offered: false,
                 request_stamp: None,
                 instance_token: None,
                 instance_map: None,

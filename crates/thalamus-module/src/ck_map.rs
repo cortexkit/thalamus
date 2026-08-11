@@ -30,6 +30,61 @@ fn marker_would_mutate_render_shape(msg: &CkMessage) -> bool {
     )
 }
 
+/// What the compaction module said about cache lifetime, and what this gateway can
+/// legally place given the request it is answering.
+///
+/// The module resolves the user's per-model and per-session-class policy; this gateway
+/// owns whether that policy is expressible on THIS request. Keeping the two apart is what
+/// lets a harness release that drops the extended-ttl beta degrade the marker instead of
+/// producing a body the provider refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtlDecision {
+    /// Place the ttl the module asked for.
+    Authored(&'static str),
+    /// Place markers with no ttl member, so the provider applies its own default.
+    ProviderDefault,
+    /// The module expressed no policy: keep the harness's authored policy, as before.
+    Inherit,
+    /// The module expressed a policy this request cannot carry, so nothing changes and
+    /// the disagreement is counted rather than guessed at.
+    Rejected(&'static str),
+}
+
+/// Decide what ttl to place from the module's value and this request's capabilities.
+///
+/// Absent means the module has no opinion; an empty string means it explicitly wants the
+/// provider default. Those are different statements and must not collapse: the first
+/// leaves a leg inheriting whatever the harness authors, and the second is a decision the
+/// module made. Every other value fails closed to `Inherit`, because an unrenderable ttl
+/// reaching the provider is a refused rewrite, and a refused rewrite costs the turn.
+pub fn decide_ttl(requested: Option<&str>, extended_offered: bool) -> TtlDecision {
+    match requested {
+        None => TtlDecision::Inherit,
+        Some("") => TtlDecision::ProviderDefault,
+        Some("5m") => TtlDecision::Authored("5m"),
+        // The provider gates the hour-long ttl behind a beta token the harness sends. It
+        // is read from the request being answered rather than assumed, so this cannot
+        // become the way a harness release breaks every turn.
+        Some("1h") if extended_offered => TtlDecision::Authored("1h"),
+        Some("1h") => TtlDecision::Rejected("extended ttl not offered by this request"),
+        Some(_) => TtlDecision::Rejected("unrecognised ttl value"),
+    }
+}
+
+/// The marker policy object to place, given the decision and what the harness authored.
+pub fn marker_policy_for(
+    decision: TtlDecision,
+    authored: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match decision {
+        TtlDecision::Authored(ttl) => {
+            Some(serde_json::json!({ "type": "ephemeral", "ttl": ttl }))
+        }
+        TtlDecision::ProviderDefault => Some(serde_json::json!({ "type": "ephemeral" })),
+        TtlDecision::Inherit | TtlDecision::Rejected(_) => authored.cloned(),
+    }
+}
+
 /// Apply Claude Code full-array message markers within the budget left by the raw
 /// provider-bound request.
 ///

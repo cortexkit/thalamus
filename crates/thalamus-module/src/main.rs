@@ -388,6 +388,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         mid_latency_stats: Mutex::new(None),
         transform_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
+        ttl_stats: Mutex::new(None),
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
@@ -556,6 +557,7 @@ struct StatusView {
     /// Filled alongside `transform_stats`: the per-tier transform deadline-trip
     /// counters. `None` when no transform is configured.
     deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
+    ttl_stats: Mutex<Option<Arc<crate::subc_transform::TtlStats>>>,
     /// The instance-token → conversation-key map (shared with the serve loop), read
     /// by the `session.resolve` management op. `None` when no transform is configured.
     instance_map: Option<InstanceMap>,
@@ -790,6 +792,19 @@ impl StatusView {
                     "emergency": emergency,
                 })
             }),
+            // What became of the compaction module's cache-lifetime policy. `rejected`
+            // is the one to watch: it means the module asked for a lifetime this gateway
+            // could not place, which leaves the leg on the harness's own policy -- the
+            // same observable state as a module that sent nothing at all.
+            "cache_ttl": self.ttl_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
+                json!({
+                    "authored": s.authored.load(Ordering::Relaxed),
+                    "provider_default": s.provider_default.load(Ordering::Relaxed),
+                    "inherited": s.inherited.load(Ordering::Relaxed),
+                    "rejected": s.rejected.load(Ordering::Relaxed),
+                    "last_rejected": s.last_rejected(),
+                })
+            }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
             "compaction_seen": self.compaction_seen.load(Ordering::Relaxed),
             "compaction_answered": self.compaction_answered.load(Ordering::Relaxed),
@@ -920,7 +935,7 @@ where
         )
         .await
         {
-            Ok((pipeline, deadline_stats, guidance, reduce_sink, attach)) => {
+            Ok((pipeline, deadline_stats, ttl_stats, guidance, reduce_sink, attach)) => {
                 status.set_attach_epoch_check(attach.clone());
                 if let AttachCheck::ValueSkew(diffs) = &attach {
                     eprintln!(
@@ -929,6 +944,9 @@ where
                 }
                 if let Ok(mut slot) = status.transform_stats.lock() {
                     *slot = Some(pipeline.stats());
+                }
+                if let Ok(mut slot) = status.ttl_stats.lock() {
+                    *slot = Some(ttl_stats);
                 }
                 if let Ok(mut slot) = status.deadline_stats.lock() {
                     *slot = Some(deadline_stats);
@@ -1109,6 +1127,7 @@ async fn install_pipeline(
     (
         TransformPipeline,
         Arc<DeadlineStats>,
+        Arc<crate::subc_transform::TtlStats>,
         Option<Arc<GuidanceCache>>,
         Arc<ReduceEnqueueSink>,
         AttachCheck,
@@ -1256,9 +1275,11 @@ async fn install_pipeline(
     // Capture the deadline-trip counters before boxing the transform behind
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
     let deadline_stats = transform.deadline_stats();
+    let ttl_stats = transform.ttl_stats();
     Ok((
         TransformPipeline::new(Box::new(transform)),
         deadline_stats,
+        ttl_stats,
         guidance,
         reduce_sink,
         attach,
@@ -1922,6 +1943,7 @@ mod tests {
             mid_latency_stats: Mutex::new(None),
             transform_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
+            ttl_stats: Mutex::new(None),
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
