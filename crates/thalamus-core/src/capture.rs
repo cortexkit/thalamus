@@ -285,6 +285,44 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_forward_keeps_its_bytes_under_a_name_that_says_so() {
+        let dir = tmp_dir("refused");
+        let sink = CaptureSink::to_dir(&dir);
+        let id = sink.next_exchange().unwrap();
+        sink.write_forwarded(id, b"the exact bytes the provider rejected");
+
+        sink.mark_forwarded_rejected(id, 400);
+
+        // The bytes must survive, and under the rejected name: a refusal is the one pass
+        // whose body is worth having, and every other durable record of it reads as a
+        // success.
+        assert_eq!(
+            std::fs::read(dir.join("000-fwd-body-rejected")).unwrap(),
+            b"the exact bytes the provider rejected"
+        );
+        assert!(!dir.join("000-fwd-body").exists());
+        let refusal = std::fs::read_to_string(dir.join("000-fwd-refusal.json")).unwrap();
+        assert!(refusal.contains("\"upstream_status\":400"), "got {refusal}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marking_a_pass_that_forwarded_nothing_invents_no_evidence() {
+        let dir = tmp_dir("refused-none");
+        let sink = CaptureSink::to_dir(&dir);
+        let id = sink.next_exchange().unwrap();
+
+        // A pass refused before anything was forwarded has no body to keep. Writing a
+        // refusal record anyway would leave a marker with no bytes behind it, which reads
+        // as evidence that was lost rather than never taken.
+        sink.mark_forwarded_rejected(id, 422);
+
+        assert!(!dir.join("000-fwd-body-rejected").exists());
+        assert!(!dir.join("000-fwd-refusal.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn captures_request_and_response_bytes() {
         let dir = tmp_dir("rt");
         let sink = CaptureSink::to_dir(&dir);

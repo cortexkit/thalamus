@@ -3441,6 +3441,30 @@ data: {"type":"message_stop"}
             "the send permit outlived the refused turn, so the harness's retries would \
              block on a gate nothing will release"
         );
+        // The refused bytes must survive under a name that says they were refused.
+        //
+        // This is the only durable record that disagrees with the others: the decision row
+        // is written before the send and still reads "rewritten", and the counters give a
+        // number without a body. Whoever reads this the next morning needs the array the
+        // provider rejected, and nothing else on disk holds a copy of it.
+        let rejected = fs::read(capture_dir.join("000-fwd-body-rejected"))
+            .expect("the refused body was not kept under the rejected name");
+        let rejected = String::from_utf8(rejected).expect("kept body is not utf-8");
+        assert!(
+            rejected.contains(r#""content":"rewritten""#),
+            "the kept bytes are not the rewritten array the provider refused"
+        );
+        assert!(
+            !capture_dir.join("000-fwd-body").exists(),
+            "the refused body is still under the ordinary name, so a reader cannot tell \
+             it apart from a pass that succeeded"
+        );
+        let refusal = fs::read_to_string(capture_dir.join("000-fwd-refusal.json"))
+            .expect("no refusal record was written beside the kept body");
+        assert!(
+            refusal.contains("\"upstream_status\":400"),
+            "the refusal record does not name the status: {refusal}"
+        );
         let _ = fs::remove_dir_all(capture_dir);
     }
 
