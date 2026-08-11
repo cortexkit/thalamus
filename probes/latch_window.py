@@ -9,11 +9,51 @@ that certified this lane clean measured nothing about it.
 Run this BEFORE reading a bust figure. A window with few latched passes is inconclusive
 however good its numbers look.
 """
-import datetime, glob, json, os, sys
+import datetime, glob, json, os, re, sys
 
-ARM_AT, EXIT_BELOW, MAX_LATCH_MS = 85.0, 55.0, 30 * 60 * 1000
+# The latch bounds are DERIVED from the compaction module's per-model execute
+# threshold, not fixed: it arms at max(85, threshold + 2) and releases below
+# threshold - 10. Only these two offsets and the lifetime are constants on that
+# side, so they are the only numbers copied here.
+ARM_FLOOR, ARM_MARGIN, EXIT_MARGIN = 85.0, 2.0, 10.0
+MAX_LATCH_MS = 30 * 60 * 1000
+
 DECISIONS = os.path.expanduser(
     "~/.local/share/cortexkit/thalamus/aiproxy-state/decisions")
+MODULE_CONFIG = os.path.expanduser("~/.config/cortexkit/magic-context.jsonc")
+MODEL = "anthropic/claude-sonnet-5"
+
+
+def latch_bounds(config_path=MODULE_CONFIG, model=MODEL):
+    """Where the latch arms and releases, read from the module's own configuration.
+
+    Hardcoding the resulting percentages would make this agree with the module only
+    while the threshold keeps its current value. That value is per-model, editable,
+    and under active discussion, so a copied number would go quietly wrong on the day
+    someone changes it -- and the failure would be silent, since a window would still
+    be classified, just against the wrong boundaries.
+    """
+    threshold = None
+    try:
+        with open(config_path) as handle:
+            # The file allows comments, which json cannot parse; the two fields needed
+            # here are simple enough to read directly.
+            body = re.sub(r"//[^\n]*", "", handle.read())
+        block = re.search(r'"execute_threshold_percentage"\s*:\s*\{([^}]*)\}', body)
+        if block:
+            entry = re.search(r'"{}"\s*:\s*([0-9.]+)'.format(re.escape(model)),
+                              block.group(1))
+            fallback = re.search(r'"default"\s*:\s*([0-9.]+)', block.group(1))
+            picked = entry or fallback
+            if picked:
+                threshold = float(picked.group(1))
+    except OSError:
+        threshold = None
+    if threshold is None:
+        return None, None, None
+    return (max(ARM_FLOOR, threshold + ARM_MARGIN),
+            max(0.0, threshold - EXIT_MARGIN),
+            threshold)
 
 
 def passes_since(cut_ms):
@@ -35,14 +75,18 @@ def passes_since(cut_ms):
     return [(ex, *rows[ex]) for ex in sorted(rows)]
 
 
-def latched(rows):
+def latched(rows, arm_at=None, exit_below=None):
     """Which passes ran with the emergency latch active."""
+    if arm_at is None or exit_below is None:
+        arm_at, exit_below, _ = latch_bounds()
+    if arm_at is None:
+        raise ValueError("the module's execute threshold could not be read")
     armed_ts = None
     for exchange, ts, fill in rows:
-        if armed_ts is not None and (fill < EXIT_BELOW
+        if armed_ts is not None and (fill < exit_below
                                      or ts - armed_ts > MAX_LATCH_MS):
             armed_ts = None
-        if fill >= ARM_AT and armed_ts is None:
+        if fill >= arm_at and armed_ts is None:
             armed_ts = ts
         yield exchange, fill, armed_ts is not None
 
