@@ -21,10 +21,34 @@ MAX_LATCH_MS = 30 * 60 * 1000
 DECISIONS = os.path.expanduser(
     "~/.local/share/cortexkit/thalamus/aiproxy-state/decisions")
 MODULE_CONFIG = os.path.expanduser("~/.config/cortexkit/magic-context.jsonc")
-MODEL = "anthropic/claude-sonnet-5"
+CAPTURES = os.path.expanduser("~/.local/share/cortexkit/thalamus/aiproxy-dump")
+MODEL_PROVIDER = "anthropic"
 
 
-def latch_bounds(config_path=MODULE_CONFIG, model=MODEL):
+def driven_model(captures=CAPTURES):
+    """Which model the recent passes were actually sent to.
+
+    The threshold this window is judged against is per-model, so naming the model in
+    advance would make every verdict conditional on the session being the one expected.
+    The forwarded requests say which model they carried, so read it from them: a drive
+    on a different model then gets judged against that model's boundaries rather than
+    silently against another's.
+    """
+    newest = sorted(glob.glob(os.path.join(captures, "*-fwd-body")),
+                    key=os.path.getmtime, reverse=True)
+    for path in newest[:40]:
+        try:
+            with open(path) as handle:
+                body = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        named = body.get("model")
+        if named:
+            return "{}/{}".format(MODEL_PROVIDER, named)
+    return None
+
+
+def latch_bounds(config_path=MODULE_CONFIG, model=None):
     """Where the latch arms and releases, read from the module's own configuration.
 
     Hardcoding the resulting percentages would make this agree with the module only
@@ -33,6 +57,10 @@ def latch_bounds(config_path=MODULE_CONFIG, model=MODEL):
     someone changes it -- and the failure would be silent, since a window would still
     be classified, just against the wrong boundaries.
     """
+    if model is None:
+        model = driven_model()
+    if model is None:
+        return None, None, None
     threshold = None
     try:
         with open(config_path) as handle:
