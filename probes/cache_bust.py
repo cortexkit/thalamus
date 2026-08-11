@@ -394,6 +394,7 @@ def cmd_reclaim(args):
     passes = conversational_passes(args.captures, args.limit)
     previous = None
     applications = self_caused = spent = departures = 0
+    alone_self_caused = 0
 
     for exchange in passes:
         _, body = forwarded(args.captures, exchange)
@@ -428,12 +429,22 @@ def cmd_reclaim(args):
                          and m0["compartments"] == prior_m0["compartments"])
                 if alone:
                     self_caused += 1
+                    if len(applied) + len(unreduced) <= 1:
+                        alone_self_caused += 1
                 step = "+{} reclaimed".format(len(applied)) if applied else ""
                 if unreduced:
                     step += "{}{} UN-REDUCED".format(" " if step else "", len(unreduced))
                 verdict = "SELF-CAUSED" if alone else "rode another change"
-                print("  ex{}  {:<26} {:5.1f}%  created={:>6}  {}".format(
-                    exchange, step, pct, created, verdict))
+                # Whether this member arrived on its own or beside other reclaimed
+                # members, which says which of the compaction module's two paths
+                # produced it. The path that runs when the conversation is near its
+                # limit always removes whole messages first, so anything it reclaims
+                # arrives with those removals beside it; a member that arrives alone
+                # cannot have come from there. The count alone cannot say this, since
+                # "+1" reads the same whether or not removals sat next to it.
+                company = "alone" if len(applied) + len(unreduced) <= 1 else "with company"
+                print("  ex{}  {:<26} {:5.1f}%  created={:>6}  {:<18} {}".format(
+                    exchange, step, pct, created, verdict, company))
         previous = (members, m0)
 
     if departures:
@@ -451,6 +462,9 @@ def cmd_reclaim(args):
     print("\n  {} pass(es) applied a reclaim across {} passes, {} cache-creation tokens"
           .format(applications, len(passes), spent))
     print("  self-caused (the reclaim was the only divergence): {}".format(self_caused))
+    print("  of those, members that arrived ALONE: {}".format(alone_self_caused))
+    print("  (a lone member cannot have come from the emergency path, which always")
+    print("   evicts alongside it; company means the pass did other reclaim work too)")
     if self_caused:
         print("  Expected below an execute-class threshold: ZERO. Members are supposed to")
         print("  accumulate and apply as one batch on a pass already changing bytes.")
