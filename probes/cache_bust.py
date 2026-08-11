@@ -12,10 +12,17 @@ reads the capture directory rather than any counter.
     probes/cache_bust.py diff 6104 6105       # first divergence between any two passes
     probes/cache_bust.py survey               # do the busts share a cause?
 
-A bust is not automatically a defect. Folding rewrites the prefix on purpose, so a bust
-on a folding pass is the price of reclaiming context and pays for itself within a turn or
-two. What matters is a bust with no structural reason behind it, and the whole point of
-`explain` is to tell those apart rather than counting red rows.
+A bust is not automatically a defect, but neither is it excused by a reclaim being
+visible in the diff. There are several reclaim lanes and they do NOT share one rule:
+folding rewrites the prefix on purpose and pays for itself; agent drops are contracted to
+cost one self-caused bust per command and batch the rest onto passes that are already
+changing; supersession of superseded tool inputs is supposed to be gated the same way.
+The governing expectation is that BELOW AN EXECUTE-CLASS THRESHOLD, NOTHING SHOULD BUST.
+
+So `explain` names the lane rather than saying "a reclaim happened", because the useful
+question is whether THAT lane was entitled to rewrite the prefix on THAT pass. Treating a
+recognised mechanism as a justified one is how an ungated lane costing 396k creation
+tokens across 45 passes was first written off here as expected cost.
 """
 import argparse
 import glob
@@ -308,16 +315,87 @@ def cmd_explain(args):
         print(f"  CAUSE: the divergence is in `{where}`, not the conversation. A changed")
         print("  system prompt or tool surface invalidates everything after it.")
     elif b"[dropped" in newer_raw[max(0, at - 200):at + 200]:
-        print("  CAUSE: a reduction landed. A dropped block rewrites the array in place, so")
-        print("  everything after it is re-read once. Legitimate and self-paying, the same")
-        print("  trade as a fold: bytes reclaimed now against one pass of re-caching.")
+        print("  CAUSE: an agent drop landed (ctx_reduce). This lane is contracted to cost")
+        print("  ONE self-caused bust per command: the first application takes every")
+        print("  eligible member as a batch, and members still protected wait to ride a pass")
+        print("  that is already changing bytes. So one such bust is the price; a SERIES of")
+        print("  them, one member at a time, is a contract violation rather than a cost.")
     elif b'"reduced":true' in newer_raw[max(0, at - 300):at + 300]:
-        print("  CAUSE: tool-argument reclaim. A large tool input was replaced by its")
-        print("  summary form in place, which rewrites the array from that point. The third")
-        print("  legitimate reclaim shape alongside folds and drops.")
+        print("  CAUSE: smart-drop supersession (a tool input replaced by its summary")
+        print("  shell). SUPERSESSION IS NOT AUTOMATICALLY EXPECTED. Its members are")
+        print("  supposed to arrive as a batch on a pressure pass or one already busting,")
+        print("  so a single new shell on an otherwise-unchanged pass is the signature of a")
+        print("  missing gate -- it cost 396k creation tokens over 45 passes when this lane")
+        print("  ran ungated. Check `survey` for the one-at-a-time increment pattern.")
     else:
         print("  CAUSE: unclear from structure alone. The divergence is inside the message")
         print("  array with m0 unchanged, which should not normally break the prefix.")
+    return 0
+
+
+def reclaim_counts(body):
+    """Reclaimed members the array carries: agent drops and superseded tool inputs."""
+    blob = json.dumps(body.get("messages") or [])
+    shells = blob.count('"reduced":true') + blob.count('"reduced": true')
+    return blob.count("[dropped"), shells
+
+
+def cmd_reclaim(args):
+    """Every pass where the reclaim set changed, and whether it paid for itself.
+
+    The last column is the load-bearing one. A batch riding a pass that was already
+    rewriting bytes costs nothing extra; a batch that is the ONLY change on its pass caused
+    its own bust. Token counts cannot separate those, so this reports the structural facts
+    -- m0 byte-identical, compartment count unchanged -- alongside the cost.
+
+    Members arriving one at a time is the shape worth spotting: these lanes are contracted
+    to apply eligible members as a batch, so a run of single-member increments is a missing
+    gate rather than a busy workload.
+    """
+    passes = conversational_passes(args.captures, args.limit)
+    previous = None
+    changes = self_caused = spent = 0
+
+    for exchange in passes:
+        _, body = forwarded(args.captures, exchange)
+        if body is None:
+            continue
+        counts = reclaim_counts(body)
+        m0 = describe_m0(body)
+        if previous is not None and counts != previous[0]:
+            changes += 1
+            usage = usage_of(args.captures, exchange)
+            created = usage["created"] if usage else 0
+            pct = usage["pct"] if usage else 0.0
+            spent += created
+            alone = (m0["bytes"] == previous[1]["bytes"]
+                     and m0["compartments"] == previous[1]["compartments"])
+            if alone:
+                self_caused += 1
+            step = ""
+            if counts[0] != previous[0][0]:
+                step = "drops {}->{}".format(previous[0][0], counts[0])
+            if counts[1] != previous[0][1]:
+                joiner = " " if step else ""
+                step += "{}shells {}->{}".format(joiner, previous[0][1], counts[1])
+            verdict = "SELF-CAUSED" if alone else "rode another change"
+            print("  ex{}  {:<26} {:5.1f}%  created={:>6}  {}".format(
+                exchange, step, pct, created, verdict))
+        previous = (counts, m0)
+
+    if not changes:
+        print("  no reclaim-set changes in {} pass(es)".format(len(passes)))
+        print("  NOTE: a zero is only meaningful if the workload could have triggered one.")
+        print("  Supersession needs repeated edits to the same files, so a session that")
+        print("  never did that proves nothing about whether the lane is gated.")
+        return 0
+
+    print("\n  {} reclaim-set change(s) across {} passes, {} cache-creation tokens".format(
+        changes, len(passes), spent))
+    print("  self-caused (the reclaim was the only divergence): {}".format(self_caused))
+    if self_caused:
+        print("  Expected below an execute-class threshold: ZERO. Members are supposed to")
+        print("  accumulate and apply as one batch on a pass already changing bytes.")
     return 0
 
 
@@ -380,6 +458,11 @@ def main():
     p = sub.add_parser("survey", help="whether the busts share a cause")
     p.add_argument("--limit", type=int, default=60)
     p.set_defaults(func=cmd_survey)
+
+    p = sub.add_parser("reclaim",
+                       help="reclaim-set changes, and whether each caused its own bust")
+    p.add_argument("--limit", type=int, default=40)
+    p.set_defaults(func=cmd_reclaim)
 
     args = parser.parse_args()
     if not os.path.isdir(args.captures):
