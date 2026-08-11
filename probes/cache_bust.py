@@ -561,6 +561,90 @@ def cmd_survey(args):
     return 0
 
 
+def cmd_resumes(args):
+    """What happens on the first pass back after a long idle gap.
+
+    Two questions about a resumed session, and neither can be answered by driving: both
+    need a gap longer than the provider's cache lifetime, and traffic is what makes gaps
+    short. So this reads them out of whatever the day already produced.
+
+    The first is whether the compaction module folds on the way back. It should: once the
+    provider cache is genuinely dead, the prefix a fold would have preserved is gone
+    anyway, so folding costs nothing and buys back the tail. The second is whether that
+    fold is in fact free, which is why creation is reported for the resume pass and for
+    the pass after it -- a fold that costs nothing shows as creation no higher than a
+    resume that did not fold.
+
+    Reported per resume rather than averaged. There are only a handful in a day, they
+    differ in how long the gap was and how much history had accumulated, and a mean over
+    six rows with that spread would describe none of them.
+    """
+    passes = conversational_passes(args.captures, args.limit)
+    if len(passes) < 2:
+        print(f"  only {len(passes)} conversational pass(es) on disk; nothing to pair")
+        return 2
+
+    rows = []
+    for exchange in passes:
+        path = os.path.join(args.captures, f"{exchange}-fwd-body")
+        _, body = forwarded(args.captures, exchange)
+        rows.append({
+            "exchange": exchange,
+            "at": os.path.getmtime(path),
+            "compartments": describe_m0(body)["compartments"] if body else None,
+            "m0": m0_text(body) if body else "",
+            "usage": usage_of(args.captures, exchange),
+        })
+
+    threshold = args.gap_minutes * 60
+    resumes = []
+    for previous, current in zip(rows, rows[1:]):
+        gap = current["at"] - previous["at"]
+        if gap >= threshold:
+            resumes.append((previous, current, gap))
+
+    if not resumes:
+        newest = max(r["at"] for r in rows)
+        oldest = min(r["at"] for r in rows)
+        print(f"  no gap of {args.gap_minutes}+ minutes in the last {len(rows)} passes")
+        print(f"  (they span {(newest - oldest) / 3600:.1f}h, so the session was"
+              f" continuous rather than resumed)")
+        return 0
+
+    print(f"  {len(resumes)} resume(s) after a {args.gap_minutes}+ minute gap,"
+          f" in the last {len(rows)} passes\n")
+    for previous, current, gap in resumes:
+        rebuilt = (previous["m0"] != current["m0"])
+        # A gap this long is the most likely place to meet a completely new conversation
+        # rather than a continuation of the old one, because starting fresh is what people
+        # do after walking away. Both replace the whole cached prefix, so comparing that
+        # prefix cannot tell them apart. The discriminator is the history: a continuation
+        # keeps the compartments the module folded earlier, and a new conversation has
+        # none. Without it, every fresh start reads as the largest reclaim ever recorded
+        # and carries a full-price prefix that no decision of the module's caused.
+        fresh = rebuilt and not current["compartments"] and previous["compartments"]
+        usage = current["usage"] or {}
+        created = usage.get("created")
+        read = usage.get("read")
+        print(f"  ex{current['exchange']}  after {gap / 60:.0f} min idle")
+        if fresh:
+            print("    a different conversation, not a fold of the previous one"
+                  f"   (compartments {previous['compartments']} -> 0)")
+        else:
+            print(f"    prefix rebuilt on the way back: {'yes' if rebuilt else 'no'}"
+                  f"   compartments {previous['compartments']}"
+                  f" -> {current['compartments']}")
+        if created is None:
+            print("    no usage recorded for this pass")
+        else:
+            print(f"    creation {created:,}   cache read {read:,}")
+    print("\n  A fold here is expected to be free: the provider cache had already expired,")
+    print("  so creation on a folding resume should sit near creation on one that did not.")
+    print("  Rows marked as a different conversation answer neither question -- a fresh")
+    print("  session pays for its own prefix whatever the module decided.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -595,6 +679,13 @@ def main():
                        help="cache writes that the following pass never read back")
     p.add_argument("--limit", type=int, default=40)
     p.set_defaults(func=cmd_chain)
+
+    p = sub.add_parser("resumes",
+                       help="what the first pass after a long idle gap cost")
+    p.add_argument("--limit", type=int, default=400)
+    p.add_argument("--gap-minutes", type=int, default=60,
+                   help="idle gap that counts as a resume (default: the 1h cache lifetime)")
+    p.set_defaults(func=cmd_resumes)
 
     args = parser.parse_args()
     if not os.path.isdir(args.captures):
