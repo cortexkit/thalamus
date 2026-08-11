@@ -35,6 +35,10 @@ import zlib
 
 DEFAULT_CAPTURES = os.path.expanduser(
     "~/.local/share/cortexkit/thalamus/aiproxy-dump")
+DEFAULT_DECISIONS = os.path.expanduser(
+    "~/.local/share/cortexkit/thalamus/aiproxy-state/decisions")
+DEFAULT_DUMPS = os.path.expanduser(
+    "~/.local/share/cortexkit/thalamus/aiproxy-response-dump")
 
 # Below this share of cached input, the pass is treated as a bust. Continuation passes sit
 # at 98-100%, and a genuine prefix break lands far below, so the exact threshold is not
@@ -561,6 +565,57 @@ def cmd_survey(args):
     return 0
 
 
+def conversation_keys(decisions):
+    """Which conversation each exchange belonged to, from the gateway's decision log.
+
+    Read rather than inferred. Two passes carrying similar content can belong to
+    different conversations, and a compaction gives one conversation two keys -- the
+    module's own resolution is the only thing that settles it.
+    """
+    found = {}
+    for path in sorted(glob.glob(os.path.join(decisions, "*.jsonl")),
+                       key=os.path.getmtime):
+        with open(path) as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                exchange = row.get("exchange_id")
+                if exchange is not None and row.get("resolved_key"):
+                    found[f"{exchange:03d}"] = row["resolved_key"]
+    return found
+
+
+def descent_disposition(dumps, at, window=120):
+    """Whether a compaction descent was settled near this pass, and how it went.
+
+    The transform dumps are named by their own timestamp rather than the gateway's
+    exchange number, so they are matched by time. The window is generous because the
+    question is only whether THIS pass carried a descent, and descents are minutes apart
+    at the closest.
+    """
+    if not os.path.isdir(dumps):
+        return None
+    for path in glob.glob(os.path.join(dumps, "*.response.json")):
+        if abs(os.path.getmtime(path) - at) > window:
+            continue
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        if b"lineage_descent_disposition" not in raw:
+            continue
+        try:
+            return json.loads(raw).get("lineage_descent_disposition")
+        except ValueError:
+            continue
+    return None
+
+
 def cmd_resumes(args):
     """What happens on the first pass back after a long idle gap.
 
@@ -584,6 +639,7 @@ def cmd_resumes(args):
         print(f"  only {len(passes)} conversational pass(es) on disk; nothing to pair")
         return 2
 
+    keys = conversation_keys(args.decisions)
     rows = []
     for exchange in passes:
         path = os.path.join(args.captures, f"{exchange}-fwd-body")
@@ -594,6 +650,7 @@ def cmd_resumes(args):
             "compartments": describe_m0(body)["compartments"] if body else None,
             "m0": m0_text(body) if body else "",
             "usage": usage_of(args.captures, exchange),
+            "key": keys.get(exchange),
         })
 
     threshold = args.gap_minutes * 60
@@ -615,33 +672,58 @@ def cmd_resumes(args):
           f" in the last {len(rows)} passes\n")
     for previous, current, gap in resumes:
         rebuilt = (previous["m0"] != current["m0"])
-        # A gap this long is the most likely place to meet a completely new conversation
-        # rather than a continuation of the old one, because starting fresh is what people
-        # do after walking away. Both replace the whole cached prefix, so comparing that
-        # prefix cannot tell them apart. The discriminator is the history: a continuation
-        # keeps the compartments the module folded earlier, and a new conversation has
-        # none. Without it, every fresh start reads as the largest reclaim ever recorded
-        # and carries a full-price prefix that no decision of the module's caused.
-        fresh = rebuilt and not current["compartments"] and previous["compartments"]
+        # Three things can follow a long gap, and only one of them measures what this is
+        # for. Coming back to the SAME conversation tests whether an expired cache made
+        # the rebuild free. Starting a NEW one replaces the prefix identically but
+        # rebuilds history nobody was caching for it. The third case is a conversation
+        # that is new because the harness ran out of room and summarised itself: the
+        # module carries the old history into the replacement, so it rebuilds for reasons
+        # of identity rather than of cache lifetime, and it arrives holding history that
+        # a content check would read as a continuation.
+        #
+        # The conversation key settles all three, and it is what the module actually
+        # keyed its state on rather than anything inferred from the bytes: same key is a
+        # continuation, a new key that took over a predecessor's history is the
+        # summarised case, and a new key without one is a fresh start. The middle case is
+        # reported rather than filtered, because resuming across a summary is worth
+        # seeing -- it just says nothing about how long a cache lives.
+        same_key = (previous["key"] is not None
+                    and previous["key"] == current["key"])
+        descended = descent_disposition(args.dumps, current["at"])
         usage = current["usage"] or {}
         created = usage.get("created")
         read = usage.get("read")
         print(f"  ex{current['exchange']}  after {gap / 60:.0f} min idle")
-        if fresh:
-            print("    a different conversation, not a fold of the previous one"
-                  f"   (compartments {previous['compartments']} -> 0)")
-        else:
+        if same_key:
             print(f"    prefix rebuilt on the way back: {'yes' if rebuilt else 'no'}"
                   f"   compartments {previous['compartments']}"
                   f" -> {current['compartments']}")
+        elif descended:
+            print(f"    resumed across a compaction ({descended}); the rebuild is lineage,"
+                  " not lifetime")
+        elif current["key"] is None or previous["key"] is None:
+            print("    no conversation key recorded, so continuation cannot be established")
+        else:
+            # Not a free-cache observation, but not a cold start either: the system and
+            # tools arrays are identical across conversations, so a new one still reads
+            # that shared prefix. What it cannot inherit is the conversation itself.
+            print("    a different conversation, which rebuilds its own history")
         if created is None:
             print("    no usage recorded for this pass")
         else:
             print(f"    creation {created:,}   cache read {read:,}")
-    print("\n  A fold here is expected to be free: the provider cache had already expired,")
-    print("  so creation on a folding resume should sit near creation on one that did not.")
-    print("  Rows marked as a different conversation answer neither question -- a fresh")
-    print("  session pays for its own prefix whatever the module decided.")
+            if same_key and rebuilt:
+                # The whole question in one row. The compaction module assumes that after
+                # an hour the provider's cache is gone, and rebuilds on that basis; if it
+                # is right, the rebuild costs nothing because there was nothing left to
+                # keep. A dead cache reads zero. A large read here would mean the module
+                # threw away a cache that was still live.
+                verdict = ("free, the cache had expired" if read == 0
+                           else f"NOT free: {read:,} tokens were still cached")
+                print(f"    -> {verdict}")
+    print("\n  Only continuations answer the question. On one of those, a rebuilt prefix")
+    print("  reading zero means the provider cache had already expired and the rebuild")
+    print("  cost nothing; a large read would mean a live cache was discarded.")
     return 0
 
 
@@ -683,6 +765,10 @@ def main():
     p = sub.add_parser("resumes",
                        help="what the first pass after a long idle gap cost")
     p.add_argument("--limit", type=int, default=400)
+    p.add_argument("--decisions", default=DEFAULT_DECISIONS,
+                   help="decision log directory (for conversation keys)")
+    p.add_argument("--dumps", default=DEFAULT_DUMPS,
+                   help="transform dump directory (for compaction descents)")
     p.add_argument("--gap-minutes", type=int, default=60,
                    help="idle gap that counts as a resume (default: the 1h cache lifetime)")
     p.set_defaults(func=cmd_resumes)
