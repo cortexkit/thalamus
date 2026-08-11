@@ -300,4 +300,44 @@ mod tests {
             assert!(v.get("consecutive_degrades").is_some());
         }
     }
+
+    /// A row must say what actually happened, not merely exist.
+    ///
+    /// This log is the only durable account of why a turn was refused, and it is read
+    /// after the fact by someone who cannot re-run the request. A row that exists but
+    /// misreports its outcome is worse than a missing one: a gap prompts a question,
+    /// while a confident wrong answer ends the investigation. The whole file can be
+    /// checked for shape and still describe a day that never happened.
+    #[test]
+    fn a_row_reports_the_outcome_it_was_given() {
+        let dir = tmp_dir("outcomes");
+        let log = DecisionLog::to_dir(&dir, "launchY");
+        // Every outcome the pipeline can reach, including the two that mean the harness
+        // was refused -- those are the rows anyone reading this file is looking for.
+        let outcomes = ["rewritten", "raw_only_fence", "unavailable", "passthrough"];
+        for (index, outcome) in outcomes.iter().enumerate() {
+            let mut r = row("k", outcome, index as u32 + 1);
+            r.exchange_id = index as u64;
+            log.record(r);
+        }
+        drop(log);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let content =
+            std::fs::read_to_string(dir.join("decisions-launchY.jsonl")).expect("log file exists");
+        let recorded: Vec<String> = content
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("each line is JSON")
+                    ["outcome"]
+                    .as_str()
+                    .expect("outcome is a string")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            recorded, outcomes,
+            "the log did not report the outcomes it was given, in order"
+        );
+    }
 }
