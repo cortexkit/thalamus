@@ -77,9 +77,7 @@ pub fn marker_policy_for(
     authored: Option<&serde_json::Value>,
 ) -> Option<serde_json::Value> {
     match decision {
-        TtlDecision::Authored(ttl) => {
-            Some(serde_json::json!({ "type": "ephemeral", "ttl": ttl }))
-        }
+        TtlDecision::Authored(ttl) => Some(serde_json::json!({ "type": "ephemeral", "ttl": ttl })),
         TtlDecision::ProviderDefault => Some(serde_json::json!({ "type": "ephemeral" })),
         TtlDecision::Inherit | TtlDecision::Rejected(_) => authored.cloned(),
     }

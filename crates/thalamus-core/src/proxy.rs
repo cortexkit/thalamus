@@ -1776,7 +1776,10 @@ mod tests {
     #[test]
     fn the_extended_ttl_beta_is_detected_only_when_the_request_offers_it() {
         let with = "claude-code-20250219,oauth-2025-04-20,extended-cache-ttl-2025-04-11";
-        assert!(extended_cache_ttl_offered(&hdr(&[("anthropic-beta", with)])));
+        assert!(extended_cache_ttl_offered(&hdr(&[(
+            "anthropic-beta",
+            with
+        )])));
         assert!(extended_cache_ttl_offered(&hdr(&[(
             "Anthropic-Beta",
             "extended-cache-ttl-2025-04-11"

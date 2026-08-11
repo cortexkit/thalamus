@@ -501,7 +501,17 @@ mod tests {
     async fn unavailable_always_forwards_current_raw_request() {
         let pipeline = pipeline(TransformOutcome::Unavailable("down".to_string()));
         let plan = pipeline
-            .plan(b"current", 0, &identity(), "0", None, false, None, None, None)
+            .plan(
+                b"current",
+                0,
+                &identity(),
+                "0",
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
             .await;
 
         assert_eq!(plan.bytes, b"current");
@@ -514,7 +524,17 @@ mod tests {
     async fn raw_only_fence_forwards_raw_and_records_reason() {
         let pipeline = pipeline(TransformOutcome::RawOnlyFence("bad echo".to_string()));
         let plan = pipeline
-            .plan(b"current", 0, &identity(), "0", None, false, None, None, None)
+            .plan(
+                b"current",
+                0,
+                &identity(),
+                "0",
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
             .await;
         pipeline.record_final_plan(&plan);
 
@@ -572,7 +592,8 @@ mod tests {
                 &identity(),
                 "fullhash",
                 Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME),
-                false,None,
+                false,
+                None,
                 None,
                 None,
             )

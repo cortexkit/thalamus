@@ -1488,16 +1488,13 @@ fn plan_outcome(
     let ttl_decision = decide_ttl(resp.cache_ttl.as_deref(), extended_cache_ttl_offered);
     ttl_stats.record(ttl_decision);
     let marker_policy = marker_policy_for(ttl_decision, authored_message_policy.as_ref());
-    let applied_markers = match apply_cc_cache_markers(
-        &mut rendered,
-        existing_markers,
-        marker_policy.as_ref(),
-    ) {
-        Ok(applied) => applied,
-        Err(error) => {
-            return TransformOutcome::RawOnlyFence(format!("cache marker plan: {}", error.0))
-        }
-    };
+    let applied_markers =
+        match apply_cc_cache_markers(&mut rendered, existing_markers, marker_policy.as_ref()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                return TransformOutcome::RawOnlyFence(format!("cache marker plan: {}", error.0))
+            }
+        };
 
     let encoded =
         match splice_reencoded_marker_anchors(marker_free_encoded, &rendered, &applied_markers) {
@@ -1949,7 +1946,7 @@ mod tests {
                 usage_store: UsageStore::new(),
                 row_versions: RowVersionTracker::default(),
                 deadline_stats: Arc::new(DeadlineStats::default()),
-            ttl_stats: Arc::new(TtlStats::default()),
+                ttl_stats: Arc::new(TtlStats::default()),
                 commands,
                 command_wake: Arc::new(RecordingCommandWake::default()),
                 response_observations: ResponseObservationStore::new(),
@@ -2773,7 +2770,15 @@ mod tests {
             &fingerprint[..fingerprint.len().min(16)]
         );
 
-        let outcome = plan_outcome(&body, &conversation, &assigned, &fingerprint, resp, true, &TtlStats::default());
+        let outcome = plan_outcome(
+            &body,
+            &conversation,
+            &assigned,
+            &fingerprint,
+            resp,
+            true,
+            &TtlStats::default(),
+        );
         match &outcome {
             TransformOutcome::Rewritten(bytes) => {
                 let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -2842,8 +2847,20 @@ mod tests {
             // No opinion: the harness's own 30m must SURVIVE untouched.
             ("no opinion", None, true, Some("\"ttl\":\"30m\""), 0),
             // Refused values leave the leg exactly as it was, which is the harness's 30m.
-            ("1h without the beta", Some("1h"), false, Some("\"ttl\":\"30m\""), 1),
-            ("unrenderable", Some("300m"), true, Some("\"ttl\":\"30m\""), 1),
+            (
+                "1h without the beta",
+                Some("1h"),
+                false,
+                Some("\"ttl\":\"30m\""),
+                1,
+            ),
+            (
+                "unrenderable",
+                Some("300m"),
+                true,
+                Some("\"ttl\":\"30m\""),
+                1,
+            ),
         ] {
             let conversation = vec![text(Role::User, "raw", false)];
             let response = TransformResponse {
@@ -3235,7 +3252,15 @@ mod tests {
             cache_ttl: None,
         };
 
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response, true, &TtlStats::default());
+        let outcome = plan_outcome(
+            body,
+            &conversation,
+            &assigned(&[0, 1]),
+            "fp",
+            response,
+            true,
+            &TtlStats::default(),
+        );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("representative full-array response must rewrite: {outcome:?}");
         };
@@ -3314,7 +3339,15 @@ mod tests {
             cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp, true, &TtlStats::default());
+        let out = plan_outcome(
+            &body_with(3),
+            &conv,
+            &assigned(&[0, 1, 4]),
+            "fp",
+            resp,
+            true,
+            &TtlStats::default(),
+        );
         assert!(
             matches!(&out, TransformOutcome::RawOnlyFence(r) if r.contains("coverage ordinal 3")),
             "a gap watermark must fence to raw, got {out:?}"
@@ -3347,7 +3380,15 @@ mod tests {
             cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(2), &conv, &assigned(&[0, 1]), "fp", resp, true, &TtlStats::default());
+        let out = plan_outcome(
+            &body_with(2),
+            &conv,
+            &assigned(&[0, 1]),
+            "fp",
+            resp,
+            true,
+            &TtlStats::default(),
+        );
         match out {
             TransformOutcome::RawOnlyFence(reason) => {
                 assert!(
@@ -3389,7 +3430,15 @@ mod tests {
             cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(2), &conv, &assigned(&[55, 56]), "fp", resp, true, &TtlStats::default());
+        let out = plan_outcome(
+            &body_with(2),
+            &conv,
+            &assigned(&[55, 56]),
+            "fp",
+            resp,
+            true,
+            &TtlStats::default(),
+        );
         assert!(
             matches!(out, TransformOutcome::Rewritten(_)),
             "a conversation continuing from where the response says it continues must fold"
@@ -3424,7 +3473,15 @@ mod tests {
             cache_ttl: None,
         };
 
-        let out = plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 4]), "fp", resp, true, &TtlStats::default());
+        let out = plan_outcome(
+            &body_with(3),
+            &conv,
+            &assigned(&[0, 1, 4]),
+            "fp",
+            resp,
+            true,
+            &TtlStats::default(),
+        );
         assert!(
             matches!(out, TransformOutcome::Rewritten(_)),
             "an exact assigned-ordinal watermark must still fold"
@@ -3463,7 +3520,15 @@ mod tests {
         };
         assert!(
             matches!(
-                plan_outcome(&body_with(3), &conv, &assigned(&[0, 1, 2]), "fp", matching, true, &TtlStats::default()),
+                plan_outcome(
+                    &body_with(3),
+                    &conv,
+                    &assigned(&[0, 1, 2]),
+                    "fp",
+                    matching,
+                    true,
+                    &TtlStats::default()
+                ),
                 TransformOutcome::Rewritten(_)
             ),
             "the exact final content position must validate"
@@ -3714,7 +3779,15 @@ mod tests {
             ordinal_continuation_base: None,
             cache_ttl: None,
         };
-        let out = plan_outcome(SYSTEM_AT_1_BODY, &conv, &assigned(&[0, 1, 2]), "fp", resp, true, &TtlStats::default());
+        let out = plan_outcome(
+            SYSTEM_AT_1_BODY,
+            &conv,
+            &assigned(&[0, 1, 2]),
+            "fp",
+            resp,
+            true,
+            &TtlStats::default(),
+        );
         match out {
             TransformOutcome::Rewritten(bytes) => {
                 let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3791,7 +3864,15 @@ mod tests {
             ordinal_continuation_base: None,
             cache_ttl: None,
         };
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response, true, &TtlStats::default());
+        let outcome = plan_outcome(
+            body,
+            &conversation,
+            &assigned(&[0, 1]),
+            "fp",
+            response,
+            true,
+            &TtlStats::default(),
+        );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("MC's non-empty full output is authoritative: {outcome:?}");
         };
@@ -3820,7 +3901,15 @@ mod tests {
             ordinal_continuation_base: None,
             cache_ttl: None,
         };
-        let outcome = plan_outcome(body, &conversation, &assigned(&[0, 1]), "fp", response, true, &TtlStats::default());
+        let outcome = plan_outcome(
+            body,
+            &conversation,
+            &assigned(&[0, 1]),
+            "fp",
+            response,
+            true,
+            &TtlStats::default(),
+        );
         let TransformOutcome::Rewritten(bytes) = outcome else {
             panic!("whole-array apply must not index-copy the raw input: {outcome:?}");
         };
@@ -4022,7 +4111,15 @@ mod tests {
             cache_ttl: None,
         };
         assert!(matches!(
-            plan_outcome(&body_with(1), &conv, &assigned(&[0]), "sent-fp", resp, true, &TtlStats::default()),
+            plan_outcome(
+                &body_with(1),
+                &conv,
+                &assigned(&[0]),
+                "sent-fp",
+                resp,
+                true,
+                &TtlStats::default()
+            ),
             TransformOutcome::RawOnlyFence(_)
         ));
     }
