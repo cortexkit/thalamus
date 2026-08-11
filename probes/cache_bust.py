@@ -407,15 +407,20 @@ def cmd_chain(args):
     the previous pass's purchase was thrown away -- something rewrote a region that had
     just been cached.
 
-    This is a different and sharper instrument than the bust percentage. A dead write can
-    hide inside a pass that still reports 94% cached, because the wasted region is small
-    next to the surviving prefix; the ratio looks healthy and the money is gone anyway.
-    That is how the supersession one-pass lag surfaced: not as a red row, but as a chain
-    that skipped.
+    This is a different and sharper instrument than the bust percentage. A discarded write
+    can hide inside a pass that still reports 94% cached, because the wasted region is
+    small next to the surviving prefix; the ratio looks healthy and the money is gone
+    anyway. That is how the supersession one-pass lag surfaced: not as a red row, but as a
+    chain that skipped.
+
+    Reports the fact and stops short of the verdict. A fold breaks the chain too and buys
+    a smaller conversation for it, so the two are separated -- but whether an in-place
+    rewrite was ENTITLED to discard that region depends on the lane and the pass class,
+    which `explain` names and this cannot see.
     """
     passes = conversational_passes(args.captures, args.limit)
     previous = None
-    checked = dead = 0
+    checked = dead = reclaimed = 0
 
     for exchange in passes:
         usage = usage_of(args.captures, exchange)
@@ -426,10 +431,27 @@ def cmd_chain(args):
             expected = previous[1]["read"] + previous[1]["created"]
             checked += 1
             if usage["read"] != expected:
-                dead += 1
                 lost = expected - usage["read"]
-                print("  ex{} read {} but ex{} had cached {} — {} token(s) never read".format(
-                    exchange, usage["read"], previous[0], expected, lost))
+                # A fold discards the cached prefix ON PURPOSE, and that also breaks the
+                # chain. Reporting both identically is the same error as calling every
+                # reclaim legitimate: it names WHAT happened without asking whether the
+                # cost bought anything. A wasted write bought nothing; a fold bought a
+                # smaller conversation.
+                _, older = forwarded(args.captures, previous[0])
+                _, newer = forwarded(args.captures, exchange)
+                folded = False
+                if older is not None and newer is not None:
+                    before, after = describe_m0(older), describe_m0(newer)
+                    folded = (after["compartments"] > before["compartments"]
+                              or after["bytes"] != before["bytes"])
+                if folded:
+                    reclaimed += 1
+                    print("  ex{}  prefix moved by a fold, {} token(s) rebuilt"
+                          .format(exchange, lost))
+                else:
+                    dead += 1
+                    print("  ex{}  in-place rewrite discarded {} token(s) ex{} had cached"
+                          .format(exchange, lost, previous[0]))
         previous = (exchange, usage)
 
     if not checked:
@@ -437,13 +459,17 @@ def cmd_chain(args):
         print("  a clean result here would mean the check never ran")
         return 2
 
-    print("\n  {} consecutive pair(s) checked, {} broken".format(checked, dead))
+    print("\n  {} consecutive pair(s) checked".format(checked))
+    print("  prefix moved by a fold:   {}".format(reclaimed))
+    print("  in-place rewrites:        {}".format(dead))
     if not dead:
-        print("  every write was read back by the following pass")
+        print("  nothing rewrote a region that had just been cached")
     else:
-        print("  a break means a pass rewrote a region the previous pass had just cached,")
-        print("  so that purchase was wasted. Run `explain` on the LATER exchange to see")
-        print("  what rewrote it.")
+        print("  An in-place rewrite discards a cached region without the conversation")
+        print("  shrinking, so the previous pass's purchase went unused. WHETHER THAT WAS")
+        print("  ALLOWED depends on which lane did it and what that lane was entitled to")
+        print("  on that pass -- run `explain` on the LATER exchange, which names it. This")
+        print("  command reports the fact and deliberately does not rule on it.")
     return 0
 
 
