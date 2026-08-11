@@ -399,6 +399,54 @@ def cmd_reclaim(args):
     return 0
 
 
+def cmd_chain(args):
+    """Find cache writes that nothing ever read back.
+
+    Each pass pays to cache the region its trailing marker advanced over, so the NEXT
+    pass should read back what this one read plus what it wrote. When that chain breaks,
+    the previous pass's purchase was thrown away -- something rewrote a region that had
+    just been cached.
+
+    This is a different and sharper instrument than the bust percentage. A dead write can
+    hide inside a pass that still reports 94% cached, because the wasted region is small
+    next to the surviving prefix; the ratio looks healthy and the money is gone anyway.
+    That is how the supersession one-pass lag surfaced: not as a red row, but as a chain
+    that skipped.
+    """
+    passes = conversational_passes(args.captures, args.limit)
+    previous = None
+    checked = dead = 0
+
+    for exchange in passes:
+        usage = usage_of(args.captures, exchange)
+        if usage is None:
+            previous = None  # A gap in the record is not evidence of a broken chain.
+            continue
+        if previous is not None:
+            expected = previous[1]["read"] + previous[1]["created"]
+            checked += 1
+            if usage["read"] != expected:
+                dead += 1
+                lost = expected - usage["read"]
+                print("  ex{} read {} but ex{} had cached {} — {} token(s) never read".format(
+                    exchange, usage["read"], previous[0], expected, lost))
+        previous = (exchange, usage)
+
+    if not checked:
+        print("  no consecutive pass pairs with usage on record; nothing to chain")
+        print("  a clean result here would mean the check never ran")
+        return 2
+
+    print("\n  {} consecutive pair(s) checked, {} broken".format(checked, dead))
+    if not dead:
+        print("  every write was read back by the following pass")
+    else:
+        print("  a break means a pass rewrote a region the previous pass had just cached,")
+        print("  so that purchase was wasted. Run `explain` on the LATER exchange to see")
+        print("  what rewrote it.")
+    return 0
+
+
 def cmd_survey(args):
     """Do the busts share a cause, or is each one different?"""
     passes = conversational_passes(args.captures, args.limit)
@@ -463,6 +511,11 @@ def main():
                        help="reclaim-set changes, and whether each caused its own bust")
     p.add_argument("--limit", type=int, default=40)
     p.set_defaults(func=cmd_reclaim)
+
+    p = sub.add_parser("chain",
+                       help="cache writes that the following pass never read back")
+    p.add_argument("--limit", type=int, default=40)
+    p.set_defaults(func=cmd_chain)
 
     args = parser.parse_args()
     if not os.path.isdir(args.captures):
