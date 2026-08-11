@@ -326,12 +326,21 @@ pub struct TtlStats {
     pub inherited: AtomicU64,
     pub rejected: AtomicU64,
     last_rejected: std::sync::Mutex<Option<String>>,
+    last_authored: std::sync::Mutex<Option<String>>,
 }
 
 impl TtlStats {
     fn record(&self, decision: TtlDecision) {
         let counter = match decision {
-            TtlDecision::Authored(_) => &self.authored,
+            // Record which lifetime was placed, not only that one was. A five-minute
+            // marker and an hour-long one are the same row otherwise, so a request
+            // shortening the cache twelvefold reads exactly like one holding it steady.
+            TtlDecision::Authored(ttl) => {
+                if let Ok(mut slot) = self.last_authored.lock() {
+                    *slot = Some(ttl.to_string());
+                }
+                &self.authored
+            }
             TtlDecision::ProviderDefault => &self.provider_default,
             TtlDecision::Inherit => &self.inherited,
             TtlDecision::Rejected(reason) => {
@@ -347,6 +356,11 @@ impl TtlStats {
     /// The reason the most recent unrenderable policy was refused, if there was one.
     pub fn last_rejected(&self) -> Option<String> {
         self.last_rejected.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// The most recent cache lifetime actually placed on a marker.
+    pub fn last_authored(&self) -> Option<String> {
+        self.last_authored.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -2874,6 +2888,25 @@ mod tests {
                 expect_rejected,
                 "{label}: the disagreement was not counted"
             );
+            // The status surface must name the lifetime, not just count that one was
+            // placed: a five-minute marker and an hour-long one are the same row
+            // otherwise, and that is how a twelvefold shortening reached production
+            // looking healthy.
+            if let Some(fragment) = expect_ttl {
+                if fragment.contains("30m") {
+                    assert_eq!(
+                        stats.last_authored(),
+                        None,
+                        "{label}: a kept harness policy was reported as one we placed"
+                    );
+                } else {
+                    let placed = stats.last_authored().expect("nothing recorded as placed");
+                    assert!(
+                        fragment.contains(&placed),
+                        "{label}: status says {placed} but the bytes carry {fragment}"
+                    );
+                }
+            }
         }
     }
 

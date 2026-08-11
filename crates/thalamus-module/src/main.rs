@@ -803,6 +803,7 @@ impl StatusView {
                     "inherited": s.inherited.load(Ordering::Relaxed),
                     "rejected": s.rejected.load(Ordering::Relaxed),
                     "last_rejected": s.last_rejected(),
+                    "last_authored": s.last_authored(),
                 })
             }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
