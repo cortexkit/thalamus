@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Find prompt-cache busts and say what changed in the bytes that caused them.
+
+The provider caches a PREFIX of the request, so a bust is always the same fact: some
+byte early in the body differs from the previous request, and everything from there on
+had to be re-read. The cost is visible in `cache_creation_input_tokens`; the CAUSE is
+only visible by diffing the exact bytes forwarded on the two passes, which is why this
+reads the capture directory rather than any counter.
+
+    probes/cache_bust.py list                 # recent passes, busts marked
+    probes/cache_bust.py explain 6105         # why that pass busted, against its predecessor
+    probes/cache_bust.py diff 6104 6105       # first divergence between any two passes
+    probes/cache_bust.py survey               # do the busts share a cause?
+
+A bust is not automatically a defect. Folding rewrites the prefix on purpose, so a bust
+on a folding pass is the price of reclaiming context and pays for itself within a turn or
+two. What matters is a bust with no structural reason behind it, and the whole point of
+`explain` is to tell those apart rather than counting red rows.
+"""
+import argparse
+import glob
+import gzip
+import json
+import os
+import re
+import sys
+import zlib
+
+DEFAULT_CAPTURES = os.path.expanduser(
+    "~/.local/share/cortexkit/thalamus/aiproxy-dump")
+
+# Below this share of cached input, the pass is treated as a bust. Continuation passes sit
+# at 98-100%, and a genuine prefix break lands far below, so the exact threshold is not
+# load-bearing.
+BUST_BELOW_PCT = 90.0
+
+
+def decode_body(path):
+    """Response bodies are gzipped SSE, but not always, and a partial file is normal."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    for attempt in (
+        gzip.decompress,
+        lambda b: zlib.decompress(b, -zlib.MAX_WBITS),
+        zlib.decompress,
+        lambda b: b,
+    ):
+        try:
+            return attempt(raw).decode("utf-8", "ignore")
+        except Exception:
+            continue
+    return ""
+
+
+def usage_of(captures, exchange):
+    """Cache figures for one exchange, from the response's message_start event.
+
+    Anthropic reports the SAME cache figures twice per response, in message_start and
+    again in message_delta. Only the first is read here: a reader that counts both sees
+    every request twice, which is a real reporting trap rather than a hypothetical one.
+    """
+    text = decode_body(os.path.join(captures, f"{exchange}-resp-body"))
+    if not text:
+        return None
+    for line in text.splitlines():
+        if not line.startswith("data: ") or '"message_start"' not in line:
+            continue
+        try:
+            usage = json.loads(line[6:])["message"]["usage"]
+        except Exception:
+            return None
+        read = usage.get("cache_read_input_tokens") or 0
+        created = usage.get("cache_creation_input_tokens") or 0
+        total = read + created
+        return {
+            "read": read,
+            "created": created,
+            "pct": (100.0 * read / total) if total else 0.0,
+        }
+    return None
+
+
+def forwarded(captures, exchange):
+    """The exact bytes sent upstream, which is what the provider matched its cache against."""
+    path = os.path.join(captures, f"{exchange}-fwd-body")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return None, None
+    if not raw:
+        return None, None
+    try:
+        return raw, json.loads(raw)
+    except ValueError:
+        return raw, None
+
+
+def conversational_passes(captures, limit):
+    """Exchanges that carried a real conversation, newest last.
+
+    Liveness probes and any pass with no forwarded copy are excluded: they have no prefix
+    to speak of and would appear as spurious divergences between neighbours.
+    """
+    found = []
+    for path in sorted(glob.glob(os.path.join(captures, "*-fwd-body")),
+                       key=os.path.getmtime):
+        exchange = os.path.basename(path).split("-")[0]
+        raw, body = forwarded(captures, exchange)
+        if body is None or not (body.get("messages") or []):
+            continue
+        found.append(exchange)
+    return found[-limit:] if limit else found
+
+
+def section_at(raw, offset):
+    """Which top-level part of the request a byte offset falls in.
+
+    Matches the key in its ARRAY-OPENING form (`"system":[`) rather than bare, because
+    `"system"` also appears as a message ROLE inside the conversation. Searching for the
+    bare word finds the first role instead of the top-level key and reports a divergence
+    in the message array as a changed system prompt -- which sends the reader to entirely
+    the wrong place, and did exactly that here before this was fixed.
+
+    Still approximate: it assumes each top-level array appears once, which holds for the
+    shapes this gateway forwards.
+    """
+    marks = []
+    for key in ("messages", "system", "tools"):
+        at = raw.find(f'"{key}":['.encode())
+        if at >= 0:
+            marks.append((at, key))
+    marks.sort()
+    current = "?"
+    for at, key in marks:
+        if offset >= at:
+            current = key
+    return current
+
+
+def first_divergence(older, newer):
+    limit = min(len(older), len(newer))
+    for i in range(limit):
+        if older[i] != newer[i]:
+            return i
+    return limit
+
+
+def m0_text(body):
+    messages = body.get("messages") or []
+    if not messages:
+        return ""
+    content = messages[0].get("content")
+    if isinstance(content, list) and content:
+        return content[0].get("text") or ""
+    return content if isinstance(content, str) else ""
+
+
+def describe_m0(body):
+    """The structural facts about m0 that explain most prefix changes."""
+    text = m0_text(body)
+    compartments = re.findall(r"^## ([0-9]+-[0-9]+)", text, re.M)
+    return {
+        "bytes": len(text),
+        "compartments": len(compartments),
+        "spans": compartments,
+        "covered_systems": len(re.findall(r"<covered-system-message>", text)),
+        "has_history": "<session-history>" in text,
+    }
+
+
+def cmd_list(args):
+    passes = conversational_passes(args.captures, args.limit)
+    if not passes:
+        print("NO PASSES: no forwarded conversational bodies in", args.captures)
+        return 2
+
+    shown = busts = 0
+    previous = None
+    for exchange in passes:
+        usage = usage_of(args.captures, exchange)
+        _, body = forwarded(args.captures, exchange)
+        count = len(body.get("messages") or []) if body else 0
+        if usage is None:
+            print(f"  ex{exchange}  msgs={count:>3}  (no usage recorded)")
+            continue
+        shown += 1
+        folded = previous is not None and count < previous
+        mark = ""
+        if usage["pct"] < BUST_BELOW_PCT:
+            busts += 1
+            mark = "  <-- BUST" + ("  (on a folding pass)" if folded else "  (NO fold)")
+        print(f"  ex{exchange}  msgs={count:>3}  read={usage['read']:>7} "
+              f"created={usage['created']:>6}  {usage['pct']:5.1f}%{mark}")
+        previous = count
+
+    if not shown:
+        print("NO USAGE: passes exist but none recorded cache figures; nothing to judge")
+        return 2
+    print(f"\n  {busts} bust(s) in {shown} pass(es) with usage")
+    return 0
+
+
+def cmd_diff(args):
+    older_raw, older = forwarded(args.captures, args.older)
+    newer_raw, newer = forwarded(args.captures, args.newer)
+    if older_raw is None or newer_raw is None:
+        print(f"MISSING: need forwarded bodies for both ex{args.older} and ex{args.newer}")
+        return 2
+    if older_raw == newer_raw:
+        print(f"IDENTICAL: ex{args.older} and ex{args.newer} forwarded the same bytes")
+        return 0
+
+    at = first_divergence(older_raw, newer_raw)
+    smaller = min(len(older_raw), len(newer_raw))
+    print(f"  ex{args.older} {len(older_raw)}B  ->  ex{args.newer} {len(newer_raw)}B")
+    print(f"  first differing byte: {at}  ({100.0*at/smaller:.1f}% into the shorter body)")
+    print(f"  falls inside: {section_at(older_raw, at)}\n")
+
+    window = args.context
+    print(f"  ex{args.older}: ...{older_raw[max(0,at-window):at+window].decode('utf-8','replace')}")
+    print(f"  ex{args.newer}: ...{newer_raw[max(0,at-window):at+window].decode('utf-8','replace')}")
+
+    if older and newer:
+        a, b = describe_m0(older), describe_m0(newer)
+        print(f"\n  m0: {a['bytes']}B -> {b['bytes']}B, "
+              f"compartments {a['compartments']} -> {b['compartments']}, "
+              f"covered systems {a['covered_systems']} -> {b['covered_systems']}")
+        gained = [s for s in b["spans"] if s not in a["spans"]]
+        if gained:
+            print(f"  new compartment span(s): {gained}")
+    return 0
+
+
+def cmd_explain(args):
+    """Why one pass busted, judged against the pass before it."""
+    passes = conversational_passes(args.captures, 0)
+    if args.exchange not in passes:
+        print(f"MISSING: ex{args.exchange} has no forwarded conversational body")
+        return 2
+    index = passes.index(args.exchange)
+    if index == 0:
+        print(f"NO PREDECESSOR: ex{args.exchange} is the first pass on record, so there is")
+        print("  no prefix it could have reused; a cold cache here is expected")
+        return 2
+    previous = passes[index - 1]
+
+    usage = usage_of(args.captures, args.exchange)
+    if usage is None:
+        print(f"NO USAGE: ex{args.exchange} recorded no cache figures, so whether it busted")
+        print("  is unknown -- this cannot be answered from the request bytes alone")
+        return 2
+
+    print(f"  ex{args.exchange}: read={usage['read']} created={usage['created']} "
+          f"({usage['pct']:.1f}% cached)")
+    if usage["pct"] >= BUST_BELOW_PCT:
+        print(f"  NOT A BUST: at or above {BUST_BELOW_PCT}% the prefix was reused normally")
+        return 0
+
+    older_raw, older = forwarded(args.captures, previous)
+    newer_raw, newer = forwarded(args.captures, args.exchange)
+    if older_raw is None or newer_raw is None or older is None or newer is None:
+        print("MISSING: cannot compare, a forwarded body is absent or unparseable")
+        return 2
+
+    at = first_divergence(older_raw, newer_raw)
+    where = section_at(older_raw, at)
+    a, b = describe_m0(older), describe_m0(newer)
+    older_count = len(older.get("messages") or [])
+    newer_count = len(newer.get("messages") or [])
+
+    print(f"  against ex{previous}: diverges at byte {at} inside `{where}`")
+    print(f"  messages {older_count} -> {newer_count}, m0 {a['bytes']}B -> {b['bytes']}B, "
+          f"compartments {a['compartments']} -> {b['compartments']}")
+
+    # The reading. Folding is the expected cause and is not a defect; the others are worth
+    # a look, and saying which is which is the entire value of this command.
+    #
+    # A FOLD IS IDENTIFIED BY ITS COMPARTMENTS, NOT BY THE MESSAGE COUNT. Reclaiming
+    # usually shortens the array, but not always: when the fold covers less than the turn
+    # added, the count GROWS on the very pass that rewrote m0. Keying on the count called
+    # such a pass unexplained and pointed at a defect that was not there.
+    print()
+    gained = [s for s in b["spans"] if s not in a["spans"]]
+    if gained or b["compartments"] > a["compartments"]:
+        shape = "shrank" if newer_count < older_count else "still grew"
+        print("  CAUSE: a fold. History moved into m0, so the cache prefix was rewritten")
+        print("  deliberately. Expected, self-paying: the next passes re-cache the smaller")
+        print(f"  prefix. New compartment span(s): {gained or 'none named'}")
+        print(f"  (the array {shape} this pass: {older_count} -> {newer_count} messages)")
+    elif newer_count < older_count:
+        print("  CAUSE: the array shrank without gaining a compartment. Reduction or a")
+        print("  history edit rather than a fold; both legitimately rewrite the prefix.")
+    elif a["covered_systems"] != b["covered_systems"]:
+        print("  CAUSE: the covered system-reminder set changed inside m0. The harness emits")
+        print("  some reminders only on certain turns, and any that get absorbed into m0")
+        print("  rewrite the prefix root when they come and go.")
+    elif a["bytes"] != b["bytes"]:
+        print("  CAUSE: m0 changed without a fold and without a reminder change. Worth")
+        print("  reading the divergence window above -- this is the shape that is usually")
+        print("  a defect rather than a cost.")
+    elif where != "messages":
+        print(f"  CAUSE: the divergence is in `{where}`, not the conversation. A changed")
+        print("  system prompt or tool surface invalidates everything after it.")
+    elif b"[dropped" in newer_raw[max(0, at - 200):at + 200]:
+        print("  CAUSE: a reduction landed. A dropped block rewrites the array in place, so")
+        print("  everything after it is re-read once. Legitimate and self-paying, the same")
+        print("  trade as a fold: bytes reclaimed now against one pass of re-caching.")
+    elif b'"reduced":true' in newer_raw[max(0, at - 300):at + 300]:
+        print("  CAUSE: tool-argument reclaim. A large tool input was replaced by its")
+        print("  summary form in place, which rewrites the array from that point. The third")
+        print("  legitimate reclaim shape alongside folds and drops.")
+    else:
+        print("  CAUSE: unclear from structure alone. The divergence is inside the message")
+        print("  array with m0 unchanged, which should not normally break the prefix.")
+    return 0
+
+
+def cmd_survey(args):
+    """Do the busts share a cause, or is each one different?"""
+    passes = conversational_passes(args.captures, args.limit)
+    folded = unfolded = 0
+    total = 0
+    previous_count = None
+    previous_spans = None
+    for exchange in passes:
+        _, body = forwarded(args.captures, exchange)
+        count = len(body.get("messages") or []) if body else 0
+        usage = usage_of(args.captures, exchange)
+        if usage and usage["pct"] < BUST_BELOW_PCT:
+            total += 1
+            # Same rule as `explain`: compartments are the evidence of a fold, since a
+            # fold that reclaims less than the turn added leaves the array longer.
+            grew_history = (previous_spans is not None
+                            and describe_m0(body)["compartments"] > previous_spans)
+            if grew_history or (previous_count is not None and count < previous_count):
+                folded += 1
+            else:
+                unfolded += 1
+        previous_count = count
+        previous_spans = describe_m0(body)["compartments"] if body else None
+
+    if not total:
+        print(f"  no busts in the last {len(passes)} pass(es)")
+        return 0
+    print(f"  busts: {total} in {len(passes)} passes")
+    print(f"    on a folding pass:  {folded}   (expected: reclaiming rewrites the prefix)")
+    print(f"    with no fold:       {unfolded}   (worth explaining individually)")
+    if unfolded:
+        print("\n  run `explain <exchange>` on the no-fold ones first")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--captures", default=DEFAULT_CAPTURES,
+                        help="capture directory (default: the production gateway's)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("list", help="recent passes with cache figures, busts marked")
+    p.add_argument("--limit", type=int, default=40)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("diff", help="first divergence between two passes")
+    p.add_argument("older")
+    p.add_argument("newer")
+    p.add_argument("--context", type=int, default=90)
+    p.set_defaults(func=cmd_diff)
+
+    p = sub.add_parser("explain", help="why one pass busted, against its predecessor")
+    p.add_argument("exchange")
+    p.set_defaults(func=cmd_explain)
+
+    p = sub.add_parser("survey", help="whether the busts share a cause")
+    p.add_argument("--limit", type=int, default=60)
+    p.set_defaults(func=cmd_survey)
+
+    args = parser.parse_args()
+    if not os.path.isdir(args.captures):
+        print(f"NO SUCH DIRECTORY: {args.captures}")
+        print("  a count read from a directory that does not exist is not a clean result")
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
