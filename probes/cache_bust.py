@@ -113,6 +113,31 @@ def forwarded(captures, exchange):
         return raw, None
 
 
+# Beyond this gap, two passes are not neighbours. A conversation resumed after hours
+# shares no cache with what preceded it, so the difference between them describes the
+# gap rather than anything a lane did. Minutes apart is ordinary thinking time; hours
+# apart is a different sitting.
+RESUMPTION_GAP_SECONDS = 15 * 60
+
+
+def comparable(captures, older, newer):
+    """Whether two passes are close enough in time to be compared at all.
+
+    A pass whose predecessor is hours away produces a difference that reads exactly like
+    an enormous reclaim: every member present looks newly arrived, because the reference
+    point is a conversation that has since moved on. Measured on a real resumption, that
+    yielded a single row claiming 53 reclaimed members and 396,749 creation tokens -- a
+    well-formed, plausible-looking row that was the largest in its window and described
+    nothing.
+    """
+    try:
+        gap = abs(os.path.getmtime(os.path.join(captures, f"{newer}-fwd-body"))
+                  - os.path.getmtime(os.path.join(captures, f"{older}-fwd-body")))
+    except OSError:
+        return False
+    return gap <= RESUMPTION_GAP_SECONDS
+
+
 def conversational_passes(captures, limit):
     """Exchanges that carried a real conversation, newest last.
 
@@ -394,6 +419,7 @@ def cmd_reclaim(args):
     passes = conversational_passes(args.captures, args.limit)
     previous = None
     applications = self_caused = spent = departures = 0
+    skipped_boundaries = 0
     alone_self_caused = 0
 
     for exchange in passes:
@@ -402,8 +428,15 @@ def cmd_reclaim(args):
             continue
         members = reclaimed_members(body)
         m0 = describe_m0(body)
+        if previous is not None and not comparable(args.captures, previous[2], exchange):
+            # The session was resumed here; nothing about this pass can be attributed to
+            # the previous one. Skipped rather than reported, since a row that cannot
+            # mean anything is worse than an absent one.
+            skipped_boundaries += 1
+            previous = (members, m0, exchange)
+            continue
         if previous is not None:
-            before, prior_m0 = previous
+            before, prior_m0, _ = previous
             # Count a member as newly reclaimed only when it is still in the array. If a
             # member disappeared together with the message carrying it, the array changed
             # underneath rather than anything reclaiming it -- an earlier version scored
@@ -445,7 +478,7 @@ def cmd_reclaim(args):
                 company = "alone" if len(applied) + len(unreduced) <= 1 else "with company"
                 print("  ex{}  {:<26} {:5.1f}%  created={:>6}  {:<18} {}".format(
                     exchange, step, pct, created, verdict, company))
-        previous = (members, m0)
+        previous = (members, m0, exchange)
 
     if departures:
         print("  ({} pass(es) also lost members with their messages, which is the array"
@@ -459,6 +492,10 @@ def cmd_reclaim(args):
         print("  never did that proves nothing about whether the lane is gated.")
         return 0
 
+    if skipped_boundaries:
+        print("  ({} pass(es) followed a resumption and were skipped: with no comparable"
+              .format(skipped_boundaries))
+        print("   predecessor, their reclaim counts would describe the gap)")
     print("\n  {} pass(es) applied a reclaim across {} passes, {} cache-creation tokens"
           .format(applications, len(passes), spent))
     print("  self-caused (the reclaim was the only divergence): {}".format(self_caused))
