@@ -20,7 +20,7 @@
 use std::{
     collections::HashMap,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, TrySendError},
@@ -84,6 +84,10 @@ pub struct DecisionLog {
 
 struct DecisionInner {
     tx: mpsc::SyncSender<DecisionRow>,
+    /// The file the writer thread was handed. Kept so the log can name where it is
+    /// writing rather than leaving the caller to report where it was asked to write:
+    /// those differ whenever setup failed, which is the case worth seeing.
+    path: PathBuf,
     dropped: AtomicU64,
     /// Per-key consecutive-degrade counters. Bounded: a healthy outcome REMOVES the
     /// key, so only actively-degrading conversations retain an entry; a hard cap
@@ -116,6 +120,7 @@ impl DecisionLog {
             return Self::disabled();
         }
         let path = dir.join(format!("decisions-{launch_id}.jsonl"));
+        let reported_path = path.clone();
         let (tx, rx) = mpsc::sync_channel::<DecisionRow>(CHANNEL_CAP);
         let writer = thread::Builder::new()
             .name("thalamus-decision-log".into())
@@ -126,6 +131,7 @@ impl DecisionLog {
         Self {
             inner: Some(Arc::new(DecisionInner {
                 tx,
+                path: reported_path,
                 dropped: AtomicU64::new(0),
                 streaks: Mutex::new(HashMap::new()),
                 _writer: writer,
@@ -136,6 +142,11 @@ impl DecisionLog {
     /// True when logging is active.
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
+    }
+
+    /// The file being written, or `None` when the log is disabled.
+    pub fn path(&self) -> Option<&Path> {
+        self.inner.as_ref().map(|i| i.path.as_path())
     }
 
     /// Rows dropped so far due to a full channel.

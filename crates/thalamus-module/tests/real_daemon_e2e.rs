@@ -447,6 +447,24 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
         "status must name the directory the captures were actually written to"
     );
 
+    // Same property for the decision log, which is the durable per-turn trail an
+    // investigation reads first. It degrades to silence rather than to an error, so a
+    // log that never opened looks exactly like a gateway that served no turns unless
+    // the surface distinguishes them.
+    let logged = status_capture["decision_log_path"]
+        .as_str()
+        .expect("an enabled decision log must name its file");
+    let logged = std::path::Path::new(logged);
+    // A file, not the directory holding it: reporting the directory would pass an
+    // existence check while naming something no writer ever opens, which is the
+    // difference between saying where the trail is and saying where it was meant
+    // to go.
+    assert!(
+        logged.is_file(),
+        "the reported decision log must be the file being written: {}",
+        logged.display()
+    );
+
     // 5. proxy.status now reflects a successful exchange.
     let status2 = proxy_status(&mut consumer, route_channel, 3).await;
     assert!(
