@@ -55,27 +55,15 @@ def decode(path):
     return ""
 
 
-def usage_of(captures, exchange):
-    """Cache figures from message_start.
-
-    Anthropic repeats the same cache figures in message_delta, so a reader that takes
-    every usage-bearing event counts each request twice. Only the first is read.
-    """
-    text = decode(os.path.join(captures, f"{exchange}-resp-body"))
-    for line in text.splitlines():
-        if not line.startswith("data: ") or '"message_start"' not in line:
-            continue
-        try:
-            usage = json.loads(line[6:])["message"]["usage"]
-        except Exception:
-            return None
-        read = usage.get("cache_read_input_tokens") or 0
-        created = usage.get("cache_creation_input_tokens") or 0
-        total = read + created
-        if not total:
-            return None
-        return {"read": read, "created": created, "pct": 100.0 * read / total}
-    return None
+# Use the shared parser so this watcher and the bust probe read the same wire the same
+# way. This file used to carry its own copy, and when the shared one renamed a field to
+# say what it measured, the copy kept the old name and the old meaning -- leaving two
+# readers of one wire disagreeing about what a number meant.
+#
+# The path is resolved relative to this file so the watcher runs from any directory,
+# which is how it is normally started.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cache_bust import usage_of  # noqa: E402 - the path above must be set before this import
 
 
 def body(captures, exchange):
@@ -164,7 +152,7 @@ def report(captures, previous, exchange, usage):
     label, detail = classify(captures, previous, exchange)
     stamp = time.strftime("%H:%M:%S")
     marker = "expected" if label == "fold" else "LOOK"
-    print(f"{stamp}  ex{exchange}  {usage['pct']:5.1f}%  "
+    print(f"{stamp}  ex{exchange}  {usage['hit_pct']:5.1f}%  "
           f"created={usage['created']:>6}  [{marker}] {label}: {detail}",
           flush=True)
     return label
@@ -203,8 +191,8 @@ def main():
         # Only a bust gets classified. Running the classifier over a healthy pass finds
         # the trailing bytes the turn appended and reports them as an unexplained
         # divergence, which reads as a finding and is just the conversation growing.
-        if usage["pct"] >= BUST_BELOW_PCT:
-            print(f"ex{previous}: {usage['pct']:.1f}% cached, "
+        if usage["hit_pct"] >= BUST_BELOW_PCT:
+            print(f"ex{previous}: {usage['hit_pct']:.1f}% cached, "
                   f"created={usage['created']} — not a bust")
             return 0
         earlier = ordered[-2] if len(ordered) > 1 else None
@@ -238,7 +226,7 @@ def main():
                     # whose figures never appear is not a bust, it is unmeasured.
                     previous = exchange
                     continue
-                if usage["pct"] < BUST_BELOW_PCT:
+                if usage["hit_pct"] < BUST_BELOW_PCT:
                     busts += 1
                     report(args.captures, previous, exchange, usage)
                 previous = exchange

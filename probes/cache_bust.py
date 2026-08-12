@@ -46,6 +46,11 @@ DEFAULT_DUMPS = os.path.expanduser(
 # load-bearing.
 BUST_BELOW_PCT = 90.0
 
+# The gateway plans folds against 167k rather than the model's 200k window, so fill
+# reported here matches what the gateway itself was reacting to. Using the raw window
+# would show a pass as comfortable while the gateway treated it as under pressure.
+CONTEXT_DENOMINATOR = 167_000
+
 
 def decode_body(path):
     """Response bodies are gzipped SSE, but not always, and a partial file is normal."""
@@ -92,7 +97,19 @@ def usage_of(captures, exchange):
         return {
             "read": read,
             "created": created,
-            "pct": (100.0 * read / total) if total else 0.0,
+            # How much of the prompt the provider served from cache. NOT how full the
+            # context is: a pass can sit at 99% here while using half the window, and
+            # the two move independently. `fill_pct` below is the context measure.
+            #
+            # Named after the quantity because the short name invited the confusion --
+            # a distribution of `pct` was once reported as a fill distribution, which
+            # also made a split of cost-by-pct near-tautological, since low creation
+            # and a high hit rate are the same fact stated twice.
+            "hit_pct": (100.0 * read / total) if total else 0.0,
+            "prompt_tokens": total,
+            # Against the same denominator the gateway plans with, so this figure and
+            # the one in the decision log answer the same question.
+            "fill_pct": (100.0 * total / CONTEXT_DENOMINATOR) if total else 0.0,
         }
     return None
 
@@ -288,7 +305,7 @@ def cmd_list(args):
         shown += 1
         folded = previous is not None and count < previous
         mark = ""
-        if usage["pct"] < BUST_BELOW_PCT:
+        if usage["hit_pct"] < BUST_BELOW_PCT:
             busts += 1
             mark = "  <-- BUST" + ("  (on a folding pass)" if folded else "  (NO fold)")
         print(f"  ex{exchange}  msgs={count:>3}  read={usage['read']:>7} "
@@ -355,7 +372,7 @@ def cmd_explain(args):
 
     print(f"  ex{args.exchange}: read={usage['read']} created={usage['created']} "
           f"({usage['pct']:.1f}% cached)")
-    if usage["pct"] >= BUST_BELOW_PCT:
+    if usage["hit_pct"] >= BUST_BELOW_PCT:
         print(f"  NOT A BUST: at or above {BUST_BELOW_PCT}% the prefix was reused normally")
         return 0
 
@@ -510,7 +527,7 @@ def cmd_reclaim(args):
                 applications += 1
                 usage = usage_of(args.captures, exchange)
                 created = usage["created"] if usage else 0
-                pct = usage["pct"] if usage else 0.0
+                pct = usage["hit_pct"] if usage else 0.0
                 spent += created
                 # Self-caused means nothing else on this pass was already rewriting
                 # bytes. That needs both halves: an unchanged prefix AND a tail that
@@ -661,7 +678,7 @@ def cmd_survey(args):
         _, body = forwarded(args.captures, exchange)
         count = len(body.get("messages") or []) if body else 0
         usage = usage_of(args.captures, exchange)
-        if usage and usage["pct"] < BUST_BELOW_PCT:
+        if usage and usage["hit_pct"] < BUST_BELOW_PCT:
             total += 1
             # Same rule as `explain`: compartments are the evidence of a fold, since a
             # fold that reclaims less than the turn added leaves the array longer.
