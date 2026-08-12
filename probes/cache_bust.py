@@ -120,6 +120,28 @@ def forwarded(captures, exchange):
 RESUMPTION_GAP_SECONDS = 15 * 60
 
 
+def session_of(captures, exchange):
+    """Which harness session a captured pass belongs to.
+
+    Windows are selected by time or by count, and neither notices when a second
+    conversation starts. Two sessions pooled into one rate produces a statistic about
+    a population that does not exist -- the numbers stay arithmetically correct and
+    describe nothing. Nothing in a pooled figure looks wrong, which is why this has to
+    be checked rather than noticed.
+    """
+    meta_path = os.path.join(captures, f"{exchange}-req-meta.json")
+    try:
+        with open(meta_path) as handle:
+            meta = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    for pair in meta.get("headers") or []:
+        if (isinstance(pair, list) and len(pair) == 2
+                and pair[0].lower() == "x-claude-code-session-id"):
+            return pair[1]
+    return None
+
+
 def comparable(captures, older, newer):
     """Whether two passes are close enough in time to be compared at all.
 
@@ -417,6 +439,13 @@ def cmd_reclaim(args):
     gate rather than a busy workload.
     """
     passes = conversational_passes(args.captures, args.limit)
+    sessions = {session_of(args.captures, e) for e in passes}
+    sessions.discard(None)
+    if len(sessions) > 1:
+        print("  WARNING: this window spans {} sessions; every rate below pools them"
+              .format(len(sessions)))
+        for name in sorted(sessions):
+            print("    {}".format(name))
     previous = None
     applications = self_caused = spent = departures = 0
     skipped_boundaries = 0
