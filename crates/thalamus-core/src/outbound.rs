@@ -590,6 +590,60 @@ mod tests {
         validate_anthropic_outbound(body).unwrap();
     }
 
+    /// A reclaimed tool result still separates the assistants around it.
+    ///
+    /// When a reduction keeps the arc as a `[dropped]` shell instead of removing it, the
+    /// result stays on the wire as a user-role message. That message is what keeps the two
+    /// reasoning-bearing assistants apart, so the provider never merges them and the pair
+    /// is legal. Remove it and the same three messages become the refused shape.
+    ///
+    /// Pinned here because the transform deliberately keeps the reclaimed result as that
+    /// separator. Tightening this check to key on assistants being near each other rather
+    /// than adjacent would refuse the very output produced to keep the pair legal.
+    #[test]
+    fn allows_reasoning_bearing_assistants_separated_by_a_reclaimed_tool_result() {
+        let call = serde_json::json!({
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "a" },
+                { "type": "tool_use", "id": "t1", "name": "read", "input": {} },
+            ],
+        });
+        let skeleton = serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": "[dropped §7§]" },
+            ],
+        });
+        let next = serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "thinking", "thinking": "", "signature": "b" }],
+        });
+        let user = serde_json::json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "go" }],
+        });
+
+        let separated = serde_json::to_vec(&serde_json::json!({
+            "messages": [user, call, skeleton, next],
+        }))
+        .unwrap();
+        validate_anthropic_outbound(&separated)
+            .expect("a reclaimed result keeps the assistants apart");
+
+        // Same messages, separator removed: the shape the reduction must not produce.
+        let collapsed = serde_json::to_vec(&serde_json::json!({
+            "messages": [user, next.clone(), next],
+        }))
+        .unwrap();
+        let error = validate_anthropic_outbound(&collapsed)
+            .expect_err("without the separator the pair must be refused");
+        assert!(
+            error.contains("adjacent assistant messages"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// A long conversation reaches two reasoning blocks over many separated turns, which is
     /// ordinary and must stay legal. This pins the counter to the RUN rather than the array,
     /// the mistake that would reject almost every real request.
