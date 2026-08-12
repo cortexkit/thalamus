@@ -173,6 +173,14 @@ def comparable(captures, older, newer):
     well-formed, plausible-looking row that was the largest in its window and described
     nothing.
     """
+    # A different conversation is never a predecessor, however close in time. The gap
+    # test alone catches this only when the sessions happen to be far apart -- two
+    # started within the window would be compared against each other, and the diff
+    # would describe neither.
+    older_session = session_of(captures, older)
+    newer_session = session_of(captures, newer)
+    if older_session and newer_session and older_session != newer_session:
+        return False
     try:
         gap = abs(os.path.getmtime(os.path.join(captures, f"{newer}-fwd-body"))
                   - os.path.getmtime(os.path.join(captures, f"{older}-fwd-body")))
