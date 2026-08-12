@@ -152,6 +152,99 @@ pub fn append_system_block(body: &[u8], block: &[u8]) -> AppendOutcome {
     AppendOutcome::Appended(out)
 }
 
+/// Move every `cache_control` in the top-level `system` array onto its last block.
+///
+/// Anthropic allows four breakpoints per request. The harness spends two of them inside
+/// its own system array, which leaves room for only two message anchors and no way to
+/// anchor the history and the delta separately. Consolidating to a single system anchor
+/// frees one, and the other legs already run this layout.
+///
+/// Nothing is lost by moving it back: a provider matches a prefix, so an anchor on the
+/// last system block covers every block before it. An inner one only earns its slot when
+/// the blocks after it change while the ones before it do not, which is a shape this
+/// array does not take -- it was byte-identical across every pass measured.
+///
+/// Rewrites the array through a JSON round-trip, so the system array's own bytes are
+/// reformatted while every other top-level field keeps its exact bytes. Content is
+/// untouched: block text, order and count are identical, and only the `cache_control`
+/// keys move. That distinction is what keeps this clear of the enforcement surface that
+/// refuses a system array whose authored blocks have been displaced.
+///
+/// Returns [`AppendOutcome::Skipped`] when `system` is absent, is not an array, or the
+/// body will not parse -- the caller then forwards with the harness's own layout, which
+/// costs a slot and breaks nothing.
+pub fn consolidate_system_anchor(body: &[u8]) -> AppendOutcome {
+    let Some(open) = locate_system_array_open(body) else {
+        return AppendOutcome::Skipped;
+    };
+    let Some(close) = locate_array_close(body, open) else {
+        return AppendOutcome::Skipped;
+    };
+    let Ok(mut blocks) = serde_json::from_slice::<Vec<serde_json::Value>>(&body[open..=close])
+    else {
+        return AppendOutcome::Skipped;
+    };
+
+    // An empty array has nowhere to put the anchor, and a single block is already
+    // consolidated -- in both cases rewriting would change bytes for no gain.
+    if blocks.len() < 2 {
+        return AppendOutcome::Skipped;
+    }
+
+    let mut policy = None;
+    for block in blocks.iter_mut() {
+        let Some(object) = block.as_object_mut() else {
+            continue;
+        };
+        // Keep the last one seen: markers are identical in practice, and preferring the
+        // latest matches the rule used for message anchors, where a later authored policy
+        // is the more specific statement of intent.
+        if let Some(found) = object.remove("cache_control") {
+            policy = Some(found);
+        }
+    }
+    let Some(policy) = policy else {
+        return AppendOutcome::Skipped; // nothing to consolidate
+    };
+
+    let Some(last) = blocks.last_mut().and_then(serde_json::Value::as_object_mut) else {
+        return AppendOutcome::Skipped;
+    };
+    last.insert("cache_control".to_string(), policy);
+
+    let Ok(rendered) = serde_json::to_vec(&blocks) else {
+        return AppendOutcome::Skipped;
+    };
+    let mut out = Vec::with_capacity(body.len() + rendered.len());
+    out.extend_from_slice(&body[..open]);
+    out.extend_from_slice(&rendered);
+    out.extend_from_slice(&body[close + 1..]);
+    AppendOutcome::Appended(out)
+}
+
+/// How many cache breakpoints the request will spend outside the message array once
+/// [`consolidate_system_anchor`] has run.
+///
+/// Marker budgeting happens during the transform, well before the outbound rewrite, so
+/// it has to predict the system layout rather than observe it. Counting the arriving
+/// markers would reserve a slot that consolidation is about to free, and the message
+/// anchor planned into that slot would be the one the budget drops.
+///
+/// `None` when the body will not parse, leaving the caller on the arriving count: the
+/// same body fails consolidation too, so the two stay consistent and the request keeps
+/// the layout it came with.
+pub fn consolidated_system_marker_count(body: &[u8]) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let total = crate::outbound::preserved_cache_control_count(body).ok()?;
+    let system_now = value
+        .get("system")
+        .map_or(0, crate::outbound::count_content_value_markers);
+    // Consolidation moves every system marker onto one block, so a non-zero count becomes
+    // exactly one. Everything the total counts outside `system` -- tool definitions --
+    // is untouched by the rewrite and carries over as it is.
+    Some(total - system_now + system_now.min(1))
+}
+
 /// Locate the byte offset of the `[` opening the top-level `system` array, or `None`
 /// when `system` is absent / not an array / the body is not a top-level object.
 fn locate_system_array_open(body: &[u8]) -> Option<usize> {
@@ -464,6 +557,98 @@ mod tests {
             assert_eq!(
                 predicate, appends,
                 "predicate/append disagree for {body} (g-member vs wire desync risk)"
+            );
+        }
+    }
+
+    /// Consolidation frees a breakpoint and leaves the authored content untouched.
+    ///
+    /// Both halves matter and they fail differently. If the count does not drop, the slot
+    /// the delta anchor needs never appears and the layout change is inert. If the blocks
+    /// move, this reaches the enforcement surface that refuses a system array whose
+    /// authored blocks have been displaced, which shows up as a 429 on live traffic and
+    /// as nothing at all in a test that only counted markers.
+    #[test]
+    fn consolidating_the_system_anchor_frees_a_slot_and_preserves_authored_blocks() {
+        let marker = serde_json::json!({ "type": "ephemeral" });
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "system": [
+                { "type": "text", "text": "billing" },
+                { "type": "text", "text": "identity", "cache_control": marker },
+                { "type": "text", "text": "prompt", "cache_control": marker },
+                { "type": "text", "text": "guidance" },
+            ],
+            "messages": [],
+        }))
+        .unwrap();
+
+        let AppendOutcome::Appended(out) = consolidate_system_anchor(&body) else {
+            panic!("a two-marker system array must consolidate");
+        };
+        let before: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&out).unwrap();
+
+        let markers = |value: &serde_json::Value| {
+            value["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|block| block.get("cache_control").is_some())
+                .count()
+        };
+        assert_eq!(markers(&before), 2);
+        assert_eq!(markers(&after), 1, "consolidation must free a breakpoint");
+
+        let texts = |value: &serde_json::Value| {
+            value["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|block| block["text"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(&before),
+            texts(&after),
+            "authored block text and order must be identical"
+        );
+        assert!(
+            after["system"].as_array().unwrap().last().unwrap()["cache_control"].is_object(),
+            "the surviving anchor belongs on the last block, which covers the whole prefix"
+        );
+        assert_eq!(before["messages"], after["messages"]);
+        assert_eq!(before["model"], after["model"]);
+    }
+
+    /// A body with nothing to consolidate is left alone.
+    ///
+    /// Rewriting it would change bytes for no gain, and on this path a changed byte is a
+    /// changed cache prefix.
+    #[test]
+    fn consolidation_skips_when_there_is_nothing_to_free() {
+        let marker = serde_json::json!({ "type": "ephemeral" });
+        let cases = [
+            serde_json::json!({
+                "system": [{ "type": "text", "text": "one", "cache_control": marker }],
+                "messages": [],
+            }),
+            serde_json::json!({
+                "system": [
+                    { "type": "text", "text": "a" },
+                    { "type": "text", "text": "b" },
+                ],
+                "messages": [],
+            }),
+            serde_json::json!({ "system": "a string", "messages": [] }),
+            serde_json::json!({ "messages": [] }),
+        ];
+        for case in cases {
+            let body = serde_json::to_vec(&case).unwrap();
+            assert_eq!(
+                consolidate_system_anchor(&body),
+                AppendOutcome::Skipped,
+                "nothing to consolidate must not rewrite bytes: {case}"
             );
         }
     }

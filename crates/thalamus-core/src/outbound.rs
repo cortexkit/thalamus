@@ -282,7 +282,7 @@ fn count_message_markers(message: &serde_json::Value) -> usize {
         .unwrap_or(0)
 }
 
-fn count_content_value_markers(content: &serde_json::Value) -> usize {
+pub(crate) fn count_content_value_markers(content: &serde_json::Value) -> usize {
     match content {
         serde_json::Value::Array(blocks) => blocks.iter().map(count_block_markers).sum(),
         serde_json::Value::Object(_) => count_block_markers(content),

@@ -1462,6 +1462,13 @@ fn plan_outcome(
                 ))
             }
         };
+    // Count the system side as it will be sent, not as it arrived. The proxy consolidates
+    // the harness's system markers onto one block on the way out, so budgeting from the
+    // arriving count would reserve a slot that no longer exists by the time the request
+    // is sent, and the anchor planned into it would be the one dropped.
+    let preserved_markers = thalamus_core::consolidated_system_marker_count(body)
+        .unwrap_or(preserved_markers)
+        .min(preserved_markers);
     let marker_free_encoded =
         match broca_provider::families::anthropic_encode::encode_messages(&rendered) {
             Ok(messages) => messages,

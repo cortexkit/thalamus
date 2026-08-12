@@ -59,7 +59,10 @@ use crate::{
     capture::{now_ms, CaptureSink, RequestMeta, ResponseMeta},
     decision_log::{DecisionLog, DecisionRow},
     failure::FailureSink,
-    guidance::{append_system_block, AppendOutcome, GuidanceMaterial, GuidanceProvider},
+    guidance::{
+        append_system_block, consolidate_system_anchor, AppendOutcome, GuidanceMaterial,
+        GuidanceProvider,
+    },
     identity::{
         exact_instance_token_from_headers, extract_identity, AgentClass, INSTANCE_TOKEN_HEADER,
     },
@@ -552,12 +555,24 @@ enum RequestBodyError {
 }
 
 fn append_guidance_to_body(body: &[u8], guidance_block: Option<&[u8]>) -> Vec<u8> {
-    match guidance_block {
+    let body = match guidance_block {
         Some(block) => match append_system_block(body, block) {
             AppendOutcome::Appended(bytes) => bytes,
             AppendOutcome::Skipped => body.to_vec(),
         },
         None => body.to_vec(),
+    };
+    // After the append, so the anchor lands on the guidance block rather than on whatever
+    // was last before it. The guidance is part of the stable prefix and belongs inside the
+    // span the anchor covers.
+    //
+    // This frees one of the provider's four breakpoints for a message anchor. The
+    // transform budgets for that with `consolidated_system_marker_count`, so the two must
+    // agree about the resulting layout: if this stops running, the budget over-reserves
+    // and the newest message anchor is the one that goes missing.
+    match consolidate_system_anchor(&body) {
+        AppendOutcome::Appended(bytes) => bytes,
+        AppendOutcome::Skipped => body,
     }
 }
 

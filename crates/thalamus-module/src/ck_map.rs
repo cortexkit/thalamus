@@ -87,17 +87,24 @@ pub fn marker_policy_for(
 /// provider-bound request.
 ///
 /// Magic Context output is marker-free after submit normalization. The provider-facing
-/// projection receives at most two message anchors, in priority order: newest
-/// non-synthetic user-side boundary first, then m0 (the synthetic message at index 0).
-/// Reasoning, media, and raw Opaque blocks are never selected. The shared provider
-/// planner owns bounded anchor selection over this ranked candidate view.
+/// projection receives message anchors in priority order: newest non-synthetic user-side
+/// boundary first, then m0 (the synthetic message at index 0), then m1 (the synthetic
+/// message at index 1). Reasoning, media, and raw Opaque blocks are never selected. The
+/// shared provider planner owns bounded anchor selection over this ranked candidate view.
+///
+/// The m1 anchor is what the other harness legs place and this one historically did not.
+/// m0 is the settled history and m1 the delta accumulated since it was last materialized,
+/// so anchoring both lets a pass that only changes the delta keep the history prefix
+/// cached. It is third in priority because it is the one that pays least when the budget
+/// cannot seat everything: a provider matches a prefix, so an m1 anchor is worth m1's own
+/// bytes and is reachable only when m0 survives too.
 pub fn apply_cc_cache_markers(
     messages: &mut [CkMessage],
     existing_markers: usize,
     authored_policy: Option<&serde_json::Value>,
 ) -> Result<Vec<(usize, usize)>, MarkerPlanError> {
     const PROVIDER_MARKER_LIMIT: usize = 4;
-    const MESSAGE_MARKER_LIMIT: usize = 2;
+    const MESSAGE_MARKER_LIMIT: usize = 3;
     const LOOKBACK_BLOCKS: u32 = 20;
 
     if existing_markers > PROVIDER_MARKER_LIMIT {
@@ -126,9 +133,19 @@ pub fn apply_cc_cache_markers(
             .then(|| last_cacheable_ck_block(message).map(|block| (0, block)))
             .flatten()
     });
+    // Only when m0 is also a candidate: an anchor here is reachable exactly when every
+    // byte before it survived, so without m0 anchored this one can never be the prefix
+    // the provider matches and would spend a slot on nothing.
+    let m1 = m0.and_then(|_| {
+        messages.get(1).and_then(|message| {
+            (message.meta.synthetic && !marker_would_mutate_render_shape(message))
+                .then(|| last_cacheable_ck_block(message).map(|block| (1, block)))
+                .flatten()
+        })
+    });
 
     let candidates: Vec<(usize, usize)> =
-        [newest_tail, m0]
+        [newest_tail, m0, m1]
             .into_iter()
             .flatten()
             .fold(Vec::new(), |mut ranked, candidate| {
@@ -399,6 +416,63 @@ pub(crate) mod tests {
             .expect("marked CK encodes");
         assert!(encoded[2].get().contains("cache_control"));
         assert!(encoded[0].get().contains("cache_control"));
+    }
+
+    /// With the freed slot, the delta gets its own anchor; without it, m0 still wins.
+    ///
+    /// Both directions are the point. The layout only pays when the delta is anchored
+    /// separately from the history, and the ranking only holds if a tighter budget still
+    /// seats the history first -- an anchor on the delta is unreachable when the block
+    /// before it changed, so spending the last slot there would buy nothing.
+    #[test]
+    fn the_delta_is_anchored_once_the_consolidated_system_frees_a_slot() {
+        let array = || {
+            vec![
+                text_msg(Role::User, "m0", true),
+                text_msg(Role::User, "m1", true),
+                text_msg(Role::User, "older tail", false),
+                text_msg(Role::Assistant, "newest tail", false),
+            ]
+        };
+
+        let mut consolidated = array();
+        let applied = apply_cc_cache_markers(&mut consolidated, 1, None).unwrap();
+        assert_eq!(
+            applied,
+            vec![(2, 0), (0, 0), (1, 0)],
+            "one system marker leaves three slots: tail, history, delta"
+        );
+        assert!(
+            has_cache_marker(&consolidated[1], 0),
+            "the delta is anchored"
+        );
+
+        let mut unconsolidated = array();
+        let applied = apply_cc_cache_markers(&mut unconsolidated, 2, None).unwrap();
+        assert_eq!(applied, vec![(2, 0), (0, 0)]);
+        assert!(
+            !has_cache_marker(&unconsolidated[1], 0),
+            "without the freed slot the delta must yield to the history"
+        );
+    }
+
+    /// The delta anchor is withheld when the history cannot be anchored beside it.
+    ///
+    /// A provider matches a prefix, so an anchor is reachable only when everything before
+    /// it survived. Anchoring a delta whose history is unanchored spends a breakpoint on
+    /// a prefix the provider will never match.
+    #[test]
+    fn the_delta_is_not_anchored_alone_when_the_history_is_ineligible() {
+        let mut messages = vec![
+            text_msg(Role::User, "live turn, not synthetic", false),
+            text_msg(Role::User, "m1", true),
+            text_msg(Role::Assistant, "newest tail", false),
+        ];
+        let applied = apply_cc_cache_markers(&mut messages, 1, None).unwrap();
+        assert!(
+            !applied.iter().any(|(message, _)| *message == 1),
+            "m1 must not be anchored when index 0 is not the history block"
+        );
     }
 
     #[test]

@@ -62,7 +62,8 @@ pub use deferred_command::{
 };
 pub use failure::{FailureSink, FailureState};
 pub use guidance::{
-    append_system_block, AppendOutcome, GuidanceMaterial, GuidanceProvider, GuidanceVariant,
+    append_system_block, consolidate_system_anchor, consolidated_system_marker_count,
+    AppendOutcome, GuidanceMaterial, GuidanceProvider, GuidanceVariant,
 };
 pub use identity::{
     exact_instance_token_from_headers, extract_identity, instance_token_from_headers,
