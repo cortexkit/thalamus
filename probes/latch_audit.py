@@ -41,6 +41,30 @@ KNOWN_VERDICT_LATCHES = {
 }
 
 
+def exclusion_rule_holds(path):
+    """Whether cutting at the first test marker can lose shipped code in this file.
+
+    The cut is only sound while nothing but test modules follows the first marker. A
+    file that declared ordinary code after it would be scanned short, and the audit
+    would report a clean result about a region it never read.
+
+    Checked rather than assumed because the cut point was wrong once already: the
+    earlier rule cut at the LAST marker, six of seven multi-marker files agreed with
+    it, and the single file that disagreed held eighteen test functions the scanner
+    was reading as shipped code.
+    """
+    text = open(path).read()
+    marker = "#[cfg(test)]"
+    if marker not in text:
+        return True, []
+    tail = text[text.index(marker):]
+    modules = re.findall(r"^\s*(?:pub )?mod (\w+)\s*\{", tail, re.M)
+    # The marker annotates a test module, so that module's own name is expected here;
+    # anything else means real code lives past the cut.
+    stray = [name for name in modules if "test" not in name]
+    return not stray, stray
+
+
 def shipped_source(path):
     """Source with every test module removed.
 
@@ -87,6 +111,19 @@ def main():
     if not files:
         print(f"  no sources under {args.root}")
         return 2
+
+    unsound = []
+    for path in files:
+        holds, stray = exclusion_rule_holds(path)
+        if not holds:
+            unsound.append((path, stray))
+    if unsound:
+        print("  THE TEST-CODE CUT IS UNSOUND IN THESE FILES:")
+        for path, stray in unsound:
+            print(f"    {path}: non-test module(s) after the first marker: {stray}")
+        print("  Everything past the cut went unread, so the classification below")
+        print("  describes only part of the source.")
+        return 1
 
     buckets = {"verdict": [], "diagnostic": [], "publication": [], "UNCLASSIFIED": []}
     for path in files:
