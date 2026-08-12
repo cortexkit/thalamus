@@ -1692,6 +1692,77 @@ pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Guidance is appended and the anchor follows it, still inside the provider's budget.
+    ///
+    /// The transform consolidates the system side to free a breakpoint for the delta, then
+    /// this path appends guidance as a new last system block. Consolidating again is what
+    /// moves the anchor onto that block: guidance is part of the stable prefix, so an
+    /// anchor sitting behind it would leave it outside the cached span.
+    ///
+    /// Asserts the marker total too, because the transform planned its message anchors
+    /// against a budget that assumed exactly one system marker survives this step. If the
+    /// two ever disagree the request reaches five and the gate refuses a body that was
+    /// correct when it was planned -- which is the shape that fenced the first live turn.
+    #[test]
+    fn appending_guidance_moves_the_anchor_onto_it_and_stays_within_budget() {
+        let marker = serde_json::json!({ "type": "ephemeral" });
+        let transform_output = serde_json::to_vec(&serde_json::json!({
+            "system": [
+                { "type": "text", "text": "billing" },
+                { "type": "text", "text": "identity" },
+                { "type": "text", "text": "prompt", "cache_control": marker },
+            ],
+            "messages": [
+                { "role": "user",
+                  "content": [{ "type": "text", "text": "m0", "cache_control": marker }] },
+                { "role": "user",
+                  "content": [{ "type": "text", "text": "m1", "cache_control": marker }] },
+                { "role": "user",
+                  "content": [{ "type": "text", "text": "tail", "cache_control": marker }] },
+            ],
+        }))
+        .unwrap();
+        let guidance =
+            serde_json::to_vec(&serde_json::json!({ "type": "text", "text": "guidance" })).unwrap();
+
+        let sent = append_guidance_to_body(&transform_output, Some(&guidance));
+        let value: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        let system = value["system"].as_array().unwrap();
+
+        assert_eq!(system.len(), 4, "guidance must be appended");
+        assert_eq!(
+            system.last().unwrap()["text"].as_str(),
+            Some("guidance"),
+            "guidance belongs last"
+        );
+        let anchored: Vec<usize> = system
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.get("cache_control").is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            anchored,
+            vec![3],
+            "the single system anchor must sit on the guidance block"
+        );
+
+        let message_markers = value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .filter(|block| block.get("cache_control").is_some())
+            .count();
+        assert_eq!(
+            anchored.len() + message_markers,
+            4,
+            "the provider allows four breakpoints and the plan spends exactly four"
+        );
+        crate::outbound::validate_anthropic_outbound(&sent)
+            .expect("the exact bytes sent upstream must pass the gate");
+    }
     use super::*;
     use http_body_util::StreamBody;
     use std::{fs, io};

@@ -1521,6 +1521,19 @@ fn plan_outcome(
         }
     };
 
+    // Consolidate here as well as on the way out, because the marker budget above was
+    // computed against the consolidated layout. Validating the arriving layout instead
+    // would count the harness's system markers separately, reach five, and fence a body
+    // that is valid by the time it is sent.
+    //
+    // The outbound pass still has work to do: guidance is appended after this point and
+    // becomes the last system block, so the anchor has to move onto it there. Running
+    // both is what keeps every intermediate body valid on its own terms.
+    let bytes = match thalamus_core::consolidate_system_anchor(&bytes) {
+        thalamus_core::AppendOutcome::Appended(consolidated) => consolidated,
+        thalamus_core::AppendOutcome::Skipped => bytes,
+    };
+
     // The proxy repeats this gate after guidance append on the exact final body.
     // Keeping the pre-guidance check here catches encoder/replacement failures at
     // the transform boundary while the final gate covers all wire mutations.
@@ -2203,6 +2216,29 @@ mod tests {
 
     fn body_with(n: usize) -> Vec<u8> {
         body_with_model(n, "claude-sonnet-5")
+    }
+
+    /// A body shaped like the harness's: a `system` ARRAY whose blocks carry the two
+    /// markers it places, rather than the marker-free scalar the other fixtures use.
+    ///
+    /// That difference decides how many of the provider's four breakpoints are left for
+    /// message anchors, so a fixture without it exercises marker planning at a budget the
+    /// harness never actually sends.
+    fn body_with_harness_system(n: usize) -> Vec<u8> {
+        let msgs: Vec<serde_json::Value> = (0..n)
+            .map(|i| serde_json::json!({ "role": "user", "content": format!("m{i}") }))
+            .collect();
+        let marker = serde_json::json!({ "type": "ephemeral" });
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-5",
+            "messages": msgs,
+            "system": [
+                { "type": "text", "text": "billing" },
+                { "type": "text", "text": "identity", "cache_control": marker },
+                { "type": "text", "text": "prompt", "cache_control": marker },
+            ],
+        }))
+        .unwrap()
     }
 
     fn body_with_model(n: usize, model: &str) -> Vec<u8> {
@@ -4042,6 +4078,68 @@ mod tests {
             &TtlStats::default(),
         );
         assert!(matches!(outcome, TransformOutcome::Rewritten(_)));
+    }
+
+    /// A real harness body survives the transform once the delta anchor exists.
+    ///
+    /// The harness sends a `system` array carrying two of the provider's four cache
+    /// breakpoints. Planning three message anchors against that leaves five, which the
+    /// outbound gate refuses -- unless the system markers are consolidated onto one block
+    /// first, which is what frees the slot the third anchor was budgeted against.
+    ///
+    /// Every other fixture here sends `"system":"s"`: a scalar with no markers, so the
+    /// budget is the full four and three anchors fit without consolidating. That shape
+    /// cannot reach this failure, which is why the whole suite passed while a real turn
+    /// through the gateway fenced on its first request.
+    #[test]
+    fn harness_system_markers_leave_room_for_the_planned_message_anchors() {
+        let conversation = vec![
+            text(Role::User, "m0", true),
+            text(Role::User, "m1", true),
+            text(Role::User, "m2", false),
+        ];
+        let response = TransformResponse {
+            status: "ok".to_string(),
+            full_array_fingerprint: Some("fp".to_string()),
+            coverage_ordinal: Some(0),
+            boundary_id: Some("ccm-0#0".into()),
+            ck_messages: Some(vec![
+                text(Role::User, "m0", true),
+                text(Role::User, "m1", true),
+                text(Role::User, "m2", false),
+            ]),
+            surface_state: FieldPresence::Missing,
+            row_version: FieldPresence::Missing,
+            lineage_switch_consumed_id: None,
+            lineage_descent_disposition: None,
+            ordinal_continuation_base: None,
+            cache_ttl: None,
+        };
+
+        let outcome = plan_outcome(
+            &body_with_harness_system(3),
+            &conversation,
+            &assigned(&[0, 1, 2]),
+            "fp",
+            response,
+            true,
+            &TtlStats::default(),
+        );
+
+        let TransformOutcome::Rewritten(bytes) = outcome else {
+            panic!("a harness-shaped body must survive the transform: {outcome:?}");
+        };
+        let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let system_markers = sent["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block.get("cache_control").is_some())
+            .count();
+        assert_eq!(
+            system_markers, 1,
+            "the system markers must be consolidated before the gate counts them"
+        );
     }
 
     #[test]
