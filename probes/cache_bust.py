@@ -458,8 +458,20 @@ def cmd_reclaim(args):
                 created = usage["created"] if usage else 0
                 pct = usage["pct"] if usage else 0.0
                 spent += created
+                # Self-caused means nothing else on this pass was already rewriting
+                # bytes. That needs both halves: an unchanged prefix AND a tail that
+                # lost nothing. Testing only the prefix credited the lane with busts
+                # it merely rode -- passes that evicted up to fourteen whole arcs from
+                # the tail were reported as though the reclaim stood alone.
+                #
+                # The test is REMOVAL, not change. A live conversation appends on every
+                # turn, so requiring an unchanged tail is a condition nothing can meet;
+                # it returns zero rows and reads like a finding. Appends are the model
+                # talking, removals are the engine reclaiming.
+                removed = before["present"] - members["present"]
                 alone = (m0["bytes"] == prior_m0["bytes"]
-                         and m0["compartments"] == prior_m0["compartments"])
+                         and m0["compartments"] == prior_m0["compartments"]
+                         and not removed)
                 if alone:
                     self_caused += 1
                     if len(applied) + len(unreduced) <= 1:
