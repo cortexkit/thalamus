@@ -142,6 +142,27 @@ def session_of(captures, exchange):
     return None
 
 
+def warn_if_pooled(captures, passes):
+    """Say so when a window covers more than one conversation.
+
+    Every window here is chosen by time or by count, and neither notices a second
+    conversation starting inside it. A figure computed across two sessions describes a
+    population that does not exist, and nothing about the number looks wrong.
+
+    Warns rather than filters: which conversation a reader wants is theirs to choose,
+    and silently dropping passes makes the window unrepresentative in the other
+    direction.
+    """
+    sessions = {session_of(captures, exchange) for exchange in passes}
+    sessions.discard(None)
+    if len(sessions) > 1:
+        print("  WARNING: this window spans {} sessions; figures below pool them"
+              .format(len(sessions)))
+        for name in sorted(sessions):
+            print("    {}".format(name))
+    return sessions
+
+
 def comparable(captures, older, newer):
     """Whether two passes are close enough in time to be compared at all.
 
@@ -242,6 +263,7 @@ def describe_m0(body):
 
 def cmd_list(args):
     passes = conversational_passes(args.captures, args.limit)
+    warn_if_pooled(args.captures, passes)
     if not passes:
         print("NO PASSES: no forwarded conversational bodies in", args.captures)
         return 2
@@ -306,6 +328,7 @@ def cmd_diff(args):
 def cmd_explain(args):
     """Why one pass busted, judged against the pass before it."""
     passes = conversational_passes(args.captures, 0)
+    warn_if_pooled(args.captures, passes)
     if args.exchange not in passes:
         print(f"MISSING: ex{args.exchange} has no forwarded conversational body")
         return 2
@@ -439,13 +462,7 @@ def cmd_reclaim(args):
     gate rather than a busy workload.
     """
     passes = conversational_passes(args.captures, args.limit)
-    sessions = {session_of(args.captures, e) for e in passes}
-    sessions.discard(None)
-    if len(sessions) > 1:
-        print("  WARNING: this window spans {} sessions; every rate below pools them"
-              .format(len(sessions)))
-        for name in sorted(sessions):
-            print("    {}".format(name))
+    warn_if_pooled(args.captures, passes)
     previous = None
     applications = self_caused = spent = departures = 0
     skipped_boundaries = 0
@@ -569,6 +586,7 @@ def cmd_chain(args):
     which `explain` names and this cannot see.
     """
     passes = conversational_passes(args.captures, args.limit)
+    warn_if_pooled(args.captures, passes)
     previous = None
     checked = dead = reclaimed = 0
 
@@ -626,6 +644,7 @@ def cmd_chain(args):
 def cmd_survey(args):
     """Do the busts share a cause, or is each one different?"""
     passes = conversational_passes(args.captures, args.limit)
+    warn_if_pooled(args.captures, passes)
     folded = unfolded = 0
     total = 0
     previous_count = None
@@ -711,6 +730,7 @@ def cmd_prefix(args):
     rather than a cause.
     """
     passes = conversational_passes(args.captures, args.limit)
+    warn_if_pooled(args.captures, passes)
     if len(passes) < 2:
         print(f"  only {len(passes)} conversational pass(es) on disk; nothing to compare")
         return 2
@@ -812,6 +832,7 @@ def cmd_resumes(args):
     six rows with that spread would describe none of them.
     """
     passes = conversational_passes(args.captures, args.limit)
+    warn_if_pooled(args.captures, passes)
     if len(passes) < 2:
         print(f"  only {len(passes)} conversational pass(es) on disk; nothing to pair")
         return 2
