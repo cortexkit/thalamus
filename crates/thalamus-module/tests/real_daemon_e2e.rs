@@ -435,6 +435,18 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
         "response body must be captured"
     );
 
+    // The directory named on the status surface is the one the files above landed in.
+    // Reported from the sink rather than from the configuration it was built with:
+    // a sink that cannot create its directory degrades to disabled, and a status that
+    // still named the configured path would send an investigator to an empty
+    // directory to conclude nothing happened.
+    let status_capture = proxy_status(&mut consumer, route_channel, 3).await;
+    assert_eq!(
+        status_capture["capture_dir"].as_str(),
+        Some(daemon.capture_dir.to_string_lossy().as_ref()),
+        "status must name the directory the captures were actually written to"
+    );
+
     // 5. proxy.status now reflects a successful exchange.
     let status2 = proxy_status(&mut consumer, route_channel, 3).await;
     assert!(

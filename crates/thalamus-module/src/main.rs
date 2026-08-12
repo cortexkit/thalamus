@@ -374,7 +374,12 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let status = Arc::new(StatusView {
         listen: config.listen.clone(),
         bound_addr,
-        capture_dir: config.capture_dir.as_ref().map(|d| d.display().to_string()),
+        // Asked of the SINK, never of the config it was built from. A sink whose
+        // directory could not be created degrades to disabled, so reporting the
+        // configured path would name somewhere nothing is being written — and an
+        // investigator would read an empty directory as an absence of events rather
+        // than an absence of capture.
+        capture_dir: capture.dir().map(|d| d.display().to_string()),
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
         boot_started_at_ms,
@@ -2687,5 +2692,36 @@ mod tests {
         let status = status_with_instances(None);
         let out = resolve_session(&status, &json!({ "instance_token": "tok" })).unwrap();
         assert!(out["session_id"].is_null());
+    }
+
+    /// The reported capture directory is the one the sink is writing to, not the one
+    /// it was asked for.
+    ///
+    /// A sink that cannot create its directory degrades to disabled rather than
+    /// failing the gateway, so the two answers diverge exactly when it matters. An
+    /// investigator reading the configured path would look somewhere nothing is
+    /// written and take the empty directory for an absence of events.
+    #[test]
+    fn a_capture_sink_that_could_not_open_reports_no_directory() {
+        // A path under a FILE cannot be created as a directory, which is the failure
+        // the sink swallows.
+        let file = std::env::temp_dir().join(format!("thalamus-cap-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let refused = CaptureSink::to_dir(file.join("dump"));
+        assert!(!refused.is_enabled());
+        assert!(
+            refused.dir().is_none(),
+            "a disabled sink must not name a directory it is not writing to"
+        );
+
+        // The positive half: a sink that DID open names its directory, so the check
+        // above is about the failure rather than about `dir()` always being None.
+        let good = std::env::temp_dir().join(format!("thalamus-cap-ok-{}", std::process::id()));
+        let opened = CaptureSink::to_dir(&good);
+        assert!(opened.is_enabled());
+        assert_eq!(opened.dir(), Some(good.as_path()));
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&good);
     }
 }
