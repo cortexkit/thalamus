@@ -381,6 +381,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         // than an absence of capture.
         capture_dir: capture.dir().map(|d| d.display().to_string()),
         decision_log_path: decision_log.path().map(|p| p.display().to_string()),
+        capture: capture.clone(),
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
         boot_started_at_ms,
@@ -523,6 +524,10 @@ struct StatusView {
     /// that never opened is indistinguishable from a gateway that served no turns:
     /// both leave nothing on disk and say nothing on the surface.
     decision_log_path: Option<String>,
+    /// The capture sink, kept so the surface can report writes that failed after it
+    /// opened. Naming a directory is not enough on its own: a sink can hold a valid
+    /// directory and fail every write into it, and both leave an empty directory.
+    capture: CaptureSink,
     state_path: String,
     failure: Arc<Mutex<FailureSink>>,
     /// Process-start timestamp used to distinguish this boot from the sink's durable
@@ -745,6 +750,7 @@ impl StatusView {
             "listen": self.listen,
             "bound_addr": self.bound_addr,
             "capture_dir": self.capture_dir,
+            "capture_write_failures": self.capture.write_failures(),
             "decision_log_path": self.decision_log_path,
             "state_path": self.state_path,
             // Legacy lifetime fields remain for compatibility. The structured blocks
@@ -1946,6 +1952,7 @@ mod tests {
             bound_addr: "127.0.0.1:0".into(),
             capture_dir: None,
             decision_log_path: None,
+            capture: CaptureSink::disabled(),
             state_path: dir.join("failure.json").display().to_string(),
             failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
             boot_started_at_ms: 0,

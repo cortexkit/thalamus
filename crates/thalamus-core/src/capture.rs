@@ -36,6 +36,26 @@ pub struct CaptureSink {
 struct CaptureInner {
     dir: PathBuf,
     counter: AtomicU64,
+    /// Writes that failed after the sink opened successfully.
+    ///
+    /// Every write here discards its error, because a capture failure must never
+    /// affect the request being served. That makes a sink which opened cleanly and
+    /// then fails every write indistinguishable from one with nothing to record: it
+    /// reports a real directory, and the directory is empty. Counting the failures is
+    /// what separates "nothing happened" from "nothing was written".
+    write_failures: AtomicU64,
+}
+
+impl CaptureInner {
+    /// Write a capture file, counting a failure rather than surfacing it.
+    ///
+    /// The error is deliberately not propagated: a capture failure must never affect
+    /// the request being served. The count is what makes it observable anyway.
+    fn write(&self, path: &Path, bytes: &[u8]) {
+        if std::fs::write(path, bytes).is_err() {
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Metadata sidecar for a captured request.
@@ -86,8 +106,19 @@ impl CaptureSink {
             inner: Some(Arc::new(CaptureInner {
                 dir,
                 counter: AtomicU64::new(start),
+                write_failures: AtomicU64::new(0),
             })),
         }
+    }
+
+    /// Writes that failed since this sink opened. Zero on a disabled sink, which has
+    /// nothing to fail: read it alongside [`Self::dir`], since a `None` directory and
+    /// a zero count mean different things.
+    pub fn write_failures(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map(|i| i.write_failures.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// True when capture is active.
@@ -107,10 +138,14 @@ impl CaptureSink {
     pub fn write_request(&self, meta: &RequestMeta<'_>, body: &[u8]) {
         let Some(inner) = &self.inner else { return };
         let stem = format!("{:03}", meta.exchange_id);
-        write_json(&inner.dir.join(format!("{stem}-req-meta.json")), meta);
+        write_json(
+            inner,
+            &inner.dir.join(format!("{stem}-req-meta.json")),
+            meta,
+        );
         // Capture is opt-in debug plumbing, so a simple synchronous write is acceptable
         // here even though a slow disk can briefly stall the async runtime.
-        let _ = std::fs::write(inner.dir.join(format!("{stem}-req-body")), body);
+        inner.write(&inner.dir.join(format!("{stem}-req-body")), body);
     }
 
     /// Persist the exact bytes FORWARDED upstream for an exchange (post-transform,
@@ -131,7 +166,7 @@ impl CaptureSink {
         if path.exists() {
             let _ = std::fs::rename(&path, inner.dir.join(format!("{stem}-fwd-body-rejected")));
         }
-        let _ = std::fs::write(path, body);
+        inner.write(&path, body);
     }
 
     /// Mark an already-captured forwarded body as the one the provider refused.
@@ -151,9 +186,9 @@ impl CaptureSink {
             return;
         }
         let _ = std::fs::rename(&from, inner.dir.join(format!("{stem}-fwd-body-rejected")));
-        let _ = std::fs::write(
-            inner.dir.join(format!("{stem}-fwd-refusal.json")),
-            format!("{{\"upstream_status\":{status},\"outcome\":\"refused\"}}\n"),
+        inner.write(
+            &inner.dir.join(format!("{stem}-fwd-refusal.json")),
+            format!("{{\"upstream_status\":{status},\"outcome\":\"refused\"}}\n").as_bytes(),
         );
     }
 
@@ -161,10 +196,14 @@ impl CaptureSink {
     pub fn write_response(&self, meta: &ResponseMeta<'_>, body: &[u8]) {
         let Some(inner) = &self.inner else { return };
         let stem = format!("{:03}", meta.exchange_id);
-        write_json(&inner.dir.join(format!("{stem}-resp-meta.json")), meta);
+        write_json(
+            inner,
+            &inner.dir.join(format!("{stem}-resp-meta.json")),
+            meta,
+        );
         // Capture is opt-in debug plumbing, so a simple synchronous write is acceptable
         // here even though a slow disk can briefly stall the async runtime.
-        let _ = std::fs::write(inner.dir.join(format!("{stem}-resp-body")), body);
+        inner.write(&inner.dir.join(format!("{stem}-resp-body")), body);
     }
 
     /// The capture directory, when enabled.
@@ -194,9 +233,15 @@ fn next_id_after_existing(dir: &Path) -> u64 {
     max_seen.map(|m| m + 1).unwrap_or(0)
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(value) {
-        let _ = std::fs::write(path, bytes);
+fn write_json<T: Serialize>(inner: &CaptureInner, path: &Path, value: &T) {
+    match serde_json::to_vec_pretty(value) {
+        Ok(bytes) => inner.write(path, &bytes),
+        // A value that will not serialise is as much a lost record as a failed write,
+        // and counting it here keeps the two indistinguishable to a reader who only
+        // cares that something is missing.
+        Err(_) => {
+            inner.write_failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -427,5 +472,34 @@ mod tests {
         assert_eq!(sink.next_exchange(), Some(1));
         assert_eq!(sink.next_exchange(), Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sink that opened and can no longer write says so.
+    ///
+    /// Write errors are swallowed on purpose, so this is otherwise indistinguishable
+    /// from a gateway that captured nothing because nothing happened: the sink still
+    /// names a real directory and the directory is still empty.
+    #[test]
+    fn writes_that_fail_after_opening_are_counted() {
+        let dir = tmp_dir("write-fail");
+        let sink = CaptureSink::to_dir(&dir);
+        let id = sink.next_exchange().unwrap();
+
+        // The healthy half first, so the count below is about failure rather than
+        // about the counter never moving at all.
+        sink.write_forwarded(id, b"body");
+        assert_eq!(sink.write_failures(), 0);
+        assert!(dir.join("000-fwd-body").exists());
+
+        // Removing the directory leaves the sink open with every path unwritable,
+        // which is the shape of a root that disappeared under a running gateway.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let next = sink.next_exchange().unwrap();
+        sink.write_forwarded(next, b"lost");
+        assert_eq!(
+            sink.write_failures(),
+            1,
+            "a failed write must be counted, not silently dropped"
+        );
     }
 }
