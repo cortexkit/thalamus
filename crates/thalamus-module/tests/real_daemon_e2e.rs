@@ -465,6 +465,20 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
         logged.display()
     );
 
+    // Both loss counters must EXIST on the surface, and read zero on a healthy run.
+    // Existence is the load-bearing half: a negative assertion written as
+    // `get(key).unwrap_or(0) == 0` passes just as well when the key is renamed away,
+    // so it would keep reporting health about a field nobody publishes any more.
+    for key in ["decision_log_dropped_rows", "decision_log_write_failures"] {
+        let value = status_capture[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("proxy.status must publish {key}"));
+        assert_eq!(
+            value, 0,
+            "a healthy run must lose no decision rows via {key}"
+        );
+    }
+
     // 5. proxy.status now reflects a successful exchange.
     let status2 = proxy_status(&mut consumer, route_channel, 3).await;
     assert!(

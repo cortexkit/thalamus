@@ -89,6 +89,16 @@ struct DecisionInner {
     /// those differ whenever setup failed, which is the case worth seeing.
     path: PathBuf,
     dropped: AtomicU64,
+    /// Rows the writer thread accepted and then could not put on disk.
+    ///
+    /// Separate from `dropped`, which counts rows refused at the channel because the
+    /// writer was behind. These were taken and lost, and the two have different causes:
+    /// backpressure against a directory that stopped being writable underneath us. The
+    /// count exists because the alternative is indistinguishable from a quiet gateway --
+    /// a log that writes nothing looks exactly like a gateway serving no turns.
+    ///
+    /// Shared with the writer thread, which is the only incrementer.
+    write_failures: Arc<AtomicU64>,
     /// Per-key consecutive-degrade counters. Bounded: a healthy outcome REMOVES the
     /// key, so only actively-degrading conversations retain an entry; a hard cap
     /// guards a pathological many-sessions-degrading burst.
@@ -122,9 +132,11 @@ impl DecisionLog {
         let path = dir.join(format!("decisions-{launch_id}.jsonl"));
         let reported_path = path.clone();
         let (tx, rx) = mpsc::sync_channel::<DecisionRow>(CHANNEL_CAP);
+        let write_failures = Arc::new(AtomicU64::new(0));
+        let writer_failures = Arc::clone(&write_failures);
         let writer = thread::Builder::new()
             .name("thalamus-decision-log".into())
-            .spawn(move || writer_loop(path, rx));
+            .spawn(move || writer_loop(path, rx, writer_failures));
         let Ok(writer) = writer else {
             return Self::disabled();
         };
@@ -133,6 +145,7 @@ impl DecisionLog {
                 tx,
                 path: reported_path,
                 dropped: AtomicU64::new(0),
+                write_failures,
                 streaks: Mutex::new(HashMap::new()),
                 _writer: writer,
             })),
@@ -154,6 +167,18 @@ impl DecisionLog {
         self.inner
             .as_ref()
             .map(|i| i.dropped.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Rows the writer accepted and could not put on disk.
+    ///
+    /// Distinct from [`Self::dropped_rows`]: those were refused at the channel because
+    /// the writer was behind, these were taken and lost. Backpressure is a load signal;
+    /// this is the directory no longer being writable, which nothing else reports.
+    pub fn write_failures(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map(|i| i.write_failures.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
@@ -193,18 +218,26 @@ impl DecisionLog {
 }
 
 /// Drain rows to the append file, rotating at the size cap (one prior segment kept).
-fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>) {
+fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>, failures: Arc<AtomicU64>) {
     let mut file = match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
         Ok(f) => f,
-        Err(_) => return,
+        Err(_) => {
+            // The file could not be opened at all, so every row this launch produces is
+            // lost. Count one so the surface distinguishes that from a quiet gateway;
+            // draining the channel to count each row would spend the request path's
+            // budget reporting a number nobody can act on differently.
+            failures.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
     let mut written = file.metadata().map(|m| m.len()).unwrap_or(0);
     for row in rx {
         let Ok(mut line) = serde_json::to_vec(&row) else {
+            failures.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         line.push(b'\n');
@@ -221,17 +254,91 @@ fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>) {
                     file = f;
                     written = 0;
                 }
-                Err(_) => return,
+                Err(_) => {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
         }
         if file.write_all(&line).is_ok() {
             written += line.len() as u64;
+        } else {
+            failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A writer that cannot open its file counts the loss instead of going quiet.
+    ///
+    /// Reached by putting a DIRECTORY where the log file belongs: the containing directory
+    /// is created successfully, so the log reports itself enabled, and the failure happens
+    /// in the writer thread where nothing propagates. Without the count that state is
+    /// indistinguishable from a gateway serving no turns, and the second reading is the
+    /// reassuring one, so it is the one that gets believed.
+    ///
+    /// Note what this does NOT cover, because it is the case that prompted the counter and
+    /// it turned out to be unreachable: a directory REMOVED underneath a running writer
+    /// does not fail. Unix keeps an open descriptor valid after its directory is unlinked,
+    /// so writes continue to succeed into an inode with no name -- no error, nothing to
+    /// count, and the rows are simply invisible. The defence there is not to be writing
+    /// somewhere the OS deletes, which is what the state directory default now handles.
+    #[test]
+    fn a_writer_that_cannot_open_its_file_counts_the_loss() {
+        let dir = std::env::temp_dir().join(format!("thalamus-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("decisions-launch.jsonl"))
+            .expect("occupy the log path with a directory");
+
+        let log = super::DecisionLog::to_dir(&dir, "launch");
+        assert!(
+            log.is_enabled(),
+            "the log must believe it is enabled, or this tests the wrong failure"
+        );
+
+        for _ in 0..8 {
+            log.record(row("k", "rewritten", 0));
+        }
+        for _ in 0..50 {
+            if log.write_failures() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            log.write_failures() > 0,
+            "a writer that cannot open its file must count the loss, not swallow it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A healthy log reports no failures, so the assertion above is not trivially true.
+    #[test]
+    fn a_healthy_log_reports_no_write_failures() {
+        let dir = std::env::temp_dir().join(format!("thalamus-dl-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = super::DecisionLog::to_dir(&dir, "launch");
+
+        for _ in 0..8 {
+            log.record(row("k", "rewritten", 0));
+        }
+        for _ in 0..50 {
+            if log.path().is_some_and(|p| p.exists()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            log.write_failures(),
+            0,
+            "a healthy log must report no failures"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 

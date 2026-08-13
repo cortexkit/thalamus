@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+// The status object is a single flat json! literal, and the macro recurses once per
+// key, so adding a field can exhaust the default limit of 128. Raising it keeps the
+// surface flat: the alternative is nesting keys that existing readers already parse
+// by name, which trades a build setting for a breaking change to a consumed contract.
+#![recursion_limit = "256"]
 
 //! The thalamus module: the wire binary that a subc daemon spawns and supervises.
 //!
@@ -153,6 +158,36 @@ fn version_requested(args: impl IntoIterator<Item = OsString>) -> bool {
         .any(|arg| arg == "--version" || arg == "-V")
 }
 
+/// Where durable diagnostics live when `AIPROXY_STATE_DIR` is unset.
+///
+/// Under the data home rather than the temp directory. macOS resolves the temp directory
+/// to a path the OS cleans on a schedule, including underneath a running process, and the
+/// sinks that write here create their directory once at open and never retry -- so a
+/// cleanup mid-session makes every later write fail silently for the lifetime of the
+/// gateway, with no restart occurring to heal it.
+///
+/// Every shipped configuration sets the variable, so this default is only reached by an
+/// unconfigured or hand-started instance. That is the case least likely to be watched,
+/// which is the argument for the safe path being the default rather than the documented
+/// one.
+fn default_state_dir(module_id: &str) -> PathBuf {
+    let home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        });
+    match home {
+        Some(home) => home.join("cortexkit").join(module_id).join("aiproxy-state"),
+        // Nowhere durable to write. The temp directory is worse than the data home and
+        // better than refusing to boot: a gateway serving traffic with fragile
+        // diagnostics beats one that does not serve at all.
+        None => std::env::temp_dir().join(format!("thalamus-state-{module_id}")),
+    }
+}
+
 struct ModuleConfig {
     connection_file_path: PathBuf,
     module_id: String,
@@ -188,7 +223,7 @@ impl ModuleConfig {
         let state_dir = std::env::var_os("AIPROXY_STATE_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("thalamus-state-{module_id}")));
+            .unwrap_or_else(|| default_state_dir(&module_id));
         // Hermetic-test escape hatch: point the upstream at a loopback mock instead
         // of api.anthropic.com. `host:port` form; forwarded over plain HTTP.
         let upstream_override = std::env::var("AIPROXY_UPSTREAM_HTTP")
@@ -381,6 +416,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         // than an absence of capture.
         capture_dir: capture.dir().map(|d| d.display().to_string()),
         decision_log_path: decision_log.path().map(|p| p.display().to_string()),
+        decision_log: decision_log.clone(),
         capture: capture.clone(),
         state_path: config.failure_state_path().display().to_string(),
         failure: Arc::clone(&failure),
@@ -524,6 +560,8 @@ struct StatusView {
     /// that never opened is indistinguishable from a gateway that served no turns:
     /// both leave nothing on disk and say nothing on the surface.
     decision_log_path: Option<String>,
+    /// Held so the counter is read at query time rather than sampled at construction.
+    decision_log: DecisionLog,
     /// The capture sink, kept so the surface can report writes that failed after it
     /// opened. Naming a directory is not enough on its own: a sink can hold a valid
     /// directory and fail every write into it, and both leave an empty directory.
@@ -752,6 +790,12 @@ impl StatusView {
             "capture_dir": self.capture_dir,
             "capture_write_failures": self.capture.write_failures(),
             "decision_log_path": self.decision_log_path,
+            // Two ways the trail loses rows, kept apart because they mean different
+            // things: the channel refusing rows is load, and the writer failing to place
+            // them is the file no longer being writable. Neither surfaces anywhere else,
+            // and a log that writes nothing reads exactly like a gateway serving nothing.
+            "decision_log_dropped_rows": self.decision_log.dropped_rows(),
+            "decision_log_write_failures": self.decision_log.write_failures(),
             "state_path": self.state_path,
             // Legacy lifetime fields remain for compatibility. The structured blocks
             // below make their persistence scope explicit and expose exact boot-local state.
@@ -1952,6 +1996,7 @@ mod tests {
             bound_addr: "127.0.0.1:0".into(),
             capture_dir: None,
             decision_log_path: None,
+            decision_log: DecisionLog::disabled(),
             capture: CaptureSink::disabled(),
             state_path: dir.join("failure.json").display().to_string(),
             failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
@@ -2011,6 +2056,41 @@ mod tests {
             store_path: "/tmp/state.db".into(),
             descriptor_source: "test",
             error: error.map(str::to_string),
+        }
+    }
+
+    /// The unconfigured default lands under the data home, not the temp directory.
+    ///
+    /// macOS resolves the temp directory to a path the OS cleans on a schedule, including
+    /// underneath a running process. The sinks that write there create their directory
+    /// once and never retry, so a cleanup mid-session silently ends the diagnostic trail
+    /// for the life of the gateway. Every shipped config sets AIPROXY_STATE_DIR, which is
+    /// why this default is only reached by an unconfigured instance -- the case least
+    /// likely to be watched.
+    ///
+    /// Asserts the temp path is NOT chosen as well as where it goes: an assertion on the
+    /// data home alone would pass for a default that also happened to sit under a home
+    /// inside a temp directory, which is exactly the shape a test harness produces.
+    #[test]
+    fn the_unconfigured_state_directory_avoids_the_self_cleaning_temp_path() {
+        let home = std::env::temp_dir().join(format!("thalamus-home-{}", std::process::id()));
+        let previous_xdg = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("XDG_DATA_HOME", &home);
+
+        let chosen = super::default_state_dir("thalamus");
+        assert!(
+            chosen.starts_with(&home),
+            "the data home must win when it is set: {chosen:?}"
+        );
+        assert_ne!(
+            chosen,
+            std::env::temp_dir().join("thalamus-state-thalamus"),
+            "the old self-cleaning default must not be reachable while a home exists"
+        );
+
+        match previous_xdg {
+            Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+            None => std::env::remove_var("XDG_DATA_HOME"),
         }
     }
 
