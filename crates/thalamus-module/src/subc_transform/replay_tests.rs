@@ -715,3 +715,162 @@ fn rebuild_forwarded_body_from_request_and_response() {
         println!("written to {out}");
     }
 }
+
+/// Every real captured harness body survives the anchor layout, both gates included.
+///
+/// The unit fixtures pin the arithmetic on one hand-built body. This asks the same
+/// question of the traffic, and it calls the REAL planner rather than imitating it:
+/// decode the capture, render it as the transform does, plan markers with
+/// `apply_cc_cache_markers` against the budget, consolidate, then run both gates on the
+/// exact bytes that would go upstream.
+///
+/// Calling the real planner is the point. Three earlier versions of this test imitated
+/// the ranking and each one reported failures that were defects in the imitation -- a
+/// missing strip step, then a wrong count of what a body could hold. A simulation of the
+/// thing under test can only ever be as right as the person writing it, and it fails in
+/// the direction of looking like a bug in the code.
+///
+/// The failure it exists to catch was invisible to fixtures by construction: every
+/// hand-written body in this crate sends `"system":"s"`, a scalar carrying no markers,
+/// which leaves the full budget of four and lets three message anchors fit without
+/// consolidating at all. The harness sends a three-block array holding two markers, and
+/// that shape is the only one that reaches the failure.
+///
+/// ```text
+/// AIPROXY_REPLAY_DIR=~/.local/share/cortexkit/thalamus/aiproxy-dump \\
+/// cargo test --release -p thalamus-module --bins replay_anchor_layout -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn replay_anchor_layout_holds_on_every_real_capture() {
+    let directory = PathBuf::from(
+        std::env::var("AIPROXY_REPLAY_DIR")
+            .expect("set AIPROXY_REPLAY_DIR to the capture dump directory"),
+    );
+    let guidance =
+        serde_json::to_vec(&serde_json::json!({ "type": "text", "text": "guidance" })).unwrap();
+
+    let mut checked = 0usize;
+    let mut unmarked = 0usize;
+    let mut failures = Vec::new();
+
+    for entry in std::fs::read_dir(&directory).expect("read capture directory") {
+        let path = entry.expect("entry").path();
+        if !path.to_string_lossy().ends_with("-req-body") {
+            continue;
+        }
+        let Ok(body) = std::fs::read(&path) else {
+            continue;
+        };
+        if body.is_empty() {
+            continue;
+        }
+        let Ok(decoded) = anthropic_decode::decode(&body) else {
+            continue;
+        };
+        let mut rendered: Vec<CkMessage> = decoded
+            .messages
+            .into_iter()
+            .skip_while(|message| message.role == Role::System)
+            .collect();
+        if rendered.is_empty() {
+            continue;
+        }
+        for message in &mut rendered {
+            strip_transport_cache_directives(message);
+        }
+
+        let Some(reserved) = thalamus_core::consolidated_system_marker_count(&body) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+
+        // The real planner, against the budget the real transform computes.
+        let applied = match apply_cc_cache_markers(&mut rendered, reserved, None) {
+            Ok(applied) => applied,
+            Err(error) => {
+                failures.push(format!("{name} marker plan: {}", error.0));
+                continue;
+            }
+        };
+        if applied.is_empty() {
+            // Nothing eligible to anchor: an all-scalar or media-only array.
+            unmarked += 1;
+            continue;
+        }
+
+        let Ok(encoded) = encode_messages(&rendered) else {
+            failures.push(format!("{name}: encode failed"));
+            continue;
+        };
+        let Ok(replaced) = thalamus_core::replace_messages_array(&body, &encoded) else {
+            failures.push(format!("{name}: replace failed"));
+            continue;
+        };
+        let after_transform = match thalamus_core::consolidate_system_anchor(&replaced) {
+            thalamus_core::AppendOutcome::Appended(bytes) => bytes,
+            thalamus_core::AppendOutcome::Skipped => replaced,
+        };
+        if let Err(error) = thalamus_core::validate_anthropic_outbound(&after_transform) {
+            failures.push(format!("{name} transform gate: {error}"));
+            continue;
+        }
+
+        let appended = match thalamus_core::append_system_block(&after_transform, &guidance) {
+            thalamus_core::AppendOutcome::Appended(bytes) => bytes,
+            thalamus_core::AppendOutcome::Skipped => after_transform,
+        };
+        let sent = match thalamus_core::consolidate_system_anchor(&appended) {
+            thalamus_core::AppendOutcome::Appended(bytes) => bytes,
+            thalamus_core::AppendOutcome::Skipped => appended,
+        };
+        if let Err(error) = thalamus_core::validate_anthropic_outbound(&sent) {
+            failures.push(format!("{name} outbound gate: {error}"));
+            continue;
+        }
+
+        // The system side must end up carrying exactly what the budget reserved for it.
+        // Consolidation collapses any number of markers onto one block, but it does not
+        // invent one: a body that arrives unmarked stays unmarked and its whole budget
+        // goes to messages. Asserting a flat 1 here failed 50 real captures that arrive
+        // with no system marker at all, which was the assertion being wrong rather than
+        // the layout.
+        let system_markers = serde_json::from_slice::<serde_json::Value>(&sent)
+            .unwrap()
+            .get("system")
+            .and_then(|system| system.as_array())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block.get("cache_control").is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        if system_markers != reserved {
+            failures.push(format!(
+                "{name}: budget reserved {reserved} system markers, body carries {system_markers}"
+            ));
+            continue;
+        }
+        if applied.len() + system_markers > 4 {
+            failures.push(format!(
+                "{name}: {} anchors plus {system_markers} system exceeds the cap",
+                applied.len()
+            ));
+            continue;
+        }
+        checked += 1;
+    }
+
+    println!("anchor layout held on {checked} real captures ({unmarked} had nothing to anchor)");
+    assert!(
+        failures.is_empty(),
+        "{} failures: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(5)]
+    );
+    assert!(
+        checked >= 100,
+        "expected a substantial corpus, only {checked} bodies were usable"
+    );
+}
