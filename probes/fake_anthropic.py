@@ -59,6 +59,39 @@ DUMP = os.environ.get("FAKE_HISTORIAN_DUMP", "")
 # How long to hold a reduction reply open after the tool call is fully on the wire.
 # Zero everywhere except a test that needs to act between the call and its delivery.
 REDUCE_STALL_MS = int(os.environ.get("FAKE_REDUCE_STALL_MS", "0"))
+# Emit a signed reasoning block ahead of each reply, the way a thinking-enabled model
+# does. Off by default: it changes the shape of every assistant message, so a stage that
+# does not need it should not silently get it.
+#
+# Without this the container cannot express any scenario keyed on reasoning at all. The
+# provider refuses a turn whose reasoning blocks it did not produce, and the rules that
+# guard against that only fire on assistant messages CARRYING reasoning -- so a stack
+# whose model never emits any is structurally unable to reach them, and a drive looks
+# clean because nothing it can produce is the shape under test.
+REASONING = os.environ.get("FAKE_REASONING", "") not in ("", "0")
+
+
+def reasoning_block(turn):
+    """The events for one signed reasoning block, as the real stream carries them.
+
+    The signature is arbitrary here but must be PRESENT and stable per block: the harness
+    replays reasoning verbatim on later turns, and the whole point of the shape under test
+    is that these blocks cannot be edited or dropped once issued.
+    """
+    return [
+        sse("content_block_start", {
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        sse("content_block_delta", {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta",
+                      "thinking": f"considering turn {turn}"}}),
+        sse("content_block_delta", {
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta",
+                      "signature": f"sig-fake-{turn:05d}"}}),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+    ]
 
 
 def refuse_settings():
@@ -315,16 +348,25 @@ class Handler(BaseHTTPRequestHandler):
         # newest message asks for a file the reply is a tool call rather than prose.
         wants = _file_requested(msgs)
         if wants:
+            # With reasoning on, this assistant message is [thinking, tool_use], and the
+            # tool_result that answers it arrives as the next message. Removing that
+            # result leaves this message directly against the following assistant one,
+            # both carrying thinking -- which the provider refuses.
+            index = 0
+            if REASONING:
+                for event in reasoning_block(turn):
+                    w.write(event)
+                index = 1
             w.write(sse("content_block_start", {
-                "type": "content_block_start", "index": 0,
+                "type": "content_block_start", "index": index,
                 "content_block": {"type": "tool_use", "id": f"toolu_fake{turn:05d}",
                                   "name": "Read", "input": {}}}))
             w.write(sse("ping", {"type": "ping"}))
             w.write(sse("content_block_delta", {
-                "type": "content_block_delta", "index": 0,
+                "type": "content_block_delta", "index": index,
                 "delta": {"type": "input_json_delta",
                           "partial_json": json.dumps({"file_path": wants})}}))
-            w.write(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+            w.write(sse("content_block_stop", {"type": "content_block_stop", "index": index}))
             w.write(sse("message_delta", {
                 "type": "message_delta",
                 "delta": {"stop_reason": "tool_use", "stop_sequence": None},
@@ -333,12 +375,17 @@ class Handler(BaseHTTPRequestHandler):
             w.close()
             return
 
-        w.write(sse("content_block_start", {"type": "content_block_start", "index": 0,
+        index = 0
+        if REASONING:
+            for event in reasoning_block(turn):
+                w.write(event)
+            index = 1
+        w.write(sse("content_block_start", {"type": "content_block_start", "index": index,
                                             "content_block": {"type": "text", "text": ""}}))
         w.write(sse("ping", {"type": "ping"}))
-        w.write(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+        w.write(sse("content_block_delta", {"type": "content_block_delta", "index": index,
                                             "delta": {"type": "text_delta", "text": text}}))
-        w.write(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+        w.write(sse("content_block_stop", {"type": "content_block_stop", "index": index}))
         w.write(sse("message_delta", {"type": "message_delta",
                                       "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                                       "usage": {"output_tokens": 1}}))

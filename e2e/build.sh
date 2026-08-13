@@ -31,9 +31,22 @@ fi
 token="$(mktemp)"; trap 'rm -f "$token"' EXIT
 gh auth token > "$token"; chmod 600 "$token"
 
+# Peer revisions default to their own master. Pin one through the environment to drive
+# against an exact peer commit -- a joint drill wants the revision the peer named, not
+# whatever their master holds by the time the image builds, or the evidence describes a
+# tree neither side chose.
+peer_pins=()
+for peer in MC_REV SUBC_REV BROCA_REV COMMONS_REV; do
+  if [ -n "${!peer:-}" ]; then
+    peer_pins+=(--build-arg "$peer=${!peer}")
+    echo "pinned $peer=${!peer}"
+  fi
+done
+
 DOCKER_BUILDKIT=1 docker build \
   --secret "id=gh_token,src=$token" \
   --build-arg "THALAMUS_REV=$rev" \
+  "${peer_pins[@]}" \
   -f "$HERE/Dockerfile" -t "$TAG" "$REPO"
 
 echo "built $TAG at ${rev:0:8}"
