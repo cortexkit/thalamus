@@ -14,7 +14,10 @@ export XDG_RUNTIME_DIR=/run/ck
 mkdir -p "$XDG_CONFIG_HOME/cortexkit" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" \
          /state/data/thalamus /state/work
 
-cp /e2e/subc.jsonc "$XDG_CONFIG_HOME/cortexkit/subc.jsonc"
+# SUBC_CONFIG selects a variant, defaulting to the ordinary one. A drill that needs a
+# different supervise set -- no historian, say -- then swaps configs without editing the
+# image, which keeps the binaries under test identical between arms.
+cp "/e2e/${SUBC_CONFIG:-subc.jsonc}" "$XDG_CONFIG_HOME/cortexkit/subc.jsonc"
 cp /e2e/magic-context.jsonc "$XDG_CONFIG_HOME/cortexkit/magic-context.jsonc"
 # Without this the shim advertises nothing, and the harness gets a session with no tools
 # and no error to explain why.

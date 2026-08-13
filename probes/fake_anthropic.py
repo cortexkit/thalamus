@@ -69,6 +69,23 @@ REDUCE_STALL_MS = int(os.environ.get("FAKE_REDUCE_STALL_MS", "0"))
 # whose model never emits any is structurally unable to reach them, and a drive looks
 # clean because nothing it can produce is the shape under test.
 REASONING = os.environ.get("FAKE_REASONING", "") not in ("", "0")
+# A tool call and the result answering it can be reclaimed in two ways: removed outright,
+# or replaced by a small placeholder that keeps the result present. Which one is correct
+# depends on the messages either side -- the placeholder exists to stop two thinking-
+# bearing replies from ending up adjacent.
+#
+# If every reply carried thinking, every reclaim would need the placeholder, and a rule
+# that used it unconditionally would be indistinguishable from one that chose. Emitting
+# thinking on alternate replies puts both cases in one session, so a run can show the
+# placeholder appearing where it is needed and outright removal where it is not.
+REASONING_ALTERNATE = os.environ.get("FAKE_REASONING_ALTERNATE", "") not in ("", "0")
+
+
+def reasoning_on(turn):
+    """Whether this reply leads with a thinking block."""
+    if REASONING_ALTERNATE:
+        return turn % 2 == 0
+    return REASONING
 
 
 def reasoning_block(turn):
@@ -353,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
             # result leaves this message directly against the following assistant one,
             # both carrying thinking -- which the provider refuses.
             index = 0
-            if REASONING:
+            if reasoning_on(turn):
                 for event in reasoning_block(turn):
                     w.write(event)
                 index = 1
@@ -376,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         index = 0
-        if REASONING:
+        if reasoning_on(turn):
             for event in reasoning_block(turn):
                 w.write(event)
             index = 1
