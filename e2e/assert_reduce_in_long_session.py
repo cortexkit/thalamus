@@ -67,7 +67,7 @@ def forwarded_paths(since):
     """Forwarded request bodies from this run, newest last."""
     import glob
 
-    paths = sorted(glob.glob(os.path.join(FORWARDED, "*-fwd-body*")))
+    paths = sorted(glob.glob(os.path.join(FORWARDED, "*-fwd-body")))
     return [p for p in paths if exchange_of(p) >= since]
 
 
@@ -120,7 +120,7 @@ def live_tags(path):
 def newest_exchange():
     import glob
 
-    paths = glob.glob(os.path.join(FORWARDED, "*-fwd-body*"))
+    paths = glob.glob(os.path.join(FORWARDED, "*-fwd-body"))
     return max((exchange_of(p) for p in paths), default=-1)
 
 

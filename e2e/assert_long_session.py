@@ -29,7 +29,7 @@ from assert_compartments import compartments_in, exchange_of, session_of  # noqa
 
 
 def newest_exchange(captures):
-    seen = [exchange_of(f) for f in glob.glob(os.path.join(captures, "*fwd-body*"))]
+    seen = [exchange_of(f) for f in glob.glob(os.path.join(captures, "*-fwd-body"))]
     return max(seen) if seen else -1
 
 
@@ -80,7 +80,7 @@ def main():
             return 2
 
     passes = []
-    for path in sorted(glob.glob(os.path.join(args.captures, "*fwd-body*")), key=exchange_of):
+    for path in sorted(glob.glob(os.path.join(args.captures, "*-fwd-body")), key=exchange_of):
         if exchange_of(path) < since:
             continue
         found = compartments_in(path)

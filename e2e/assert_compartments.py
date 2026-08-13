@@ -94,8 +94,14 @@ def main():
     )
     args = ap.parse_args()
 
+    # Exactly "-fwd-body", not a prefix match. A body the provider refused is renamed to
+    # "-fwd-body-rejected", and a trailing wildcard picks it up as though it had been
+    # served. Those bytes never reached the model, so counting them credits the run with
+    # a fold that did not happen -- and the refused body on hand carries six compartments,
+    # so this is not a theoretical difference. It can also satisfy --min-folds, which is
+    # the guard that exists to stop a run that never folded from passing vacuously.
     files = sorted(
-        (f for f in glob.glob(os.path.join(args.captures, "*fwd-body*"))
+        (f for f in glob.glob(os.path.join(args.captures, "*-fwd-body"))
          if exchange_of(f) >= args.since),
         key=exchange_of,
     )
