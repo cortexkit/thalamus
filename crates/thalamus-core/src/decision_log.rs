@@ -11,6 +11,15 @@
 //!   a slow disk costs log rows, never request time.
 //! - The writer rotates the file at a size cap (keeping one prior segment), so the
 //!   on-disk footprint is bounded regardless of session length.
+//! - Rows the writer accepts and then cannot place on disk are counted separately from
+//!   the ones the channel refused, and both are published on `proxy.status`
+//!   (`decision_log_dropped_rows`, `decision_log_write_failures`). Backpressure is a
+//!   load signal; a failing write means the file stopped being writable, and without a
+//!   count that is indistinguishable from a gateway serving no turns.
+//!
+//! The log lives under the state directory, which defaults beneath the data home rather
+//! than the temp directory: macOS cleans the latter on a schedule, including underneath a
+//! running process, and this file is opened once and never reopened.
 //! - A per-conversation consecutive-degrade counter is tracked (reset on a healthy
 //!   outcome) so a persistent-degrade alarm can read it. A degrade streak means this
 //!   gateway has stopped reclaiming for that conversation; the harness compacts itself
