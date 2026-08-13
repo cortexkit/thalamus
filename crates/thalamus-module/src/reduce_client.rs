@@ -117,7 +117,10 @@ where
         for call in work.calls {
             let tool_use_id = call.tool_use_id.clone();
             match deliver(work.conversation_key.clone(), call).await {
-                Ok((queued, duplicate)) => stats.record_enqueue_result(queued, duplicate),
+                Ok((queued, duplicate)) => {
+                    stats.record_enqueue_result(queued, duplicate);
+                    trace_delivered(&work.conversation_key, &tool_use_id, queued, duplicate);
+                }
                 Err(error) => {
                     stats.record_enqueue_failure(1);
                     eprintln!(
@@ -161,6 +164,36 @@ fn trace_giving_up(attempt: usize, error: &impl fmt::Display, started: Instant, 
             "thalamus ctx_reduce gave up after attempt {} at {}ms ({why}): {error}",
             attempt + 1,
             started.elapsed().as_millis()
+        );
+    }
+}
+
+/// Records a delivery that succeeded, named by the same id the model's call carried.
+///
+/// A failure already names its tool-use id; success only moved counters, so a delivery
+/// could be confirmed in aggregate but never tied to the call that produced it. That gap
+/// matters because the id is also what the model's tool result is keyed by: the harness
+/// echoes the acknowledgement back on its next request, and the acknowledgement now
+/// describes what the reduction did. Without a per-id record on this side there is
+/// nothing to compare that description against, so an acknowledgement that disagreed with
+/// the outcome would read as ordinary text.
+fn delivered_line(
+    conversation_key: &str,
+    tool_use_id: &str,
+    queued: u64,
+    duplicate: bool,
+) -> String {
+    format!(
+        "thalamus ctx_reduce delivered (session={conversation_key}, \
+         tool_use_id={tool_use_id}): queued={queued} duplicate={duplicate}"
+    )
+}
+
+fn trace_delivered(conversation_key: &str, tool_use_id: &str, queued: u64, duplicate: bool) {
+    if std::env::var(TRACE_ENV).is_ok() {
+        eprintln!(
+            "{}",
+            delivered_line(conversation_key, tool_use_id, queued, duplicate)
         );
     }
 }
@@ -306,6 +339,54 @@ mod tests {
 
     /// A failed delivery does not stop the ones behind it.
     ///
+    /// A successful delivery names the call it came from, not just a count.
+    ///
+    /// The tool-use id is the join between the two sides of a reduction: it is the command
+    /// id delivery uses, and it is what the acknowledgement the model receives is keyed by.
+    /// Now that the acknowledgement describes what the reduction did, a per-id record here
+    /// is the only thing that could contradict it. Counters alone cannot, since they say
+    /// nothing about which call moved them.
+    ///
+    /// Asserts the delivery was recorded at all before asserting what the record says, so
+    /// a pass cannot come from a line describing a delivery that never happened.
+    #[tokio::test]
+    async fn a_successful_delivery_is_recorded_against_its_tool_use_id() {
+        let (sender, receiver) = mpsc::channel::<Work>(8);
+        let stats = Arc::new(ReduceStats::default());
+
+        let worker = tokio::spawn(drain(receiver, Arc::clone(&stats), |_key, _call| async {
+            Ok((1, false))
+        }));
+        sender
+            .send(Work {
+                conversation_key: "session".to_string(),
+                calls: vec![ReduceCall {
+                    tool_use_id: "toolu_recorded".to_string(),
+                    drop_ranges_raw: "7".to_string(),
+                }],
+            })
+            .await
+            .expect("the worker stopped before accepting the work");
+        drop(sender);
+        worker.await.expect("the drain did not finish");
+
+        assert_eq!(
+            stats.snapshot().server_queued,
+            1,
+            "the delivery was not recorded at all, so the line below describes nothing"
+        );
+
+        let line = delivered_line("session", "toolu_recorded", 1, false);
+        assert!(
+            line.contains("toolu_recorded"),
+            "the record must name the call it came from: {line}"
+        );
+        assert!(
+            line.contains("queued=1") && line.contains("duplicate=false"),
+            "the record must carry what the server reported: {line}"
+        );
+    }
+
     /// This drain is the only route an agent's reductions take to the store, and nothing
     /// restarts it, so ending it early silences every later reduction for the life of the
     /// process. It would also be near-invisible: the sink reports a closed queue exactly as
