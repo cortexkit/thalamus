@@ -43,10 +43,14 @@ for peer in MC_REV SUBC_REV BROCA_REV COMMONS_REV; do
   fi
 done
 
+# The pins expand through a guard because macOS ships bash 3.2, where "${arr[@]}" on an
+# EMPTY array counts as unbound under set -u and kills the build before docker runs.
+# Pinning a peer fills the array and hides it, so the path that breaks is the ordinary
+# one: a build with nothing pinned.
 DOCKER_BUILDKIT=1 docker build \
   --secret "id=gh_token,src=$token" \
   --build-arg "THALAMUS_REV=$rev" \
-  "${peer_pins[@]}" \
+  ${peer_pins[@]+"${peer_pins[@]}"} \
   -f "$HERE/Dockerfile" -t "$TAG" "$REPO"
 
 echo "built $TAG at ${rev:0:8}"
