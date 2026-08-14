@@ -847,6 +847,7 @@ impl StatusView {
                     "raw_retries": s.raw_retries(),
                     "last_raw_retry_status": s.last_raw_retry_status(),
                     "refusals": s.refusals(),
+                    "upstream_429": s.upstream_429(),
                 })
             }),
             "deadline_trips": self.deadline_stats.lock().ok().and_then(|g| g.clone()).map(|s| {

@@ -147,6 +147,20 @@ pub struct TransformStats {
     /// transform failed, while this says a user was told so. A gap between them means a
     /// degrade reached the provider by some path that does not refuse.
     refusals: AtomicU64,
+    /// Upstream 429s, whatever their cause.
+    ///
+    /// A 429 is usually the account being throttled, and this gateway forwards it
+    /// untouched. It is also how the provider answers a request whose system blocks do
+    /// not look the way the harness sends them -- and this gateway edits those blocks,
+    /// so the count is worth having where a deploy can be seen next to it. A build that
+    /// starts drawing 429s on traffic that was fine before is the signal; the refusal is
+    /// deterministic rather than occasional, so it shows up as a burst, not a trickle.
+    ///
+    /// Only the total, deliberately. Header shape looks like it should separate the two
+    /// causes and does not: of 193 real 429s here, 31 arrived with no rate-limit headers
+    /// and every one of them carried an ordinary rate_limit_error. A split field would
+    /// have implied a distinction the evidence does not support.
+    upstream_429: AtomicU64,
 }
 
 impl TransformStats {
@@ -198,6 +212,15 @@ impl TransformStats {
     /// Record a turn refused rather than served with the harness's own array.
     pub fn record_refusal(&self) {
         self.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that the provider answered a forwarded request with 429.
+    pub fn record_upstream_429(&self) {
+        self.upstream_429.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn upstream_429(&self) -> u64 {
+        self.upstream_429.load(Ordering::Relaxed)
     }
 
     pub fn refusals(&self) -> u64 {

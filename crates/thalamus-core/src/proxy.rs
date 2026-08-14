@@ -1008,6 +1008,16 @@ async fn forward(
         return Ok(transform_unavailable("rewritten body rejected upstream"));
     }
 
+    // Counted rather than acted on: a 429 is the provider's answer to give the harness,
+    // and it is also how a request gets refused for the shape of its system blocks, which
+    // this gateway rewrites. Neither the headers nor the error body separate those two
+    // causes here, so the count is the whole signal -- read next to a deploy, not alone.
+    if status == 429 {
+        if let Some(pipeline) = pipeline.as_ref() {
+            pipeline.stats().record_upstream_429();
+        }
+    }
+
     // The provider has accepted request headers (and any required raw retry) in the
     // same order as row-version admission. Response bodies stream without the gate.
     drop(lineage_send_permit);
