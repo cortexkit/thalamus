@@ -160,3 +160,13 @@ jobs:
       - name: One-shot slot classification
         if: ${{ !cancelled() }}
         run: python3 probes/latch_audit.py
+
+      # The two test steps above have a gap between them exactly one thing wide: the
+      # first skips ignored tests, the second runs them but only under tests/. A test
+      # marked ignored inside lib or bins therefore runs in neither, and the
+      # --run-ignored=all above makes it look otherwise. The probe refuses one that is
+      # not a known corpus replay, so a test parked as ignored for an ordinary reason
+      # has to be moved or declared instead of quietly reporting nothing forever.
+      - name: Ignored unit tests have somewhere to run
+        if: ${{ !cancelled() }}
+        run: python3 probes/ignored_unit_tests.py

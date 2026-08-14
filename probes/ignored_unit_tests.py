@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Refuse an ignored unit test, because CI has nowhere to run one.
+
+The workspace verifies itself with two commands, and between them is a gap the
+shape of exactly one thing:
+
+    cargo test --workspace --lib --bins        unit tests, ignored ones SKIPPED
+    cargo nextest run -E 'kind(test)' --run-ignored=all    tests/ only
+
+The first skips anything marked ignored. The second runs ignored tests, but
+`kind(test)` selects integration targets under tests/ and never lib or bins. So
+a test marked ignored inside lib or bins is run by NEITHER command, and the
+`--run-ignored=all` sitting in plain view makes it look covered.
+
+Every such test in this workspace today is deliberate: each replays a capture
+corpus that only the development machine holds, and each fails loudly when its
+directory is absent rather than passing vacuously. Their names are listed below.
+They are not the problem. The problem is the next one, added for an ordinary
+reason -- a slow test, a flaky one, one parked mid-refactor -- which will report
+nothing forever while appearing to be part of the suite.
+
+So this refuses any ignored lib or bins test that is not on the list, and says
+what to do instead. Adding a name here is a deliberate act with a reason
+attached, which is the point: the trap is not that these tests exist, it is that
+nothing announces when one joins them.
+
+Exit codes:
+    0  every ignored unit test is a known corpus replay
+    1  an unlisted ignored unit test exists, so it runs nowhere
+    2  the check could not run, or could not prove itself able to see anything
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+# Ignored lib/bins tests that are known to need the local capture corpus. Each
+# reads a directory named by an environment variable and fails when it is
+# absent, so none can pass without the evidence it claims to check.
+CORPUS_REPLAYS = {
+    "thalamus-core reduce_intercept::tests::replay_captured_anthropic_response_is_semantically_complete",
+    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::rebuild_forwarded_body_from_request_and_response",
+    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_anchor_layout_holds_on_every_real_capture",
+    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_pre_u0_defer_is_byte_identical_under_full_array_apply",
+    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_real_captures_emit_module_reqs_and_verify_u0_determinism",
+    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_real_transform_responses_verify_u0_rendering",
+    "thalamus-module::bin/ck-thalamus subc_transform::tests::plan_outcome_over_real_mc_response",
+}
+
+
+def listed(run_ignored: str) -> set[str]:
+    """Names of lib/bins tests under one ignored-selection mode."""
+    result = subprocess.run(
+        [
+            "cargo",
+            "nextest",
+            "list",
+            "--workspace",
+            "--lib",
+            "--bins",
+            f"--run-ignored={run_ignored}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(f"cargo nextest list failed:\n{result.stderr.strip()[:400]}", file=sys.stderr)
+        sys.exit(2)
+    # One fully qualified name per line, already in the form a filter accepts.
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def main() -> int:
+    ignored = listed("ignored-only")
+    every = listed("all")
+
+    # A filter returning nothing must be shown capable of returning something,
+    # or an empty result reads as a clean workspace when it may mean the list
+    # command changed shape and nothing was examined at all.
+    if not every:
+        print(
+            "no lib/bins tests found at all, so this check cannot see anything -- "
+            "the listing command or its output format has changed",
+            file=sys.stderr,
+        )
+        return 2
+
+    unlisted = sorted(ignored - CORPUS_REPLAYS)
+    departed = sorted(CORPUS_REPLAYS - ignored)
+
+    for name in departed:
+        print(f"  NOTE     {name}\n           no longer ignored; drop it from CORPUS_REPLAYS")
+
+    if not unlisted:
+        print(
+            f"checked {len(every)} unit tests: "
+            f"{len(ignored)} ignored, all known corpus replays"
+        )
+        return 0
+
+    for name in unlisted:
+        print(f"  RUNS NOWHERE  {name}")
+    print(
+        "\nAn ignored test in lib or bins is skipped by `cargo test --lib --bins` and\n"
+        "excluded from `nextest -E 'kind(test)'`, so CI never runs it.\n"
+        "\n"
+        "Move it to tests/ , where --run-ignored=all does run it. If it genuinely needs\n"
+        "the local capture corpus, add it to CORPUS_REPLAYS in this file with the\n"
+        "environment variable it reads."
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
