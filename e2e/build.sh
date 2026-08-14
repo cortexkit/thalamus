@@ -50,6 +50,7 @@ done
 DOCKER_BUILDKIT=1 docker build \
   --secret "id=gh_token,src=$token" \
   --build-arg "THALAMUS_REV=$rev" \
+  ${MC_FEATURES:+--build-arg "MC_FEATURES=$MC_FEATURES"} \
   ${peer_pins[@]+"${peer_pins[@]}"} \
   -f "$HERE/Dockerfile" -t "$TAG" "$REPO"
 

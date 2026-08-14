@@ -41,6 +41,14 @@ ARG COMMONS_REV=master
 ARG BROCA_REV=master
 ARG MC_REV=master
 ARG THALAMUS_REV=master
+# Extra cargo features for magic-context. Empty by default.
+#
+# Some behaviour only happens under conditions a driven conversation cannot reach in this
+# container -- a session would have to accumulate far more reclaimable history than the
+# harness keeps before compacting itself. Those conditions are induced instead by switches
+# compiled in behind a feature, so a build that does not ask for the feature has no path
+# to them at all. Leaving this empty produces the ordinary image.
+ARG MC_FEATURES=
 
 # Side by side under one parent, because magic-context resolves commons and subconscious
 # through `../` path dependencies rather than by revision. Its checkout layout is part of
@@ -73,6 +81,7 @@ RUN --mount=type=secret,id=gh_token \
  && cargo build --release --manifest-path thalamus/Cargo.toml --bin ck-thalamus \
  && cargo build --release --manifest-path thalamus/Cargo.toml --example subc-query \
  && cargo build --release --manifest-path magic-context/Cargo.toml \
+     ${MC_FEATURES:+--features ${MC_FEATURES}} \
  && cargo build --release --manifest-path broca/Cargo.toml
 
 
