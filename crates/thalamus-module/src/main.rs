@@ -357,6 +357,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // in different places while looking correct from either side.
     let compaction_observations = CompactionObservations::new();
     let proxy_state = ProxyState {
+        channel2_ledger: Default::default(),
         client: build_upstream_client(&upstream),
         upstream,
         capture: capture.clone(),

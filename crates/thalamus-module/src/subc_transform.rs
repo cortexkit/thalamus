@@ -175,6 +175,13 @@ struct TransformRequest<'a> {
     /// contract produced it.
     #[serde(skip_serializing_if = "Option::is_none")]
     geometry: Option<WireGeometry>,
+    /// The notice this gateway delivered on the previous pass for this conversation.
+    ///
+    /// Sent only after that pass reached the provider, so a refused or fenced pass never
+    /// reports a delivery -- the one failure the module's re-serve cannot repair. Absent
+    /// means nothing is waiting, and the module keeps serving whatever it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel2_delivered_id: Option<String>,
     /// The conversation this request's history replaced, when it replaced one.
     ///
     /// Flattened so an ordinary turn sends no descent fields at all rather than a nest
@@ -214,6 +221,14 @@ struct WireUsage {
 /// resolution, so the consumer reads one shape no matter which harness sent the request.
 /// The values are resolved here because they follow the request's headers rather than
 /// its model id.
+/// A context-pressure notice on the response, for the gateway to write into the request
+/// it is about to forward.
+#[derive(Debug, Clone, Deserialize)]
+struct WireChannel2Directive {
+    text: String,
+    directive_id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct WireGeometry {
     usable_soft: u64,
@@ -226,6 +241,9 @@ struct WireGeometry {
 #[derive(Debug, Clone, Deserialize)]
 struct TransformResponse {
     status: String,
+    /// A pressure notice for the gateway to deliver, when the module wants one shown.
+    #[serde(default)]
+    channel2_directive: Option<WireChannel2Directive>,
     #[serde(default)]
     full_array_fingerprint: Option<String>,
     #[serde(default)]
@@ -891,6 +909,7 @@ impl Transform for SubcTransform {
         // A pre-lineage failure reports the current key when it can be read without
         // mutating lineage. Exact effect scope remains absent until atomic resolution.
         let degrade = |outcome: TransformOutcome| TransformResult {
+            channel2_directive: None,
             conversation_key: self
                 .mids
                 .current_conversation_key(&input.session_id, agent_id)
@@ -1046,6 +1065,14 @@ impl Transform for SubcTransform {
                     current_total_input_tokens: u.current_total_input_tokens,
                     context_limit_tokens: u.context_limit_tokens,
                 }),
+                // Read here rather than at delivery, because delivery is only certain once
+                // the pass carrying it has reached the provider -- which happens after this
+                // request is built. Taking also clears it, so one delivery is claimed once;
+                // if this pass never arrives the module simply re-serves the notice.
+                channel2_delivered_id: input
+                    .channel2_ledger
+                    .as_ref()
+                    .and_then(|ledger| ledger.take_pending_report(&key)),
                 geometry: Some(WireGeometry {
                     usable_soft: input.geometry.usable_soft,
                     usable_hard: input.geometry.usable_hard,
@@ -1057,6 +1084,7 @@ impl Transform for SubcTransform {
                 Ok(b) => b,
                 Err(e) => {
                     return TransformResult {
+                        channel2_directive: None,
                         outcome: TransformOutcome::RawOnlyFence(format!(
                             "encode transform request envelope: {e}"
                         )),
@@ -1086,6 +1114,7 @@ impl Transform for SubcTransform {
             let (budget, is_emergency) = self.attempt_budget(usage);
             let attempt_deadline = Instant::now() + budget;
             let absolute_timeout = |stage| TransformResult {
+                channel2_directive: None,
                 outcome: absolute_deadline_outcome(
                     stage,
                     budget,
@@ -1118,6 +1147,7 @@ impl Transform for SubcTransform {
                     Ok(bytes) => bytes,
                     Err(outcome) => {
                         return TransformResult {
+                            channel2_directive: None,
                             outcome,
                             conversation_key: Some(key.clone()),
                             resolved_conversation_key: Some(key),
@@ -1138,6 +1168,7 @@ impl Transform for SubcTransform {
                 Ok(r) => r,
                 Err(e) => {
                     return TransformResult {
+                        channel2_directive: None,
                         outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
                         conversation_key: Some(key.clone()),
                         resolved_conversation_key: Some(key),
@@ -1187,6 +1218,7 @@ impl Transform for SubcTransform {
                     Ok(metadata) => metadata,
                     Err(reason) => {
                         return TransformResult {
+                            channel2_directive: None,
                             outcome: TransformOutcome::RawOnlyFence(reason),
                             conversation_key: Some(key.clone()),
                             resolved_conversation_key: Some(key),
@@ -1215,6 +1247,7 @@ impl Transform for SubcTransform {
                     Ok(admission) => admission,
                     Err(outcome) => {
                         return TransformResult {
+                            channel2_directive: None,
                             outcome,
                             conversation_key: Some(key.clone()),
                             resolved_conversation_key: Some(key),
@@ -1227,6 +1260,7 @@ impl Transform for SubcTransform {
                 };
                 if let RowVersionObservation::Stale { max_seen } = observation {
                     return TransformResult {
+                        channel2_directive: None,
                         outcome: TransformOutcome::RawOnlyFence(format!(
                             "stale transform row_version {version} below process max {max_seen}"
                         )),
@@ -1247,6 +1281,17 @@ impl Transform for SubcTransform {
                 return absolute_timeout("row-version admission");
             }
 
+            // Lifted before the response is consumed below. Carried out of the transform
+            // rather than acted on here: whether the notice is written into the request
+            // depends on the outbound bytes, which this layer does not hold.
+            let channel2_directive =
+                resp.channel2_directive
+                    .as_ref()
+                    .map(|d| thalamus_core::Channel2Directive {
+                        text: d.text.clone(),
+                        directive_id: d.directive_id.clone(),
+                    });
+
             let outcome = plan_outcome(
                 &input.body,
                 &conversation,
@@ -1261,6 +1306,7 @@ impl Transform for SubcTransform {
                 return absolute_timeout("local response rendering");
             }
             TransformResult {
+                channel2_directive,
                 outcome,
                 conversation_key: Some(key.clone()),
                 resolved_conversation_key: Some(key),
@@ -1793,6 +1839,7 @@ mod tests {
             }),
             instance_token: Some(instance_token),
             instance_map: None,
+            channel2_ledger: None,
             geometry: thalamus_core::proxy::geometry_for_request(
                 thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
                 &[],
@@ -1881,6 +1928,7 @@ mod tests {
             }),
             instance_token: Some("instance".into()),
             instance_map: None,
+            channel2_ledger: None,
             geometry: thalamus_core::proxy::geometry_for_request(
                 thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
                 &[],
@@ -2347,6 +2395,7 @@ mod tests {
         row_version: Option<u64>,
     ) -> TransformResponse {
         TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: None,
             coverage_ordinal: None,
@@ -2371,6 +2420,7 @@ mod tests {
     #[test]
     fn the_request_carries_both_ceilings_without_disturbing_the_band_denominator() {
         let request = TransformRequest {
+            channel2_delivered_id: None,
             kind: "transform",
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
@@ -2416,6 +2466,7 @@ mod tests {
 
     fn descent_request(descent: Option<WireDescent>) -> serde_json::Value {
         let request = TransformRequest {
+            channel2_delivered_id: None,
             kind: "transform",
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
@@ -2788,6 +2839,7 @@ mod tests {
             })
             .collect();
         let request = TransformRequest {
+            channel2_delivered_id: None,
             kind: "transform",
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
@@ -2808,6 +2860,7 @@ mod tests {
         assert!(wire.get("prev_response_completed_at_ms").is_none());
         assert!(wire.get("request_observed_at_ms").is_none());
         let timed = TransformRequest {
+            channel2_delivered_id: None,
             prev_response_completed_at_ms: Some(99),
             request_observed_at_ms: Some(100),
             ..request.clone()
@@ -2997,6 +3050,7 @@ mod tests {
         ] {
             let conversation = vec![text(Role::User, "raw", false)];
             let response = TransformResponse {
+                channel2_directive: None,
                 status: "ok".to_string(),
                 full_array_fingerprint: Some("fp".to_string()),
                 coverage_ordinal: None,
@@ -3064,6 +3118,7 @@ mod tests {
     fn healthy_no_coverage_response_applies_full_array() {
         let conversation = vec![text(Role::User, "raw", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: None,
@@ -3096,6 +3151,7 @@ mod tests {
     fn healthy_response_missing_fingerprint_echo_is_raw_only_fence() {
         let conversation = vec![text(Role::User, "a", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: None,
             coverage_ordinal: Some(0),
@@ -3128,6 +3184,7 @@ mod tests {
     fn healthy_response_must_echo_fingerprint_even_without_coverage() {
         let conversation = vec![text(Role::User, "a", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: None,
             coverage_ordinal: None,
@@ -3159,6 +3216,7 @@ mod tests {
     fn need_full_sync_is_response_integrity_fence() {
         let conversation = vec![text(Role::User, "a", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "need_full_sync".into(),
             full_array_fingerprint: None,
             coverage_ordinal: None,
@@ -3368,6 +3426,7 @@ mod tests {
             text(Role::Assistant, "old1", false),
         ];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: None,
@@ -3409,6 +3468,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(1),
@@ -3459,6 +3519,7 @@ mod tests {
             text(Role::User, "m4", false),
         ];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(3),
@@ -3498,6 +3559,7 @@ mod tests {
     fn a_response_counting_from_a_different_place_is_refused_by_name() {
         let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(55),
@@ -3547,6 +3609,7 @@ mod tests {
             text(Role::User, "m56", false),
         ];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(55),
@@ -3593,6 +3656,7 @@ mod tests {
             text(Role::User, "m4", false),
         ];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(1),
@@ -3635,6 +3699,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let matching = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(1),
@@ -3648,6 +3713,7 @@ mod tests {
             cache_ttl: None,
         };
         let mismatched = TransformResponse {
+            channel2_directive: None,
             boundary_id: Some("ccm-1#0".into()),
             ..matching.clone()
         };
@@ -3686,6 +3752,7 @@ mod tests {
     fn boundary_id_without_coverage_ordinal_is_raw_only_fence() {
         let conversation = vec![text(Role::User, "m0", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: None,
@@ -3742,6 +3809,7 @@ mod tests {
             request_stamp: None,
             instance_token: None,
             instance_map: None,
+            channel2_ledger: None,
             geometry: thalamus_core::proxy::geometry_for_request(
                 thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
                 &[],
@@ -3904,6 +3972,7 @@ mod tests {
             text(Role::User, "u1", false),      // verbatim tail
         ];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(1),
@@ -3952,6 +4021,7 @@ mod tests {
             text(Role::User, "u1", false),
         ];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(1),
@@ -3989,6 +4059,7 @@ mod tests {
         let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"user","content":"u1"}],"system":"s"}"#;
         let conversation = vec![text(Role::User, "u0", false), text(Role::User, "u1", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),
@@ -4023,6 +4094,7 @@ mod tests {
         let body = br#"{"messages":[{"role":"system","content":"wire-lead"},{"role":"user","content":"u0"},{"role":"user","content":"u1"}],"system":"s"}"#;
         let conversation = vec![text(Role::User, "u0", false), text(Role::User, "u1", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),
@@ -4103,6 +4175,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),
@@ -4147,6 +4220,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),
@@ -4193,6 +4267,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),
@@ -4240,6 +4315,7 @@ mod tests {
     fn ok_response_missing_ck_messages_is_raw_only_fence() {
         let conv = vec![text(Role::User, "m0", false)];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
             coverage_ordinal: Some(0),
@@ -4262,6 +4338,7 @@ mod tests {
     fn mc_tail_mutation_is_applied_by_full_array_renderer() {
         let conversation = vec![text(Role::User, "m0", false), text(Role::User, "m2", false)];
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),
@@ -4297,6 +4374,7 @@ mod tests {
     fn fingerprint_echo_mismatch_is_raw_only_fence() {
         let conv = vec![text(Role::User, "a", false)];
         let resp = TransformResponse {
+            channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("WRONG".into()),
             coverage_ordinal: Some(0),
@@ -4332,6 +4410,7 @@ mod tests {
             signature: None,
         };
         let response = TransformResponse {
+            channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
             coverage_ordinal: Some(0),

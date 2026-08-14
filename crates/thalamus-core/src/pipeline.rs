@@ -45,6 +45,8 @@ pub struct ForwardPlan {
     send_permit: Option<crate::LineageSendPermit>,
     /// Request-lifetime terminal guard begun immediately after exact-lineage resolution.
     lineage_request: Option<crate::LineageRequest>,
+    /// The pressure notice to write into these bytes before they are forwarded.
+    pub channel2_directive: Option<crate::Channel2Directive>,
 }
 
 impl ForwardPlan {
@@ -316,6 +318,7 @@ impl TransformPipeline {
         request_stamp: Option<crate::RequestStamp>,
         instance_token: Option<String>,
         instance_map: Option<crate::InstanceMap>,
+        channel2_ledger: Option<crate::Channel2Ledger>,
         geometry: crate::TransformGeometry,
     ) -> ForwardPlan {
         let TransformResult {
@@ -326,6 +329,7 @@ impl TransformPipeline {
             row_version,
             send_permit,
             lineage_request,
+            channel2_directive,
         } = self
             .transform
             .apply(&TransformInput {
@@ -340,6 +344,7 @@ impl TransformPipeline {
                 request_stamp,
                 instance_token,
                 instance_map,
+                channel2_ledger,
                 geometry,
             })
             .await;
@@ -368,6 +373,7 @@ impl TransformPipeline {
         };
 
         ForwardPlan {
+            channel2_directive,
             bytes,
             scope_key: conversation_key.unwrap_or_else(|| identity.session_id.clone()),
             resolved_scope_key: resolved_conversation_key,
@@ -407,6 +413,7 @@ mod tests {
         let raw = b"{\"messages\":[{\"role\":\"user\",\"content\":\"original\"}]}".to_vec();
 
         let mut plan = ForwardPlan {
+            channel2_directive: None,
             bytes: transformed.clone(),
             scope_key: "s1".to_string(),
             resolved_scope_key: Some("s1".to_string()),
@@ -504,6 +511,7 @@ mod tests {
                 None
             };
             TransformResult {
+                channel2_directive: None,
                 outcome: self.outcome.clone(),
                 conversation_key: Some("s1␟resolved".to_string()),
                 resolved_conversation_key: self.resolved.then(|| "s1␟resolved".to_string()),
@@ -546,6 +554,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
@@ -567,6 +576,7 @@ mod tests {
                 "0",
                 None,
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -603,6 +613,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
@@ -631,6 +642,7 @@ mod tests {
                 "fullhash",
                 Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME),
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -664,6 +676,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
@@ -688,6 +701,7 @@ mod tests {
                 "0",
                 None,
                 false,
+                None,
                 None,
                 None,
                 None,

@@ -369,6 +369,7 @@ fn replay_real_captures_emit_module_reqs_and_verify_u0_determinism() {
             messages,
             usage: None,
             geometry: None,
+            channel2_delivered_id: None,
             descent: None,
         };
         std::fs::write(

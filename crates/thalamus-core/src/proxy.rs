@@ -399,6 +399,8 @@ pub struct ProxyState {
     /// `ctx_*` tool call can resolve the human's active conversation. `None` when no
     /// transform is configured (the facade is only meaningful with compaction).
     pub instance_map: Option<InstanceMap>,
+    /// Where a delivered pressure notice waits until the next request reports it.
+    pub channel2_ledger: crate::Channel2Ledger,
     /// The context-window denominator for the usage fill signal. Defaults to
     /// [`DEFAULT_CONTEXT_LIMIT_TOKENS`]; set lower for a bounded fold-demonstration
     /// drive (scales the denominator, never the measured token count).
@@ -600,6 +602,26 @@ enum RequestBodyError {
     TooLarge { limit_bytes: usize },
     Timeout { timeout: Duration },
     Read(String),
+}
+
+/// Assemble the exact bytes bound for the provider: guidance, anchor, and any notice.
+///
+/// One function so the validity gate and the send can never be handed different bodies.
+/// The notice goes last because it is the only part whose absence is acceptable: if it
+/// cannot be placed the request is still correct, merely quieter.
+fn assemble_outbound(
+    body: &[u8],
+    guidance_block: Option<&[u8]>,
+    notice: Option<&crate::Channel2Directive>,
+) -> Vec<u8> {
+    let with_guidance = append_guidance_to_body(body, guidance_block);
+    let Some(notice) = notice else {
+        return with_guidance;
+    };
+    match crate::channel2::append_pressure_notice(&with_guidance, &notice.text) {
+        AppendOutcome::Appended(bytes) => bytes,
+        AppendOutcome::Skipped => with_guidance,
+    }
 }
 
 fn append_guidance_to_body(body: &[u8], guidance_block: Option<&[u8]>) -> Vec<u8> {
@@ -855,6 +877,7 @@ async fn forward(
                             request_stamp.clone(),
                             exact_instance_token.clone(),
                             state.instance_map.clone(),
+                            Some(state.channel2_ledger.clone()),
                             geometry_for_request(state.context_limit_tokens, &req_headers),
                         )
                         .await;
@@ -870,8 +893,11 @@ async fn forward(
                         no_reduce_guidance.clone()
                     };
                     if plan.is_rewritten() {
-                        let candidate =
-                            append_guidance_to_body(&plan.bytes, primary_guidance.block.as_deref());
+                        let candidate = assemble_outbound(
+                            &plan.bytes,
+                            primary_guidance.block.as_deref(),
+                            plan.channel2_directive.as_ref(),
+                        );
                         if let Err(error) = validate_anthropic_outbound(&candidate) {
                             plan.fence_to_raw(
                                 &body_bytes,
@@ -950,9 +976,12 @@ async fn forward(
     // Finalize the primary with its accepted request-local surface. Raw retry always
     // returns to no-reduce guidance, so a rejected rewrite cannot ask the model to call
     // a destructive tool whose response will not be intercepted.
-    forward_bytes = Bytes::from(append_guidance_to_body(
+    forward_bytes = Bytes::from(assemble_outbound(
         &forward_bytes,
         primary_guidance.block.as_deref(),
+        forward_plan
+            .as_ref()
+            .and_then(|plan| plan.channel2_directive.as_ref()),
     ));
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
@@ -1064,6 +1093,21 @@ async fn forward(
     if status == 429 {
         if let Some(pipeline) = pipeline.as_ref() {
             pipeline.stats().record_upstream_429();
+        }
+    }
+
+    // The one point where a notice is known to have been delivered: the provider has the
+    // request. Recorded here rather than where the notice was written, because everything
+    // between those two points can still refuse the pass -- and a notice reported delivered
+    // on a refused pass stops being re-served, which is the only way it can be lost.
+    if let Some(plan) = forward_plan.as_ref() {
+        if let (Some(directive), Some(key)) = (
+            plan.channel2_directive.as_ref(),
+            plan.resolved_scope_key.as_ref(),
+        ) {
+            state
+                .channel2_ledger
+                .record_delivered(key, &directive.directive_id);
         }
     }
 
@@ -1901,6 +1945,43 @@ mod tests {
 
     /// The two ceilings answer different questions, so a standard request must report
     /// two different numbers: fold here, and stop being sendable there.
+    /// The bytes the validity gate checks are the bytes that get sent, notice included.
+    ///
+    /// Two call sites build the outbound body -- one to check it, one to send it -- and a
+    /// notice added to only one of them would mean the gate passed a body the provider
+    /// never saw, or refused one it never got. Asserting they agree is the cheap way to
+    /// keep that impossible.
+    #[test]
+    fn the_checked_body_and_the_sent_body_are_assembled_the_same_way() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "system": [{ "type": "text", "text": "sys" }],
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }],
+        }))
+        .unwrap();
+        let notice = crate::Channel2Directive {
+            text: "reclaim some history".to_string(),
+            directive_id: "d-1".to_string(),
+        };
+
+        let with_notice = assemble_outbound(&body, None, Some(&notice));
+        let without = assemble_outbound(&body, None, None);
+
+        assert!(
+            String::from_utf8_lossy(&with_notice).contains("reclaim some history"),
+            "the notice must reach the assembled body"
+        );
+        assert!(
+            String::from_utf8_lossy(&with_notice).contains("<system-reminder>"),
+            "and must arrive dressed as the harness dresses its own"
+        );
+        assert!(
+            !String::from_utf8_lossy(&without).contains("reclaim some history"),
+            "a pass with no notice must be untouched, or the check above proves nothing"
+        );
+        validate_anthropic_outbound(&with_notice)
+            .expect("a delivered notice must leave the request valid");
+    }
+
     #[test]
     fn geometry_reports_the_fold_denominator_and_the_provider_wall_separately() {
         let g = geometry_for_request(DEFAULT_CONTEXT_LIMIT_TOKENS, &[]);
@@ -2138,6 +2219,7 @@ mod tests {
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
@@ -2217,6 +2299,7 @@ mod tests {
                     )
                 });
                 crate::TransformResult {
+                    channel2_directive: None,
                     outcome: crate::TransformOutcome::Passthrough,
                     conversation_key: Some("sess-timeout".into()),
                     resolved_conversation_key: Some("sess-timeout".into()),
@@ -2256,6 +2339,7 @@ mod tests {
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
@@ -2383,6 +2467,7 @@ mod tests {
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
                     .into_bytes();
                 TransformResult {
+                    channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-count".to_string()),
                     resolved_conversation_key: Some("sess-count".to_string()),
@@ -2426,6 +2511,7 @@ mod tests {
         let failure_dir = temp_capture_dir("count-tokens-passthrough");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
@@ -2550,6 +2636,7 @@ mod tests {
                 let (_, send_permit) = self.0.admit("sess-invalid", 1).await;
                 let invalid = br#"{"model":"m","messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]}"#.to_vec();
                 TransformResult {
+                    channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(invalid),
                     conversation_key: Some("sess-invalid".to_string()),
                     resolved_conversation_key: Some("sess-invalid".to_string()),
@@ -2570,6 +2657,7 @@ mod tests {
         let failure_dir = temp_capture_dir("invalid-rewrite-withheld");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
@@ -2853,6 +2941,7 @@ mod tests {
         impl Transform for Declines {
             async fn apply(&self, _input: &TransformInput) -> TransformResult {
                 TransformResult {
+                    channel2_directive: None,
                     outcome: TransformOutcome::Passthrough,
                     conversation_key: Some("sess-relay".to_string()),
                     resolved_conversation_key: Some("sess-relay".to_string()),
@@ -2875,6 +2964,7 @@ mod tests {
         impl Transform for Passthrough {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 TransformResult {
+                    channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compaction".to_string()),
                     resolved_conversation_key: Some("sess-compaction".to_string()),
@@ -3068,6 +3158,7 @@ mod tests {
     fn compaction_test_state(upstream_port: u16) -> ProxyState {
         let upstream = Upstream::http_loopback(upstream_port);
         ProxyState {
+            channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
@@ -3173,6 +3264,7 @@ mod tests {
         let failure_dir = temp_capture_dir("transcript-read-count");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
@@ -3300,6 +3392,7 @@ mod tests {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 TransformResult {
+                    channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compact".to_string()),
                     resolved_conversation_key: Some("sess-compact".to_string()),
@@ -3322,6 +3415,7 @@ mod tests {
         let failure_dir = temp_capture_dir("compaction-bypass");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
@@ -3529,6 +3623,7 @@ data: {"type":"message_stop"}
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
                     .into_bytes();
                 TransformResult {
+                    channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
                     resolved_conversation_key: Some("sess-retry".to_string()),
@@ -3559,6 +3654,7 @@ data: {"type":"message_stop"}
         let guidance = empty_guidance_slot();
         *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
             capture: CaptureSink::to_dir(&capture_dir),
@@ -3735,6 +3831,7 @@ data: {"type":"message_stop"}
         });
         let capture_dir = temp_capture_dir("accept-retry");
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(1),
             client: build_upstream_client(&Upstream::http_loopback(1)),
             capture: CaptureSink::to_dir(&capture_dir),
@@ -3890,6 +3987,7 @@ data: {"type":"message_stop"}
                 input: &crate::transform::TransformInput,
             ) -> crate::transform::TransformResult {
                 crate::transform::TransformResult {
+                    channel2_directive: None,
                     outcome: crate::transform::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-drift".to_string()),
                     resolved_conversation_key: Some("sess-drift".to_string()),
@@ -3930,6 +4028,7 @@ data: {"type":"message_stop"}
         let failure_dir = temp_capture_dir("unauthorized-cannot-arm");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),

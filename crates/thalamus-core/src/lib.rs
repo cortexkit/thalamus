@@ -24,6 +24,7 @@ pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
 pub mod channel2;
+pub mod channel2_ledger;
 pub mod compaction;
 pub mod compaction_observation;
 pub mod compaction_response;
@@ -55,6 +56,7 @@ pub use cache_probe::{
 };
 pub use canonical::canonical_json_bytes;
 pub use capture::CaptureSink;
+pub use channel2_ledger::Channel2Ledger;
 pub use conversation_key::{conversation_key, KEY_DELIM};
 pub use decision_log::{DecisionLog, DecisionRow};
 pub use deferred_command::{
@@ -106,7 +108,7 @@ pub use tool_surface::{
     authorized_ctx_reduce_tool, classify_ctx_reduce_tool, ReduceToolSurface, CTX_REDUCE_TOOL_NAME,
 };
 pub use transform::{
-    IdentityTransform, Transform, TransformGeometry, TransformInput, TransformOutcome,
-    TransformResult, TransformSurfaceState, TransformUsage,
+    Channel2Directive, IdentityTransform, Transform, TransformGeometry, TransformInput,
+    TransformOutcome, TransformResult, TransformSurfaceState, TransformUsage,
 };
 pub use usage_store::{UsageRecordCausality, UsageStore};

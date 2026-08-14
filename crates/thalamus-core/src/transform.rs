@@ -44,6 +44,20 @@ pub struct TransformGeometry {
     pub derivation: String,
 }
 
+/// A context-pressure notice the compaction module wants the model to see.
+///
+/// Carried on the response rather than in the served array, so the pass that computes it
+/// is not changed by computing it. The gateway writes the text into the request it is
+/// about to forward and, once that request has actually reached the provider, reports the
+/// id back so the module stops serving it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Channel2Directive {
+    /// Plain text. The gateway owns how it is dressed for its harness.
+    pub text: String,
+    /// Identifies this notice across re-serves, so reporting it twice settles it once.
+    pub directive_id: String,
+}
+
 /// A request as seen by the transform: the raw forwarded bytes plus the extracted
 /// compaction identity. The transform reads the body to decide a rewrite; the
 /// identity scopes the downstream route + any stored state. The identity fields
@@ -83,6 +97,8 @@ pub struct TransformInput {
     pub instance_token: Option<String>,
     /// Shared publish target for parent lineage resolution, when compaction is configured.
     pub instance_map: Option<crate::InstanceMap>,
+    /// Where a delivered pressure notice waits to be reported back.
+    pub channel2_ledger: Option<crate::Channel2Ledger>,
     /// The soft and hard ceilings this exact request is scheduled against.
     pub geometry: TransformGeometry,
 }
@@ -112,6 +128,8 @@ pub struct TransformResult {
     /// Terminal ownership begun at exact-lineage resolution and carried into the response tee.
     #[doc(hidden)]
     pub lineage_request: Option<crate::LineageRequest>,
+    /// A pressure notice to write into the request this result is for.
+    pub channel2_directive: Option<Channel2Directive>,
 }
 
 /// The transform's exact request-local reduce-surface output state.
@@ -204,6 +222,7 @@ impl Transform for IdentityTransform {
         // The identity transform resolves no lineage: the pipeline falls back to the
         // bare session-id key (backward-compatible).
         TransformResult {
+            channel2_directive: None,
             outcome: TransformOutcome::Passthrough,
             conversation_key: None,
             resolved_conversation_key: None,
@@ -235,6 +254,7 @@ mod tests {
                 request_stamp: None,
                 instance_token: None,
                 instance_map: None,
+                channel2_ledger: None,
                 geometry: crate::proxy::geometry_for_request(
                     crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
                     &[],
