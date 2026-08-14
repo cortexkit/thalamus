@@ -207,6 +207,16 @@ pub fn consolidate_system_anchor(body: &[u8]) -> AppendOutcome {
         return AppendOutcome::Skipped; // nothing to consolidate
     };
 
+    // The marker belongs at the end of the run of blocks whose bytes repeat unchanged from
+    // one request to the next, which is not the same thing as the end of the array -- today
+    // they coincide only because every block in it repeats unchanged.
+    //
+    // They stop coinciding as soon as a block whose bytes differ per request is appended
+    // after the guidance. The provider reuses its cached work only up to the first byte
+    // that differs, so marking that block would leave every stable block ahead of the mark
+    // and charge for all of them again on every request. Anything appending a per-request
+    // block here has to tell this function where the repeating run ends rather than letting
+    // it mark the end of the array.
     let Some(last) = blocks.last_mut().and_then(serde_json::Value::as_object_mut) else {
         return AppendOutcome::Skipped;
     };
