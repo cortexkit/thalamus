@@ -255,6 +255,58 @@ pub fn consolidated_system_marker_count(body: &[u8]) -> Option<usize> {
     Some(total - system_now + system_now.min(1))
 }
 
+/// Byte offset just past the JSON value starting at `from`, or `None` if malformed.
+pub(crate) fn skip_one_value(body: &[u8], from: usize) -> Option<usize> {
+    let mut s = Scan {
+        bytes: body,
+        pos: from,
+    };
+    s.skip_value()?;
+    Some(s.pos)
+}
+
+/// Locate the byte offset where `key`'s VALUE begins inside the JSON object starting at
+/// `from`, or `None` if the object is malformed or has no such key.
+///
+/// Shared with the notice-delivery path so both walk objects the same way. The scan is
+/// escape-aware, so a brace or bracket inside a string value cannot move the walk.
+pub(crate) fn locate_object_value(body: &[u8], from: usize, key: &str) -> Option<usize> {
+    let mut s = Scan {
+        bytes: body,
+        pos: from,
+    };
+    s.skip_ws();
+    if s.byte()? != b'{' {
+        return None;
+    }
+    s.pos += 1;
+    loop {
+        s.skip_ws();
+        match s.byte()? {
+            b'}' => return None, // end of object, key absent
+            b'"' => {}
+            _ => return None, // malformed -- fail-safe skip
+        }
+        let found = s.read_string()?;
+        s.skip_ws();
+        if s.byte()? != b':' {
+            return None;
+        }
+        s.pos += 1;
+        s.skip_ws();
+        if found == key {
+            return Some(s.pos);
+        }
+        s.skip_value()?;
+        s.skip_ws();
+        match s.byte()? {
+            b',' => s.pos += 1,
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+}
+
 /// Locate the byte offset of the `[` opening the top-level `system` array, or `None`
 /// when `system` is absent / not an array / the body is not a top-level object.
 fn locate_system_array_open(body: &[u8]) -> Option<usize> {
@@ -303,7 +355,7 @@ fn locate_system_array_open(body: &[u8]) -> Option<usize> {
 /// Given the offset of the `[` opening an array, return the offset of its matching
 /// close `]`, scanning as a balanced container that respects strings/escapes so
 /// brackets inside string values never affect depth. `None` if unbalanced.
-fn locate_array_close(body: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn locate_array_close(body: &[u8], open: usize) -> Option<usize> {
     let mut s = Scan {
         bytes: body,
         pos: open,
@@ -315,7 +367,7 @@ fn locate_array_close(body: &[u8], open: usize) -> Option<usize> {
 }
 
 /// A minimal escape-aware JSON byte scanner (see the tracked-cleanup note above).
-struct Scan<'a> {
+pub(crate) struct Scan<'a> {
     bytes: &'a [u8],
     pos: usize,
 }

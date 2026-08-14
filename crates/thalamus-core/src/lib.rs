@@ -17,10 +17,13 @@
 //!   project_root scope) for the downstream route binding.
 //! - [`transform`] the transform boundary (rewrite / passthrough / unavailable)
 //!   that the compaction transform wires into; ships the identity impl.
+//! - [`channel2`] write a context-pressure notice into the request bound for the
+//!   provider, without disturbing the bytes around it.
 
 pub mod cache_probe;
 pub mod canonical;
 pub mod capture;
+pub mod channel2;
 pub mod compaction;
 pub mod compaction_observation;
 pub mod compaction_response;
