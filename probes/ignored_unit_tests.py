@@ -32,8 +32,17 @@ Exit codes:
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
+
+# nextest colourises test names when it believes something is watching, and it
+# believes that on CI even though the output is piped. The escapes land inside
+# the name, so a literal comparison matches nothing and every known test reads
+# as newly unlisted and newly departed at once -- which is how this first ran.
+# Asking it not to colourise is the fix; stripping as well covers a version that
+# colourises anyway, since the failure is silent in the direction of alarm.
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 # Ignored lib/bins tests that are known to need the local capture corpus. Each
 # reads a directory named by an environment variable and fails when it is
@@ -59,6 +68,8 @@ def listed(run_ignored: str) -> set[str]:
             "--workspace",
             "--lib",
             "--bins",
+            "--color",
+            "never",
             f"--run-ignored={run_ignored}",
         ],
         capture_output=True,
@@ -68,7 +79,11 @@ def listed(run_ignored: str) -> set[str]:
         print(f"cargo nextest list failed:\n{result.stderr.strip()[:400]}", file=sys.stderr)
         sys.exit(2)
     # One fully qualified name per line, already in the form a filter accepts.
-    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    return {
+        stripped
+        for line in result.stdout.splitlines()
+        if (stripped := ANSI.sub("", line).strip())
+    }
 
 
 def main() -> int:
