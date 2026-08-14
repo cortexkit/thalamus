@@ -32,6 +32,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # when a compaction shortens the conversation the way a real provider's count does.
 USAGE_STEP = int(os.environ.get("FAKE_USAGE_STEP", "0"))
 INFLATE = float(os.environ.get("FAKE_USAGE_INFLATE", "0"))
+# How many bytes of prose each reply carries on top of its ordinary short answer.
+#
+# Inflating the REPORTED usage makes a session reach high fill in a few turns, but it puts
+# no bytes in the conversation -- so every rule reading reported fill fires while every
+# rule reading the REAL reclaimable tail sees an almost-empty session. A drive can run
+# forty passes at 86% fill with nothing to reclaim and read as "the condition has not
+# arrived yet" rather than "this harness cannot produce it".
+#
+# Tool results cannot substitute: the harness truncates large file reads and skips
+# re-reads, capping how fast they grow. A reply's own text is stored whole, so this is the
+# lever that moves the real tail.
+REPLY_PAD = int(os.environ.get("FAKE_REPLY_PAD", "0"))
+
+
+def pad_reply(text, turn):
+    """Grow a reply to REPLY_PAD bytes with content that differs between turns.
+
+    Distinct per turn on purpose: repeated text invites deduplication somewhere in the
+    chain, and the point is to occupy the tail the way a real conversation does.
+    """
+    if REPLY_PAD <= 0:
+        return text
+    filler = " ".join("note-%04d-%05d" % (turn, i) for i in range(REPLY_PAD // 16 + 1))
+    return "%s\n%s" % (text, filler[:REPLY_PAD])
 CEILING = int(os.environ.get("FAKE_USAGE_CEILING", "150000"))
 
 # Bytes per token, measured against a real provider's own counts on this traffic. Used
@@ -401,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "content_block": {"type": "text", "text": ""}}))
         w.write(sse("ping", {"type": "ping"}))
         w.write(sse("content_block_delta", {"type": "content_block_delta", "index": index,
-                                            "delta": {"type": "text_delta", "text": text}}))
+                                            "delta": {"type": "text_delta", "text": pad_reply(text, turn)}}))
         w.write(sse("content_block_stop", {"type": "content_block_stop", "index": index}))
         w.write(sse("message_delta", {"type": "message_delta",
                                       "delta": {"stop_reason": "end_turn", "stop_sequence": None},
