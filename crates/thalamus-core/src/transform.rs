@@ -17,6 +17,33 @@ pub struct TransformUsage {
     pub context_limit_tokens: u64,
 }
 
+/// The two ceilings a request is scheduled against, resolved per request.
+///
+/// One number cannot answer both questions. `usable_soft` is the denominator for
+/// deciding when to act, and is deliberately below the provider's window because the
+/// harness needs room to compact itself. `usable_hard` is where acting stops helping:
+/// past it the harness cannot assemble another turn and the conversation cannot be
+/// resumed. Two real forwards separate them -- one at 176k recovered on the next pass,
+/// one at 191k ended its session permanently, and both were above soft.
+///
+/// Resolved here rather than by the consumer because the geometry is a property of the
+/// REQUEST, not of the model: the same model id arrives with and without the beta token
+/// that changes its window, and only this side sees the headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformGeometry {
+    /// The denominator for scheduling: when folding should happen.
+    pub usable_soft: u64,
+    /// The provider wall: past this a turn cannot be assembled at all.
+    pub usable_hard: u64,
+    /// How the two numbers above were arrived at, in words.
+    ///
+    /// Carried so a band that fires at the wrong time can be traced to the rule that
+    /// produced its denominator without reading this source. Names the rule and its
+    /// inputs rather than a version, since a version tag only identifies the code that
+    /// was wrong, not what it believed.
+    pub derivation: String,
+}
+
 /// A request as seen by the transform: the raw forwarded bytes plus the extracted
 /// compaction identity. The transform reads the body to decide a rewrite; the
 /// identity scopes the downstream route + any stored state. The identity fields
@@ -56,6 +83,8 @@ pub struct TransformInput {
     pub instance_token: Option<String>,
     /// Shared publish target for parent lineage resolution, when compaction is configured.
     pub instance_map: Option<crate::InstanceMap>,
+    /// The soft and hard ceilings this exact request is scheduled against.
+    pub geometry: TransformGeometry,
 }
 
 /// The transform's forwarding decision and scope resolution. `conversation_key` is
@@ -206,6 +235,10 @@ mod tests {
                 request_stamp: None,
                 instance_token: None,
                 instance_map: None,
+                geometry: crate::proxy::geometry_for_request(
+                    crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+                    &[],
+                ),
             })
             .await;
         assert_eq!(result.outcome, TransformOutcome::Passthrough);

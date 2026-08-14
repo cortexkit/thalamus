@@ -166,6 +166,15 @@ struct TransformRequest<'a> {
     messages: Vec<WireMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<WireUsage>,
+    /// The two ceilings this request is scheduled against.
+    ///
+    /// Sent alongside `usage.context_limit_tokens` rather than replacing it: that field
+    /// still drives the consumer's bands, and this one only supplies the wall they had
+    /// no way to see. Keeping both for a deploy means a wrong derivation here can break
+    /// the wall or the bands, never both at once, so a fault points at which side of the
+    /// contract produced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geometry: Option<WireGeometry>,
     /// The conversation this request's history replaced, when it replaced one.
     ///
     /// Flattened so an ordinary turn sends no descent fields at all rather than a nest
@@ -197,6 +206,19 @@ struct WireDescent {
 struct WireUsage {
     current_total_input_tokens: u64,
     context_limit_tokens: u64,
+}
+
+/// Where this request should be folded, and where it can no longer be sent at all.
+///
+/// Every host that produces these requests fills this same structure from its own
+/// resolution, so the consumer reads one shape no matter which harness sent the request.
+/// The values are resolved here because they follow the request's headers rather than
+/// its model id.
+#[derive(Debug, Clone, Serialize)]
+struct WireGeometry {
+    usable_soft: u64,
+    usable_hard: u64,
+    derivation: String,
 }
 
 /// The v2 transform response (the fields thalamus reads; MC diagnostics are
@@ -1024,6 +1046,11 @@ impl Transform for SubcTransform {
                     current_total_input_tokens: u.current_total_input_tokens,
                     context_limit_tokens: u.context_limit_tokens,
                 }),
+                geometry: Some(WireGeometry {
+                    usable_soft: input.geometry.usable_soft,
+                    usable_hard: input.geometry.usable_hard,
+                    derivation: input.geometry.derivation.clone(),
+                }),
                 descent: descent.clone(),
             };
             let body = match serde_json::to_vec(&request) {
@@ -1766,6 +1793,10 @@ mod tests {
             }),
             instance_token: Some(instance_token),
             instance_map: None,
+            geometry: thalamus_core::proxy::geometry_for_request(
+                thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+                &[],
+            ),
         }
     }
 
@@ -1850,6 +1881,10 @@ mod tests {
             }),
             instance_token: Some("instance".into()),
             instance_map: None,
+            geometry: thalamus_core::proxy::geometry_for_request(
+                thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+                &[],
+            ),
         };
         assert!(atomic_command_bind(&input, 1).is_none());
 
@@ -2326,6 +2361,59 @@ mod tests {
         }
     }
 
+    /// The geometry reaches the wire as its own object, alongside the usage denominator
+    /// rather than in place of it.
+    ///
+    /// Both are asserted because they are consumed by different rules on the far side --
+    /// the bands still read the usage number, only the wall reads these. A change that
+    /// moved the denominator into geometry would leave the bands with nothing, and would
+    /// look correct in a test that only checked the new field arrived.
+    #[test]
+    fn the_request_carries_both_ceilings_without_disturbing_the_band_denominator() {
+        let request = TransformRequest {
+            kind: "transform",
+            v: 2,
+            serializer_profile: SERIALIZER_PROFILE,
+            session_id: "s1",
+            render_config: "rc".into(),
+            tool_present: false,
+            model_key: None,
+            prev_response_completed_at_ms: None,
+            request_observed_at_ms: None,
+            full_array_fingerprint: None,
+            messages: Vec::new(),
+            usage: Some(WireUsage {
+                current_total_input_tokens: 120_000,
+                context_limit_tokens: 167_000,
+            }),
+            geometry: Some(WireGeometry {
+                usable_soft: 167_000,
+                usable_hard: 200_000,
+                derivation: "test".into(),
+            }),
+            descent: None,
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+
+        assert_eq!(wire["geometry"]["usable_soft"], 167_000);
+        assert_eq!(wire["geometry"]["usable_hard"], 200_000);
+        assert_eq!(
+            wire["usage"]["context_limit_tokens"], 167_000,
+            "the band denominator must still be where the consumer reads it"
+        );
+    }
+
+    /// A request that resolves no geometry omits the key rather than sending nulls, so a
+    /// consumer that predates the field reads exactly what it read before.
+    #[test]
+    fn a_request_without_geometry_omits_the_key_entirely() {
+        let wire = descent_request(None);
+        assert!(
+            wire.get("geometry").is_none(),
+            "absent geometry must not appear at all: {wire}"
+        );
+    }
+
     fn descent_request(descent: Option<WireDescent>) -> serde_json::Value {
         let request = TransformRequest {
             kind: "transform",
@@ -2340,6 +2428,7 @@ mod tests {
             full_array_fingerprint: None,
             messages: Vec::new(),
             usage: None,
+            geometry: None,
             descent,
         };
         serde_json::to_value(&request).unwrap()
@@ -2711,6 +2800,7 @@ mod tests {
             full_array_fingerprint: None,
             messages,
             usage: None,
+            geometry: None,
             descent: None,
         };
         let bytes = serde_json::to_vec(&request).expect("submit serialization must not fail");
@@ -3652,6 +3742,10 @@ mod tests {
             request_stamp: None,
             instance_token: None,
             instance_map: None,
+            geometry: thalamus_core::proxy::geometry_for_request(
+                thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+                &[],
+            ),
         };
 
         let result = transform.apply(&input).await;

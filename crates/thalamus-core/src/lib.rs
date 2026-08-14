@@ -103,7 +103,7 @@ pub use tool_surface::{
     authorized_ctx_reduce_tool, classify_ctx_reduce_tool, ReduceToolSurface, CTX_REDUCE_TOOL_NAME,
 };
 pub use transform::{
-    IdentityTransform, Transform, TransformInput, TransformOutcome, TransformResult,
-    TransformSurfaceState, TransformUsage,
+    IdentityTransform, Transform, TransformGeometry, TransformInput, TransformOutcome,
+    TransformResult, TransformSurfaceState, TransformUsage,
 };
 pub use usage_store::{UsageRecordCausality, UsageStore};

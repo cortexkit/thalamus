@@ -316,6 +316,7 @@ impl TransformPipeline {
         request_stamp: Option<crate::RequestStamp>,
         instance_token: Option<String>,
         instance_map: Option<crate::InstanceMap>,
+        geometry: crate::TransformGeometry,
     ) -> ForwardPlan {
         let TransformResult {
             mut outcome,
@@ -339,6 +340,7 @@ impl TransformPipeline {
                 request_stamp,
                 instance_token,
                 instance_map,
+                geometry,
             })
             .await;
 
@@ -544,6 +546,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
 
@@ -567,6 +570,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
         pipeline.record_final_plan(&plan);
@@ -599,6 +603,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
 
@@ -629,6 +634,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
 
@@ -658,6 +664,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
             )
             .await;
 
@@ -674,7 +681,18 @@ mod tests {
             resolved: false,
         }));
         let plan = pipeline
-            .plan(b"raw", 0, &identity(), "0", None, false, None, None, None)
+            .plan(
+                b"raw",
+                0,
+                &identity(),
+                "0",
+                None,
+                false,
+                None,
+                None,
+                None,
+                crate::proxy::geometry_for_request(crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS, &[]),
+            )
             .await;
 
         assert_eq!(plan.scope_key, "s1␟resolved");

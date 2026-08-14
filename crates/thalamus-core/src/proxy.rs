@@ -73,6 +73,7 @@ use crate::{
     pipeline::{ForwardPlan, TransformPipeline},
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
     tool_surface::{classify_ctx_reduce_tool, ReduceToolSurface},
+    transform::TransformGeometry,
     usage_store::{ObservedPass, UsageRecordCausality, UsageStore},
 };
 
@@ -116,6 +117,16 @@ pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 167_000;
 /// last-success fill (the same method that pinned 167k), then promoted to a constant.
 pub const CONTEXT_WINDOW_1M_NOMINAL: u64 = 1_000_000;
 
+/// The provider's actual window for a standard Claude Code request: where a turn stops
+/// being assemblable at all.
+///
+/// Distinct from [`DEFAULT_CONTEXT_LIMIT_TOKENS`], which is where this gateway starts
+/// folding. Both were needed to explain two real forwards: 176,132 tokens recovered on
+/// the next pass, 191,354 ended its session permanently and `--continue` refused it.
+/// Both were past the fold denominator, so that number cannot tell them apart -- what
+/// separates them is whether the headroom left under this one fits another turn.
+pub const PROVIDER_WINDOW_TOKENS: u64 = 200_000;
+
 /// The `anthropic-beta` capability token Claude Code negotiates for a 1,000,000-token
 /// context window. Its PRESENCE (not its exact value beyond the family) switches the
 /// fill denominator onto the 1M-nominal path.
@@ -152,6 +163,43 @@ pub fn extended_cache_ttl_offered(headers: &[(String, String)]) -> bool {
 /// Pure. The DURABLE latch (a lineage that ever saw 1M keeps the larger denominator for
 /// life, so a hypothetical mid-session beta drop cannot briefly shrink the denominator
 /// and false-trigger) is enforced in `UsageStore::record` via a monotonic max, not here.
+/// Resolve both ceilings for one request: where folding should start, and where the
+/// provider stops accepting another turn at all.
+///
+/// The soft number keeps honouring the configured override, so lowering it still makes
+/// this gateway fold sooner exactly as before. The override does NOT move the hard
+/// number, which describes the provider rather than this gateway's choices.
+///
+/// An override above the provider window is reported as-is rather than clamped. Both
+/// numbers stay true, and the effect is that the hard limit is reached before folding
+/// would have started -- the safe direction, since acting early costs a fold and acting
+/// late costs the session.
+///
+/// The 1M path reports the two as equal because no lower provider limit has ever been
+/// measured for that window. Equal says there is only one known number; inventing a gap
+/// would claim a limit nobody here has observed.
+pub fn geometry_for_request(configured: u64, headers: &[(String, String)]) -> TransformGeometry {
+    let (usable_soft, is_1m) = context_limit_for_request(configured, headers);
+    if is_1m {
+        return TransformGeometry {
+            usable_soft,
+            usable_hard: usable_soft,
+            derivation: format!(
+                "claude-code/context-1m beta present; soft = hard = nominal {usable_soft} window, \
+                 no harness-buffer haircut verified for this window"
+            ),
+        };
+    }
+    TransformGeometry {
+        usable_soft,
+        usable_hard: PROVIDER_WINDOW_TOKENS,
+        derivation: format!(
+            "claude-code/{PROVIDER_WINDOW_TOKENS} window; soft = {usable_soft} \
+             (harness compaction buffer held back from the window)"
+        ),
+    }
+}
+
 pub fn context_limit_for_request(configured: u64, headers: &[(String, String)]) -> (u64, bool) {
     let is_1m = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("anthropic-beta")
@@ -807,6 +855,7 @@ async fn forward(
                             request_stamp.clone(),
                             exact_instance_token.clone(),
                             state.instance_map.clone(),
+                            geometry_for_request(state.context_limit_tokens, &req_headers),
                         )
                         .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
@@ -1848,6 +1897,52 @@ mod tests {
 
         assert!(retry_branch < construction);
         assert!(construction < retry_request);
+    }
+
+    /// The two ceilings answer different questions, so a standard request must report
+    /// two different numbers: fold here, and stop being sendable there.
+    #[test]
+    fn geometry_reports_the_fold_denominator_and_the_provider_wall_separately() {
+        let g = geometry_for_request(DEFAULT_CONTEXT_LIMIT_TOKENS, &[]);
+        assert_eq!(g.usable_soft, 167_000);
+        assert_eq!(g.usable_hard, 200_000);
+        assert!(
+            g.usable_soft < g.usable_hard,
+            "a standard request must leave the harness room between them"
+        );
+        assert!(
+            g.derivation.contains("200000") && g.derivation.contains("167000"),
+            "the derivation must name both numbers it produced: {}",
+            g.derivation
+        );
+    }
+
+    /// Lowering the configured limit makes this gateway fold after a few turns instead of
+    /// many, which is how a short test reaches a fold at all. It must not move the
+    /// provider's limit: when to fold is this gateway's choice, when the harness can no
+    /// longer assemble a turn is not. Scaling both would report a session as past saving
+    /// while it still had most of its window left.
+    #[test]
+    fn a_scaled_down_drive_denominator_leaves_the_provider_wall_where_it_is() {
+        let g = geometry_for_request(30_000, &[]);
+        assert_eq!(g.usable_soft, 30_000, "the override drives the soft number");
+        assert_eq!(
+            g.usable_hard, 200_000,
+            "the wall is a fact about the provider, not a setting"
+        );
+    }
+
+    /// No provider limit below the nominal 1M window has ever been measured here, so
+    /// there is no second number to give. Reporting the two as equal says exactly that.
+    #[test]
+    fn the_1m_window_reports_no_independent_wall() {
+        let headers = hdr(&[("anthropic-beta", "context-1m-2025-08-07")]);
+        let g = geometry_for_request(DEFAULT_CONTEXT_LIMIT_TOKENS, &headers);
+        assert_eq!(g.usable_soft, CONTEXT_WINDOW_1M_NOMINAL);
+        assert_eq!(
+            g.usable_hard, g.usable_soft,
+            "equal is the honest report when only one number is known"
+        );
     }
 
     #[test]
