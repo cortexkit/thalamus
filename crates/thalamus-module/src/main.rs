@@ -2510,18 +2510,24 @@ mod tests {
         let unavailable = CallError::NotSent(Box::new(std::io::Error::other("route not up")));
         assert!(structural_attach_call_error(&unavailable).is_none());
 
-        // The daemon's own answers while a peer is restarting or not yet routable. These
-        // are the likeliest errors an attach ever sees, and every one of them clears on
-        // its own -- treating them as incompatibility meant any peer bounce during our
+        // The daemon mints its own codes for a peer that is not routable, and they arrive
+        // as error frames like any other. These are the likeliest errors an attach ever
+        // sees -- treating them as incompatibility meant any peer bounce overlapping our
         // startup silently ended context management for this process.
+        //
+        // module_disabled is the awkward member: it does NOT clear on its own, only an
+        // operator clears it. It is grouped here anyway because the question is which
+        // mistake is survivable. Refusing turns under a disabled peer is loud, and it is
+        // a state someone is already looking at; latching the transform off would instead
+        // outlast the operator re-enabling it.
         for code in ["target_unavailable", "module_reloading", "module_disabled"] {
-            let restarting = CallError::Module(ErrorBody {
+            let not_routable = CallError::Module(ErrorBody {
                 code: code.into(),
                 message: "peer is not routable yet".into(),
             });
             assert!(
-                structural_attach_call_error(&restarting).is_none(),
-                "{code} is a peer that will come back, not a build we cannot talk to"
+                structural_attach_call_error(&not_routable).is_none(),
+                "{code} is a peer we cannot reach right now, not a build we cannot talk to"
             );
         }
     }
