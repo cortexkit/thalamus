@@ -390,6 +390,14 @@ pub struct ProxyState {
     /// pure byte-honest pass-through (P0/P1 behavior). The listener binds before
     /// the handshake, so an early request simply forwards raw.
     pub pipeline: PipelineSlot,
+    /// Whether this gateway is configured to manage context at all.
+    ///
+    /// Distinct from whether a pipeline is currently installed. A gateway with no
+    /// transform configured is a plain forwarder and forwards raw, which is a legitimate
+    /// deployment. A gateway that was CONFIGURED to manage context and has no pipeline
+    /// has failed at something it was asked to do, and forwarding raw there hands the
+    /// provider a conversation the agent has not been working in.
+    pub transform_required: bool,
     /// Per-session latest-usage tracker (the transform's fold pressure signal),
     /// updated from each response's `message_start` usage. `None` when no transform
     /// is configured (usage is only meaningful for the fold decision).
@@ -737,6 +745,41 @@ async fn forward(
     } else {
         None
     };
+
+    // A gateway asked to manage context, with nothing installed to do it, refuses the
+    // turns it cannot manage.
+    //
+    // Without this the request simply falls past the block below and forwards the
+    // harness's own array -- which is the substitution every fence in this file exists to
+    // prevent, reached by the one route none of them watch. Those fences all live INSIDE
+    // the pipeline, so when the pipeline is absent there is nothing left to fence, and the
+    // failure is silent: the provider gets a conversation the agent has not been working
+    // in, and the only trace is a health status nobody is reading.
+    //
+    // Scoped to what context management would actually have handled. A summary request
+    // bypasses the transform by design and is forwarded byte-identically whether or not a
+    // pipeline exists; a request with no project root or an untrusted agent was never a
+    // managed turn; anything that is not the Messages API was never in scope. Refusing
+    // those would break requests this gateway has no opinion about.
+    if pipeline.is_none() && state.transform_required {
+        if let Some(body_json) = messages_body.as_ref() {
+            let is_turn = !crate::compaction::is_compaction_request(body_json)
+                && extract_identity(
+                    req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    body_json,
+                )
+                .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
+            if is_turn {
+                if let Ok(mut sink) = state.failure.lock() {
+                    sink.fail(
+                        "refused a turn: context management is configured but not installed"
+                            .to_string(),
+                    );
+                }
+                return Ok(transform_unavailable("context management is not installed"));
+            }
+        }
+    }
 
     if let Some(pipeline) = pipeline.as_ref() {
         if let Some(body_json) = messages_body.as_ref() {
@@ -2219,6 +2262,7 @@ mod tests {
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
@@ -2339,6 +2383,7 @@ mod tests {
         let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
@@ -2511,6 +2556,7 @@ mod tests {
         let failure_dir = temp_capture_dir("count-tokens-passthrough");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
@@ -2657,6 +2703,7 @@ mod tests {
         let failure_dir = temp_capture_dir("invalid-rewrite-withheld");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
@@ -3158,6 +3205,7 @@ mod tests {
     fn compaction_test_state(upstream_port: u16) -> ProxyState {
         let upstream = Upstream::http_loopback(upstream_port);
         ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
@@ -3264,6 +3312,7 @@ mod tests {
         let failure_dir = temp_capture_dir("transcript-read-count");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
@@ -3346,6 +3395,121 @@ mod tests {
     /// precaution: without it a neighbouring test can switch the capability on midway, the
     /// request is answered here instead of forwarded, and the resulting failure describes a
     /// bypass that did not break.
+    /// A gateway configured to manage context, with nothing installed to do it, refuses
+    /// the turn rather than forwarding the harness's own array.
+    ///
+    /// The assertion that carries this is on the UPSTREAM, not the status code. A 503 with
+    /// the request forwarded anyway is the exact defect worth catching, and it is what
+    /// every earlier version of this path did: the refusal machinery lives inside the
+    /// pipeline, so with no pipeline the request fell straight past it to the provider.
+    ///
+    /// The summary request in the same state is the discriminating control. It must still
+    /// go through, because it bypasses the transform by design and is byte-identical
+    /// either way -- refusing it would break a request context management never handled.
+    #[tokio::test]
+    async fn a_configured_gateway_with_nothing_installed_refuses_turns_but_not_summaries() {
+        use hyper::body::Incoming;
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _capability = AnswerCapability::disabled();
+
+        let seen: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let seen_for_server = Arc::clone(&seen);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_for_server);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            seen.lock().unwrap().push(body.to_vec());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        // Configured to manage context, and nothing installed to do it: the state a
+        // failed attach leaves behind.
+        let mut state = compaction_test_state(upstream_port);
+        state.transform_required = true;
+        *state.pipeline.write().unwrap() = None;
+
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_listener(proxy_listener, state).await;
+        });
+
+        async fn send(port: u16, body: &[u8]) -> String {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: api.anthropic.com\r\n\
+                 X-Claude-Code-Session-Id: sess-nopipe\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                body.len()
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(body).await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).to_string()
+        }
+
+        let turn = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#;
+        let turn_response = send(proxy_port, turn).await;
+
+        assert!(
+            turn_response.starts_with("HTTP/1.1 503"),
+            "a turn must be refused: {}",
+            turn_response.lines().next().unwrap_or("")
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "THE REFUSED TURN REACHED THE PROVIDER ANYWAY -- reporting a refusal while \
+             forwarding is the defect this test exists for"
+        );
+
+        // The control: a summary request in the identical state still goes through.
+        let summary = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
+        let summary_response = send(proxy_port, summary).await;
+
+        assert!(
+            summary_response.starts_with("HTTP/1.1 200"),
+            "a summary request bypasses the transform and must not be refused: {}",
+            summary_response.lines().next().unwrap_or("")
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "exactly the summary request should have reached the provider"
+        );
+
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+
     #[tokio::test]
     async fn a_request_to_summarise_the_conversation_bypasses_the_transform() {
         use crate::{
@@ -3415,6 +3579,7 @@ mod tests {
         let failure_dir = temp_capture_dir("compaction-bypass");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
@@ -3654,6 +3819,7 @@ data: {"type":"message_stop"}
         let guidance = empty_guidance_slot();
         *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(upstream_port),
             client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
@@ -3831,6 +3997,7 @@ data: {"type":"message_stop"}
         });
         let capture_dir = temp_capture_dir("accept-retry");
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: Upstream::http_loopback(1),
             client: build_upstream_client(&Upstream::http_loopback(1)),
@@ -4028,6 +4195,7 @@ data: {"type":"message_stop"}
         let failure_dir = temp_capture_dir("unauthorized-cannot-arm");
         let upstream = Upstream::http_loopback(upstream_port);
         let state = ProxyState {
+            transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),

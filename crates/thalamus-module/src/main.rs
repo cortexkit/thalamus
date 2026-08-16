@@ -357,6 +357,11 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // in different places while looking correct from either side.
     let compaction_observations = CompactionObservations::new();
     let proxy_state = ProxyState {
+        // A configured transform is a promise this gateway made about every turn it
+        // serves. Recorded separately from whether one is currently installed, so a
+        // gateway that failed to install the thing it was configured for refuses rather
+        // than quietly becoming a plain forwarder.
+        transform_required: config.transform_target.is_some(),
         channel2_ledger: Default::default(),
         client: build_upstream_client(&upstream),
         upstream,
@@ -640,9 +645,13 @@ struct StatusView {
 impl StatusView {
     /// Health verdict for the daemon's `health.check` supervision poll.
     ///
-    /// The proxy's contract is to never fail the harness: every transform failure
-    /// degrades safely to raw passthrough. A state-store failure disables compaction,
-    /// but the proxy still serves every request. It is therefore reported as `Degraded`
+    /// Reported as `Degraded` rather than `Failing` because the process is healthy and
+    /// answering: what is wrong is the value leg, and restarting the module would cut off
+    /// in-flight requests without repairing it. It is NOT a claim that requests are still
+    /// served normally -- a gateway configured to manage context and unable to now refuses
+    /// the turns it cannot manage, so `Degraded` can mean every turn is being refused. The
+    /// verdict describes the supervision action, not the service level.
+    /// It is reported as `Degraded`
     /// (whose default supervision action is Report), never `Failing` — a `Failing`
     /// verdict can drive the `on_failing` policy to restart or disable the module,
     /// which would take the listener down and cut the harness off from a proxy that
@@ -1374,15 +1383,44 @@ async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
     }
 }
 
+/// The error codes that mean magic-context cannot understand this build's request at all.
+///
+/// Enumerated from its source rather than guessed: these are the answers it gives when the
+/// REQUEST SHAPE is unusable, which no amount of waiting changes. Every other code it can
+/// return describes a condition that clears -- a store still opening, a resolver not warm,
+/// a route needing a rebind, contention on a commit.
+const STRUCTURAL_ATTACH_CODES: &[&str] = &[
+    "unrecognized_request_shape",
+    "facade_envelope_not_supported",
+    "unknown_serializer_profile",
+    "invalid_params",
+    "bad_request",
+];
+
+/// Decide whether an error answering the status op means the two builds are incompatible.
+///
+/// The distinction is not "did the target answer" but "CAN THIS CONDITION CLEAR". An
+/// answered ERROR frame is usually the module speaking fluently about something temporary:
+/// at boot it says its store is not open yet, and that resolves in seconds. Treating any
+/// answered error as incompatibility disables the transform for the whole process over a
+/// startup race -- which happened here, and cost a boot that would have forwarded every
+/// turn unmanaged.
+///
+/// Unknown codes are deliberately NOT structural. A code added on the far side later must
+/// not silently become process-lifetime raw forwarding; and the two mistakes are not
+/// symmetric. Calling a real incompatibility temporary produces refused turns on every
+/// pass, which is loud and recoverable. Calling a temporary condition permanent produces a
+/// gateway that looks healthy and quietly stops managing context.
 fn structural_attach_call_error(error: &CallError) -> Option<String> {
     match error {
-        // A terminal ERROR frame means the target answered but did not provide the
-        // status vocabulary required by this build. It is not an availability miss.
-        CallError::Module(body) => Some(format!(
-            "status op returned ERROR frame {}: {}",
-            body.code, body.message
-        )),
-        CallError::NotSent(_)
+        CallError::Module(body) if STRUCTURAL_ATTACH_CODES.contains(&body.code.as_str()) => {
+            Some(format!(
+                "status op returned ERROR frame {}: {}",
+                body.code, body.message
+            ))
+        }
+        CallError::Module(_)
+        | CallError::NotSent(_)
         | CallError::OutcomeUnknown(_)
         | CallError::SubscriptionBackpressure(_)
         | CallError::StaleRouteHandle(_) => None,
@@ -2403,6 +2441,52 @@ mod tests {
         assert!(detail.is_none());
     }
 
+    /// The exact boot-order race that disabled context management on this box: the peer is
+    /// up and answering, but its store has not opened yet.
+    ///
+    /// That is a condition which clears in seconds, so it must never latch the transform
+    /// off for the process lifetime. The structural arm is asserted beside it, or this
+    /// would pass equally against a classifier that simply never returns structural.
+    #[test]
+    fn a_peer_that_is_up_but_not_ready_is_not_treated_as_incompatible() {
+        let not_ready = CallError::Module(ErrorBody {
+            code: "store_unavailable".to_string(),
+            message: "store not opened (no HELLO_ACK storage seam yet)".to_string(),
+        });
+        assert!(
+            structural_attach_call_error(&not_ready).is_none(),
+            "a store that has not opened yet WILL open; latching the transform off over it \
+             leaves the gateway unable to manage context for its whole life"
+        );
+
+        let cannot_parse = CallError::Module(ErrorBody {
+            code: "unrecognized_request_shape".to_string(),
+            message: "this build cannot read that request".to_string(),
+        });
+        assert!(
+            structural_attach_call_error(&cannot_parse).is_some(),
+            "a request shape the peer cannot read does not become readable by waiting"
+        );
+    }
+
+    /// A code neither build has seen before is treated as clearable.
+    ///
+    /// The two errors are not symmetric: guessing "temporary" about a real incompatibility
+    /// refuses turns loudly and can be corrected, while guessing "permanent" about a
+    /// transient silently stops context management for the process. New codes therefore
+    /// default to the direction that stays visible.
+    #[test]
+    fn an_unfamiliar_error_code_defaults_to_clearable() {
+        let unfamiliar = CallError::Module(ErrorBody {
+            code: "some_code_added_later".to_string(),
+            message: "a condition this build has never heard of".to_string(),
+        });
+        assert!(
+            structural_attach_call_error(&unfamiliar).is_none(),
+            "an unknown code must not latch the transform off"
+        );
+    }
+
     #[test]
     fn health_ok_when_no_transform_configured_and_pipeline_absent() {
         // A pure passthrough deployment (no transform_target) has no value leg to be
@@ -2414,16 +2498,32 @@ mod tests {
 
     #[test]
     fn status_error_frame_is_structural() {
+        // A shape the peer cannot read stays unreadable however long we wait.
         let error = CallError::Module(ErrorBody {
-            code: "unsupported_operation".into(),
+            code: "unrecognized_request_shape".into(),
             message: "status is not implemented".into(),
         });
         let reason = structural_attach_call_error(&error).expect("ERROR frame is structural");
-        assert!(reason.contains("unsupported_operation"));
+        assert!(reason.contains("unrecognized_request_shape"));
         assert!(reason.contains("status is not implemented"));
 
         let unavailable = CallError::NotSent(Box::new(std::io::Error::other("route not up")));
         assert!(structural_attach_call_error(&unavailable).is_none());
+
+        // The daemon's own answers while a peer is restarting or not yet routable. These
+        // are the likeliest errors an attach ever sees, and every one of them clears on
+        // its own -- treating them as incompatibility meant any peer bounce during our
+        // startup silently ended context management for this process.
+        for code in ["target_unavailable", "module_reloading", "module_disabled"] {
+            let restarting = CallError::Module(ErrorBody {
+                code: code.into(),
+                message: "peer is not routable yet".into(),
+            });
+            assert!(
+                structural_attach_call_error(&restarting).is_none(),
+                "{code} is a peer that will come back, not a build we cannot talk to"
+            );
+        }
     }
 
     #[test]

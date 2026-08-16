@@ -135,6 +135,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf, tokio::tas
     let capture_dir =
         std::env::temp_dir().join(format!("thalamus-bh-{}-{}", std::process::id(), port));
     let state = ProxyState {
+        transform_required: false,
         channel2_ledger: Default::default(),
         upstream: Upstream::http_loopback(upstream_port),
         client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
