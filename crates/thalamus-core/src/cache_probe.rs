@@ -14,7 +14,41 @@
 //! - `cache_creation_input_tokens` — tokens WRITTEN to the cache (a cache miss
 //!   that seeds it — a bust shows up here).
 //! - `cache_read_input_tokens` — tokens SERVED from the cache (a warm hit).
-//! - `output_tokens` — generated (finalized in `message_delta`).
+//! - `output_tokens` — a PLACEHOLDER here. See the warning below.
+//!
+//! # This module reads the FIRST usage event, which is complete only for input
+//!
+//! Usage arrives TWICE in a streamed response, and the two are not the same fact.
+//! Measured over 183 real captured responses:
+//!
+//! - The input figures are byte-identical in both events, 183 of 183. That is why
+//!   reading the first one is correct for everything here and for the fill
+//!   denominator, which is built from input alone.
+//! - `output_tokens` DIFFERS in 183 of 183. The first event carries a placeholder
+//!   in the low single digits (2, 3, 2 in the sampled runs) while the terminal
+//!   `message_delta` carries the true count (496, 301, 229).
+//!
+//! The terminal event also carries fields absent here entirely:
+//! `output_tokens_details.thinking_tokens` (non-zero on 114 of 183, agreeing with
+//! whether the response contained thinking blocks on all 183), and an `iterations`
+//! array.
+//!
+//! THE HAZARD IS THAT THE FIRST EVENT LOOKS FINISHED. It is a well-formed usage
+//! object with every field present and every value plausible, so nothing about it
+//! invites a second look. Anything that needs OUTPUT — billing, spend attribution,
+//! anything reported to a ledger — must read the terminal `message_delta` instead,
+//! or it will under-report by two orders of magnitude, uniformly, in a way no
+//! consumer can detect: a small output count from a gateway is indistinguishable
+//! from a gateway on a quiet box.
+//!
+//! Two further fields are dropped by the struct below rather than by the wire.
+//! `cache_creation` arrives as a `{ephemeral_5m_input_tokens,
+//! ephemeral_1h_input_tokens}` object beside the flat total, and the provider bills
+//! 1h writes at a higher rate; this gateway places 1h markers deliberately, so its
+//! writes measured 17,711 of 17,711 as 1h. `service_tier` and `inference_geo` are
+//! present on every response observed. None of them are needed for cache
+//! measurement, which is what this module is for — but a future consumer that
+//! prices anything will need them, and they are unrecoverable once discarded.
 //!
 //! The proxy captures the response body byte-verbatim; since Claude Code
 //! advertises `gzip`, the captured body is gzipped SSE. [`decode_body`] undoes
@@ -27,6 +61,12 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 
 /// Per-request cache usage, from a `message_start` event's `message.usage`.
+///
+/// Deliberately the four fields cache measurement needs, NOT the provider's whole
+/// usage object — `output_tokens` here is the first event's placeholder, and the
+/// thinking count, the 5m/1h cache-write split, `service_tier` and `inference_geo`
+/// are all dropped. See this module's header before reusing this type for anything
+/// that reports usage rather than measuring cache behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Usage {
     pub input_tokens: u64,
