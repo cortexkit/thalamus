@@ -21,12 +21,10 @@ Exit codes: 0 clean, 1 busts seen, 2 could not measure.
 """
 import argparse
 import glob
-import gzip
 import json
 import os
 import sys
 import time
-import zlib
 
 DEFAULT_CAPTURES = os.path.expanduser(
     "~/.local/share/cortexkit/thalamus/aiproxy-dump")
@@ -34,25 +32,6 @@ DEFAULT_CAPTURES = os.path.expanduser(
 # Continuation passes sit at 98-100%, so anything materially below has re-read a region
 # it could have reused. The exact figure is not load-bearing.
 BUST_BELOW_PCT = 90.0
-
-
-def decode(path):
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read()
-    except OSError:
-        return ""
-    if not raw:
-        return ""
-    for attempt in (gzip.decompress,
-                    lambda b: zlib.decompress(b, -zlib.MAX_WBITS),
-                    zlib.decompress,
-                    lambda b: b):
-        try:
-            return attempt(raw).decode("utf-8", "ignore")
-        except Exception:
-            continue
-    return ""
 
 
 # Use the shared parser so this watcher and the bust probe read the same wire the same
