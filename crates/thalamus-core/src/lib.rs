@@ -71,9 +71,8 @@ pub use guidance::{
     AppendOutcome, GuidanceMaterial, GuidanceProvider, GuidanceVariant,
 };
 pub use identity::{
-    exact_instance_token_from_headers, extract_identity, instance_token_from_headers,
-    is_valid_instance_token, AgentClass, RequestIdentity, HARNESS_CLAUDE_CODE,
-    INSTANCE_TOKEN_HEADER,
+    exact_instance_token_from_headers, extract_identity, is_valid_instance_token, AgentClass,
+    RequestIdentity, HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
 };
 pub use ingress::{IngressAllocator, RequestStamp, MAX_REQUEST_SEQUENCE};
 pub use instance_map::{InstanceEntry, InstanceMap};

@@ -166,33 +166,22 @@ fn is_valid_agent_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_SESSION_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Extract the per-launch instance token from request headers, validated as an
-/// OPAQUE key: non-empty, length-bounded, and the same safe charset as a session-id
-/// (`[A-Za-z0-9._-]`). It is NOT parsed as a UUID — the value is a map key only, so
-/// the wrapper's minting scheme is decoupled from this validator. A malformed value
-/// returns `None` (the request is simply not instance-tracked).
-pub fn instance_token_from_headers<'a, I>(headers: I) -> Option<String>
-where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
-{
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case(INSTANCE_TOKEN_HEADER) {
-            let trimmed = value.trim();
-            if is_valid_instance_token(trimmed) {
-                return Some(trimmed.to_string());
-            }
-            return None;
-        }
-    }
-    None
-}
-
 /// Validate one opaque wrapper instance token outside an HTTP header context.
 pub fn is_valid_instance_token(value: &str) -> bool {
     is_valid_session_id(value)
 }
 
-/// Extract a token only when exactly one valid header value exists.
+/// Extract the per-launch instance token, and only when EXACTLY ONE header carries it.
+///
+/// The token is validated as an OPAQUE key: non-empty, length-bounded, and the same safe
+/// charset as a session-id (`[A-Za-z0-9._-]`). It is deliberately not parsed as a UUID, so
+/// the wrapper's minting scheme stays decoupled from this validator. A malformed value
+/// returns `None` and the request is simply not instance-tracked.
+///
+/// DUPLICATES REFUSE RATHER THAN RESOLVE. This token selects which conversation a later
+/// `session.resolve` answers with, so taking the first of several would let whoever supplies
+/// the second header choose the scope a caller is handed. There is no correct winner between
+/// two claims of identity, and refusing costs only the tracking of one request.
 pub fn exact_instance_token_from_headers<'a, I>(headers: I) -> Option<String>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
