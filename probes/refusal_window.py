@@ -197,11 +197,22 @@ def main():
     # window that was ridden through from one that never happened. The turn's own
     # duration can: a transform runs in single-digit milliseconds, and one that waited
     # seconds was waiting for something.
-    waits = sorted(row.get("wall_ms", 0) for row in turns_since(log, offset))
+    #
+    # Report the two outcomes separately. A refused turn and a served one are different
+    # populations, and pooling them hides the thing worth knowing: one run here was 84
+    # successes at single-digit milliseconds and 21 refusals at a uniform 3.1 seconds,
+    # which pools to a 4ms median and looks like nothing happened.
+    rows = list(turns_since(log, offset))
+    waits = sorted(r.get("wall_ms", 0) for r in rows if r.get("outcome") == "rewritten")
+    refusal_waits = sorted(r.get("wall_ms", 0) for r in rows if r.get("outcome") != "rewritten")
     slowest = waits[-1] if waits else 0
     typical = waits[len(waits) // 2] if waits else 0
     if waits:
-        print(f"turn durations: median {typical}ms, slowest {slowest}ms, n={len(waits)}")
+        print(f"transformed turns: median {typical}ms, slowest {slowest}ms, n={len(waits)}")
+    if refusal_waits:
+        mid = refusal_waits[len(refusal_waits) // 2]
+        span = f"{refusal_waits[0]}-{refusal_waits[-1]}ms"
+        print(f"refused turns:     median {mid}ms, range {span}, n={len(refusal_waits)}")
 
     if outage == 0 and refused == 0 and slowest >= 500:
         print(f"\nABSORBED: {moved['rewritten']} turns transformed, the slowest after")
@@ -238,6 +249,26 @@ def main():
     print(f"\nCAUGHT IT: {refused} turns refused while the transform was down,")
     print(f"and {moved['rewritten']} transformed either side of the window.")
     print("Refused rather than forwarded, on the live deployment.")
+
+    # How long a refusal took says where it came from, and the two answers imply very
+    # different costs to a live session. A refusal far below the transform budget means
+    # the call was never sent at all, so each turn costs seconds and the harness retries
+    # through it. One near the budget means turns queued for the whole of it first.
+    if refusal_waits:
+        mid = refusal_waits[len(refusal_waits) // 2]
+        spread = refusal_waits[-1] - refusal_waits[0]
+        if mid < 30_000:
+            print(f"\nRefusals returned in {mid}ms, far below the transform budget, so")
+            print("the call was never sent and no budget was spent waiting. Each turn")
+            print("costs about that much and the harness retries through the window.")
+            if spread < mid // 10:
+                print(f"The {spread}ms spread across {len(refusal_waits)} of them is a fixed")
+                print("timeout rather than a queue, which is the same reading from a")
+                print("second direction.")
+        else:
+            print(f"\nRefusals took {mid}ms, near the transform budget, so turns queued")
+            print("for the outage before being refused. A live session pays that per")
+            print("turn, which is the expensive shape.")
     return 0
 
 
