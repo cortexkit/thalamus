@@ -33,6 +33,59 @@ CONN = "~/.local/share/cortexkit/run/subc-connection.json"
 QUERY = "./target/release/examples/subc-query"
 
 
+def log_path_and_size(conn):
+    """Locate the per-turn decision log and note how far it has been written.
+
+    Reading from this offset afterwards isolates the turns this run drove from
+    everything the gateway did before it.
+    """
+    try:
+        out = subprocess.run(
+            [QUERY, conn, "management", "thalamus", '{"method":"proxy.status"}'],
+            capture_output=True, text=True, timeout=30,
+        )
+        path = json.loads(out.stdout).get("decision_log_path")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, AttributeError):
+        return None, 0
+    if not path:
+        return None, 0
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            return path, handle.tell()
+    except OSError:
+        return path, 0
+
+
+def turns_since(path, offset):
+    """Read the turns recorded after the offset, newest run only.
+
+    A log that shrank was rotated, so the offset means nothing and the whole
+    file is read instead of a fragment of a record.
+    """
+    if not path:
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            if handle.tell() < offset:
+                offset = 0
+            handle.seek(offset)
+            body = handle.read().decode("utf-8", "ignore")
+    except OSError:
+        return []
+    rows = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
 def counters(conn):
     """Read the gateway's own tally of what it did with each turn.
 
@@ -109,6 +162,7 @@ def main():
     if before is None:
         print("cannot measure: the gateway did not answer a status read")
         return 2
+    log, offset = log_path_and_size(conn)
 
     print(f"watching :{args.port} for {args.seconds}s, probing every {args.interval}s")
     seen = {}
@@ -134,8 +188,29 @@ def main():
     outage = moved["unavailable"] + moved["raw_only_fence"]
     refused = seen.get(503, 0)
 
+    # A peer that restarts cleanly is not unreachable from here: the route holds the
+    # call across the swap and it completes on the far side. That turn is recorded as
+    # an ordinary success and moves no counter, so the counters alone cannot tell a
+    # window that was ridden through from one that never happened. The turn's own
+    # duration can: a transform runs in single-digit milliseconds, and one that waited
+    # seconds was waiting for something.
+    waits = sorted(row.get("wall_ms", 0) for row in turns_since(log, offset))
+    slowest = waits[-1] if waits else 0
+    typical = waits[len(waits) // 2] if waits else 0
+    if waits:
+        print(f"turn durations: median {typical}ms, slowest {slowest}ms, n={len(waits)}")
+
+    if outage == 0 and refused == 0 and slowest >= 500:
+        print(f"\nABSORBED: {moved['rewritten']} turns transformed, one of them after")
+        print(f"waiting {slowest}ms against a {typical}ms median.")
+        print("The outage happened and the gateway rode through it, so the fence was")
+        print("never reached because there was nothing to refuse. That is a result")
+        print("about the peer's restart, not about the fence.")
+        return 3
+
     if outage == 0 and refused == 0:
-        print(f"\nMISSED THE WINDOW: {moved['rewritten']} turns all transformed normally.")
+        print(f"\nMISSED THE WINDOW: {moved['rewritten']} turns all transformed normally,")
+        print(f"none of them delayed (slowest {slowest}ms).")
         print("The fence was never reached, so this run says nothing about it.")
         print("A clean transcript here is not the fence holding, only the outage")
         print("never arriving. Fire again with a probe already running.")
