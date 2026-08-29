@@ -201,11 +201,16 @@ def main():
         print(f"turn durations: median {typical}ms, slowest {slowest}ms, n={len(waits)}")
 
     if outage == 0 and refused == 0 and slowest >= 500:
-        print(f"\nABSORBED: {moved['rewritten']} turns transformed, one of them after")
+        print(f"\nABSORBED: {moved['rewritten']} turns transformed, the slowest after")
         print(f"waiting {slowest}ms against a {typical}ms median.")
         print("The outage happened and the gateway rode through it, so the fence was")
         print("never reached because there was nothing to refuse. That is a result")
         print("about the peer's restart, not about the fence.")
+        if waits and waits[-1] == slowest and len(waits) > 1 and waits[-2] < 500:
+            print("\nREAD THE WAIT AS A LOWER BOUND, NOT A COST. Only one turn was")
+            print("delayed, so this run met the outage rather than spanning it, and")
+            print("the wait measures the part that was left. Starting before the")
+            print("process exits is what measures the whole of it.")
         return 3
 
     if outage == 0 and refused == 0:
