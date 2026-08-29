@@ -7,9 +7,12 @@ on demand. On a live deployment it can only be observed while the compaction
 module is genuinely down, which is a window measured in seconds and not ours to
 open.
 
-So this exists to be fired the instant a peer says their module is down, with no
-composing under time pressure. That delay is what cost the last attempt: probing
-began around ninety seconds after the notice and the window had already closed.
+START IT BEFORE THE PROCESS EXITS, not when told that it has. A signal announcing
+an outage races the outage, so arriving on it means meeting whatever is left rather
+than the whole of it: the first attempt began ninety seconds after the notice and
+found nothing, and the second arrived a second and a half before recovery and
+measured only that second and a half. Peers here pre-announce roughly a minute
+ahead, and that warning is the usable trigger.
 
 WHAT MAKES THE ANSWER TRUSTWORTHY: a run that never reaches the outage looks
 exactly like a run where the fence held. Both are silence. Every probe returns
