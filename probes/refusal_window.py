@@ -89,11 +89,23 @@ def turns_since(path, offset):
     return rows
 
 
-def counters(conn):
+# The status surface nests some counters under "transform" and keeps others at the top
+# level, so a reader that knows only one location returns a plausible zero for anything
+# in the other. Zero is the value these counters spend most of their life at, which is
+# what hides the miss: the number reads as a quiet gateway rather than as a lookup that
+# failed. Both locations are searched, and a name found in neither is an error.
+STATUS_BLOCKS = ("transform", None)
+
+DEFAULT_COUNTERS = ("rewritten", "unavailable", "raw_only_fence", "refusals")
+
+
+def counters(conn, names=DEFAULT_COUNTERS):
     """Read the gateway's own tally of what it did with each turn.
 
     Returns None rather than zeros when the read fails, so a gateway that cannot
-    be reached is never mistaken for one that did nothing.
+    be reached is never mistaken for one that did nothing. A requested name the
+    surface does not carry is also None, for the same reason: a renamed counter
+    must not read as activity that did not happen.
     """
     try:
         out = subprocess.run(
@@ -108,11 +120,17 @@ def counters(conn):
         parsed = json.loads(out.stdout)
     except json.JSONDecodeError:
         return None
-    block = parsed.get("transform")
-    if not isinstance(block, dict):
-        return None
-    return {k: block.get(k) or 0 for k in
-            ("rewritten", "unavailable", "raw_only_fence", "refusals")}
+    found = {}
+    for name in names:
+        for block in STATUS_BLOCKS:
+            scope = parsed if block is None else parsed.get(block)
+            if isinstance(scope, dict) and name in scope:
+                found[name] = scope.get(name) or 0
+                break
+        else:
+            print(f"  status surface carries no counter named {name!r}", file=sys.stderr)
+            return None
+    return found
 
 
 def probe(port, index):
