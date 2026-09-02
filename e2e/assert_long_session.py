@@ -20,6 +20,7 @@ else's work.
 
 import argparse
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -31,6 +32,46 @@ from assert_compartments import compartments_in, exchange_of, session_of  # noqa
 def newest_exchange(captures):
     seen = [exchange_of(f) for f in glob.glob(os.path.join(captures, "*-fwd-body"))]
     return max(seen) if seen else -1
+
+
+# Anthropic accepts at most four cache breakpoints per request and rejects the whole turn
+# past that. The count is assembled from two places that do not see each other: markers
+# the harness authored and survive into the outbound body, and markers this gateway plans
+# for the folded array. A budget computed before the two are combined can be correct and
+# still overspend, which is how a five-marker body once reached a provider after the whole
+# workspace suite passed.
+PROVIDER_MARKER_CAP = 4
+
+
+def markers_in(path):
+    """Where a forwarded body carries cache breakpoints, or None if it cannot be read.
+
+    Returns (system_indices, message_positions). A body with no markers is a real
+    answer rather than a failed read: side-requests carry none and are not folded.
+
+    A forwarded body is the request this gateway sent, so it is plain JSON. Only
+    responses arrive compressed, and none are read here.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            body = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    system = [
+        i for i, block in enumerate(body.get("system") or [])
+        if isinstance(block, dict) and block.get("cache_control")
+    ]
+    messages = []
+    for i, message in enumerate(body.get("messages") or []):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for j, block in enumerate(content):
+            if isinstance(block, dict) and block.get("cache_control"):
+                messages.append((i, j))
+    return system, messages
 
 
 def main():
@@ -85,19 +126,23 @@ def main():
             continue
         found = compartments_in(path)
         if found:
-            passes.append((exchange_of(path), session_of(path), found))
+            # Carry the path rather than rebuilding it from the exchange id later. Capture
+            # files are zero-padded to a width that differs between a fresh container and a
+            # long-lived gateway, so a reconstructed name is right in one and missing in the
+            # other, and a missing file is indistinguishable from a body that cannot be read.
+            passes.append((exchange_of(path), session_of(path), found, path))
 
     if not passes:
         print("REFUSED: no pass carried folded history, so nothing accumulated to check")
         return 2
 
-    highest = max(len(found) for _, _, found in passes)
-    growth = sorted({len(found) for _, _, found in passes})
+    highest = max(len(found) for _, _, found, _ in passes)
+    growth = sorted({len(found) for _, _, found, _ in passes})
 
     failures = []
     checks = 0
     newest_by_session = {}
-    for exchange, session, found in passes:
+    for exchange, session, found, _ in passes:
         checks += 1
         if found != sorted(found):
             failures.append(f"ex{exchange}: compartments out of order: {found}")
@@ -124,6 +169,49 @@ def main():
                 f"newest folded ordinal {covered} after {seen}"
             )
         newest_by_session[session] = max(seen, covered)
+
+    # The cap alone is satisfied by placing no markers at all, and a gateway that stopped
+    # anchoring would still be accepted by the provider. It would simply pay full price on
+    # every turn, silently. So the budget is checked against a floor as well as a ceiling,
+    # and the floor is checked where it matters: a pass carrying folded history has a
+    # settled prefix worth anchoring, which is the whole reason the layout exists.
+    unreadable = []
+    for exchange, _, _, path in passes:
+        found = markers_in(path)
+        if found is None:
+            unreadable.append(exchange)
+            continue
+        system, messages = found
+        total = len(system) + len(messages)
+
+        checks += 1
+        if total > PROVIDER_MARKER_CAP:
+            failures.append(
+                f"ex{exchange}: {total} cache markers exceeds the provider cap of "
+                f"{PROVIDER_MARKER_CAP}, which the provider refuses the whole turn for "
+                f"(system {system}, messages {messages})"
+            )
+
+        checks += 1
+        if total == 0:
+            failures.append(
+                f"ex{exchange}: a pass carrying folded history has NO cache markers, "
+                f"so its settled prefix is re-read at full price every turn"
+            )
+
+        checks += 1
+        if messages and not any(index == 0 for index, _ in messages):
+            failures.append(
+                f"ex{exchange}: folded history at messages[0] is not anchored "
+                f"(markers at {messages}), and the stable prefix is the one worth caching"
+            )
+
+    if unreadable:
+        print(
+            f"REFUSED: {len(unreadable)} forwarded bodies could not be read "
+            f"({unreadable[:4]}), so the marker budget went unchecked on them"
+        )
+        return 2
 
     print(f"  batches driven: {args.rounds} x {args.turns} turns, continuing one conversation")
     print(f"  passes carrying folded history: {len(passes)}")
