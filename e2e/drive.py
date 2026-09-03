@@ -218,6 +218,14 @@ def main():
         # A turn that produced no visible reply did not reach the model. Counting it as
         # sent is how every earlier version of this driver reported a full run while the
         # gateway recorded nothing.
+        #
+        # Length stands in for "a reply happened" because a terminal scrape offers nothing
+        # better: there is no structured signal here, only characters. The assumption is
+        # that a real reply exceeds 40 characters, which a one-word answer does not, so a
+        # drive whose prompts invite terse replies is refused rather than measured. That
+        # direction is deliberate: a run wrongly refused is noticed immediately, while a
+        # run wrongly passed removes the doubt that would have found the fault. Raising
+        # this number to turn a red run green would trade the second for the first.
         if len(out) < 40:
             print(f"  turn {i + 1} produced no reply; the harness did not send it",
                   file=sys.stderr)
