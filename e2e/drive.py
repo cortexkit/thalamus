@@ -226,6 +226,12 @@ def main():
         # direction is deliberate: a run wrongly refused is noticed immediately, while a
         # run wrongly passed removes the doubt that would have found the fault. Raising
         # this number to turn a red run green would trade the second for the first.
+        #
+        # What else moves this count, none of which is the subject being measured: the
+        # echoed prompt, terminal wrapping, and any escape sequences the harness emits.
+        # Change the prompt format or the terminal width and the number moves while the
+        # thing it stands for has not, so the threshold needs re-deriving rather than
+        # nudging whenever any of those change.
         if len(out) < 40:
             print(f"  turn {i + 1} produced no reply; the harness did not send it",
                   file=sys.stderr)
