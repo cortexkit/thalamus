@@ -27,8 +27,10 @@ zeroed, because a zero is a measurement and an omission is not.
 
 import argparse
 import glob
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -204,6 +206,42 @@ def decisions_by_exchange(state_dir):
     return found, len(logs)
 
 
+def generator_identity():
+    """Which generator produced a file, and whether that answer is trustworthy.
+
+    A commit sha names the code only when the working tree matches it. Recording the
+    sha of a tree with uncommitted edits to this file would name a version that never
+    ran, so the modification is recorded beside it rather than hidden: a consumer can
+    then tell "this came from committed code" from "this came from something like it".
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    identity = {}
+    try:
+        head = subprocess.run(
+            ["git", "-C", here, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            identity["generator_commit"] = head.stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", here, "status", "--porcelain", "--", os.path.abspath(__file__)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if dirty.returncode == 0:
+            identity["generator_modified"] = bool(dirty.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return identity
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--captures", default=os.path.expanduser(
@@ -260,6 +298,28 @@ def main():
               file=sys.stderr)
         return 2
 
+    # The generator is under version control and its INPUT is not: the capture directory
+    # is unbounded and pruned by its owner, with nothing in the output recording which
+    # captures existed. A regeneration after a prune yields the same field coverage, the
+    # same roles and units, and fewer events -- so every structural check still passes
+    # and a consumer attributes the shrinkage to their own ingest. `capture_files_read`
+    # is the field that makes that visible, because it is the only one describing what
+    # went IN rather than what came out.
+    manifest = {
+        "event_count": written,
+        "sha256": sha256_of(args.out),
+        "exchange_id_first": exchanges[0],
+        "exchange_id_last": exchanges[-1],
+        "capture_files_read": len(exchanges),
+        "capture_dir": args.captures,
+        "emitted_at_ms": emitted_at_ms,
+    }
+    manifest.update(generator_identity())
+    manifest_path = args.out + ".manifest.json"
+    with open(manifest_path, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
     print(f"  events written:  {written}")
     print(f"  skipped (no usage in the response): {skipped}")
     print(f"  distinct producer_lineage values: {len(lineages)} across {boots} boot logs")
@@ -268,6 +328,11 @@ def main():
     for key in sorted(roles):
         print(f"    {key:<28} {roles[key]}")
     print(f"  emitted_at_ms stamped on every event: {emitted_at_ms}")
+    print(f"  manifest: {manifest_path}")
+    print(f"    sha256 {manifest['sha256'][:16]}...  capture files read {manifest['capture_files_read']}")
+    if manifest.get("generator_modified"):
+        print("    NOTE: the generator has uncommitted edits, so its commit sha names "
+              "code that is not what ran")
     return 0
 
 
