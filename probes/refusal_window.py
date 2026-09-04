@@ -222,7 +222,17 @@ def main():
     # which pools to a 4ms median and looks like nothing happened.
     rows = list(turns_since(log, offset))
     waits = sorted(r.get("wall_ms", 0) for r in rows if r.get("outcome") == "rewritten")
-    refusal_waits = sorted(r.get("wall_ms", 0) for r in rows if r.get("outcome") != "rewritten")
+    refused = [r for r in rows if r.get("outcome") != "rewritten"]
+    refusal_waits = sorted(r.get("wall_ms", 0) for r in refused)
+
+    # The gateway records WHY it refused, so the mechanism is read rather than inferred.
+    # Duration alone cannot distinguish a call that was never sent from one sent and
+    # failed fast: both are quick. This field says which, and it sits in the same rows
+    # the durations come from.
+    reasons = {}
+    for row in refused:
+        stated = row.get("reason") or "(no reason recorded)"
+        reasons[stated] = reasons.get(stated, 0) + 1
     slowest = waits[-1] if waits else 0
     typical = waits[len(waits) // 2] if waits else 0
     if waits:
@@ -268,25 +278,31 @@ def main():
     print(f"and {moved['rewritten']} transformed either side of the window.")
     print("Refused rather than forwarded, on the live deployment.")
 
-    # How long a refusal took says where it came from, and the two answers imply very
-    # different costs to a live session. A refusal far below the transform budget means
-    # the call was never sent at all, so each turn costs seconds and the harness retries
-    # through it. One near the budget means turns queued for the whole of it first.
+    # Two separate things: what each refusal cost a live session, and why it happened.
+    # The reason is the gateway's own account of the cause. The duration is independent
+    # of it, and is what distinguishes a fixed cost from turns queuing for the whole
+    # outage before being refused, which the reason text does not say either way.
     if refusal_waits:
         mid = refusal_waits[len(refusal_waits) // 2]
         spread = refusal_waits[-1] - refusal_waits[0]
+
+        print("\nWhy the gateway refused, as it recorded it:")
+        for stated, count in sorted(reasons.items(), key=lambda kv: -kv[1]):
+            print(f"  {count:>4}x  {stated}")
+
+        print(f"\nEach refusal cost about {mid}ms.")
         if mid < 30_000:
-            print(f"\nRefusals returned in {mid}ms, far below the transform budget, so")
-            print("the call was never sent and no budget was spent waiting. Each turn")
-            print("costs about that much and the harness retries through the window.")
-            if spread < mid // 10:
-                print(f"The {spread}ms spread across {len(refusal_waits)} of them is a fixed")
-                print("timeout rather than a queue, which is the same reading from a")
-                print("second direction.")
+            print("That is far below the transform budget, so a live session is refused")
+            print("quickly and the harness retries through the window rather than")
+            print("waiting out the outage on every turn.")
         else:
-            print(f"\nRefusals took {mid}ms, near the transform budget, so turns queued")
-            print("for the outage before being refused. A live session pays that per")
-            print("turn, which is the expensive shape.")
+            print("That is near the transform budget, so turns queued for the outage")
+            print("before being refused. A live session pays that per turn, which is")
+            print("the expensive shape.")
+        if spread < max(mid // 10, 1):
+            print(f"The {spread}ms spread across {len(refusal_waits)} of them is a fixed")
+            print("cost rather than a queue, which is the same reading from a second")
+            print("direction and independent of the reason above.")
     return 0
 
 
