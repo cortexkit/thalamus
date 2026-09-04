@@ -211,6 +211,91 @@ fn recording_the_same_turn_twice_records_one_fact() {
     );
 }
 
+/// The provider reports usage twice and the two disagree about the output side. Reading it
+/// from the opening event under-reports by orders of magnitude, uniformly, and nothing in
+/// the data reveals the error.
+#[test]
+fn the_output_side_is_read_from_the_terminal_event_not_the_opening_one() {
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-5\",",
+        "\"usage\":{\"input_tokens\":1200,\"output_tokens\":2}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":496,",
+        "\"output_tokens_details\":{\"thinking_tokens\":88}}}\n\n",
+    );
+    let (tokens, model) = measure_from_sse(sse).expect("a streamed reply reports usage");
+
+    assert_eq!(tokens.input, Some(1200));
+    assert_eq!(
+        tokens.output,
+        Some(496),
+        "output must come from the terminal event; the opening event's 2 is a placeholder"
+    );
+    assert_eq!(tokens.reasoning, Some(88));
+    assert_eq!(model.as_deref(), Some("claude-sonnet-5"));
+}
+
+/// A quantity the provider omits must stay omitted through the parser. This is where the
+/// absent-is-not-zero rule is easiest to lose, because the obvious parse supplies a default.
+#[test]
+fn a_quantity_the_provider_omits_survives_as_absent() {
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,",
+        "\"cache_creation\":{\"ephemeral_1h_input_tokens\":7}}}}\n\n",
+    );
+    let (tokens, _) = measure_from_sse(sse).unwrap();
+
+    assert_eq!(tokens.cache_write_1h, Some(7));
+    assert_eq!(
+        tokens.cache_write_5m, None,
+        "a tier the provider did not mention must not become a measured zero"
+    );
+    assert_eq!(
+        tokens.output, None,
+        "a stream with no terminal event has no settled output figure to report"
+    );
+}
+
+/// The same parse against BYTES THE PROVIDER ACTUALLY SENT, rather than against a fixture
+/// written from my reading of the shape. The two events were extracted verbatim from one
+/// recorded response; a hand-written approximation cannot catch a field name that is merely
+/// what I expected it to be.
+///
+/// It also carries a case no hand-written fixture had: the provider sends the split cache
+/// figures AND the older unsplit total in the same event, so the parser has to choose rather
+/// than encounter them separately.
+#[test]
+fn the_parser_reads_bytes_the_provider_actually_sent() {
+    let sse = include_str!("../tests/fixtures/usage_two_events.sse");
+    let (tokens, model) = measure_from_sse(sse).expect("a recorded reply reports usage");
+
+    assert!(model.is_some(), "the model is named in the opening event");
+    assert!(
+        tokens.input.is_some(),
+        "the input side settles in the opening event"
+    );
+    assert!(
+        tokens.output.is_some(),
+        "the output side settles in the terminal event"
+    );
+    assert!(
+        tokens.cache_write_5m.is_some() && tokens.cache_write_1h.is_some(),
+        "both cache lifetimes are reported when the split form is present"
+    );
+    assert_eq!(
+        tokens.cache_write_flat, None,
+        "with the split present, the unsplit total is redundant and must not be carried \
+         as a third measurement of the same tokens"
+    );
+}
+
+/// An error response or a non-streaming reply carries no usage, and inventing a fact for it
+/// would assert measurements nobody made.
+#[test]
+fn a_response_without_an_opening_usage_event_yields_no_fact() {
+    assert!(measure_from_sse("data: {\"type\":\"error\"}\n\n").is_none());
+    assert!(measure_from_sse("").is_none());
+}
+
 /// Facts must arrive oldest-first across process lifetimes, so a cursor advances rather
 /// than interleaving.
 #[test]

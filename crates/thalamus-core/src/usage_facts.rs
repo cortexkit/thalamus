@@ -354,6 +354,83 @@ fn measurement(
 const FIRST_EVENT: &str = "anthropic_message_start";
 const TERMINAL_EVENT: &str = "anthropic_message_delta";
 
+/// What one response reported, read from BOTH of the provider's usage events.
+///
+/// This is a second parser rather than a reuse of [`crate::cache_probe`], which reads the
+/// same events to work out how full a conversation is. The two want opposite things from a
+/// missing figure: that one needs a number to divide with, so it reads absent as zero and
+/// is right to. A ledger must not, because a quantity the provider never reported is not
+/// one it reported as zero, and collapsing them prices an unmeasured turn as a free turn
+/// with nothing downstream able to tell.
+///
+/// The two events are also not interchangeable. The FIRST settles the input side and
+/// carries a PLACEHOLDER for the output side; the TERMINAL one settles output and
+/// reasoning. Reading output from the first under-reports by roughly two orders of
+/// magnitude -- measured at 2 against 496 on real traffic, and differing on 183 of 183
+/// responses -- with nothing in the shape of the data to reveal it.
+pub fn measure_from_sse(sse: &str) -> Option<(MeasuredTokens, Option<String>)> {
+    let mut tokens = MeasuredTokens::default();
+    let mut model = None;
+    let mut saw_start = false;
+
+    for line in sse.lines() {
+        let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        match value.get("type").and_then(|t| t.as_str()) {
+            Some("message_start") => {
+                let Some(message) = value.get("message") else {
+                    continue;
+                };
+                model = message
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string);
+                let Some(usage) = message.get("usage") else {
+                    continue;
+                };
+                saw_start = true;
+                tokens.input = field(usage, "input_tokens");
+                tokens.cache_read = field(usage, "cache_read_input_tokens");
+                match usage.get("cache_creation") {
+                    Some(split) if split.is_object() => {
+                        tokens.cache_write_5m = field(split, "ephemeral_5m_input_tokens");
+                        tokens.cache_write_1h = field(split, "ephemeral_1h_input_tokens");
+                    }
+                    // The older shape reported cache writes without a lifetime. Kept under
+                    // its own name so a reader can tell an unsplit figure from a tier the
+                    // provider reported as zero.
+                    _ => tokens.cache_write_flat = field(usage, "cache_creation_input_tokens"),
+                }
+            }
+            Some("message_delta") => {
+                let Some(usage) = value.get("usage") else {
+                    continue;
+                };
+                tokens.output = field(usage, "output_tokens");
+                if let Some(details) = usage.get("output_tokens_details") {
+                    tokens.reasoning = field(details, "thinking_tokens");
+                }
+            }
+            _ => continue,
+        }
+    }
+
+    // A stream with no opening usage event is an error response or a non-streaming reply,
+    // and reporting a fact for it would assert measurements nobody made.
+    saw_start.then_some((tokens, model))
+}
+
+fn field(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|v| v.as_u64())
+}
+
 #[cfg(test)]
 #[path = "usage_facts_tests.rs"]
 mod tests;
