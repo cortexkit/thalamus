@@ -215,9 +215,11 @@ def main():
             )
             s.close()
             return 2
-        # A turn that produced no visible reply did not reach the model. Counting it as
-        # sent is how every earlier version of this driver reported a full run while the
-        # gateway recorded nothing.
+        # A turn that produced no visible reply cannot be confirmed to have reached the
+        # model, which is not the same as knowing it did not: an empty scrape is also what
+        # a rendering failure or a mistimed read looks like. Either way it is unconfirmed,
+        # and counting unconfirmed turns as sent is how every earlier version of this
+        # driver reported a full run while the gateway recorded nothing.
         #
         # Length stands in for "a reply happened" because a terminal scrape offers nothing
         # better: there is no structured signal here, only characters. The assumption is
@@ -233,8 +235,8 @@ def main():
         # thing it stands for has not, so the threshold needs re-deriving rather than
         # nudging whenever any of those change.
         if len(out) < 40:
-            print(f"  turn {i + 1} produced no reply; the harness did not send it",
-                  file=sys.stderr)
+            print(f"  turn {i + 1} produced no visible reply, so it cannot be counted "
+                  f"as sent", file=sys.stderr)
             s.close()
             return 2
         if "Context limit reached" in out:
