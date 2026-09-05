@@ -325,7 +325,16 @@ impl MidStore {
     /// Attach the mid sidecar to an already-open shared store, applying its
     /// migration. The store's single-writer lease is held by whoever opened it.
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
-        store.migrate(MID_NAMESPACE, MIGRATIONS)?;
+        let outcome = store.migrate(MID_NAMESPACE, MIGRATIONS)?;
+        // The MID chain removed the lkg table in migration 4, so schema changes are not
+        // always additive. Refuse a recorded version above this binary's chain maximum
+        // before exposing an identity writer that may not understand the newer layout.
+        if outcome.store_ahead() {
+            return Err(StoreError::Io(std::io::Error::other(format!(
+                "MID schema version {} is ahead of binary migration chain {}",
+                outcome.recorded, outcome.chain_max
+            ))));
+        }
         Ok(Self {
             store,
             resolve_publish_lock: Mutex::new(()),
@@ -866,6 +875,41 @@ mod tests {
                 .len(),
             MID_LATENCY_SAMPLE_CAP
         );
+    }
+
+    #[test]
+    fn newer_mid_schema_refuses_without_changing_the_stored_ordinal() {
+        let db = temp_store("ahead-mid-schema");
+        let current = MidStore::from_shared(Arc::clone(&db)).unwrap();
+        drop(current);
+        db.with_conn(|conn| {
+            conn.execute_batch("INSERT INTO mid_sidecar (session_id, next_ordinal, pins_json, history_json, updated_at_ms) VALUES ('ahead-sentinel', 42, '[]', '[]', 1);")?;
+            Ok(())
+        }).unwrap();
+        db.migrate(
+            MID_NAMESPACE,
+            &[Migration {
+                version: 5,
+                statements: "SELECT 1;",
+            }],
+        )
+        .unwrap();
+        let error = match MidStore::from_shared(Arc::clone(&db)) {
+            Ok(_) => panic!("a newer MID schema must not expose an identity writer"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("version 5"));
+        assert!(error.to_string().contains("chain 4"));
+        let ordinal: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT next_ordinal FROM mid_sidecar WHERE session_id = 'ahead-sentinel'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(ordinal, 42);
     }
 
     #[test]

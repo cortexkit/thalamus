@@ -124,7 +124,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 [[package]]
 name = "cortexkit-lease"
 version = "0.1.0"
-source = "git+https://github.com/cortexkit/commons.git?rev=f6df77e4ac31f55bbc27809ad59588c87446dd63#f6df77e4ac31f55bbc27809ad59588c87446dd63"
+source = "git+https://github.com/cortexkit/commons.git?rev=43ca3541ca0969e2e1eff46c46876158911a95a6#43ca3541ca0969e2e1eff46c46876158911a95a6"
 dependencies = [
  "fs2",
 ]
@@ -137,8 +137,8 @@ checksum = "30c3c61a48e327675a8baf6698cb96c6225c785a2e3988bc581b7c5305e90752"
 
 [[package]]
 name = "cortexkit-store"
-version = "0.1.0"
-source = "git+https://github.com/cortexkit/commons.git?rev=f6df77e4ac31f55bbc27809ad59588c87446dd63#f6df77e4ac31f55bbc27809ad59588c87446dd63"
+version = "0.2.0"
+source = "git+https://github.com/cortexkit/commons.git?rev=43ca3541ca0969e2e1eff46c46876158911a95a6#43ca3541ca0969e2e1eff46c46876158911a95a6"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-store-types",
@@ -147,8 +147,8 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store-types"
-version = "0.1.0"
-source = "git+https://github.com/cortexkit/commons.git?rev=f6df77e4ac31f55bbc27809ad59588c87446dd63#f6df77e4ac31f55bbc27809ad59588c87446dd63"
+version = "0.2.1"
+source = "git+https://github.com/cortexkit/commons.git?rev=43ca3541ca0969e2e1eff46c46876158911a95a6#43ca3541ca0969e2e1eff46c46876158911a95a6"
 dependencies = [
  "serde",
 ]

@@ -11,11 +11,10 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 #   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
 #   ck-thalamus     = the subc wire binary (HELLO handshake + frame loop + listener)
 #
-# subc wire contract crates are PATH dependencies on the sibling subconscious
-# monorepo; subc-core is a dev-only dep for the real-daemon e2e test. Managed
-# durable MID/lineage storage path-deps the sibling commons monorepo, exactly like
-# cortexkit-credentials: cortexkit-store (lease-guarded, migrated SQLite),
-# cortexkit-store-types (the StorageDescriptor wire shape), cortexkit-lease.
+# Wire contract crates use git-revision pins from subconscious; subc-core is a
+# dev-only dependency for real-daemon tests. Durable MID/lineage storage uses one
+# pinned commons revision for cortexkit-store (leased, migrated SQLite),
+# cortexkit-store-types (the StorageDescriptor wire shape), and cortexkit-lease.
 # Panic behaviour is stated rather than inherited, because containment depends on it.
 #
 # Every connection is served in its own task, so unwinding confines a panic to the
@@ -73,10 +72,10 @@ broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "79b127
 # Managed storage crates from commons, pinned to one commons rev (the whole group
 # together — cortexkit-store's internal deps on -types/-lease are path deps within
 # the commons tree, so the group must share one source). commons is still moving, so
-# a rev pin tracks exactly the tested tree rather than a possibly-lagging registry 0.1.
-cortexkit-store = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
-cortexkit-store-types = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
-cortexkit-lease = { git = "https://github.com/cortexkit/commons.git", rev = "f6df77e4ac31f55bbc27809ad59588c87446dd63" }
+# a rev pin tracks the tested tree rather than a potentially different registry release.
+cortexkit-store = { git = "https://github.com/cortexkit/commons.git", rev = "43ca3541ca0969e2e1eff46c46876158911a95a6" }
+cortexkit-store-types = { git = "https://github.com/cortexkit/commons.git", rev = "43ca3541ca0969e2e1eff46c46876158911a95a6" }
+cortexkit-lease = { git = "https://github.com/cortexkit/commons.git", rev = "43ca3541ca0969e2e1eff46c46876158911a95a6" }
 
 # Message-identity hashing and the SQLite backend cortexkit-store uses (bundled,
 # version-aligned with commons).
