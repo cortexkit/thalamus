@@ -65,6 +65,8 @@ pub struct Channel2Directive {
 /// the module's real transform maps them onto a subc BindIdentity.
 #[derive(Debug, Clone)]
 pub struct TransformInput {
+    /// Whether the native request continues the newest assistant tool batch.
+    pub mid_turn: bool,
     /// The raw request body bytes (the self-contained Anthropic request).
     pub body: Vec<u8>,
     /// Number of entries in the raw body's top-level `messages` array.
@@ -243,6 +245,7 @@ mod tests {
         let t = IdentityTransform;
         let result = t
             .apply(&TransformInput {
+                mid_turn: false,
                 body: b"{}".to_vec(),
                 wire_message_count: 0,
                 session_id: "s1".to_string(),

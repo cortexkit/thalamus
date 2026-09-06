@@ -141,6 +141,8 @@ struct WireMessage<'a> {
 /// `full_array_fingerprint` are sent for request/response correlation.
 #[derive(Debug, Clone, Serialize)]
 struct TransformRequest<'a> {
+    /// Explicit native assistant-turn continuation hint; never inferred from rewritten history.
+    mid_turn: bool,
     kind: &'static str,
     v: u32,
     serializer_profile: &'static str,
@@ -1045,6 +1047,7 @@ impl Transform for SubcTransform {
                 .collect();
             let fingerprint = array_fingerprint(&conversation);
             let request = TransformRequest {
+                mid_turn: input.mid_turn,
                 kind: "transform",
                 v: 2,
                 serializer_profile: SERIALIZER_PROFILE,
@@ -1824,6 +1827,7 @@ mod tests {
 
     fn transform_input(session_id: &str, instance_token: String) -> TransformInput {
         TransformInput {
+            mid_turn: false,
             body: body_with(2),
             wire_message_count: 2,
             session_id: session_id.into(),
@@ -1913,6 +1917,7 @@ mod tests {
     #[test]
     fn relative_project_root_cannot_create_a_command_bind() {
         let input = TransformInput {
+            mid_turn: false,
             body: Vec::new(),
             wire_message_count: 0,
             session_id: "session".into(),
@@ -1937,6 +1942,7 @@ mod tests {
         assert!(atomic_command_bind(&input, 1).is_none());
 
         let absolute = TransformInput {
+            mid_turn: false,
             project_root: Some("/absolute/project".into()),
             ..input
         };
@@ -2062,6 +2068,7 @@ mod tests {
             let mut input = transform_input(&format!("session-{label}"), format!("tok-{label}"));
             input.body = body_with_model(messages, "claude-sonnet-5");
             input.wire_message_count = messages;
+            input.mid_turn = label == "turn";
             let _ = transform.apply(&input).await;
 
             let sent = consumer.seen.lock().unwrap();
@@ -2070,6 +2077,11 @@ mod tests {
                 request.get("model_key").and_then(|v| v.as_str()),
                 expected,
                 "{label} sent the wrong model key"
+            );
+            assert_eq!(
+                request.get("mid_turn").and_then(|v| v.as_bool()),
+                Some(input.mid_turn),
+                "the consumer must receive the native turn hint, including explicit false"
             );
         }
     }
@@ -2420,6 +2432,7 @@ mod tests {
     #[test]
     fn the_request_carries_both_ceilings_without_disturbing_the_band_denominator() {
         let request = TransformRequest {
+            mid_turn: false,
             channel2_delivered_id: None,
             kind: "transform",
             v: 2,
@@ -2445,6 +2458,15 @@ mod tests {
         };
         let wire = serde_json::to_value(&request).unwrap();
 
+        assert_eq!(
+            wire["mid_turn"], false,
+            "a boundary must be explicit, not omitted"
+        );
+        let continued = TransformRequest {
+            mid_turn: true,
+            ..request
+        };
+        assert_eq!(serde_json::to_value(&continued).unwrap()["mid_turn"], true);
         assert_eq!(wire["geometry"]["usable_soft"], 167_000);
         assert_eq!(wire["geometry"]["usable_hard"], 200_000);
         assert_eq!(
@@ -2466,6 +2488,7 @@ mod tests {
 
     fn descent_request(descent: Option<WireDescent>) -> serde_json::Value {
         let request = TransformRequest {
+            mid_turn: false,
             channel2_delivered_id: None,
             kind: "transform",
             v: 2,
@@ -2839,6 +2862,7 @@ mod tests {
             })
             .collect();
         let request = TransformRequest {
+            mid_turn: false,
             channel2_delivered_id: None,
             kind: "transform",
             v: 2,
@@ -2860,6 +2884,7 @@ mod tests {
         assert!(wire.get("prev_response_completed_at_ms").is_none());
         assert!(wire.get("request_observed_at_ms").is_none());
         let timed = TransformRequest {
+            mid_turn: false,
             channel2_delivered_id: None,
             prev_response_completed_at_ms: Some(99),
             request_observed_at_ms: Some(100),
@@ -3790,14 +3815,15 @@ mod tests {
             None,
         );
         let input = TransformInput {
+            mid_turn: false,
             body: br#"{
-                "model": "claude-sonnet-4-5",
-                "system": "- Primary working directory: /tmp/project",
-                "messages": [
-                    {"role": "system", "content": "must survive"},
-                    {"role": "user", "content": "hello"}
-                ]
-            }"#
+            "model": "claude-sonnet-4-5",
+            "system": "- Primary working directory: /tmp/project",
+            "messages": [
+                {"role": "system", "content": "must survive"},
+                {"role": "user", "content": "hello"}
+            ]
+        }"#
             .to_vec(),
             wire_message_count: 2,
             session_id: "session-wire-leading-system".into(),

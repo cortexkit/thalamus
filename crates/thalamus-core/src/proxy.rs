@@ -913,6 +913,12 @@ async fn forward(
                         .plan(
                             &body_bytes,
                             wire_message_count,
+                            body_json
+                                .get("messages")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|messages| {
+                                    crate::turn_phase::is_tool_continuation(messages)
+                                }),
                             &identity,
                             &requested_guidance.hash16,
                             request_reduce_tool_name,
@@ -3508,6 +3514,58 @@ mod tests {
 
         proxy_task.abort();
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn native_tool_pairing_reaches_the_real_proxy_transform_call() {
+        use async_trait::async_trait;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Observe(Arc<std::sync::Mutex<Vec<bool>>>);
+        #[async_trait]
+        impl crate::Transform for Observe {
+            async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
+                self.0.lock().unwrap().push(input.mid_turn);
+                let mut result = crate::IdentityTransform.apply(input).await;
+                result.outcome =
+                    crate::TransformOutcome::Unavailable("test stops before upstream".into());
+                result
+            }
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = compaction_test_state(1);
+        *state.pipeline.write().unwrap() = Some(Arc::new(crate::TransformPipeline::new(Box::new(
+            Observe(Arc::clone(&seen)),
+        ))));
+        let (task, port) = spawn_proxy(state).await;
+        for continuation in [true, false] {
+            let mut messages = serde_json::json!([
+                {"role":"user","content":"work"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}
+            ]);
+            if !continuation {
+                messages
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"role":"user","content":"new task"}));
+            }
+            let body = serde_json::to_vec(&serde_json::json!({"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":messages})).unwrap();
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            socket.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-Claude-Code-Session-Id: phase-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.read_to_end(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 503"));
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
     }
 
     #[tokio::test]

@@ -311,6 +311,7 @@ impl TransformPipeline {
         &self,
         raw: &[u8],
         wire_message_count: usize,
+        mid_turn: bool,
         identity: &RequestIdentity,
         guidance_hash16: &str,
         authorized_reduce_tool_name: Option<&str>,
@@ -333,6 +334,7 @@ impl TransformPipeline {
         } = self
             .transform
             .apply(&TransformInput {
+                mid_turn,
                 body: raw.to_vec(),
                 wire_message_count,
                 session_id: identity.session_id.clone(),
@@ -541,12 +543,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_turn_hint_reaches_the_transform_without_reclassification() {
+        struct CheckHint(bool);
+        #[async_trait]
+        impl Transform for CheckHint {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                assert_eq!(input.mid_turn, self.0);
+                crate::IdentityTransform.apply(input).await
+            }
+        }
+        for expected in [false, true] {
+            let pipeline = TransformPipeline::new(Box::new(CheckHint(expected)));
+            pipeline
+                .plan(
+                    b"{}",
+                    0,
+                    expected,
+                    &identity(),
+                    "0",
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crate::proxy::geometry_for_request(
+                        crate::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+                        &[],
+                    ),
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test]
     async fn unavailable_always_forwards_current_raw_request() {
         let pipeline = pipeline(TransformOutcome::Unavailable("down".to_string()));
         let plan = pipeline
             .plan(
                 b"current",
                 0,
+                false,
                 &identity(),
                 "0",
                 None,
@@ -572,6 +609,7 @@ mod tests {
             .plan(
                 b"current",
                 0,
+                false,
                 &identity(),
                 "0",
                 None,
@@ -606,6 +644,7 @@ mod tests {
             .plan(
                 b"current",
                 0,
+                false,
                 &identity(),
                 "fullhash",
                 Some("ctx_reduce"),
@@ -638,6 +677,7 @@ mod tests {
             .plan(
                 b"current",
                 0,
+                false,
                 &identity(),
                 "fullhash",
                 Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME),
@@ -669,6 +709,7 @@ mod tests {
             .plan(
                 b"current",
                 0,
+                false,
                 &identity(),
                 "fullhash",
                 Some("ctx_reduce"),
@@ -697,6 +738,7 @@ mod tests {
             .plan(
                 b"raw",
                 0,
+                false,
                 &identity(),
                 "0",
                 None,

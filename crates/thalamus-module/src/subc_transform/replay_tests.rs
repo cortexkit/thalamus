@@ -356,6 +356,7 @@ fn replay_real_captures_emit_module_reqs_and_verify_u0_determinism() {
             })
             .collect();
         let request = TransformRequest {
+            mid_turn: false,
             kind: "transform",
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, 'train/**']
   pull_request:
   workflow_call:
   # A run can end without executing a single step when no runner is ever assigned,
@@ -185,3 +185,7 @@ jobs:
       - name: Ignored unit tests have somewhere to run
         if: ${{ !cancelled() }}
         run: python3 probes/ignored_unit_tests.py
+
+      - name: Cache retention watcher tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s probes -p test_cache_watch.py
