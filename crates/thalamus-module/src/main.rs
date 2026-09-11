@@ -3234,6 +3234,11 @@ mod tests {
             .unwrap();
         let response = replies.recv().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        println!("USAGE_EXPORT_PAGE {}", body);
+        println!(
+            "USAGE_DESCRIBE {}",
+            usage_describe(&serde_json::Value::Null).unwrap()
+        );
         let event = &body["result"]["events"][0];
         assert_eq!(event["producer_ref"], "1");
         assert_eq!(event["model"], "claude-tcp");

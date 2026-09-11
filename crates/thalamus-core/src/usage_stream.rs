@@ -399,6 +399,9 @@ impl GzipUsageDecoder {
         } else {
             bytes
         };
+        // Empty DEFLATE blocks can consume encoded bytes without filling the output
+        // buffer. Bound both sides so one step cannot scan an arbitrarily large frame.
+        let input = &input[..input.len().min(IDENTITY_INPUT_STEP_BYTES)];
         let before_in = self.decoder.total_in();
         let before_out = self.decoder.total_out();
         let mut output = [0_u8; MAX_GZIP_DECODED_STEP_BYTES as usize];
@@ -958,5 +961,38 @@ mod accounting_tests {
             expected
         );
         assert_eq!(TERMINAL_STATUSES, expected);
+    }
+}
+
+#[cfg(test)]
+mod input_work_tests {
+    use super::*;
+
+    #[test]
+    fn empty_deflate_blocks_cannot_scan_unbounded_input_in_one_step() {
+        let mut wire = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        for _ in 0..100_000 {
+            wire.extend_from_slice(&[0, 0, 0, 255, 255]);
+        }
+        wire.extend_from_slice(&[1, 0, 0, 255, 255]);
+        wire.extend_from_slice(&[0; 8]);
+        let mut collector = EncodedUsageStream::new(Some("gzip"));
+        let mut offset = 0;
+        let mut zero_output_steps = 0;
+        while offset < wire.len() || collector.has_pending_work() {
+            let step = collector.push_step(&wire[offset..]);
+            assert!(step.consumed <= IDENTITY_INPUT_STEP_BYTES);
+            assert!(step.internal_consumed <= IDENTITY_INPUT_STEP_BYTES);
+            assert!(step.decoded <= MAX_GZIP_DECODED_STEP_BYTES);
+            assert!(step.made_progress());
+            if step.decoded == 0 {
+                zero_output_steps += 1;
+            }
+            offset += step.consumed;
+        }
+        assert!(zero_output_steps > 4);
+        let result = collector.finish(true);
+        assert_eq!(result.status, StreamStatus::Incomplete);
+        assert!(result.measurement.is_none());
     }
 }

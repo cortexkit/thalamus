@@ -518,3 +518,29 @@ fn partial_stream_observations_survive_storage_and_export() {
     assert_eq!(page.events[0].measurements[0].role, "input");
     assert_eq!(page.events[0].measurements[0].quantity_units, 8);
 }
+
+#[test]
+fn fenced_write_latency_sample_preserves_every_fact() {
+    let ledger = UsageFactStore::from_shared(store("write-latency"), 1500).unwrap();
+    let mut timings = Vec::new();
+    for id in 0..200 {
+        let started = std::time::Instant::now();
+        ledger
+            .record(&fact(
+                id,
+                MeasuredTokens {
+                    input: Some(1200),
+                    output: Some(496),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        timings.push(started.elapsed().as_micros());
+    }
+    assert_eq!(ledger.export(None, 1000).unwrap().events.len(), 200);
+    timings.sort_unstable();
+    println!(
+        "USAGE_WRITE_LATENCY n=200 p50_us={} p95_us={} max_us={}",
+        timings[99], timings[189], timings[199]
+    );
+}

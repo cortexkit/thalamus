@@ -5424,6 +5424,55 @@ data: {"type":"message_stop"}
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn drop_while_accounting_is_in_flight_preserves_received_usage() {
+        let received = Bytes::from(large_usage_sse(256 * 1024));
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            received,
+        ))]));
+        let (slot, ledger) = usage_ledger("in-flight-drop");
+        let stats = Arc::new(UsageFactStats::default());
+        let mut tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                fact: Some(usage_record(slot, Arc::clone(&stats), 1)),
+                reduce: None,
+                lineage: None,
+            },
+        );
+        std::future::poll_fn(|cx| {
+            assert!(Pin::new(&mut tee).poll_frame(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(tee.accounting_task.is_some());
+        assert!(ledger.export(None, 10).unwrap().events.is_empty());
+        drop(tee);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats.snapshot().recorded == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("received-frame finalizer did not persist");
+        let page = ledger.export(None, 10).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            page.events[0].terminal_status.as_deref(),
+            Some("incomplete")
+        );
+        assert!(page.events[0]
+            .measurements
+            .iter()
+            .any(|m| m.role == "output" && m.quantity_units == 496));
+        assert_eq!(stats.snapshot().recorded, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn accounting_and_delivery_budgets_allow_a_sibling_task_to_progress() {
         use http_body_util::BodyExt;
         use std::sync::atomic::AtomicBool;
