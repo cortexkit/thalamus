@@ -52,8 +52,9 @@ use tokio::{
 };
 
 use common::{
-    connect_consumer, proxy_status, route_open, session_resolve, unique_temp_dir, wait_for_catalog,
-    DAEMON_START_TIMEOUT, MODULE_ID, SETUP_TIMEOUT,
+    connect_consumer, proxy_status, raw_route_frame, raw_route_request, route_open,
+    session_resolve, unique_temp_dir, wait_for_catalog, DAEMON_START_TIMEOUT, MODULE_ID,
+    SETUP_TIMEOUT,
 };
 
 /// The module id the mock transform registers under (the proxy is pointed here
@@ -175,7 +176,7 @@ async fn spawn_mock_upstream_with_sse(
 
 /// The SSE the mock upstream streams: a realistic message_start carrying usage.
 /// input=100 + cache_read=35000 + cache_creation=120 → total_input 35220.
-const MOCK_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\nevent: message_stop\ndata: {}\n\n";
+const MOCK_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-e2e\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
 const REDUCE_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":0,\"output_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_reduce_e2e\",\"name\":\"mcp__subc__magic-context_ctx_reduce\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"drop\\\":\\\"3-5,9\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
@@ -212,7 +213,8 @@ async fn mock_respond(
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let mut builder = Response::builder()
         .status(200)
-        .header("content-type", "text/event-stream");
+        .header("content-type", "text/event-stream")
+        .header("request-id", "req-real-daemon-e2e");
     if gzip {
         builder = builder.header("content-encoding", "gzip");
     }
@@ -435,6 +437,165 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
         "response body must be captured"
     );
 
+    // 5. The management surface reads the row written by that real response terminal.
+    let described = raw_route_request(
+        &mut consumer,
+        route_channel,
+        30,
+        serde_json::json!({"method":"usage.describe"}),
+    )
+    .await["result"]
+        .clone();
+    assert_eq!(described["producer"], "thalamus");
+    assert_eq!(described["provider_protocol"], "anthropic");
+    assert_eq!(described["protocol_version"], 1);
+    assert_eq!(described["harness"], "claude-code");
+    assert_eq!(
+        described["terminal_statuses"],
+        serde_json::json!([
+            "completed",
+            "incomplete",
+            "invalid",
+            "event_too_large",
+            "decode_error",
+            "unsupported_encoding"
+        ])
+    );
+    assert_eq!(
+        serde_json::to_string(&described)
+            .unwrap()
+            .matches("\"harness\"")
+            .count(),
+        1,
+        "harness identity is single-valued and declared once"
+    );
+    let units: Vec<_> = described["measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|measurement| measurement["unit"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        units,
+        vec![
+            "token",
+            "token",
+            "token_cache_5m",
+            "token_cache_1h",
+            "token_cache_unsplit",
+            "token",
+            "token"
+        ]
+    );
+
+    let first_page = raw_route_request(
+        &mut consumer,
+        route_channel,
+        31,
+        serde_json::json!({"method":"usage.export","params":{"limit":10}}),
+    )
+    .await["result"]
+        .clone();
+    let mut page_keys: Vec<_> = first_page.as_object().unwrap().keys().cloned().collect();
+    page_keys.sort();
+    assert_eq!(
+        page_keys,
+        vec!["cursor", "events", "high_water", "limit_applied", "more"]
+    );
+    assert_eq!(first_page["limit_applied"], 10);
+    assert_eq!(first_page["more"], false);
+    assert_eq!(first_page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first_page["cursor"], first_page["high_water"]);
+    let event = &first_page["events"][0];
+    let mut event_keys: Vec<_> = event.as_object().unwrap().keys().cloned().collect();
+    event_keys.sort();
+    assert_eq!(
+        event_keys,
+        vec![
+            "charge_basis",
+            "emitted_at_ms",
+            "measurements",
+            "model",
+            "occurred_at_ms",
+            "producer",
+            "producer_lineage",
+            "producer_ref",
+            "provider",
+            "terminal_status",
+            "vendor_request_id",
+        ]
+    );
+    assert_eq!(event["producer"], "thalamus");
+    assert_eq!(event["provider"], "anthropic");
+    assert_eq!(event["charge_basis"], "unknown");
+    assert_eq!(event["producer_ref"], "0");
+    assert_eq!(event["model"], "claude-e2e");
+    assert_eq!(event["vendor_request_id"], "req-real-daemon-e2e");
+    assert_eq!(event["terminal_status"], "completed");
+    assert!(
+        event.get("harness").is_none(),
+        "harness is not stamped per event"
+    );
+    assert_eq!(
+        event["measurements"],
+        serde_json::json!([
+            {"role":"input","unit":"token","kind":"anthropic_message_start","source":"body","quantity_units":100,"quantity_exponent":0},
+            {"role":"cache_read","unit":"token","kind":"anthropic_message_start","source":"body","quantity_units":35000,"quantity_exponent":0},
+            {"role":"cache_write","unit":"token_cache_unsplit","kind":"anthropic_message_start","source":"body","quantity_units":120,"quantity_exponent":0},
+            {"role":"output","unit":"token","kind":"anthropic_message_delta","source":"body","quantity_units":9,"quantity_exponent":0}
+        ])
+    );
+
+    let cursor = first_page["cursor"].clone();
+    let empty_page = raw_route_request(
+        &mut consumer,
+        route_channel,
+        32,
+        serde_json::json!({"method":"usage.export","params":{"cursor":cursor,"limit":10}}),
+    )
+    .await["result"]
+        .clone();
+    assert!(empty_page["events"].as_array().unwrap().is_empty());
+    assert_eq!(empty_page["cursor"], first_page["cursor"]);
+    assert_eq!(empty_page["high_water"], first_page["high_water"]);
+
+    let saved_above = serde_json::json!({
+        "boot_ms": first_page["high_water"]["boot_ms"].as_u64().unwrap() + 1,
+        "rowid": 999,
+    });
+    let regressed_page = raw_route_request(
+        &mut consumer,
+        route_channel,
+        33,
+        serde_json::json!({"method":"usage.export","params":{"cursor":saved_above,"limit":1}}),
+    )
+    .await["result"]
+        .clone();
+    assert!(regressed_page["events"].as_array().unwrap().is_empty());
+    assert_eq!(regressed_page["cursor"], saved_above);
+    assert_eq!(regressed_page["high_water"], first_page["high_water"]);
+
+    for (corr, params) in [
+        (34, serde_json::json!({"limit":0})),
+        (35, serde_json::json!({"limit":1001})),
+        (36, serde_json::json!({"limit":"10"})),
+        (
+            37,
+            serde_json::json!({"cursor":{"boot_ms":1,"rowid":0,"extra":true}}),
+        ),
+    ] {
+        let frame = raw_route_frame(
+            &mut consumer,
+            route_channel,
+            corr,
+            serde_json::json!({"method":"usage.export","params":params}),
+        )
+        .await;
+        assert_eq!(frame.header.ty, subc_protocol::FrameType::Error);
+        let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(error.code, "invalid_request");
+    }
+
     // The directory named on the status surface is the one the files above landed in.
     // Reported from the sink rather than from the configuration it was built with:
     // a sink that cannot create its directory degrades to disabled, and a status that
@@ -479,12 +640,17 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
         );
     }
 
-    // 5. proxy.status now reflects a successful exchange.
-    let status2 = proxy_status(&mut consumer, route_channel, 3).await;
+    // 6. proxy.status now reflects a successful exchange and the real ledger handles.
+    let status2 = proxy_status(&mut consumer, route_channel, 38).await;
     assert!(
         status2["last_ok_at_ms"].is_number(),
         "proxy.status must record the successful exchange"
     );
+    assert_eq!(status2["usage"]["ledger_available"], true);
+    assert_eq!(status2["usage"]["recorded"], 1);
+    assert_eq!(status2["usage"]["collection_failures"], 0);
+    assert_eq!(status2["usage"]["write_failures"], 0);
+    assert_eq!(status2["usage"]["terminal_status"]["completed"], 1);
 
     let _ = std::fs::remove_dir_all(&project_root);
 }

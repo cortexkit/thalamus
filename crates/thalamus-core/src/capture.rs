@@ -101,7 +101,9 @@ impl CaptureSink {
         if std::fs::create_dir_all(&dir).is_err() {
             return Self::disabled();
         }
-        let start = next_id_after_existing(&dir);
+        let Some(start) = next_id_after_existing(&dir) else {
+            return Self::disabled();
+        };
         Self {
             inner: Some(Arc::new(CaptureInner {
                 dir,
@@ -127,11 +129,15 @@ impl CaptureSink {
     }
 
     /// Allocate the next exchange id (monotonic across concurrent exchanges).
-    /// Returns `None` when disabled.
+    /// Returns `None` when disabled or exhausted; exhaustion never wraps.
     pub fn next_exchange(&self) -> Option<u64> {
         self.inner
-            .as_ref()
-            .map(|i| i.counter.fetch_add(1, Ordering::Relaxed))
+            .as_ref()?
+            .counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .ok()
     }
 
     /// Persist a request's metadata + verbatim body bytes.
@@ -213,11 +219,11 @@ impl CaptureSink {
 }
 
 /// The next exchange id to use in `dir`: one past the highest `NNN-req-meta.json`
-/// stem already present, or 0 for an empty/new directory. Bounds a restart's
-/// numbering so it never overwrites prior captures.
-fn next_id_after_existing(dir: &Path) -> u64 {
+/// stem already present, or 0 for an empty/new directory. Returns `None` when no
+/// larger id exists, so a restart never wraps and overwrites prior captures.
+fn next_id_after_existing(dir: &Path) -> Option<u64> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return Some(0);
     };
     let mut max_seen: Option<u64> = None;
     for entry in entries.flatten() {
@@ -230,7 +236,10 @@ fn next_id_after_existing(dir: &Path) -> u64 {
             }
         }
     }
-    max_seen.map(|m| m + 1).unwrap_or(0)
+    match max_seen {
+        Some(max_seen) => max_seen.checked_add(1),
+        None => Some(0),
+    }
 }
 
 fn write_json<T: Serialize>(inner: &CaptureInner, path: &Path, value: &T) {
@@ -308,6 +317,26 @@ mod tests {
             "restart must not overwrite prior captures"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exhausted_exchange_counter_never_wraps() {
+        let dir = tmp_dir("counter-exhaustion");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = CaptureSink {
+            inner: Some(Arc::new(CaptureInner {
+                dir: dir.clone(),
+                counter: AtomicU64::new(u64::MAX),
+                write_failures: AtomicU64::new(0),
+            })),
+        };
+        assert_eq!(sink.next_exchange(), None);
+        assert_eq!(sink.next_exchange(), None);
+        assert_eq!(
+            sink.inner.as_ref().unwrap().counter.load(Ordering::Relaxed),
+            u64::MAX
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

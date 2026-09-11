@@ -5,6 +5,10 @@
 //! decoded SSE stream but retains only the opening and terminal usage events. Transport
 //! decoding and persistence belong to the caller.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+
 use crate::usage_facts::{measure_from_sse, MeasuredTokens, UsageFact};
 
 const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -28,6 +32,77 @@ impl StreamStatus {
             Self::EventTooLarge => "event_too_large",
             Self::DecodeError => "decode_error",
             Self::UnsupportedEncoding => "unsupported_encoding",
+        }
+    }
+}
+
+pub const TERMINAL_STATUSES: [&str; 6] = [
+    "completed",
+    "incomplete",
+    "invalid",
+    "event_too_large",
+    "decode_error",
+    "unsupported_encoding",
+];
+
+/// Counters sourced from the response collectors themselves. Parsing outcomes remain
+/// separate from collection failures: an invalid provider stream is still a durable fact,
+/// while a missing ledger or unusable identity means no fact could be written at all.
+#[derive(Default)]
+pub struct UsageFactStats {
+    recorded: AtomicU64,
+    collection_failures: AtomicU64,
+    completed: AtomicU64,
+    incomplete: AtomicU64,
+    invalid: AtomicU64,
+    event_too_large: AtomicU64,
+    decode_error: AtomicU64,
+    unsupported_encoding: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UsageFactStatsSnapshot {
+    pub recorded: u64,
+    pub collection_failures: u64,
+    pub completed: u64,
+    pub incomplete: u64,
+    pub invalid: u64,
+    pub event_too_large: u64,
+    pub decode_error: u64,
+    pub unsupported_encoding: u64,
+}
+
+impl UsageFactStats {
+    pub fn record_status(&self, status: StreamStatus) {
+        let counter = match status {
+            StreamStatus::Complete => &self.completed,
+            StreamStatus::Incomplete => &self.incomplete,
+            StreamStatus::Invalid => &self.invalid,
+            StreamStatus::EventTooLarge => &self.event_too_large,
+            StreamStatus::DecodeError => &self.decode_error,
+            StreamStatus::UnsupportedEncoding => &self.unsupported_encoding,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_persisted(&self) {
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_collection_failure(&self) {
+        self.collection_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> UsageFactStatsSnapshot {
+        UsageFactStatsSnapshot {
+            recorded: self.recorded.load(Ordering::Relaxed),
+            collection_failures: self.collection_failures.load(Ordering::Relaxed),
+            completed: self.completed.load(Ordering::Relaxed),
+            incomplete: self.incomplete.load(Ordering::Relaxed),
+            invalid: self.invalid.load(Ordering::Relaxed),
+            event_too_large: self.event_too_large.load(Ordering::Relaxed),
+            decode_error: self.decode_error.load(Ordering::Relaxed),
+            unsupported_encoding: self.unsupported_encoding.load(Ordering::Relaxed),
         }
     }
 }
@@ -424,6 +499,14 @@ mod accounting_tests {
 
     #[test]
     fn terminal_status_words_are_pinned() {
+        let expected = [
+            "completed",
+            "incomplete",
+            "invalid",
+            "event_too_large",
+            "decode_error",
+            "unsupported_encoding",
+        ];
         assert_eq!(
             [
                 StreamStatus::Complete,
@@ -434,14 +517,8 @@ mod accounting_tests {
                 StreamStatus::UnsupportedEncoding
             ]
             .map(StreamStatus::as_str),
-            [
-                "completed",
-                "incomplete",
-                "invalid",
-                "event_too_large",
-                "decode_error",
-                "unsupported_encoding"
-            ]
+            expected
         );
+        assert_eq!(TERMINAL_STATUSES, expected);
     }
 }

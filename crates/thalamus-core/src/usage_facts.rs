@@ -39,7 +39,7 @@
 use cortexkit_store::{Migration, SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const USAGE_NAMESPACE: &str = "thalamus_usage";
 
@@ -175,6 +175,15 @@ pub struct ExportPage {
 pub const PRODUCER: &str = "thalamus";
 pub const PROVIDER: &str = "anthropic";
 pub const MAX_PAGE: usize = 1000;
+
+/// A late-filled ledger handle shared by the listener and management plane. The listener
+/// binds before the daemon supplies the leased database, so both sides must observe the
+/// same slot rather than snapshotting an unavailable store during startup.
+pub type UsageFactSlot = Arc<RwLock<Option<Arc<UsageFactStore>>>>;
+
+pub fn empty_usage_fact_slot() -> UsageFactSlot {
+    Arc::new(RwLock::new(None))
+}
 
 /// A durable ledger of turn costs, and the drain over it.
 pub struct UsageFactStore {

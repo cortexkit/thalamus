@@ -107,13 +107,13 @@ async fn mock_respond(
     tokio::spawn(async move {
         let _ = tx
             .send(Ok(Frame::data(Bytes::from_static(
-                b"event: message_start\ndata: {\"a\":1}\n\n",
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":0}}}\n\n",
             ))))
             .await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = tx
             .send(Ok(Frame::data(Bytes::from_static(
-                b"event: message_stop\ndata: {\"b\":2}\n\n",
+                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
             ))))
             .await;
     });
@@ -122,6 +122,8 @@ async fn mock_respond(
     Response::builder()
         .status(200)
         .header("content-type", "text/event-stream")
+        .header("request-id", "req-byte-honest")
+        .header("x-upstream-proof", "preserved")
         .header("transfer-encoding", "chunked")
         .body(body)
         .unwrap()
@@ -129,23 +131,50 @@ async fn mock_respond(
 
 /// Spawn the real proxy pointed at the mock upstream. Returns the proxy's port
 /// and the capture dir.
-async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf, tokio::task::JoinHandle<()>) {
+async fn spawn_proxy(
+    upstream_port: u16,
+    capture_enabled: bool,
+) -> (
+    u16,
+    std::path::PathBuf,
+    Arc<thalamus_core::UsageFactStore>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let capture_dir =
         std::env::temp_dir().join(format!("thalamus-bh-{}-{}", std::process::id(), port));
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    let descriptor = cortexkit_store::StorageDescriptor {
+        module_id: "thalamus".into(),
+        storage_namespace: format!("byte-honest-{port}"),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: capture_dir.join("store.db").to_string_lossy().into_owned(),
+        },
+    };
+    let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
+    let usage_facts = Arc::new(thalamus_core::UsageFactStore::from_shared(shared, 5_000).unwrap());
+    let usage_fact_slot = thalamus_core::empty_usage_fact_slot();
+    *usage_fact_slot.write().unwrap() = Some(Arc::clone(&usage_facts));
     let state = ProxyState {
         transform_required: false,
         channel2_ledger: Default::default(),
         upstream: Upstream::http_loopback(upstream_port),
         client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-        capture: CaptureSink::to_dir(&capture_dir),
+        capture: if capture_enabled {
+            CaptureSink::to_dir(&capture_dir)
+        } else {
+            CaptureSink::disabled()
+        },
         failure: Arc::new(Mutex::new(FailureSink::open(
             capture_dir.join("failure.json"),
         ))),
         // No transform: this test asserts the pure byte-honest pass-through path.
         pipeline: thalamus_core::empty_pipeline_slot(),
         usage_store: None,
+        usage_facts: usage_fact_slot,
+        usage_fact_stats: Arc::new(thalamus_core::UsageFactStats::default()),
         instance_map: None,
         context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
         subagent_parse_miss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -166,7 +195,7 @@ async fn spawn_proxy(upstream_port: u16) -> (u16, std::path::PathBuf, tokio::tas
     let task = tokio::spawn(async move {
         let _ = run_listener(listener, state).await;
     });
-    (port, capture_dir, task)
+    (port, capture_dir, usage_facts, task)
 }
 
 /// Send a raw HTTP/1.1 POST through the proxy and return (status line + headers,
@@ -253,7 +282,7 @@ fn find_crlf(data: &[u8]) -> Option<usize> {
 async fn forwards_request_verbatim_and_streams_sse_back() {
     let record = Arc::new(Mutex::new(None));
     let (upstream_port, upstream_task) = spawn_mock_upstream(Arc::clone(&record)).await;
-    let (proxy_port, capture_dir, proxy_task) = spawn_proxy(upstream_port).await;
+    let (proxy_port, capture_dir, usage_facts, proxy_task) = spawn_proxy(upstream_port, true).await;
 
     let request_body = br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
     let (head, resp_body, both_events, first_frame_before_second) =
@@ -282,6 +311,10 @@ async fn forwards_request_verbatim_and_streams_sse_back() {
         head.to_lowercase().contains("text/event-stream"),
         "content-type preserved: {head}"
     );
+    assert!(
+        head.to_lowercase().contains("x-upstream-proof: preserved"),
+        "end-to-end headers must preserve upstream fields: {head}"
+    );
     assert!(both_events, "both SSE events must reach the client");
     assert!(
         first_frame_before_second,
@@ -300,6 +333,50 @@ async fn forwards_request_verbatim_and_streams_sse_back() {
         "captured response body must equal what the client received"
     );
 
+    let page = usage_facts.export(None, 10).unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].producer_ref, "0");
+    assert_eq!(
+        page.events[0].vendor_request_id.as_deref(),
+        Some("req-byte-honest")
+    );
+    assert_eq!(page.events[0].terminal_status.as_deref(), Some("completed"));
+    assert!(page.events[0]
+        .measurements
+        .iter()
+        .any(|measurement| measurement.role == "input" && measurement.quantity_units == 0));
+
+    drop(usage_facts);
+    let _ = std::fs::remove_dir_all(&capture_dir);
+    proxy_task.abort();
+    upstream_task.abort();
+    let _ = proxy_task.await;
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn capture_disabled_still_records_provider_usage() {
+    let record = Arc::new(Mutex::new(None));
+    let (upstream_port, upstream_task) = spawn_mock_upstream(Arc::clone(&record)).await;
+    let (proxy_port, capture_dir, usage_facts, proxy_task) =
+        spawn_proxy(upstream_port, false).await;
+
+    let request_body = br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"no capture"}],"stream":true}"#;
+    let (_, response, both_events, _) = drive_request(proxy_port, request_body).await;
+    assert!(both_events);
+    assert!(!response.is_empty());
+    assert!(
+        !capture_dir.join("000-req-body").exists(),
+        "the capture-disabled control must not create capture files"
+    );
+
+    let page = usage_facts.export(None, 10).unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].producer_ref, "1");
+    assert_eq!(page.events[0].terminal_status.as_deref(), Some("completed"));
+    assert_eq!(page.events[0].measurements[0].quantity_units, 0);
+
+    drop(usage_facts);
     let _ = std::fs::remove_dir_all(&capture_dir);
     proxy_task.abort();
     upstream_task.abort();
