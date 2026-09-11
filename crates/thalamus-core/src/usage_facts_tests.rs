@@ -324,3 +324,197 @@ fn facts_drain_in_lineage_then_arrival_order() {
         "drain order must be lineage then arrival"
     );
 }
+
+#[test]
+fn an_out_of_range_quantity_is_refused_without_recording_a_fact() {
+    let shared = store("quantity-overflow");
+    let ledger = UsageFactStore::from_shared(shared, 5_000).unwrap();
+    let invalid = fact(
+        1,
+        MeasuredTokens {
+            input: Some(u64::MAX),
+            ..Default::default()
+        },
+    );
+    assert!(ledger.record(&invalid).is_err());
+    assert_eq!(ledger.write_failures(), 1);
+    assert!(ledger.export(None, 10).unwrap().events.is_empty());
+    ledger
+        .record(&fact(
+            2,
+            MeasuredTokens {
+                input: Some(i64::MAX as u64),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        ledger.export(None, 10).unwrap().events[0].measurements[0].quantity_units,
+        i64::MAX as u64
+    );
+}
+
+#[test]
+fn an_unreadable_boot_floor_is_not_treated_as_an_empty_store() {
+    let shared = store("unreadable-floor");
+    let _ledger = UsageFactStore::from_shared(Arc::clone(&shared), 5_000).unwrap();
+    shared
+        .with_conn(|conn| {
+            conn.execute("DROP TABLE usage_facts", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(UsageFactStore::from_shared(shared, 6_000).is_err());
+}
+
+#[test]
+fn an_out_of_range_clock_is_refused() {
+    assert!(UsageFactStore::from_shared(store("clock-overflow"), u64::MAX).is_err());
+}
+
+#[test]
+fn an_empty_boot_still_reserves_its_identity() {
+    let shared = store("empty-boot");
+    let first = UsageFactStore::from_shared(Arc::clone(&shared), 5000).unwrap();
+    let second = UsageFactStore::from_shared(shared, 4000).unwrap();
+    assert_eq!(first.boot_ms(), 5000);
+    assert_eq!(second.boot_ms(), 5001);
+}
+
+#[test]
+fn a_superseded_writer_cannot_insert_below_the_replacement_cursor() {
+    let shared = store("superseded-writer");
+    let first = UsageFactStore::from_shared(Arc::clone(&shared), 5000).unwrap();
+    let replacement = UsageFactStore::from_shared(shared, 5000).unwrap();
+    replacement
+        .record(&fact(2, MeasuredTokens::default()))
+        .unwrap();
+    let before = replacement.export(None, 10).unwrap();
+    assert!(first.record(&fact(1, MeasuredTokens::default())).is_err());
+    assert_eq!(first.write_failures(), 1);
+    assert_eq!(replacement.export(None, 10).unwrap(), before);
+}
+
+#[test]
+fn empty_page_exposes_a_ledger_below_the_saved_cursor() {
+    let ledger = UsageFactStore::from_shared(store("regressed-high-water"), 1500).unwrap();
+    ledger.record(&fact(1, MeasuredTokens::default())).unwrap();
+    let retained = ledger.export(None, 1).unwrap().cursor;
+    let saved = Cursor {
+        boot_ms: 2000,
+        rowid: 500,
+    };
+    let page = ledger.export(Some(saved), 1).unwrap();
+    assert!(page.events.is_empty());
+    assert_eq!(page.cursor, saved);
+    assert_eq!(page.high_water, Some(retained));
+    assert_ne!(page.high_water, Some(saved));
+    assert!(!page.more);
+}
+
+#[test]
+fn observed_empty_ledger_serializes_explicit_null_high_water() {
+    let ledger = UsageFactStore::from_shared(store("empty-high-water"), 1500).unwrap();
+    let saved = Cursor {
+        boot_ms: 2000,
+        rowid: 500,
+    };
+    let page = ledger.export(Some(saved), 1).unwrap();
+    let wire = serde_json::to_value(page).unwrap();
+    assert!(wire.as_object().unwrap().contains_key("high_water"));
+    assert!(wire["high_water"].is_null());
+    assert_eq!(wire["cursor"]["boot_ms"], 2000);
+}
+
+#[test]
+fn high_water_is_the_last_real_tuple_not_independent_column_maxima() {
+    let shared = store("tuple-high-water");
+    let ledger = UsageFactStore::from_shared(Arc::clone(&shared), 5000).unwrap();
+    ledger.record(&fact(1, MeasuredTokens::default())).unwrap();
+    // A prior boot inserted later gives the largest rowid to a different tuple.
+    shared.with_conn_fenced(|conn| {
+        conn.execute("INSERT INTO usage_facts (boot_ms, exchange_id, emitted_at_ms, charge_basis) VALUES (4000, 2, 1, 'unknown')", [])?;
+        Ok(())
+    }).unwrap();
+    let page = ledger.export(None, 1).unwrap();
+    assert!(page.more);
+    assert_eq!(
+        page.cursor,
+        Cursor {
+            boot_ms: 4000,
+            rowid: 2
+        }
+    );
+    assert_eq!(
+        page.high_water,
+        Some(Cursor {
+            boot_ms: 5000,
+            rowid: 1
+        })
+    );
+}
+
+#[test]
+fn invalid_export_cursors_are_rejected_without_wrapping() {
+    let ledger = UsageFactStore::from_shared(store("invalid-cursor"), 1500).unwrap();
+    assert!(ledger
+        .export(
+            Some(Cursor {
+                boot_ms: u64::MAX,
+                rowid: 1
+            }),
+            1
+        )
+        .is_err());
+    assert!(ledger
+        .export(
+            Some(Cursor {
+                boot_ms: 1,
+                rowid: -1
+            }),
+            1
+        )
+        .is_err());
+}
+
+#[test]
+fn unsplit_cache_writes_have_a_distinct_wire_unit() {
+    let ledger = UsageFactStore::from_shared(store("unsplit-unit"), 1500).unwrap();
+    ledger
+        .record(&fact(
+            1,
+            MeasuredTokens {
+                cache_write_flat: Some(73),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let page = ledger.export(None, 10).unwrap();
+    assert_eq!(page.events[0].measurements.len(), 1);
+    assert_eq!(page.events[0].measurements[0].unit, "token_cache_unsplit");
+    assert_eq!(page.events[0].measurements[0].quantity_units, 73);
+}
+
+#[test]
+fn negative_measurements_are_not_rendered_as_free_usage() {
+    assert!(measurement("input", "token", FIRST_EVENT, -1).is_err());
+}
+
+#[test]
+fn partial_stream_observations_survive_storage_and_export() {
+    let mut stream = crate::usage_stream::UsageStream::default();
+    stream.push(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}}\n\n");
+    let fact = stream
+        .finish(false)
+        .into_fact(1, None, 2, "unknown".into(), None);
+    let ledger = UsageFactStore::from_shared(store("partial-stream"), 1500).unwrap();
+    ledger.record(&fact).unwrap();
+    let page = ledger.export(None, 10).unwrap();
+    assert_eq!(
+        page.events[0].terminal_status.as_deref(),
+        Some("incomplete")
+    );
+    assert_eq!(page.events[0].measurements.len(), 1);
+    assert_eq!(page.events[0].measurements[0].role, "input");
+    assert_eq!(page.events[0].measurements[0].quantity_units, 8);
+}

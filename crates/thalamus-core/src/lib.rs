@@ -52,6 +52,7 @@ pub mod transform;
 pub mod turn_phase;
 pub mod usage_facts;
 pub mod usage_store;
+pub mod usage_stream;
 
 pub use cache_probe::{
     decode_body, parse_message_start_usage, usage_from_capture, CacheReport, TurnRow, Usage,

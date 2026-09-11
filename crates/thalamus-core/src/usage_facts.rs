@@ -43,9 +43,10 @@ use std::sync::Arc;
 
 const USAGE_NAMESPACE: &str = "thalamus_usage";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "
         CREATE TABLE usage_facts (
           boot_ms            INTEGER NOT NULL,
           exchange_id        INTEGER NOT NULL,
@@ -65,7 +66,17 @@ const MIGRATIONS: &[Migration] = &[Migration {
           PRIMARY KEY (boot_ms, exchange_id)
         );
     ",
-}];
+    },
+    Migration {
+        version: 2,
+        statements: "
+        CREATE TABLE usage_boot_state (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            boot_ms INTEGER NOT NULL CHECK (boot_ms >= 0)
+        );
+    ",
+    },
+];
 
 /// The quantities one response reported. Every field is optional because the provider does
 /// not report every quantity on every turn, and a quantity it did not report is a different
@@ -102,8 +113,8 @@ pub struct UsageFact {
     pub tokens: MeasuredTokens,
 }
 
-/// Where a drain resumes from. Compound so that a restore is visible in the data itself
-/// rather than announced on a channel that could be missing, stale, or wrong.
+/// Where a drain resumes from. Compare against the separately reported ledger high water
+/// to detect a retained ledger that ends below the consumer's saved position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub boot_ms: u64,
@@ -146,6 +157,11 @@ pub struct WireFact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExportPage {
     pub events: Vec<WireFact>,
+    /// Greatest retained cursor in the page's read snapshot, independent of its filter.
+    /// Serialized null means an observed empty ledger; omission is not equivalent.
+    /// Consumers must refuse to advance when this is below their saved cursor. This
+    /// detects a regressed high water, not a restore whose new writes already passed it.
+    pub high_water: Option<Cursor>,
     /// Always present. On an empty page this is the cursor the caller sent, which says
     /// "there was nothing above this" -- a different fact from having no opinion, and the
     /// difference is what stops a quiet producer from reading as a reset.
@@ -170,17 +186,33 @@ pub struct UsageFactStore {
 impl UsageFactStore {
     /// Attach to an already-open shared store and mint this process's producer lineage.
     ///
-    /// The lineage is floored against the highest already recorded, so it cannot go
-    /// backwards under a clock correction or a restored image. In the ordinary case the
-    /// floor does nothing and the lineage is simply the launch time.
+    /// Allocation and persistence share one fenced transaction, including boots that
+    /// never write facts. The floor protects an intact database against clock rollback.
+    /// Restoring an older database together with a clock rollback can defeat that floor;
+    /// consumers must compare their saved position with the exported ledger high water.
     pub fn from_shared(store: Arc<SqliteStore>, now_ms: u64) -> Result<Self, StoreError> {
         store.migrate(USAGE_NAMESPACE, MIGRATIONS)?;
-        let boot_ms = store.with_conn(|conn| {
-            let highest: Option<i64> = conn
-                .query_row("SELECT MAX(boot_ms) FROM usage_facts", [], |row| row.get(0))
-                .unwrap_or(None);
-            let floor = highest.map(|h| (h as u64).saturating_add(1)).unwrap_or(0);
-            Ok(now_ms.max(floor))
+        let boot_ms = store.with_conn_fenced(|conn| {
+            let highest: Option<i64> = conn.query_row(
+                "SELECT MAX(boot_ms) FROM (
+                    SELECT boot_ms FROM usage_boot_state
+                    UNION ALL SELECT MAX(boot_ms) FROM usage_facts
+                 )",
+                [],
+                |row| row.get(0),
+            )?;
+            let floor = match highest {
+                Some(h) if h >= 0 => h.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?,
+                Some(_) => return Err(rusqlite::Error::InvalidQuery),
+                None => 0,
+            };
+            let allocated = sql_integer(now_ms)?.max(floor);
+            conn.execute(
+                "INSERT INTO usage_boot_state (singleton, boot_ms) VALUES (1, ?1)
+                 ON CONFLICT(singleton) DO UPDATE SET boot_ms = excluded.boot_ms",
+                [allocated],
+            )?;
+            Ok(allocated as u64)
         })?;
         Ok(Self {
             store,
@@ -203,7 +235,15 @@ impl UsageFactStore {
     /// Record one turn's cost. Insert-once: a repeat of the same (lineage, exchange) is a
     /// no-op rather than a second fact, so a retried write cannot double-count.
     pub fn record(&self, fact: &UsageFact) -> Result<(), StoreError> {
-        let outcome = self.store.with_conn(|conn| {
+        let outcome = self.store.with_conn_fenced(|conn| {
+            let active: i64 = conn.query_row(
+                "SELECT boot_ms FROM usage_boot_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            if active != sql_integer(self.boot_ms)? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO usage_facts (
                    boot_ms, exchange_id, occurred_at_ms, emitted_at_ms, charge_basis,
@@ -212,21 +252,21 @@ impl UsageFactStore {
                    cache_write_flat, output_tokens, reasoning_tokens
                  ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 rusqlite::params![
-                    self.boot_ms as i64,
-                    fact.exchange_id as i64,
+                    sql_integer(self.boot_ms)?,
+                    sql_integer(fact.exchange_id)?,
                     fact.occurred_at_ms,
                     fact.emitted_at_ms,
                     fact.charge_basis,
                     fact.model,
                     fact.vendor_request_id,
                     fact.terminal_status,
-                    fact.tokens.input.map(|v| v as i64),
-                    fact.tokens.cache_read.map(|v| v as i64),
-                    fact.tokens.cache_write_5m.map(|v| v as i64),
-                    fact.tokens.cache_write_1h.map(|v| v as i64),
-                    fact.tokens.cache_write_flat.map(|v| v as i64),
-                    fact.tokens.output.map(|v| v as i64),
-                    fact.tokens.reasoning.map(|v| v as i64),
+                    fact.tokens.input.map(sql_integer).transpose()?,
+                    fact.tokens.cache_read.map(sql_integer).transpose()?,
+                    fact.tokens.cache_write_5m.map(sql_integer).transpose()?,
+                    fact.tokens.cache_write_1h.map(sql_integer).transpose()?,
+                    fact.tokens.cache_write_flat.map(sql_integer).transpose()?,
+                    fact.tokens.output.map(sql_integer).transpose()?,
+                    fact.tokens.reasoning.map(sql_integer).transpose()?,
                 ],
             )?;
             Ok(())
@@ -245,14 +285,31 @@ impl UsageFactStore {
     /// BENEATH A CURSOR ALREADY HANDED OUT.
     pub fn export(&self, after: Option<Cursor>, limit: usize) -> Result<ExportPage, StoreError> {
         let limit_applied = limit.clamp(1, MAX_PAGE);
-        let (from_boot, from_row) = match after {
-            Some(c) => (c.boot_ms as i64, c.rowid),
-            None => (0, 0),
-        };
         self.store.with_conn(|conn| {
+            let (from_boot, from_row) = match after {
+                Some(c) if c.rowid >= 0 => (sql_integer(c.boot_ms)?, c.rowid),
+                Some(_) => return Err(rusqlite::Error::InvalidQuery),
+                None => (0, 0),
+            };
+            let snapshot = conn.unchecked_transaction()?;
+            let high_water = {
+                let mut highest = snapshot.prepare(
+                    "SELECT boot_ms, rowid FROM usage_facts ORDER BY boot_ms DESC, rowid DESC LIMIT 1",
+                )?;
+                let mut rows = highest.query([])?;
+                match rows.next()? {
+                    Some(row) => {
+                        let boot: i64 = row.get(0)?;
+                        let rowid: i64 = row.get(1)?;
+                        if boot < 0 || rowid <= 0 { return Err(rusqlite::Error::InvalidQuery); }
+                        Some(Cursor { boot_ms: boot as u64, rowid })
+                    }
+                    None => None,
+                }
+            };
             // One more than asked for, so `more` is something observed rather than deduced
             // from the page being full.
-            let mut stmt = conn.prepare(
+            let mut stmt = snapshot.prepare(
                 "SELECT rowid, boot_ms, exchange_id, occurred_at_ms, emitted_at_ms,
                         charge_basis, model, vendor_request_id, terminal_status,
                         input_tokens, cache_read_tokens, cache_write_5m, cache_write_1h,
@@ -290,6 +347,8 @@ impl UsageFactStore {
             for row in rows {
                 collected.push(row?);
             }
+            drop(stmt);
+            snapshot.commit()?;
             let more = collected.len() > limit_applied;
             collected.truncate(limit_applied);
 
@@ -305,9 +364,10 @@ impl UsageFactStore {
                     rowid: 0,
                 });
 
-            let events = collected.into_iter().map(render).collect();
+            let events = collected.into_iter().map(render).collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(ExportPage {
                 events,
+                high_water,
                 cursor,
                 more,
                 limit_applied,
@@ -340,15 +400,19 @@ fn measurement(
     unit: &'static str,
     kind: &'static str,
     quantity: i64,
-) -> WireMeasurement {
-    WireMeasurement {
+) -> rusqlite::Result<WireMeasurement> {
+    Ok(WireMeasurement {
         role,
         unit,
         kind,
         source: "body",
-        quantity_units: quantity.max(0) as u64,
+        quantity_units: u64::try_from(quantity).map_err(|_| rusqlite::Error::InvalidQuery)?,
         quantity_exponent: 0,
-    }
+    })
+}
+
+fn sql_integer(value: u64) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 const FIRST_EVENT: &str = "anthropic_message_start";
@@ -435,34 +499,49 @@ fn field(value: &serde_json::Value, key: &str) -> Option<u64> {
 #[path = "usage_facts_tests.rs"]
 mod tests;
 
-fn render(row: Row) -> WireFact {
+fn render(row: Row) -> rusqlite::Result<WireFact> {
     let mut measurements = Vec::new();
     // Which event each quantity came from is carried per measurement rather than stated
     // once, because the two are not interchangeable: the first event settles the input side
     // and carries a placeholder for the output side, so a consumer that took output from it
     // would under-report by orders of magnitude with nothing in the data to reveal it.
     if let Some(v) = row.9 {
-        measurements.push(measurement("input", "token", FIRST_EVENT, v));
+        measurements.push(measurement("input", "token", FIRST_EVENT, v)?);
     }
     if let Some(v) = row.10 {
-        measurements.push(measurement("cache_read", "token", FIRST_EVENT, v));
+        measurements.push(measurement("cache_read", "token", FIRST_EVENT, v)?);
     }
     if let Some(v) = row.11 {
-        measurements.push(measurement("cache_write", "token_cache_5m", FIRST_EVENT, v));
+        measurements.push(measurement(
+            "cache_write",
+            "token_cache_5m",
+            FIRST_EVENT,
+            v,
+        )?);
     }
     if let Some(v) = row.12 {
-        measurements.push(measurement("cache_write", "token_cache_1h", FIRST_EVENT, v));
+        measurements.push(measurement(
+            "cache_write",
+            "token_cache_1h",
+            FIRST_EVENT,
+            v,
+        )?);
     }
     if let Some(v) = row.13 {
-        measurements.push(measurement("cache_write", "token", FIRST_EVENT, v));
+        measurements.push(measurement(
+            "cache_write",
+            "token_cache_unsplit",
+            FIRST_EVENT,
+            v,
+        )?);
     }
     if let Some(v) = row.14 {
-        measurements.push(measurement("output", "token", TERMINAL_EVENT, v));
+        measurements.push(measurement("output", "token", TERMINAL_EVENT, v)?);
     }
     if let Some(v) = row.15 {
-        measurements.push(measurement("reasoning", "token", TERMINAL_EVENT, v));
+        measurements.push(measurement("reasoning", "token", TERMINAL_EVENT, v)?);
     }
-    WireFact {
+    Ok(WireFact {
         producer: PRODUCER,
         producer_lineage: row.1.to_string(),
         producer_ref: row.2.to_string(),
@@ -474,5 +553,5 @@ fn render(row: Row) -> WireFact {
         vendor_request_id: row.7,
         terminal_status: row.8,
         measurements,
-    }
+    })
 }
