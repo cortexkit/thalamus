@@ -12,6 +12,10 @@ use serde::Serialize;
 use crate::usage_facts::{measure_from_sse, MeasuredTokens, UsageFact};
 
 const MAX_EVENT_BYTES: usize = 64 * 1024;
+/// Identity input is decoded byte-for-byte, so this is also its decoded work budget.
+pub(crate) const IDENTITY_INPUT_STEP_BYTES: usize = 64 * 1024;
+/// Hard output buffer bound for one gzip decoder step, independent of compression ratio.
+pub(crate) const MAX_GZIP_DECODED_STEP_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamStatus {
@@ -303,10 +307,181 @@ pub struct EncodedUsageStream {
     failed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UsagePushStep {
+    pub(crate) consumed: usize,
+    pub(crate) decoded: u64,
+}
+
 enum UsageDecoder {
     Identity(UsageStream),
-    Gzip(Box<flate2::write::GzDecoder<UsageStream>>),
+    Gzip(Box<GzipUsageDecoder>),
     Unsupported,
+}
+
+const MAX_GZIP_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GzipPhase {
+    Header,
+    Deflate,
+    Trailer,
+    Done,
+}
+
+struct GzipUsageDecoder {
+    decoder: flate2::Decompress,
+    collector: UsageStream,
+    phase: GzipPhase,
+    pending: Vec<u8>,
+    trailer: Vec<u8>,
+    crc: flate2::Crc,
+    decoded_size: u32,
+    drain_pending: bool,
+}
+
+impl GzipUsageDecoder {
+    fn new() -> Self {
+        Self {
+            decoder: flate2::Decompress::new(false),
+            collector: UsageStream::default(),
+            phase: GzipPhase::Header,
+            pending: Vec::new(),
+            trailer: Vec::with_capacity(8),
+            crc: flate2::Crc::new(),
+            decoded_size: 0,
+            drain_pending: false,
+        }
+    }
+
+    fn push_step(&mut self, bytes: &[u8]) -> Result<UsagePushStep, ()> {
+        match self.phase {
+            GzipPhase::Header => self.push_header(bytes),
+            GzipPhase::Deflate => self.push_deflate(bytes),
+            GzipPhase::Trailer => self.push_trailer(bytes),
+            GzipPhase::Done => Err(()),
+        }
+    }
+
+    fn push_header(&mut self, bytes: &[u8]) -> Result<UsagePushStep, ()> {
+        let consumed = bytes
+            .len()
+            .min(MAX_GZIP_HEADER_BYTES.saturating_sub(self.pending.len()));
+        self.pending.extend_from_slice(&bytes[..consumed]);
+        match gzip_header_len(&self.pending)? {
+            Some(header_len) => {
+                self.pending.drain(..header_len);
+                self.phase = GzipPhase::Deflate;
+            }
+            None if self.pending.len() == MAX_GZIP_HEADER_BYTES => return Err(()),
+            None => {}
+        }
+        Ok(UsagePushStep {
+            consumed,
+            decoded: 0,
+        })
+    }
+
+    fn push_deflate(&mut self, bytes: &[u8]) -> Result<UsagePushStep, ()> {
+        let using_pending = !self.pending.is_empty();
+        let input = if using_pending {
+            self.pending.as_slice()
+        } else {
+            bytes
+        };
+        let before_in = self.decoder.total_in();
+        let before_out = self.decoder.total_out();
+        let mut output = [0_u8; MAX_GZIP_DECODED_STEP_BYTES as usize];
+        let status = self
+            .decoder
+            .decompress(input, &mut output, flate2::FlushDecompress::None)
+            .map_err(|_| ())?;
+        let consumed = (self.decoder.total_in() - before_in) as usize;
+        let decoded = self.decoder.total_out() - before_out;
+        let output = &output[..decoded as usize];
+        self.crc.update(output);
+        // Gzip ISIZE is defined modulo 2^32.
+        self.decoded_size = self.decoded_size.wrapping_add(output.len() as u32);
+        self.collector.push(output);
+        if using_pending {
+            self.pending.drain(..consumed);
+        }
+        self.drain_pending = decoded == MAX_GZIP_DECODED_STEP_BYTES;
+        if status == flate2::Status::StreamEnd {
+            self.phase = GzipPhase::Trailer;
+            self.drain_pending = false;
+        }
+        Ok(UsagePushStep {
+            consumed: if using_pending { 0 } else { consumed },
+            decoded,
+        })
+    }
+
+    fn push_trailer(&mut self, bytes: &[u8]) -> Result<UsagePushStep, ()> {
+        let using_pending = !self.pending.is_empty();
+        let input = if using_pending {
+            self.pending.as_slice()
+        } else {
+            bytes
+        };
+        let take = input.len().min(8 - self.trailer.len());
+        self.trailer.extend_from_slice(&input[..take]);
+        if using_pending {
+            self.pending.drain(..take);
+        }
+        if self.trailer.len() == 8 {
+            let expected_crc = u32::from_le_bytes(self.trailer[..4].try_into().map_err(|_| ())?);
+            let expected_size = u32::from_le_bytes(self.trailer[4..].try_into().map_err(|_| ())?);
+            if expected_crc != self.crc.sum() || expected_size != self.decoded_size {
+                return Err(());
+            }
+            self.phase = GzipPhase::Done;
+        }
+        Ok(UsagePushStep {
+            consumed: if using_pending { 0 } else { take },
+            decoded: 0,
+        })
+    }
+
+    fn ended(&self) -> bool {
+        self.phase == GzipPhase::Done && self.pending.is_empty()
+    }
+}
+
+fn gzip_header_len(header: &[u8]) -> Result<Option<usize>, ()> {
+    if header.len() < 10 {
+        return Ok(None);
+    }
+    if header[0..3] != [0x1f, 0x8b, 8] || header[3] & 0xe0 != 0 {
+        return Err(());
+    }
+    let flags = header[3];
+    let mut offset = 10;
+    if flags & 0x04 != 0 {
+        if header.len() < offset + 2 {
+            return Ok(None);
+        }
+        let extra_len = u16::from_le_bytes([header[offset], header[offset + 1]]) as usize;
+        offset = offset.checked_add(2 + extra_len).ok_or(())?;
+        if header.len() < offset {
+            return Ok(None);
+        }
+    }
+    for flag in [0x08, 0x10] {
+        if flags & flag != 0 {
+            let Some(end) = header[offset..].iter().position(|byte| *byte == 0) else {
+                return Ok(None);
+            };
+            offset = offset.checked_add(end + 1).ok_or(())?;
+        }
+    }
+    if flags & 0x02 != 0 {
+        offset = offset.checked_add(2).ok_or(())?;
+        if header.len() < offset {
+            return Ok(None);
+        }
+    }
+    Ok(Some(offset))
 }
 
 impl EncodedUsageStream {
@@ -316,9 +491,9 @@ impl EncodedUsageStream {
             Some(value) if value.eq_ignore_ascii_case("identity") => {
                 UsageDecoder::Identity(UsageStream::default())
             }
-            Some(value) if value.eq_ignore_ascii_case("gzip") => UsageDecoder::Gzip(Box::new(
-                flate2::write::GzDecoder::new(UsageStream::default()),
-            )),
+            Some(value) if value.eq_ignore_ascii_case("gzip") => {
+                UsageDecoder::Gzip(Box::new(GzipUsageDecoder::new()))
+            }
             Some(_) => UsageDecoder::Unsupported,
         };
         Self {
@@ -328,30 +503,80 @@ impl EncodedUsageStream {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        use std::io::Write;
-        if self.failed {
-            return;
-        }
-        match &mut self.decoder {
-            UsageDecoder::Identity(collector) => collector.push(bytes),
-            UsageDecoder::Gzip(decoder) => {
-                if decoder.write_all(bytes).is_err() {
-                    self.failed = true;
-                }
+        let mut consumed = 0;
+        while consumed < bytes.len() || self.has_pending_work() {
+            let step = self.push_step(&bytes[consumed..]);
+            if step.consumed == 0 && step.decoded == 0 {
+                break;
             }
-            UsageDecoder::Unsupported => {}
+            consumed += step.consumed;
         }
     }
 
-    pub fn finish(mut self, clean_eof: bool) -> StreamUsage {
+    /// Decode one bounded input step and report its actual decoded-byte effect. The proxy
+    /// performs at most one step before yielding, rather than treating an encoded frame as
+    /// the unit of synchronous work.
+    pub(crate) fn push_step(&mut self, bytes: &[u8]) -> UsagePushStep {
+        if bytes.is_empty() && !self.has_pending_work() {
+            return UsagePushStep {
+                consumed: 0,
+                decoded: 0,
+            };
+        }
+        if self.failed {
+            return UsagePushStep {
+                consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
+                decoded: 0,
+            };
+        }
+        match &mut self.decoder {
+            UsageDecoder::Identity(collector) => {
+                let consumed = bytes.len().min(IDENTITY_INPUT_STEP_BYTES);
+                collector.push(&bytes[..consumed]);
+                UsagePushStep {
+                    consumed,
+                    decoded: consumed as u64,
+                }
+            }
+            UsageDecoder::Gzip(decoder) => {
+                if decoder.ended() {
+                    self.failed = true;
+                    return UsagePushStep {
+                        consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
+                        decoded: 0,
+                    };
+                }
+                match decoder.push_step(bytes) {
+                    Ok(step) => step,
+                    Err(_) => {
+                        self.failed = true;
+                        UsagePushStep {
+                            consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
+                            decoded: 0,
+                        }
+                    }
+                }
+            }
+            UsageDecoder::Unsupported => UsagePushStep {
+                consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
+                decoded: 0,
+            },
+        }
+    }
+
+    pub(crate) fn has_pending_work(&self) -> bool {
+        matches!(&self.decoder, UsageDecoder::Gzip(decoder)
+            if decoder.phase != GzipPhase::Header
+                && (!decoder.pending.is_empty() || decoder.drain_pending))
+    }
+
+    pub fn finish(self, clean_eof: bool) -> StreamUsage {
         match self.decoder {
             UsageDecoder::Identity(collector) => collector.finish(clean_eof),
-            UsageDecoder::Gzip(ref mut decoder) => {
-                if decoder.try_finish().is_err() {
-                    self.failed = true;
-                }
-                let mut result = std::mem::take(decoder.get_mut()).finish(clean_eof);
-                if self.failed {
+            UsageDecoder::Gzip(decoder) => {
+                let ended = decoder.ended();
+                let mut result = decoder.collector.finish(clean_eof);
+                if self.failed || !ended {
                     result.status = StreamStatus::DecodeError;
                 }
                 result
@@ -392,6 +617,63 @@ mod tests {
         assert_eq!(
             EncodedUsageStream::new(Some("br")).finish(true).status,
             StreamStatus::UnsupportedEncoding
+        );
+    }
+
+    #[test]
+    fn highly_compressible_gzip_has_a_bounded_decoded_effect_per_step() {
+        use std::io::Write;
+
+        let mut decoded = OPEN.as_bytes().to_vec();
+        let content = b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n\n";
+        while decoded.len() < 8 * 1024 * 1024 {
+            decoded.extend_from_slice(content);
+        }
+        decoded.extend_from_slice(END.as_bytes());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&decoded).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(
+            compressed.len() > 4 * 1024 && decoded.len() > 4 * 1024 * 1024,
+            "fixture must put megabytes behind at least 4 KiB of encoded input"
+        );
+
+        let started = std::time::Instant::now();
+        let mut collector = EncodedUsageStream::new(Some("gzip"));
+        let mut offset = 0;
+        let mut max_decoded = 0;
+        let mut first_4k_decoded = 0;
+        while offset < compressed.len() || collector.has_pending_work() {
+            let available = if offset < 4 * 1024 {
+                4 * 1024
+            } else {
+                compressed.len()
+            };
+            let step = collector.push_step(&compressed[offset..available]);
+            offset += step.consumed;
+            if offset <= 4 * 1024 {
+                first_4k_decoded += step.decoded;
+            }
+            max_decoded = max_decoded.max(step.decoded);
+            assert!(
+                step.decoded <= MAX_GZIP_DECODED_STEP_BYTES,
+                "one bounded gzip step decoded {} bytes",
+                step.decoded
+            );
+        }
+        assert!(
+            first_4k_decoded > 1024 * 1024,
+            "the first 4 KiB must exercise megabytes of decoded work, got {first_4k_decoded}"
+        );
+        let result = collector.finish(true);
+        assert_eq!(result.status, StreamStatus::Complete);
+        assert_eq!(result.measurement.unwrap().0.output, Some(496));
+        eprintln!(
+            "high-compression usage parse: encoded={} decoded={} max_step_decoded={} elapsed_us={}",
+            compressed.len(),
+            decoded.len(),
+            max_decoded,
+            started.elapsed().as_micros()
         );
     }
 

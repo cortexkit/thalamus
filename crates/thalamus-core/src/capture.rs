@@ -140,6 +140,13 @@ impl CaptureSink {
             .ok()
     }
 
+    #[cfg(test)]
+    pub(crate) fn exhaust_counter_for_test(&self) {
+        if let Some(inner) = &self.inner {
+            inner.counter.store(u64::MAX, Ordering::Relaxed);
+        }
+    }
+
     /// Persist a request's metadata + verbatim body bytes.
     pub fn write_request(&self, meta: &RequestMeta<'_>, body: &[u8]) {
         let Some(inner) = &self.inner else { return };

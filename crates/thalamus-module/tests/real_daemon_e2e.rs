@@ -98,10 +98,11 @@ impl Drop for RealDaemon {
 }
 
 fn subconscious_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(SUBCONSCIOUS_REL)
+    std::env::var_os("THALAMUS_SUBCONSCIOUS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(SUBCONSCIOUS_REL))
         .canonicalize()
-        .expect("sibling ../subconscious repo must exist for the real-daemon test")
+        .expect("pinned subconscious checkout must exist for the real-daemon test")
 }
 
 fn build_ck_subc() -> PathBuf {

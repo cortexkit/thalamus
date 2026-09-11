@@ -31,6 +31,7 @@
 
 use std::{
     convert::Infallible,
+    future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -67,7 +68,7 @@ use crate::{
     identity::{
         exact_instance_token_from_headers, extract_identity, AgentClass, INSTANCE_TOKEN_HEADER,
     },
-    ingress::IngressAllocator,
+    ingress::{IngressAllocator, RequestStamp},
     instance_map::InstanceMap,
     lineage_cohort::LineageRequest,
     outbound::validate_anthropic_outbound,
@@ -663,17 +664,28 @@ fn append_guidance_to_body(body: &[u8], guidance_block: Option<&[u8]>) -> Vec<u8
     }
 }
 
+fn usage_exchange_id(
+    capture: &CaptureSink,
+    capture_id: Option<u64>,
+    request_stamp: Option<&RequestStamp>,
+) -> Option<u64> {
+    if capture.is_enabled() {
+        // A boot that started in the capture-id namespace must never switch to ingress
+        // ids: an exhausted capture counter could otherwise collide with a fact already
+        // written under a small capture id and INSERT OR IGNORE would hide the loss.
+        capture_id
+    } else {
+        request_stamp.map(|stamp| stamp.request_sequence)
+    }
+}
+
 async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
     let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
-    // Capture ids remain the correlation key when capture is enabled. Without capture,
-    // the process-local ingress sequence supplies the same per-boot uniqueness without
-    // pretending that a corresponding capture exists.
-    let usage_exchange_id =
-        exchange_id.or_else(|| request_stamp.as_ref().map(|stamp| stamp.request_sequence));
+    let usage_exchange_id = usage_exchange_id(&state.capture, exchange_id, request_stamp.as_ref());
 
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
@@ -1622,6 +1634,8 @@ const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
 /// Maximum encoded bytes synchronously parsed in one body poll. A compressed slice can
 /// expand, but bounding its input also bounds the decoder work before the task yields.
 const USAGE_FRAME_SLICE_BYTES: usize = 4 * 1024;
+/// Delivered bytes allowed before forcing a cooperative scheduler turn.
+const USAGE_DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
 
 /// A response body that passes upstream frames through to the client while
 /// accumulating a bounded verbatim copy, flushing the response capture on
@@ -1653,9 +1667,14 @@ pub struct TeeBody<B = Incoming> {
     /// every upstream byte, including terminal usage beyond the capture cap.
     usage_collector: Option<EncodedUsageStream>,
     usage_fact: Option<UsageFactRecord>,
-    /// A large upstream data frame is returned in bounded slices so synchronous parsing
-    /// and gzip decoding cannot monopolize one body poll.
+    /// A data frame already received from upstream. Accounting finishes for the whole
+    /// frame before its first delivery slice is exposed, so client Drop cannot discard
+    /// provider bytes that were already received.
     pending_data: Option<Bytes>,
+    /// Bounds consecutive `Ready` delivery even when the downstream collector repeatedly
+    /// polls without yielding.
+    delivered_since_yield: usize,
+    accounting_task: Option<tokio::task::JoinHandle<(EncodedUsageStream, Bytes)>>,
     /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
     /// EOF. The module worker performs all daemon IPC asynchronously.
     reduce_record: Option<ReduceRecord>,
@@ -1702,6 +1721,24 @@ struct UsageRecord {
     forwarded_bytes: u64,
 }
 
+async fn account_received_frame(
+    mut collector: EncodedUsageStream,
+    data: Bytes,
+) -> (EncodedUsageStream, Bytes) {
+    let mut offset = 0;
+    while offset < data.len() || collector.has_pending_work() {
+        let step = collector.push_step(&data[offset..]);
+        if step.consumed == 0 && step.decoded == 0 {
+            break;
+        }
+        offset += step.consumed;
+        // One decoder step is the work quantum. Yielding after each step makes the bound
+        // effective on a current-thread runtime rather than merely splitting a tight loop.
+        tokio::task::yield_now().await;
+    }
+    (collector, data)
+}
+
 impl<B> TeeBody<B> {
     fn new(
         upstream: B,
@@ -1728,6 +1765,8 @@ impl<B> TeeBody<B> {
             usage_collector,
             usage_fact: records.fact,
             pending_data: None,
+            delivered_since_yield: 0,
+            accounting_task: None,
             reduce_record: records.reduce,
             lineage_request: records.lineage,
         }
@@ -1736,12 +1775,12 @@ impl<B> TeeBody<B> {
     /// Append a streamed frame to the bounded side copy: always count the true
     /// length, but stop growing the in-RAM buffer once it reaches the cap (the
     /// front, which holds the `message_start` usage event, is what we keep).
-    fn accumulate(&mut self, data: &[u8]) {
+    /// Record bytes as they are delivered to the client. Capture length and content keep
+    /// their historical delivered-byte meaning; accounting separately covers a whole frame
+    /// as soon as upstream supplies it.
+    fn record_delivery(&mut self, data: &[u8]) {
         self.body_len = self.body_len.saturating_add(data.len());
         append_capped(&mut self.accumulated, data, TEE_ACCUMULATE_CAP);
-        if let Some(collector) = self.usage_collector.as_mut() {
-            collector.push(data);
-        }
     }
 
     fn content_encoding_from(headers: &[(String, String)]) -> Option<&str> {
@@ -1762,20 +1801,19 @@ impl<B> TeeBody<B> {
         if pending.is_empty() {
             self.pending_data = None;
         }
-        self.accumulate(&data);
+        self.record_delivery(&data);
         Some(Frame::data(data))
     }
 
-    fn finish_usage_fact(&mut self, outcome: StreamOutcome, terminal_ms: u64) {
-        let Some(record) = self.usage_fact.take() else {
-            return;
-        };
-        let Some(collector) = self.usage_collector.take() else {
-            record.stats.record_collection_failure();
-            return;
-        };
+    fn persist_usage_fact(
+        record: UsageFactRecord,
+        collector: EncodedUsageStream,
+        status: u16,
+        outcome: StreamOutcome,
+        terminal_ms: u64,
+    ) {
         let mut usage = collector.finish(matches!(outcome, StreamOutcome::CleanEof));
-        if self.status != 200 {
+        if status != 200 {
             usage.status = StreamStatus::Invalid;
         }
         record.stats.record_status(usage.status);
@@ -1805,6 +1843,38 @@ impl<B> TeeBody<B> {
         if ledger.record(&fact).is_ok() {
             record.stats.record_persisted();
         }
+    }
+
+    fn finish_usage_fact(&mut self, outcome: StreamOutcome, terminal_ms: u64) {
+        let Some(record) = self.usage_fact.take() else {
+            return;
+        };
+        if let Some(task) = self.accounting_task.take() {
+            let status = self.status;
+            let stats = Arc::clone(&record.stats);
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                task.abort();
+                stats.record_collection_failure();
+                return;
+            };
+            // Drop cannot await accounting already in flight. Transfer terminal ownership
+            // to one finalizer that awaits the bounded cooperative parser and persists the
+            // incomplete fact; no received frame bytes are abandoned.
+            runtime.spawn(async move {
+                match task.await {
+                    Ok((collector, _received)) => {
+                        Self::persist_usage_fact(record, collector, status, outcome, terminal_ms)
+                    }
+                    Err(_) => stats.record_collection_failure(),
+                }
+            });
+            return;
+        }
+        let Some(collector) = self.usage_collector.take() else {
+            record.stats.record_collection_failure();
+            return;
+        };
+        Self::persist_usage_fact(record, collector, self.status, outcome, terminal_ms);
     }
 
     fn schedule_reduce_interception(&self) {
@@ -1934,23 +2004,75 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(frame) = this.next_pending_frame() {
-            return Poll::Ready(Some(Ok(frame)));
+        if let Some(task) = this.accounting_task.as_mut() {
+            match Pin::new(task).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => {
+                    this.accounting_task = None;
+                    match result {
+                        Ok((collector, received)) => {
+                            this.usage_collector = Some(collector);
+                            this.pending_data = Some(received);
+                        }
+                        Err(error) => {
+                            if let Some(record) = this.usage_fact.take() {
+                                record.stats.record_collection_failure();
+                            }
+                            return Poll::Ready(Some(Err(format!(
+                                "usage accounting task failed before response delivery: {error}"
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+        if this.delivered_since_yield >= USAGE_DELIVERY_BUDGET_BYTES {
+            this.delivered_since_yield = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if this.pending_data.is_some() {
+            let frame = this.next_pending_frame();
+            if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+                this.delivered_since_yield = this.delivered_since_yield.saturating_add(data.len());
+            }
+            return Poll::Ready(frame.map(Ok));
         }
         match Pin::new(&mut this.upstream).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if this.usage_collector.is_some() {
                     match frame.into_data() {
                         Ok(data) if !data.is_empty() => {
-                            this.pending_data = Some(data);
-                            Poll::Ready(this.next_pending_frame().map(Ok))
+                            // The accounting task owns the frame until parsing catches up, then
+                            // returns the same `Bytes` allocation for byte-identical delivery.
+                            // No body copy or queue is created.
+                            let collector = this.usage_collector.take().expect("checked above");
+                            match tokio::runtime::Handle::try_current() {
+                                Ok(runtime) => {
+                                    this.accounting_task = Some(
+                                        runtime.spawn(account_received_frame(collector, data)),
+                                    );
+                                }
+                                Err(_) => {
+                                    if let Some(record) = this.usage_fact.take() {
+                                        record.stats.record_collection_failure();
+                                    }
+                                    this.record_delivery(&data);
+                                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                                }
+                            }
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
                         }
-                        Ok(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                        Ok(data) => {
+                            this.record_delivery(&data);
+                            Poll::Ready(Some(Ok(Frame::data(data))))
+                        }
                         Err(frame) => Poll::Ready(Some(Ok(frame))),
                     }
                 } else {
                     if let Some(data) = frame.data_ref() {
-                        this.accumulate(data);
+                        this.record_delivery(data);
                     }
                     Poll::Ready(Some(Ok(frame)))
                 }
@@ -5236,6 +5358,173 @@ data: {"type":"message_stop"}
         assert_eq!(page.events[0].measurements[0].role, "input");
         assert_eq!(stats.snapshot().recorded, 1);
         assert_eq!(stats.snapshot().invalid, 1);
+    }
+
+    #[tokio::test]
+    async fn drop_after_one_slice_keeps_usage_from_the_whole_received_frame() {
+        use http_body_util::BodyExt;
+
+        let padding = "x".repeat(6 * 1024);
+        let received = Bytes::from(format!(
+            "data: {{\"type\":\"message_start\",\"message\":{{\"padding\":\"{padding}\",\"usage\":{{\"input_tokens\":12}}}}}}\n\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":34}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        ));
+        assert!(received.len() > USAGE_FRAME_SLICE_BYTES);
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            received.clone(),
+        ))]));
+        let capture_dir = temp_capture_dir("received-before-drop");
+        let capture = CaptureSink::to_dir(&capture_dir);
+        let exchange_id = capture.next_exchange().unwrap();
+        let (slot, ledger) = usage_ledger("received-before-drop-ledger");
+        let stats = Arc::new(UsageFactStats::default());
+        let mut tee = TeeBody::new(
+            upstream,
+            capture,
+            Some(exchange_id),
+            200,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                fact: Some(usage_record(slot, Arc::clone(&stats), exchange_id)),
+                reduce: None,
+                lineage: None,
+            },
+        );
+        let first = tee.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, received.slice(..USAGE_FRAME_SLICE_BYTES));
+        drop(tee);
+
+        let page = ledger.export(None, 10).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            page.events[0].terminal_status.as_deref(),
+            Some("incomplete")
+        );
+        assert!(page.events[0]
+            .measurements
+            .iter()
+            .any(|measurement| measurement.role == "input" && measurement.quantity_units == 12));
+        assert!(page.events[0]
+            .measurements
+            .iter()
+            .any(|measurement| measurement.role == "output" && measurement.quantity_units == 34));
+
+        let captured = fs::read(capture_dir.join("000-resp-body")).unwrap();
+        assert_eq!(captured, first.as_ref());
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(capture_dir.join("000-resp-meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["body_len"], USAGE_FRAME_SLICE_BYTES);
+        assert_eq!(
+            stats.snapshot().incomplete,
+            1,
+            "accounting covers received bytes while capture retains delivered-byte semantics"
+        );
+        let _ = fs::remove_dir_all(capture_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accounting_and_delivery_budgets_allow_a_sibling_task_to_progress() {
+        use http_body_util::BodyExt;
+        use std::sync::atomic::AtomicBool;
+
+        let received = Bytes::from(large_usage_sse(512 * 1024));
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            received.clone(),
+        ))]));
+        let (slot, _ledger) = usage_ledger("cooperative-accounting");
+        let stats = Arc::new(UsageFactStats::default());
+        let tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                fact: Some(usage_record(slot, stats, 1)),
+                reduce: None,
+                lineage: None,
+            },
+        );
+        let sibling_progressed = Arc::new(AtomicBool::new(false));
+        let sibling_flag = Arc::clone(&sibling_progressed);
+        tokio::spawn(async move {
+            sibling_flag.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let returned = tee.collect().await.unwrap().to_bytes();
+        let elapsed = started.elapsed();
+        assert_eq!(returned, received);
+        assert!(
+            sibling_progressed.load(Ordering::SeqCst),
+            "a continuously Ready response body monopolized the current-thread executor"
+        );
+        eprintln!(
+            "ordinary usage parse: bytes={} elapsed_us={}",
+            returned.len(),
+            elapsed.as_micros()
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_capture_ids_do_not_fall_back_or_collide_with_ingress_ids() {
+        use http_body_util::BodyExt;
+
+        let capture_dir = temp_capture_dir("exhausted-capture-id");
+        let capture = CaptureSink::to_dir(&capture_dir);
+        capture.exhaust_counter_for_test();
+        let stamp = IngressAllocator::with_boot_id("collision-control")
+            .allocate()
+            .unwrap();
+        let selected = usage_exchange_id(&capture, capture.next_exchange(), Some(&stamp));
+        assert_eq!(selected, None);
+
+        let (slot, ledger) = usage_ledger("exhausted-capture-ledger");
+        ledger
+            .record(&crate::usage_facts::UsageFact {
+                exchange_id: stamp.request_sequence,
+                occurred_at_ms: None,
+                emitted_at_ms: 1,
+                charge_basis: "unknown".into(),
+                model: None,
+                vendor_request_id: None,
+                terminal_status: Some("completed".into()),
+                tokens: Default::default(),
+            })
+            .unwrap();
+        let stats = Arc::new(UsageFactStats::default());
+        let sse = Bytes::from_static(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(sse))]));
+        TeeBody::new(
+            upstream,
+            capture,
+            None,
+            200,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                fact: Some(UsageFactRecord {
+                    ledger: slot,
+                    stats: Arc::clone(&stats),
+                    exchange_id: selected,
+                    occurred_at_ms: None,
+                    vendor_request_id: None,
+                }),
+                reduce: None,
+                lineage: None,
+            },
+        )
+        .collect()
+        .await
+        .unwrap();
+
+        let page = ledger.export(None, 10).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].producer_ref, "1");
+        assert_eq!(stats.snapshot().recorded, 0);
+        assert_eq!(stats.snapshot().collection_failures, 1);
+        let _ = fs::remove_dir_all(capture_dir);
     }
 
     #[tokio::test]
