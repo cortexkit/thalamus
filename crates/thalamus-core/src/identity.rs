@@ -212,6 +212,9 @@ pub fn project_root_from_system(body: &serde_json::Value) -> Option<String> {
 
     let mut merge_text = |text: &str| {
         for candidate in scan_working_directories(text) {
+            if !std::path::Path::new(candidate).is_absolute() {
+                return false;
+            }
             match root.as_deref() {
                 Some(existing) if existing != candidate => return false,
                 Some(_) => {}
@@ -286,7 +289,7 @@ fn scan_working_directories(text: &str) -> impl Iterator<Item = &str> {
             .strip_prefix("Primary working directory:")
             .or_else(|| labeled.strip_prefix("Working directory:"))?
             .trim();
-        (!path.is_empty()).then_some(path)
+        Some(path)
     })
 }
 

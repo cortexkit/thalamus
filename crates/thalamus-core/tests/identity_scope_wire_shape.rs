@@ -65,3 +65,14 @@ fn native_subagent_scope_keeps_the_valid_subagent_identity() {
         Some("/workspace/subagent-project")
     );
 }
+
+#[test]
+fn malformed_native_directives_do_not_leave_a_usable_scope() {
+    for bad in ["", "relative/project"] {
+        let body = serde_json::json!({
+            "system": "Primary working directory: /workspace/valid",
+            "messages": [{"role": "system", "content": format!("Working directory: {bad}")}]
+        });
+        assert_eq!(project_root_from_system(&body), None);
+    }
+}
