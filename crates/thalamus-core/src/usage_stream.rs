@@ -309,8 +309,17 @@ pub struct EncodedUsageStream {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UsagePushStep {
+    /// Bytes consumed from the caller-provided slice.
     pub(crate) consumed: usize,
     pub(crate) decoded: u64,
+    /// Bytes consumed from bounded gzip state retained during an earlier call.
+    pub(crate) internal_consumed: usize,
+}
+
+impl UsagePushStep {
+    pub(crate) fn made_progress(self) -> bool {
+        self.consumed > 0 || self.decoded > 0 || self.internal_consumed > 0
+    }
 }
 
 enum UsageDecoder {
@@ -379,6 +388,7 @@ impl GzipUsageDecoder {
         Ok(UsagePushStep {
             consumed,
             decoded: 0,
+            internal_consumed: 0,
         })
     }
 
@@ -414,6 +424,7 @@ impl GzipUsageDecoder {
         Ok(UsagePushStep {
             consumed: if using_pending { 0 } else { consumed },
             decoded,
+            internal_consumed: if using_pending { consumed } else { 0 },
         })
     }
 
@@ -440,6 +451,7 @@ impl GzipUsageDecoder {
         Ok(UsagePushStep {
             consumed: if using_pending { 0 } else { take },
             decoded: 0,
+            internal_consumed: if using_pending { take } else { 0 },
         })
     }
 
@@ -476,10 +488,17 @@ fn gzip_header_len(header: &[u8]) -> Result<Option<usize>, ()> {
         }
     }
     if flags & 0x02 != 0 {
-        offset = offset.checked_add(2).ok_or(())?;
-        if header.len() < offset {
+        let end = offset.checked_add(2).ok_or(())?;
+        if header.len() < end {
             return Ok(None);
         }
+        let mut crc = flate2::Crc::new();
+        crc.update(&header[..offset]);
+        let expected = u16::from_le_bytes([header[offset], header[offset + 1]]);
+        if expected != crc.sum() as u16 {
+            return Err(());
+        }
+        offset = end;
     }
     Ok(Some(offset))
 }
@@ -506,7 +525,7 @@ impl EncodedUsageStream {
         let mut consumed = 0;
         while consumed < bytes.len() || self.has_pending_work() {
             let step = self.push_step(&bytes[consumed..]);
-            if step.consumed == 0 && step.decoded == 0 {
+            if !step.made_progress() {
                 break;
             }
             consumed += step.consumed;
@@ -521,12 +540,14 @@ impl EncodedUsageStream {
             return UsagePushStep {
                 consumed: 0,
                 decoded: 0,
+                internal_consumed: 0,
             };
         }
         if self.failed {
             return UsagePushStep {
                 consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
                 decoded: 0,
+                internal_consumed: 0,
             };
         }
         match &mut self.decoder {
@@ -536,6 +557,7 @@ impl EncodedUsageStream {
                 UsagePushStep {
                     consumed,
                     decoded: consumed as u64,
+                    internal_consumed: 0,
                 }
             }
             UsageDecoder::Gzip(decoder) => {
@@ -544,6 +566,7 @@ impl EncodedUsageStream {
                     return UsagePushStep {
                         consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
                         decoded: 0,
+                        internal_consumed: 0,
                     };
                 }
                 match decoder.push_step(bytes) {
@@ -553,6 +576,7 @@ impl EncodedUsageStream {
                         UsagePushStep {
                             consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
                             decoded: 0,
+                            internal_consumed: 0,
                         }
                     }
                 }
@@ -560,6 +584,7 @@ impl EncodedUsageStream {
             UsageDecoder::Unsupported => UsagePushStep {
                 consumed: bytes.len().min(IDENTITY_INPUT_STEP_BYTES),
                 decoded: 0,
+                internal_consumed: 0,
             },
         }
     }
@@ -595,6 +620,137 @@ mod tests {
 
     const OPEN: &str = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"test\",\"usage\":{\"input_tokens\":12,\"output_tokens\":2}}}\r\n\r\n";
     const END: &str = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":496}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    fn gzip_member(payload: &[u8], optional_header: bool) -> (Vec<u8>, Option<usize>) {
+        use std::io::Write;
+
+        let flags = if optional_header { 0x1e } else { 0 };
+        let mut member = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 255];
+        if optional_header {
+            member.extend_from_slice(&3_u16.to_le_bytes());
+            member.extend_from_slice(b"xyz");
+            member.extend_from_slice(b"fixture.txt\0");
+            member.extend_from_slice(b"chunked optional header\0");
+        }
+        let hcrc_offset = optional_header.then_some(member.len());
+        if optional_header {
+            let mut crc = flate2::Crc::new();
+            crc.update(&member);
+            member.extend_from_slice(&(crc.sum() as u16).to_le_bytes());
+        }
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        member.extend_from_slice(&encoder.finish().unwrap());
+        let mut crc = flate2::Crc::new();
+        crc.update(payload);
+        member.extend_from_slice(&crc.sum().to_le_bytes());
+        member.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        (member, hcrc_offset)
+    }
+
+    fn gzip_with_pending_empty_block(payload: &[u8]) -> Vec<u8> {
+        let comment_len = MAX_GZIP_HEADER_BYTES - 5 - 10 - 1 - 2;
+        let mut member = vec![0x1f, 0x8b, 8, 0x12, 0, 0, 0, 0, 0, 255];
+        member.extend(std::iter::repeat_n(b'a', comment_len));
+        member.push(0);
+        let mut header_crc = flate2::Crc::new();
+        header_crc.update(&member);
+        member.extend_from_slice(&(header_crc.sum() as u16).to_le_bytes());
+        assert_eq!(member.len(), MAX_GZIP_HEADER_BYTES - 5);
+
+        // A non-final empty stored block makes internal input progress with zero output.
+        member.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+        let len = u16::try_from(payload.len()).unwrap();
+        member.push(1);
+        member.extend_from_slice(&len.to_le_bytes());
+        member.extend_from_slice(&(!len).to_le_bytes());
+        member.extend_from_slice(payload);
+        let mut payload_crc = flate2::Crc::new();
+        payload_crc.update(payload);
+        member.extend_from_slice(&payload_crc.sum().to_le_bytes());
+        member.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        member
+    }
+
+    #[test]
+    fn optional_gzip_header_crc_is_validated_across_byte_chunks() {
+        let payload = format!("{OPEN}{END}");
+        let (member, hcrc_offset) = gzip_member(payload.as_bytes(), true);
+        let mut chunked = EncodedUsageStream::new(Some("gzip"));
+        for byte in &member {
+            chunked.push(&[*byte]);
+        }
+        let chunked = chunked.finish(true);
+        let mut whole = EncodedUsageStream::new(Some("gzip"));
+        whole.push(&member);
+        let whole = whole.finish(true);
+        assert_eq!(whole.status, StreamStatus::Complete);
+        assert_eq!(chunked.status, whole.status);
+        assert_eq!(chunked.measurement, whole.measurement);
+        assert_eq!(whole.measurement.unwrap().0.output, Some(496));
+
+        let mut corrupt = member;
+        corrupt[hcrc_offset.unwrap()] ^= 0x80;
+        let mut rejected = EncodedUsageStream::new(Some("gzip"));
+        rejected.push(&corrupt);
+        let rejected = rejected.finish(true);
+        assert_eq!(rejected.status, StreamStatus::DecodeError);
+        assert_eq!(rejected.measurement, None);
+    }
+
+    #[test]
+    fn corrupt_gzip_trailer_and_trailing_junk_keep_observed_measurements() {
+        let payload = format!("{OPEN}{END}");
+        let (member, _) = gzip_member(payload.as_bytes(), false);
+        let mut corrupt_trailer = member.clone();
+        let crc_offset = corrupt_trailer.len() - 8;
+        corrupt_trailer[crc_offset] ^= 0x01;
+        let mut corrupt = EncodedUsageStream::new(Some("gzip"));
+        corrupt.push(&corrupt_trailer);
+        let corrupt = corrupt.finish(true);
+        assert_eq!(corrupt.status, StreamStatus::DecodeError);
+        assert_eq!(corrupt.measurement.unwrap().0.output, Some(496));
+
+        let mut with_junk = member;
+        with_junk.extend_from_slice(b"junk");
+        let mut trailing = EncodedUsageStream::new(Some("gzip"));
+        trailing.push(&with_junk);
+        let trailing = trailing.finish(true);
+        assert_eq!(trailing.status, StreamStatus::DecodeError);
+        assert_eq!(trailing.measurement.unwrap().0.input, Some(12));
+    }
+
+    #[test]
+    fn pending_zero_output_progress_does_not_starve_external_bytes() {
+        let payload = format!("{OPEN}{END}");
+        let member = gzip_with_pending_empty_block(payload.as_bytes());
+        let mut stepped = EncodedUsageStream::new(Some("gzip"));
+        let first = stepped.push_step(&member);
+        assert_eq!(first.consumed, MAX_GZIP_HEADER_BYTES);
+        assert_eq!(first.decoded, 0);
+        let second = stepped.push_step(&member[first.consumed..]);
+        assert_eq!(second.consumed, 0);
+        assert_eq!(second.decoded, 0);
+        assert_eq!(second.internal_consumed, 5);
+        assert!(second.made_progress());
+        stepped.push(&member[first.consumed..]);
+        let stepped = stepped.finish(true);
+        assert_eq!(stepped.status, StreamStatus::Complete);
+
+        let mut whole = EncodedUsageStream::new(Some("gzip"));
+        whole.push(&member);
+        let whole = whole.finish(true);
+        assert_eq!(whole.status, StreamStatus::Complete);
+        let mut fragmented = EncodedUsageStream::new(Some("gzip"));
+        for chunk in member.chunks(257) {
+            fragmented.push(chunk);
+        }
+        let fragmented = fragmented.finish(true);
+        assert_eq!(fragmented.status, whole.status);
+        assert_eq!(fragmented.measurement, whole.measurement);
+        assert_eq!(whole.measurement.unwrap().0.output, Some(496));
+    }
 
     #[test]
     fn gzip_survives_byte_chunks_and_requires_a_valid_trailer() {

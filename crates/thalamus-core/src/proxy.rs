@@ -1728,7 +1728,7 @@ async fn account_received_frame(
     let mut offset = 0;
     while offset < data.len() || collector.has_pending_work() {
         let step = collector.push_step(&data[offset..]);
-        if step.consumed == 0 && step.decoded == 0 {
+        if !step.made_progress() {
             break;
         }
         offset += step.consumed;
