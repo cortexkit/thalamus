@@ -1,0 +1,14 @@
+{
+  "model": "claude-sonnet",
+  "system": [
+    { "type": "text", "text": "- Primary working directory: /workspace/older-project" }
+  ],
+  "messages": [
+    { "role": "user", "content": "earlier turn (trimmed)" },
+    {
+      "role": "system",
+      "content": "runtime context (trimmed)\n - Primary working directory: /workspace/newer-project"
+    },
+    { "role": "user", "content": "current turn (trimmed)" }
+  ]
+}

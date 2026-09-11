@@ -703,8 +703,9 @@ async fn forward(
         );
     }
 
-    // Compactable Anthropic requests use the configured transform. Every unavailable,
-    // fenced, unconfigured, or non-compactable request forwards the current raw body.
+    // Compactable Anthropic requests use the configured transform. A wrapper-managed
+    // conversation with no safe scope is refused below; unrelated or explicit side requests
+    // remain raw, while transform failures and fences are refused on the planned path.
     let mut forward_plan = None;
     let mut forward_bytes = body_bytes.clone();
     // `no_reduce` is the safe wire fallback for every raw, degraded, fenced, or
@@ -745,6 +746,47 @@ async fn forward(
     } else {
         None
     };
+    let request_identity = messages_body.as_ref().and_then(|body_json| {
+        extract_identity(
+            req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            body_json,
+        )
+    });
+    let is_summary_request = messages_body
+        .as_ref()
+        .is_some_and(crate::compaction::is_compaction_request);
+    // A wrapper token identifies traffic launched for context management. Requiring a
+    // valid session and at least two wire messages separates conversation turns from
+    // one-message title/liveness side requests without guessing from model names or text.
+    let is_managed_conversation_turn = exact_instance_token.is_some()
+        && request_identity.is_some()
+        && messages_body.as_ref().is_some_and(|body_json| {
+            body_json
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|messages| messages.len() >= 2)
+        })
+        && !is_summary_request;
+
+    // A managed turn with no unambiguous native system scope cannot be routed safely.
+    // Forwarding it raw would also skip lineage resolution and instance-map publication,
+    // making the wrapper's session.resolve fail even though the turn reached the gateway.
+    if is_managed_conversation_turn
+        && request_identity
+            .as_ref()
+            .is_some_and(|identity| identity.project_root.is_none())
+    {
+        if request_identity
+            .as_ref()
+            .is_some_and(|identity| matches!(&identity.agent, AgentClass::Subagent(_)))
+        {
+            state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut sink) = state.failure.lock() {
+            sink.fail("refused a managed turn: project scope missing or ambiguous".to_string());
+        }
+        return Ok(transform_unavailable("project scope missing or ambiguous"));
+    }
 
     // A gateway asked to manage context, with nothing installed to do it, refuses the
     // turns it cannot manage.
@@ -758,26 +800,21 @@ async fn forward(
     //
     // Scoped to what context management would actually have handled. A summary request
     // bypasses the transform by design and is forwarded byte-identically whether or not a
-    // pipeline exists; a request with no project root or an untrusted agent was never a
-    // managed turn; anything that is not the Messages API was never in scope. Refusing
-    // those would break requests this gateway has no opinion about.
-    if pipeline.is_none() && state.transform_required {
-        if let Some(body_json) = messages_body.as_ref() {
-            let is_turn = !crate::compaction::is_compaction_request(body_json)
-                && extract_identity(
-                    req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                    body_json,
-                )
+    // pipeline exists; single-message side requests and untrusted agents are outside this
+    // pipeline guard, and anything outside the Messages API was never in scope.
+    if pipeline.is_none() && state.transform_required && messages_body.is_some() {
+        let is_turn = !is_summary_request
+            && request_identity
+                .as_ref()
                 .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
-            if is_turn {
-                if let Ok(mut sink) = state.failure.lock() {
-                    sink.fail(
-                        "refused a turn: context management is configured but not installed"
-                            .to_string(),
-                    );
-                }
-                return Ok(transform_unavailable("context management is not installed"));
+        if is_turn {
+            if let Ok(mut sink) = state.failure.lock() {
+                sink.fail(
+                    "refused a turn: context management is configured but not installed"
+                        .to_string(),
+                );
             }
+            return Ok(transform_unavailable("context management is not installed"));
         }
     }
 
@@ -807,7 +844,7 @@ async fn forward(
             // the conversation instead of the harness's own history, leaving a turn in the
             // record nobody ever took. Both are silent, so the request is set aside before
             // the transform can run rather than compensated for afterwards.
-            if crate::compaction::is_compaction_request(body_json) {
+            if is_summary_request {
                 state.compaction_seen.fetch_add(1, Ordering::Relaxed);
                 // Noted against the conversation rather than the request, because what
                 // consumes it is the NEXT request: the one whose history the harness has
@@ -816,10 +853,9 @@ async fn forward(
                 // session and agent are read from the headers, which is what the claim on
                 // the far side is keyed on too. A subagent's turn cannot consume the
                 // parent's note, and vice versa.
-                if let (Some(identity), Some(stamp)) = (
-                    extract_identity(header_refs.iter().copied(), body_json),
-                    request_stamp.as_ref(),
-                ) {
+                if let (Some(identity), Some(stamp)) =
+                    (request_identity.as_ref(), request_stamp.as_ref())
+                {
                     state.compaction_observations.record(
                         &identity.session_id,
                         identity.agent.agent_id(),
@@ -840,7 +876,7 @@ async fn forward(
                         wire_message_count,
                     ));
                 }
-            } else if let Some(identity) = extract_identity(header_refs, body_json) {
+            } else if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
                 // A refused definition is correct but otherwise silent: the tool is
                 // advertised to the model, reduction never arms, and nothing surfaces.
@@ -857,11 +893,11 @@ async fn forward(
                 // candidate: a sub-request without a project_root (e.g. title-gen), or
                 // an `Untrusted` agent classification (a subagent-marked turn whose id
                 // we cannot trust — it must never key onto the parent lineage).
-                // Drift tripwire: a subagent we recognized but whose working directory
-                // we could not parse falls through to raw here. Count it (never a
-                // parent — see `subagent_parse_miss`) so the miss is observable.
+                // Drift tripwire for a subagent outside the wrapper-managed refusal above:
+                // if its working directory could not be parsed, count the raw bypass so the
+                // miss remains observable (never a parent — see `subagent_parse_miss`).
                 if identity.project_root.is_none()
-                    && matches!(identity.agent, AgentClass::Subagent(_))
+                    && matches!(&identity.agent, AgentClass::Subagent(_))
                 {
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
                 }
@@ -919,7 +955,7 @@ async fn forward(
                                 .is_some_and(|messages| {
                                     crate::turn_phase::is_tool_continuation(messages)
                                 }),
-                            &identity,
+                            identity,
                             &requested_guidance.hash16,
                             request_reduce_tool_name,
                             extended_cache_ttl_offered(&req_headers),
@@ -3566,6 +3602,176 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(*seen.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn native_message_system_scope_reaches_transform_and_upstream() {
+        use async_trait::async_trait;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ObserveRoot(Arc<std::sync::Mutex<Vec<Option<String>>>>);
+        #[async_trait]
+        impl crate::Transform for ObserveRoot {
+            async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
+                self.0.lock().unwrap().push(input.project_root.clone());
+                crate::IdentityTransform.apply(input).await
+            }
+        }
+
+        let (received, upstream_task, upstream_port) = recording_upstream().await;
+        let roots = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = compaction_test_state(upstream_port);
+        *state.pipeline.write().unwrap() = Some(Arc::new(crate::TransformPipeline::new(Box::new(
+            ObserveRoot(Arc::clone(&roots)),
+        ))));
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+        let body = include_bytes!("../tests/fixtures/native_in_array_scope.json");
+        let mut socket = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\
+                     X-Claude-Code-Session-Id: native-scope\r\n\
+                     X-Ck-Instance: fixture-instance\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(body).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(
+            roots.lock().unwrap().as_slice(),
+            [Some("/workspace/native-project".to_string())],
+            "the in-array native system scope must reach the transform input"
+        );
+        assert_eq!(
+            received.lock().unwrap().as_deref(),
+            Some(body.as_slice()),
+            "a passthrough transform must preserve the fixture bytes"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+    }
+
+    #[tokio::test]
+    async fn managed_scope_miss_sends_zero_upstream_bytes_while_side_requests_bypass() {
+        use async_trait::async_trait;
+        use hyper::body::Incoming;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _capability = AnswerCapability::disabled();
+
+        struct ObserveCalls(Arc<AtomicUsize>);
+        #[async_trait]
+        impl crate::Transform for ObserveCalls {
+            async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::IdentityTransform.apply(input).await
+            }
+        }
+
+        let seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let seen_for_server = Arc::clone(&seen);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_for_server);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            seen.lock().unwrap().push(body.to_vec());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = compaction_test_state(upstream_port);
+        *state.pipeline.write().unwrap() = Some(Arc::new(crate::TransformPipeline::new(Box::new(
+            ObserveCalls(Arc::clone(&calls)),
+        ))));
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+        async fn send(proxy_port: u16, body: &[u8]) -> Vec<u8> {
+            let mut socket = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            socket
+                .write_all(
+                    format!(
+                        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\
+                         X-Claude-Code-Session-Id: managed-scope\r\n\
+                         X-Ck-Instance: fixture-instance\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            response
+        }
+
+        let missing = include_bytes!("../tests/fixtures/missing_scope_with_spoofs.json");
+        let refused = send(proxy_port, missing).await;
+        assert!(
+            refused.starts_with(b"HTTP/1.1 503"),
+            "a recognized managed turn without scope must be refused"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the refused managed turn sent bytes upstream"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "scope refusal belongs before the transform call"
+        );
+
+        let single = br#"{"model":"m","system":"title request","messages":[{"role":"user","content":"title"}]}"#;
+        let single_response = send(proxy_port, single).await;
+        assert!(single_response.starts_with(b"HTTP/1.1 200"));
+
+        let summary = br#"{"model":"m","system":"summary request","messages":[{"role":"user","content":"earlier"},{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise\n\nREMINDER: Do NOT call any tools."}]}"#;
+        let summary_response = send(proxy_port, summary).await;
+        assert!(summary_response.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![single.to_vec(), summary.to_vec()],
+            "single-message side requests and summaries must remain byte-honest bypasses"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
     }
 
     #[tokio::test]

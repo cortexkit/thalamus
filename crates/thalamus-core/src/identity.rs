@@ -197,59 +197,97 @@ where
     is_valid_instance_token(value).then(|| value.to_string())
 }
 
-/// Extract the project root from the decoded request body's system prompt.
+/// Extract the project root from Claude Code's native system surfaces.
 ///
-/// Claude Code's system prompt carries a line `- Primary working directory: <path>`.
-/// We scan the `system` blocks' text for it. This is a heuristic on CC's prompt
-/// shape, so it is fallible by design: a request without the line (title-gen,
-/// or a future prompt change) yields `None`, and the caller treats that request
-/// as non-compactable rather than guessing.
+/// Older requests carry the directory in the top-level `system` string or text
+/// blocks. Newer requests can instead carry it in a `role=system` message at any
+/// position in `messages`. User, assistant, and tool-result content is never
+/// searched: quoted prompt text must not be able to choose an identity scope.
+///
+/// Every native directive must agree. A missing directive or conflicting roots
+/// yields `None`; choosing whichever historical system block happened to appear
+/// first could route one conversation into another project's state.
 pub fn project_root_from_system(body: &serde_json::Value) -> Option<String> {
-    let system = body.get("system")?;
-    let texts: Vec<&str> = match system {
-        // The Messages API allows `system` as a plain string or an array of
-        // content blocks; handle both.
-        serde_json::Value::String(s) => vec![s.as_str()],
-        serde_json::Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-            .collect(),
-        _ => return None,
+    let mut root = None;
+
+    let mut merge_text = |text: &str| {
+        for candidate in scan_working_directories(text) {
+            match root.as_deref() {
+                Some(existing) if existing != candidate => return false,
+                Some(_) => {}
+                None => root = Some(candidate.to_string()),
+            }
+        }
+        true
     };
-    for text in texts {
-        if let Some(root) = scan_working_directory(text) {
-            return Some(root);
+
+    if let Some(system) = body.get("system") {
+        match system {
+            serde_json::Value::String(text) => {
+                if !merge_text(text) {
+                    return None;
+                }
+            }
+            serde_json::Value::Array(blocks) => {
+                for text in blocks.iter().filter_map(text_block) {
+                    if !merge_text(text) {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    None
-}
 
-/// Find the working-directory line and return the trimmed path. Claude Code carries
-/// it in two shapes depending on the prompt: a PARENT turn uses
-/// `- Primary working directory: <path>`, while a SUBAGENT turn uses the shorter
-/// `Working directory: <path>`. Accept BOTH.
-///
-/// Anchoring on the line START (after stripping a leading list marker), not a
-/// substring `find`, is deliberate: the prompt contains prose like "the current
-/// working directory" elsewhere, and a substring match on "working directory" would
-/// misfire on it. Requiring the label to begin the line — with `:` immediately after
-/// — restricts the match to the two real directives.
-fn scan_working_directory(text: &str) -> Option<String> {
-    for line in text.lines() {
-        // Strip a leading list marker / indentation so the parent's "- " and the
-        // subagent's bare line normalize to the same starting point.
-        let labeled = line.trim_start_matches(['-', ' ', '\t']);
-        let path = labeled
-            .strip_prefix("Primary working directory:")
-            .or_else(|| labeled.strip_prefix("Working directory:"));
-        if let Some(path) = path {
-            let path = path.trim();
-            if !path.is_empty() {
-                return Some(path.to_string());
+    if let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) {
+        for content in messages.iter().filter_map(|message| {
+            (message.get("role").and_then(serde_json::Value::as_str) == Some("system"))
+                .then(|| message.get("content"))
+                .flatten()
+        }) {
+            match content {
+                serde_json::Value::String(text) => {
+                    if !merge_text(text) {
+                        return None;
+                    }
+                }
+                serde_json::Value::Array(blocks) => {
+                    for text in blocks.iter().filter_map(text_block) {
+                        if !merge_text(text) {
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    None
+
+    root
+}
+
+fn text_block(value: &serde_json::Value) -> Option<&str> {
+    (value.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .then(|| value.get("text").and_then(serde_json::Value::as_str))
+        .flatten()
+}
+
+/// Find every working-directory directive in one native system text surface.
+/// Claude Code carries a parent as `- Primary working directory: <path>` and a
+/// subagent as `Working directory: <path>`.
+///
+/// Anchoring on the line start (after stripping a list marker), rather than using
+/// a substring search, prevents ordinary prose and nested quotations from becoming
+/// identity directives.
+fn scan_working_directories(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
+        let labeled = line.trim_start_matches(['-', ' ', '\t']);
+        let path = labeled
+            .strip_prefix("Primary working directory:")
+            .or_else(|| labeled.strip_prefix("Working directory:"))?
+            .trim();
+        (!path.is_empty()).then_some(path)
+    })
 }
 
 /// Whether the request's system prompt marks it as a subagent turn. CC stamps

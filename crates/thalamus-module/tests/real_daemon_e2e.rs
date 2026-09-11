@@ -1388,16 +1388,41 @@ async fn usage_signal_across_turns(gzip: bool) {
 /// a subagent turn (which, combined with the `x-claude-code-agent-id` header, keys it
 /// as a distinct conversation and — crucially — does NOT upsert the instance map).
 fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
-    let messages: Vec<serde_json::Value> = (0..=turn)
+    let mut messages: Vec<serde_json::Value> = (0..=turn)
         .map(|t| serde_json::json!({ "role": "user", "content": format!("sub-message-{t}") }))
         .collect();
+    messages.push(serde_json::json!({
+        "role": "system",
+        "content": format!("runtime context\nWorking directory: {project_root}")
+    }));
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
         "system": [
             { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.94f; cc_entrypoint=sdk-cli; cc_is_subagent=true;" },
-            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
+            { "type": "text", "text": "subagent instructions without a directory" }
         ],
         "messages": messages,
+        "stream": true
+    }))
+    .unwrap()
+}
+
+/// Parent request in the newer native shape: the top-level prompt has no directory,
+/// and the scope-bearing system message is part of the conversation array.
+fn cc_native_parent_request_body(project_root: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "system": [
+            { "type": "text", "text": "billing metadata" },
+            { "type": "text", "text": "assistant instructions without a directory" }
+        ],
+        "messages": [
+            { "role": "user", "content": "earlier message" },
+            { "role": "system", "content": [
+                { "type": "text", "text": format!("runtime context\n - Primary working directory: {project_root}") }
+            ] },
+            { "role": "user", "content": "current message" }
+        ],
         "stream": true
     }))
     .unwrap()
@@ -1414,7 +1439,8 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
 async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     let (upstream_port, _rec) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let _unavailable = spawn_mock_transform(&daemon.connection_file);
+    let (_unavailable, _usage_seen, transform_seen) =
+        spawn_mock_transform_capturing(&daemon.connection_file);
 
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
@@ -1436,7 +1462,7 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     // epoch 0 is the BARE session_id (backward-compatible, no delimiter).
     let mut resolved = serde_json::Value::Null;
     for turn in 0..40 {
-        let body = cc_append_request_body(&project_root_s, 0);
+        let body = cc_native_parent_request_body(&project_root_s);
         let _ = drive_cc_request_hdrs(&bound_addr, session, Some(token), None, &body).await;
         let r = session_resolve(&mut consumer, route_channel, corr, token).await;
         corr += 1;
@@ -1459,6 +1485,10 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     assert!(
         !parent_key.contains('\u{241f}'),
         "the parent key carries no delimiter at epoch 0"
+    );
+    assert!(
+        !transform_seen.lock().unwrap().is_empty(),
+        "the request with only an in-array scope must reach the real transform path before the instance mapping can publish"
     );
 
     // (a cont.) A SUBAGENT turn under the SAME instance token must NOT change the

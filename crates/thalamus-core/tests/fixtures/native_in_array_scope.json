@@ -1,0 +1,18 @@
+{
+  "model": "claude-sonnet",
+  "system": [
+    { "type": "text", "text": "billing metadata (trimmed)" },
+    { "type": "text", "text": "assistant instructions (trimmed)" }
+  ],
+  "messages": [
+    { "role": "user", "content": "earlier turn (trimmed)" },
+    { "role": "assistant", "content": "earlier response (trimmed)" },
+    {
+      "role": "system",
+      "content": [
+        { "type": "text", "text": "runtime context (trimmed)\n - Primary working directory: /workspace/native-project" }
+      ]
+    },
+    { "role": "user", "content": "current turn (trimmed)" }
+  ]
+}

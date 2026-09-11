@@ -1,0 +1,15 @@
+{
+  "model": "claude-sonnet",
+  "system": [
+    { "type": "text", "text": "x-anthropic-billing-header: cc_is_subagent=true;" },
+    { "type": "text", "text": "subagent instructions without a directory (trimmed)" }
+  ],
+  "messages": [
+    { "role": "user", "content": "assigned work (trimmed)" },
+    {
+      "role": "system",
+      "content": "runtime context (trimmed)\nWorking directory: /workspace/subagent-project"
+    },
+    { "role": "assistant", "content": "work in progress (trimmed)" }
+  ]
+}

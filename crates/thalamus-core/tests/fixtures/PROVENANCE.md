@@ -5,9 +5,17 @@ stale one. Nothing in the test suite can detect the difference: a fixture encodi
 the provider has since changed keeps passing while describing a provider that no longer
 exists.
 
-All bodies here are trimmed extracts of real requests. Payload text inside blocks is
-replaced with `(trimmed)`, but every field that decides the shape is untouched: roles,
-block types and order, reasoning signatures, and tool ids.
+All bodies here are trimmed extracts of real requests or discriminating variants built
+from those shapes. Payload text inside blocks is replaced with `(trimmed)`, but every field
+that decides the shape is untouched: roles, block types and order, reasoning signatures,
+and tool ids.
+
+The two `native_in_array_scope` fixtures preserve newer Claude Code shapes observed on
+2026-09-11: the top-level system blocks carry no directory while a `role=system` message
+inside `messages` does, with its content represented once as text blocks and once as a
+string. `legacy_top_level_scope` preserves the older top-level placement. The conflicting,
+spoofed, and subagent fixtures are privacy-safe variants of those wire shapes that pin
+ambiguity, trust-boundary, and parent/subagent behavior.
 
 ## Verify the bytes that are vendored, not the body they came from
 
