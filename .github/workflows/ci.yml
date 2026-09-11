@@ -188,4 +188,4 @@ jobs:
 
       - name: Cache retention watcher tests
         if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s probes -p test_cache_watch.py
+        run: python3 -m unittest discover -s probes -p 'test_cache*.py'
