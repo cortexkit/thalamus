@@ -1117,12 +1117,15 @@ pub(crate) mod tests {
         }
 
         fn decode_block(raw: &[u8]) -> CkMessage {
-            let body = [
-                br#"{"model":"test","messages":[{"role":"assistant","content":["#.as_slice(),
-                raw,
-                br#"]}]}"#.as_slice(),
-            ]
-            .concat();
+            decode_role_block(raw, "assistant")
+        }
+
+        fn decode_role_block(raw: &[u8], role: &str) -> CkMessage {
+            let body = format!(
+                r#"{{"model":"test","messages":[{{"role":"{role}","content":[{}]}}]}}"#,
+                std::str::from_utf8(raw).unwrap()
+            )
+            .into_bytes();
             let mut messages = broca_provider::families::anthropic_decode::decode(&body)
                 .expect("fixture decodes")
                 .messages;
@@ -1165,6 +1168,34 @@ pub(crate) mod tests {
             identity_fingerprint_ck(&decoded),
             identity_fingerprint_ck(&reformatted)
         );
+
+        // The decoder boundary depends on payload validity and message role, not
+        // just a recognized type spelling. Unsupported media is also opaque here.
+        for (role, raw) in [
+            ("user", r#"{ "type":"text", "text":[], "z":1e+00 }"#),
+            (
+                "assistant",
+                r#"{ "type":"thinking", "thinking":"x", "z":1e+00 }"#,
+            ),
+            (
+                "user",
+                r#"{ "type":"image", "source":{"type":"base64","media_type":"image/png","data":"AA=="} }"#,
+            ),
+            (
+                "user",
+                r#"{ "type":"tool_use", "id":"t1", "name":"probe", "input":{} }"#,
+            ),
+        ] {
+            let message = decode_role_block(raw.as_bytes(), role);
+            assert!(
+                matches!(message.content[0].kind, ContentKind::Opaque(_)),
+                "{raw}"
+            );
+            let encoded =
+                broca_provider::families::anthropic_encode::encode_messages(&[message]).unwrap();
+            let emitted: RawMessage = serde_json::from_str(encoded[0].get()).unwrap();
+            assert_eq!(emitted.content[0].get(), raw);
+        }
     }
 
     // Message identity must remain stable when the raw request carries a transport
