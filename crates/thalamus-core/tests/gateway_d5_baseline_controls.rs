@@ -21,12 +21,13 @@ use std::{
     },
     time::Duration,
 };
+use tempfile::TempDir;
 use thalamus_core::compaction_observation::CompactionObservations;
 use thalamus_core::{
     build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
-    run_listener, CaptureSink, DecisionLog, FailureSink, IdentityTransform, IngressAllocator,
-    ProxyState, ReduceStats, Transform, TransformInput, TransformPipeline, TransformResult,
-    Upstream, UsageFactStats, UsageStore,
+    run_listener, validate_anthropic_outbound, CaptureSink, DecisionLog, FailureSink,
+    IdentityTransform, IngressAllocator, ProxyState, ReduceStats, Transform, TransformInput,
+    TransformPipeline, TransformResult, Upstream, UsageFactStats, UsageStore,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -34,7 +35,7 @@ use tokio::{
     sync::Semaphore,
 };
 
-const BASE_SHA: &str = "dfec90b55069f56af040b5c2f27e1f05cc6735a6";
+const BASELINE_REFERENCE_SHA: &str = "dfec90b55069f56af040b5c2f27e1f05cc6735a6";
 const RECIPE_RELATIVE_PATH: &str =
     "docs/contracts/d5-preservation/fixtures/gateway-baseline-controls.json";
 const PROVIDER_REQUEST_ID: &str = "req-synthetic-d5-baseline";
@@ -83,6 +84,7 @@ struct CaseSpec {
     agent_id: Option<&'static str>,
     content_form: &'static str,
     policy_interpretation: &'static str,
+    ordinary_provider_shape_control: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +161,18 @@ fn known_compaction_instruction() -> Result<String, BaselineHarnessError> {
         .ok_or_else(|| BaselineHarnessError::new("compaction fixture has no text instruction"))
 }
 
+fn required_trailer(instruction: &str) -> Result<&str, BaselineHarnessError> {
+    let trailer_line = instruction
+        .lines()
+        .next_back()
+        .ok_or_else(|| BaselineHarnessError::new("fixture instruction has no trailer line"))?;
+    let trailer_end = trailer_line
+        .find(". ")
+        .map(|offset| offset + 1)
+        .unwrap_or(trailer_line.len());
+    Ok(&trailer_line[..trailer_end])
+}
+
 fn top_level_system(subagent: bool) -> Value {
     let billing = if subagent {
         "x-anthropic-billing-header: cc_is_subagent=true; synthetic=true"
@@ -173,25 +187,27 @@ fn top_level_system(subagent: bool) -> Value {
 
 fn scoped_messages(last_content: Value, tool_result_turn: bool) -> Value {
     let mut messages = vec![json!({
+        "role": "user",
+        "content": if tool_result_turn {
+            "read a synthetic file"
+        } else {
+            "earlier synthetic request"
+        }
+    })];
+    messages.push(json!({
         "role": "system",
         "content": [{
             "type": "text",
             "text": format!("synthetic runtime context\nPrimary working directory: {PROJECT_ROOT}")
         }]
-    })];
+    }));
     if tool_result_turn {
-        messages.extend([
-            json!({"role": "user", "content": "read a synthetic file"}),
-            json!({
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "toolu_synthetic", "name": "Read", "input": {}}]
-            }),
-        ]);
+        messages.push(json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_synthetic", "name": "Read", "input": {}}]
+        }));
     } else {
-        messages.extend([
-            json!({"role": "user", "content": "earlier synthetic request"}),
-            json!({"role": "assistant", "content": "earlier synthetic response"}),
-        ]);
+        messages.push(json!({"role": "assistant", "content": "earlier synthetic response"}));
     }
     messages.push(json!({"role": "user", "content": last_content}));
     Value::Array(messages)
@@ -236,6 +252,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             content_form: "tool_result content string containing a quotation",
             policy_interpretation:
                 "classifier miss; an otherwise scoped managed turn reaches the installed transform",
+            ordinary_provider_shape_control: true,
         },
         CaseSpec {
             id: "partial_instruction_missing_required_trailer_in_scalar_content",
@@ -247,6 +264,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             content_form: "scalar string",
             policy_interpretation:
                 "classifier miss; the prefix without the required trailer is an ordinary managed turn",
+            ordinary_provider_shape_control: true,
         },
         CaseSpec {
             id: "ordinary_wrapped_subagent_with_invalid_agent_id",
@@ -258,6 +276,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             content_form: "scalar string",
             policy_interpretation:
                 "current raw provider bypass conflicts with managed-turn fail-closed policy; observation only",
+            ordinary_provider_shape_control: true,
         },
         CaseSpec {
             id: "ordinary_wrapped_multi_message_request_missing_native_root",
@@ -273,6 +292,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             content_form: "scalar string",
             policy_interpretation:
                 "managed-turn fail-closed refusal; no transform or provider invocation",
+            ordinary_provider_shape_control: true,
         },
         CaseSpec {
             id: "full_valid_instruction_in_scalar_content",
@@ -284,6 +304,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             content_form: "scalar string",
             policy_interpretation:
                 "classifier acceptance bypasses the transform and forwards the summary request",
+            ordinary_provider_shape_control: false,
         },
         CaseSpec {
             id: "full_valid_instruction_in_sole_text_block",
@@ -298,6 +319,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             content_form: "array containing exactly one text block",
             policy_interpretation:
                 "classifier acceptance bypasses the transform and forwards the summary request",
+            ordinary_provider_shape_control: false,
         },
     ])
 }
@@ -390,13 +412,6 @@ async fn spawn_provider(
     Ok((port, task))
 }
 
-fn temporary_state_path(port: u16) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "thalamus-d5-baseline-{}-{port}",
-        std::process::id()
-    ))
-}
-
 async fn spawn_proxy(
     upstream_port: u16,
     transform_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -408,7 +423,7 @@ async fn spawn_proxy(
         UsageStore,
         CompactionObservations,
         Arc<AtomicU64>,
-        PathBuf,
+        TempDir,
     ),
     BaselineHarnessError,
 > {
@@ -419,9 +434,10 @@ async fn spawn_proxy(
         .local_addr()
         .map_err(|error| BaselineHarnessError::new(format!("read proxy address: {error}")))?
         .port();
-    let state_path = temporary_state_path(port);
-    std::fs::create_dir_all(&state_path).map_err(|error| {
-        BaselineHarnessError::new(format!("create temporary state directory: {error}"))
+    let state_dir = TempDir::new().map_err(|error| {
+        BaselineHarnessError::new(format!(
+            "create pristine temporary state directory: {error}"
+        ))
     })?;
 
     let upstream = Upstream::http_loopback(upstream_port);
@@ -432,7 +448,7 @@ async fn spawn_proxy(
         },
     ))));
     let failure = Arc::new(Mutex::new(FailureSink::open(
-        state_path.join("failure.json"),
+        state_dir.path().join("failure.json"),
     )));
     let usage_store = UsageStore::new();
     let observations = CompactionObservations::new();
@@ -474,7 +490,7 @@ async fn spawn_proxy(
         usage_store,
         observations,
         compaction_seen,
-        state_path,
+        state_dir,
     ))
 }
 
@@ -580,6 +596,9 @@ async fn observe_case(spec: CaseSpec) -> Result<Value, BaselineHarnessError> {
     let parsed_body: Value = serde_json::from_slice(&body)
         .map_err(|error| BaselineHarnessError::new(format!("parse {} body: {error}", spec.id)))?;
     let classifier_accepted = thalamus_core::compaction::is_compaction_request(&parsed_body);
+    validate_anthropic_outbound(&body).map_err(|error| {
+        BaselineHarnessError::new(format!("{} is not provider-valid: {error}", spec.id))
+    })?;
     let (headers, wire) = request_wire(&body, spec.agent_id);
 
     let provider_calls = Arc::new(AtomicUsize::new(0));
@@ -587,7 +606,7 @@ async fn observe_case(spec: CaseSpec) -> Result<Value, BaselineHarnessError> {
     let (provider_port, provider_task) =
         spawn_provider(Arc::clone(&provider_calls), Arc::clone(&provider_requests)).await?;
     let transform_bodies = Arc::new(Mutex::new(Vec::new()));
-    let (proxy_port, proxy_task, failure, usage_store, observations, compaction_seen, state_path) =
+    let (proxy_port, proxy_task, failure, usage_store, observations, compaction_seen, _state_dir) =
         spawn_proxy(provider_port, Arc::clone(&transform_bodies)).await?;
 
     let response = send_request(proxy_port, &wire).await;
@@ -634,7 +653,6 @@ async fn observe_case(spec: CaseSpec) -> Result<Value, BaselineHarnessError> {
 
     let failure_state = failure.lock().unwrap().state().clone();
     let pending_observation = observations.would_claim(SESSION_ID, None, u64::MAX);
-    let _ = std::fs::remove_dir_all(&state_path);
 
     Ok(json!({
         "id": spec.id,
@@ -667,6 +685,11 @@ async fn observe_case(spec: CaseSpec) -> Result<Value, BaselineHarnessError> {
             "failure_count": failure_state.failure_count,
             "last_error": failure_state.last_error
         },
+        "provider_shape_validation": if spec.ordinary_provider_shape_control {
+            "accepted by validate_anthropic_outbound; independently asserted"
+        } else {
+            "accepted by validate_anthropic_outbound; classifier-positive control"
+        },
         "policy_interpretation": spec.policy_interpretation
     }))
 }
@@ -678,15 +701,7 @@ async fn observe_all() -> Result<Value, BaselineHarnessError> {
         .lines()
         .next()
         .ok_or_else(|| BaselineHarnessError::new("fixture instruction has no prefix line"))?;
-    let trailer_line = instruction
-        .lines()
-        .next_back()
-        .ok_or_else(|| BaselineHarnessError::new("fixture instruction has no trailer line"))?;
-    let trailer_end = trailer_line
-        .find(". ")
-        .map(|offset| offset + 1)
-        .unwrap_or(trailer_line.len());
-    let trailer = &trailer_line[..trailer_end];
+    let trailer = required_trailer(&instruction)?;
     let mut cases = Vec::new();
     for spec in case_specs(&instruction, trailer)? {
         cases.push(observe_case(spec).await?);
@@ -718,7 +733,8 @@ async fn observe_all() -> Result<Value, BaselineHarnessError> {
         .collect::<Map<String, Value>>();
     Ok(json!({
         "schema_version": 1,
-        "base_sha": BASE_SHA,
+        "baseline_reference_sha": BASELINE_REFERENCE_SHA,
+        "baseline_reference_meaning": "historical comparison reference supplied for this review; regenerated observations execute the current checkout and do not claim this SHA as their provenance",
         "scope": "sanitized synthetic observations from the current core gateway; not desired-policy invariants",
         "marker_source": {
             "classifier": "crates/thalamus-core/src/compaction.rs::is_compaction_request",
@@ -749,7 +765,7 @@ async fn observe_all() -> Result<Value, BaselineHarnessError> {
                 "decision_log": "disabled",
                 "guidance_slot": "empty; no guidance provider and no blocks",
                 "reduce_sink": "empty",
-                "failure_sink": "new temporary path with clean state"
+                "failure_sink": "new tempfile::TempDir path with pristine state and automatic cleanup"
             },
             "fake_provider_response": {
                 "status": 200,
@@ -847,6 +863,30 @@ fn assert_recipe(expected: &Value, observed: &Value) -> Result<(), BaselineAsser
     match first_difference(expected, observed, "$") {
         Some(difference) => Err(BaselineAssertionError { difference }),
         None => Ok(()),
+    }
+}
+
+#[test]
+fn ordinary_fixture_bodies_pass_provider_shape_validation() {
+    let instruction = known_compaction_instruction()
+        .unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"));
+    let trailer = required_trailer(&instruction)
+        .unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"));
+    for spec in case_specs(&instruction, trailer)
+        .unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"))
+        .into_iter()
+        .filter(|spec| spec.ordinary_provider_shape_control)
+    {
+        let body = serde_json::to_vec(&spec.body).unwrap_or_else(|error| {
+            panic!("BASELINE HARNESS ERROR: serialize {}: {error}", spec.id)
+        });
+        assert!(
+            !thalamus_core::compaction::is_compaction_request(&spec.body),
+            "{} was labeled ordinary but the classifier accepted it",
+            spec.id
+        );
+        validate_anthropic_outbound(&body)
+            .unwrap_or_else(|error| panic!("{} is not provider-valid: {error}", spec.id));
     }
 }
 
