@@ -218,8 +218,14 @@ def receipt_marker_facts(marker):
             nonce_bytes = base64.b32decode((nonce.upper() + "====").encode("ascii"))
         except ValueError:
             errors.append("receipt nonce is not unpadded RFC 4648 base32")
-        if nonce_bytes is not None and len(nonce_bytes) != 12:
-            errors.append("receipt nonce does not decode to 12 bytes")
+        if nonce_bytes is not None:
+            if len(nonce_bytes) != 12:
+                errors.append("receipt nonce does not decode to 12 bytes")
+            canonical_nonce = (
+                base64.b32encode(nonce_bytes).decode("ascii").rstrip("=").lower()
+            )
+            if canonical_nonce != nonce:
+                errors.append("receipt nonce has non-canonical unused trailing bits")
     if len(encoded) != 64:
         errors.append(f"marker is {len(encoded)} ASCII bytes instead of 64")
     return {
@@ -1220,6 +1226,74 @@ def request_events(events, kind=None):
     return rows
 
 
+def is_auxiliary_title_request(event):
+    prefixes = event.get("newest_authored_text_prefixes") or []
+    return event.get("message_count") == 1 and any(
+        text.startswith("<session>\n")
+        and "Write the title in the predominant" in text
+        for text in prefixes
+        if isinstance(text, str)
+    )
+
+
+def first_actual_ordinary_after_successful_summary(events):
+    """Select the first conversation request after the recorded successful summary."""
+    successful = []
+    for request in request_events(events, "summary"):
+        response = response_for(events, request.get("request_number"))
+        if not response or response.get("http_status_sent") != 200:
+            continue
+        if response.get("outcome") != "completed":
+            continue
+        completed = response.get("response_completed_monotonic_seconds")
+        if isinstance(completed, (int, float)):
+            successful.append(completed)
+    if not successful:
+        return None
+    summary_completed = min(successful)
+    candidates = [
+        request
+        for request in request_events(events, "ordinary")
+        if (request.get("path") or "").split("?", 1)[0] == "/v1/messages"
+        and request.get("request_started_monotonic_seconds", -1) > summary_completed
+        and not is_auxiliary_title_request(request)
+    ]
+    return min(
+        candidates,
+        key=lambda request: (
+            request["request_started_monotonic_seconds"],
+            request["request_number"],
+        ),
+        default=None,
+    )
+
+
+def receipt_request_artifact(case_dir, event, marker):
+    if event is None:
+        return None
+    path = Path(case_dir) / "request-bodies" / f"request-{event['request_number']}.json"
+    raw = path.read_bytes()
+    body = json.loads(raw)
+    capture_sha256 = sha256_bytes(raw)
+    return {
+        "request_number": event["request_number"],
+        "request_started_monotonic_seconds": event[
+            "request_started_monotonic_seconds"
+        ],
+        "selection": "first non-title ordinary /v1/messages request after successful summary response completion",
+        "capture": {
+            "path": str(path),
+            "bytes": len(raw),
+            "sha256": capture_sha256,
+            "matches_recorded_event": (
+                len(raw) == event.get("body_bytes")
+                and capture_sha256 == event.get("body_sha256")
+            ),
+        },
+        "native_user_message": first_native_user_message_facts(body, marker),
+    }
+
+
 def completed_ordinary_for_prompt(events, prompt):
     """Return the exact ordinary request/response pair completing a typed prompt."""
     prompt_hash = sha256_bytes(prompt.encode())
@@ -1551,28 +1625,39 @@ def run_case(script, executable, output_root, case, global_deadline):
 
         receipt_enabled = bool(case.get("receipt_marker_position"))
         response_facts = None
-        receipt_request_facts = None
+        first_receipt_artifact = None
+        post_probe_receipt_facts = None
         receipt_transcript_facts = None
         receipt_contract = None
         if receipt_enabled:
             response_text = Path(response_capture["path"]).read_text(encoding="utf-8")
             response_facts = receipt_response_facts(response_text, summary_marker)
+            first_receipt_artifact = receipt_request_artifact(
+                case_dir,
+                first_actual_ordinary_after_successful_summary(events),
+                summary_marker,
+            )
             if following_body is not None:
-                receipt_request_facts = first_native_user_message_facts(
+                post_probe_receipt_facts = first_native_user_message_facts(
                     following_body, summary_marker
                 )
             if after_count.get("snapshot"):
                 receipt_transcript_facts = native_compact_summary_facts(
                     after_count["snapshot"], summary_marker
                 )
-            if receipt_request_facts is not None and receipt_transcript_facts is not None:
+            if first_receipt_artifact is not None and receipt_transcript_facts is not None:
                 receipt_contract = receipt_marker_contract(
                     response_facts,
-                    receipt_request_facts,
+                    first_receipt_artifact["native_user_message"],
                     receipt_transcript_facts,
                     summary_marker,
                     case["expected_marker_in_native_anchor"],
                 )
+                if not first_receipt_artifact["capture"]["matches_recorded_event"]:
+                    receipt_contract["passed"] = False
+                    receipt_contract["failures"].append(
+                        "first native request capture did not match its recorded event"
+                    )
 
         accepted_and_replaced = (
             terminal_kind == "summary_response_completed"
@@ -1640,7 +1725,8 @@ def run_case(script, executable, output_root, case, global_deadline):
                 ),
                 "receipt_marker_position": case.get("receipt_marker_position"),
                 "receipt_response": response_facts,
-                "following_native_request": receipt_request_facts,
+                "first_native_request_after_summary": first_receipt_artifact,
+                "following_native_request": post_probe_receipt_facts,
                 "native_compact_summary": receipt_transcript_facts,
                 "receipt_marker_contract": receipt_contract,
                 "following_request_capture": (
@@ -1754,11 +1840,12 @@ def receipt_report_markdown(manifest):
         f"Magic Context correction input: `{manifest['contract_input']['magic_context_revision']}`; "
         f"contract SHA-256: `{manifest['contract_input']['contract_sha256']}`.",
         "",
-        "| case | trigger | response placement | response bytes | request marker count | transcript marker count | native marker observation | summary tags in native anchors | result |",
-        "|---|---|---|---:|---:|---:|---|---|---|",
+        "| case | trigger | response placement | response bytes | first actual request | later post-probe request | first-request marker count | transcript marker count | native marker observation | summary tags in native anchors | result |",
+        "|---|---|---|---:|---|---|---:|---:|---|---|---|",
     ]
     for case in manifest["cases"]:
-        request = case.get("following_native_request") or {}
+        first_request = case.get("first_native_request_after_summary") or {}
+        request = first_request.get("native_user_message") or {}
         transcript = case.get("native_compact_summary") or {}
         response = case.get("receipt_response") or {}
         tags = bool(request.get("inner_anchor_has_summary_tags")) or bool(
@@ -1766,7 +1853,8 @@ def receipt_report_markdown(manifest):
         )
         lines.append(
             f"| {case['name']} | {case.get('trigger')} | {case.get('receipt_marker_position')} "
-            f"| {response.get('utf8_bytes')} | {request.get('direct_marker_count')} "
+            f"| {response.get('utf8_bytes')} | {first_request.get('request_number')} "
+            f"| {case.get('following_request_number')} | {request.get('direct_marker_count')} "
             f"| {transcript.get('direct_marker_count')} "
             f"| {(case.get('receipt_marker_contract') or {}).get('observation')} "
             f"| {str(tags).lower()} | {case.get('measurement')} |"
@@ -1776,7 +1864,8 @@ def receipt_report_markdown(manifest):
             "",
             "## Scope and limitations",
             "",
-            "- The response-text capture and the following native request are separate byte artifacts with separate SHA-256 hashes.",
+            "- The response-text capture, first actual ordinary request, and later explicit post-probe request are separate artifacts and oracles.",
+            "- First-request selection uses recorded summary completion and ordinary request events, excluding title-generation requests; it never guesses a request number.",
             "- Marker assertions inspect direct text on the first native user message and exclude text nested in tool results.",
             "- This probe observes native compaction extraction only. It does not implement a production recognizer or test future MID, archive, or live-traffic behavior.",
         ]

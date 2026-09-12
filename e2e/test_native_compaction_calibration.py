@@ -150,6 +150,13 @@ class ReceiptMarkerTests(unittest.TestCase):
             self.assertEqual(facts["uuid_version"], 4)
             self.assertEqual(facts["nonce_bytes"], 12)
             self.assertEqual(marker, marker.lower())
+        noncanonical = self.marker[:-1] + "b"
+        rejected = calibration.receipt_marker_facts(noncanonical)
+        self.assertFalse(rejected["valid"])
+        self.assertIn(
+            "receipt nonce has non-canonical unused trailing bits",
+            rejected["errors"],
+        )
 
     def test_shape_extraction_uses_direct_text_on_first_user_message(self):
         anchor = calibration.RECEIPT_INNER_TEXT + self.marker
@@ -176,6 +183,52 @@ class ReceiptMarkerTests(unittest.TestCase):
         self.assertEqual(facts["tool_result_marker_count"], 1)
         self.assertEqual(facts["inner_anchor"], anchor)
         self.assertFalse(facts["inner_anchor_has_summary_tags"])
+
+    def test_first_actual_request_uses_recorded_order_and_skips_title_call(self):
+        events = [
+            {
+                "event": "request",
+                "request_kind": "summary",
+                "request_number": 7,
+            },
+            {
+                "event": "response",
+                "request_number": 7,
+                "http_status_sent": 200,
+                "outcome": "completed",
+                "response_completed_monotonic_seconds": 10.0,
+            },
+            {
+                "event": "request",
+                "request_kind": "ordinary",
+                "request_number": 8,
+                "message_count": 1,
+                "request_started_monotonic_seconds": 11.0,
+                "path": "/v1/messages?beta=true",
+                "newest_authored_text_prefixes": [
+                    "<session>\nprompt\n</session>\n\nWrite the title in the predominant language"
+                ],
+            },
+            {
+                "event": "request",
+                "request_kind": "ordinary",
+                "request_number": 9,
+                "message_count": 3,
+                "request_started_monotonic_seconds": 11.1,
+                "path": "/v1/messages?beta=true",
+                "newest_authored_text_prefixes": ["actual conversation turn"],
+            },
+            {
+                "event": "request",
+                "request_kind": "ordinary",
+                "request_number": 10,
+                "request_started_monotonic_seconds": 12.0,
+                "path": "/v1/messages?beta=true",
+                "newest_authored_text_prefixes": ["later explicit probe"],
+            },
+        ]
+        first = calibration.first_actual_ordinary_after_successful_summary(events)
+        self.assertEqual(first["request_number"], 9)
 
     def test_inside_summary_contract_preserves_one_marker_without_tags(self):
         response = calibration.receipt_summary_response(self.marker, "inside")
