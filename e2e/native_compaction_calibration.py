@@ -38,6 +38,12 @@ RECEIPT_MARKER = re.compile(
     r" mc-d5:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
     r":([a-z2-7]{20})"
 )
+D5_REFUSAL_MESSAGES = {
+    "d5_carry_proof_missing": "Context preservation evidence is missing. This turn was not sent.",
+    "d5_carry_proof_mismatch": "Context preservation evidence does not match this turn. This turn was not sent.",
+    "d5_preservation_unavailable": "Context preservation is unavailable. This turn was not sent.",
+    "d5_post_seal_overflow": "The preserved context exceeds this turn's safe request budget. This turn was not sent.",
+}
 FORBIDDEN_PORTS = {8377, 8378}
 ANSI = re.compile(
     rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][AB012]"
@@ -156,6 +162,38 @@ CASES = (
         "expected_marker_in_native_anchor": None,
         "watchdog_seconds": 90,
     },
+    {
+        "name": "d5-coded-refusal-manual-carry-proof-missing",
+        "suite": "coded-refusal",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "summary_plan": [
+            {"status": 503, "delay_seconds": 0},
+            {"status": 200, "delay_seconds": 0},
+        ],
+        "refusal_code": "d5_carry_proof_missing",
+        "expected_refusal_body": '{"error":{"code":"d5_carry_proof_missing","message":"Context preservation evidence is missing. This turn was not sent.","type":"overloaded_error"},"type":"error"}',
+        "receipt_marker_position": "inside",
+        "expected_marker_in_native_anchor": True,
+        "watchdog_seconds": 120,
+    },
+    {
+        "name": "d5-coded-refusal-auto-carry-proof-missing",
+        "suite": "coded-refusal",
+        "trigger": "auto",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "summary_plan": [
+            {"status": 503, "delay_seconds": 0},
+            {"status": 200, "delay_seconds": 0},
+        ],
+        "refusal_code": "d5_carry_proof_missing",
+        "expected_refusal_body": '{"error":{"code":"d5_carry_proof_missing","message":"Context preservation evidence is missing. This turn was not sent.","type":"overloaded_error"},"type":"error"}',
+        "receipt_marker_position": "inside",
+        "expected_marker_in_native_anchor": True,
+        "watchdog_seconds": 120,
+    },
 )
 
 
@@ -165,6 +203,40 @@ def utc_now():
 
 def sha256_bytes(value):
     return hashlib.sha256(value).hexdigest()
+
+
+def d5_refusal_body(error_code):
+    """Serialize a test-only candidate for the gateway-owned D5 refusal contract."""
+    try:
+        message = D5_REFUSAL_MESSAGES[error_code]
+    except KeyError as error:
+        raise ValueError(f"unknown D5 refusal code: {error_code}") from error
+    return json.dumps(
+        {
+            "error": {
+                "code": error_code,
+                "message": message,
+                "type": "overloaded_error",
+            },
+            "type": "error",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def refusal_body(error_code, fallback_message):
+    """Keep historical calibration bytes unless a D5 experiment opts in."""
+    if error_code:
+        return d5_refusal_body(error_code)
+    return json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "message": fallback_message,
+            },
+        }
+    ).encode()
 
 
 def text_blocks(message):
@@ -740,30 +812,26 @@ class CalibrationProvider(BaseHTTPRequestHandler):
                 return
 
         response_started = round(time.monotonic(), 6)
+        response_capture = None
         try:
             if fault["status"] == 503:
-                body = json.dumps(
-                    {
-                        "type": "error",
-                        "error": {
-                            "type": "overloaded_error",
-                            "message": PROVIDER["error_message"],
-                        },
-                    }
-                ).encode()
+                body = refusal_body(PROVIDER["error_code"], PROVIDER["error_message"])
                 self.send_response(503)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 self.wfile.flush()
+                response_capture = capture_response_body(
+                    request_number, 503, "application/json", body
+                )
             else:
                 text = (
                     PROVIDER["summary_response_text"]
                     if match["is_compaction"]
                     else "acknowledged calibration turn"
                 )
-                self._send_stream(request, request_number, text)
+                response_capture = self._send_stream(request, request_number, text)
         except (BrokenPipeError, ConnectionResetError, OSError) as error:
             closed_at = round(time.monotonic(), 6)
             append_log(
@@ -778,6 +846,7 @@ class CalibrationProvider(BaseHTTPRequestHandler):
                     "connection_error": type(error).__name__,
                     "client_close_observed_monotonic_seconds": closed_at,
                     "elapsed_seconds": round(closed_at - request_started, 6),
+                    "response_body": response_capture,
                 }
             )
             self.close_connection = True
@@ -794,6 +863,7 @@ class CalibrationProvider(BaseHTTPRequestHandler):
                 "response_completed_monotonic_seconds": completed,
                 "outcome": "completed",
                 "elapsed_seconds": round(completed - request_started, 6),
+                "response_body": response_capture,
             }
         )
 
@@ -863,6 +933,9 @@ class CalibrationProvider(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
+        return capture_response_body(
+            request_number, 200, "text/event-stream", b"".join(frames)
+        )
 
 
 class PtySession:
@@ -1109,12 +1182,27 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def capture_response_body(request_number, status, content_type, body):
+    """Record the exact HTTP entity body only after the provider sent it."""
+    path = Path(PROVIDER["response_dump_dir"]) / f"response-{request_number}-{status}.bin"
+    path.write_bytes(body)
+    return {
+        "path": str(path),
+        "bytes": len(body),
+        "sha256": sha256_bytes(body),
+        "content_type": content_type,
+        "provenance": "provider-recorded HTTP entity bytes after successful socket writes",
+    }
+
+
 def provider_for_case(script, case, case_dir):
     log = Path(case_dir) / "provider.jsonl"
     ready = Path(case_dir) / "provider-ready.json"
     dump = Path(case_dir) / "first-summary-request.json"
     request_dump_dir = Path(case_dir) / "request-bodies"
+    response_dump_dir = Path(case_dir) / "response-bodies"
     request_dump_dir.mkdir()
+    response_dump_dir.mkdir()
     if case.get("receipt_marker_position"):
         summary_marker = generate_receipt_marker()
         history_marker = RECEIPT_INNER_TEXT
@@ -1162,6 +1250,10 @@ def provider_for_case(script, case, case_dir):
         summary_response_text,
         "--request-dump-dir",
         str(request_dump_dir),
+        "--response-dump-dir",
+        str(response_dump_dir),
+        "--error-code",
+        case.get("refusal_code", ""),
         "--input-tokens",
         str(case.get("input_tokens", 20000)),
         "--auto-input-tokens",
@@ -1293,6 +1385,123 @@ def receipt_request_artifact(case_dir, event, marker):
     }
 
 
+def recorded_request_artifact(case_dir, event, selection):
+    if event is None:
+        return None
+    path = Path(case_dir) / "request-bodies" / f"request-{event['request_number']}.json"
+    raw = path.read_bytes()
+    capture_sha256 = sha256_bytes(raw)
+    return {
+        "request_number": event["request_number"],
+        "summary_attempt": event.get("summary_attempt"),
+        "request_started_monotonic_seconds": event["request_started_monotonic_seconds"],
+        "selection": selection,
+        "recognition": event.get("recognition"),
+        "capture": {
+            "path": str(path),
+            "bytes": len(raw),
+            "sha256": capture_sha256,
+            "matches_recorded_event": (
+                len(raw) == event.get("body_bytes")
+                and capture_sha256 == event.get("body_sha256")
+            ),
+        },
+    }
+
+
+def recorded_response_artifact(event):
+    if event is None or not event.get("response_body"):
+        return None
+    recorded = event["response_body"]
+    path = Path(recorded["path"])
+    raw = path.read_bytes()
+    capture_sha256 = sha256_bytes(raw)
+    return {
+        "request_number": event["request_number"],
+        "summary_attempt": event.get("summary_attempt"),
+        "http_status": event.get("http_status_sent"),
+        "outcome": event.get("outcome"),
+        "response_started_monotonic_seconds": event.get(
+            "response_started_monotonic_seconds"
+        ),
+        "response_completed_monotonic_seconds": event.get(
+            "response_completed_monotonic_seconds"
+        ),
+        "capture": {
+            **recorded,
+            "matches_recorded_event": (
+                len(raw) == recorded.get("bytes")
+                and capture_sha256 == recorded.get("sha256")
+            ),
+            "utf8": raw.decode("utf-8"),
+        },
+    }
+
+
+def coded_refusal_retry_contract(
+    case,
+    summary_rows,
+    retry_request,
+    refusal_response,
+    success_response,
+    summary_marker,
+):
+    """Prove the retry transition from provider-recorded request and response bytes."""
+    failures = []
+    expected_body = case["expected_refusal_body"]
+    if len(summary_rows) != 2:
+        failures.append(f"expected exactly 2 summary attempts, observed {len(summary_rows)}")
+    if refusal_response is None:
+        failures.append("first summary attempt has no recorded response body")
+    else:
+        capture = refusal_response["capture"]
+        if refusal_response["http_status"] != 503 or refusal_response["outcome"] != "completed":
+            failures.append("first summary response was not a completed HTTP 503")
+        if capture["content_type"] != "application/json":
+            failures.append("HTTP 503 content type was not application/json")
+        if capture["utf8"] != expected_body:
+            failures.append("HTTP 503 bytes did not equal the independently specified literal")
+        if not capture["matches_recorded_event"]:
+            failures.append("HTTP 503 capture did not match its recorded event")
+    if retry_request is None:
+        failures.append("no subsequent native summary retry request was captured")
+    else:
+        if retry_request["summary_attempt"] != 2:
+            failures.append("subsequent summary request was not attempt 2")
+        if not retry_request["capture"]["matches_recorded_event"]:
+            failures.append("summary retry capture did not match its recorded event")
+        recognition = retry_request.get("recognition") or {}
+        if not recognition.get("is_compaction"):
+            failures.append("subsequent request was not recognized as native compaction")
+        if refusal_response is not None and (
+            retry_request["request_started_monotonic_seconds"]
+            < refusal_response["response_completed_monotonic_seconds"]
+        ):
+            failures.append("summary retry began before the HTTP 503 completed")
+    if success_response is None:
+        failures.append("retry has no recorded successful response body")
+    else:
+        capture = success_response["capture"]
+        if success_response["http_status"] != 200 or success_response["outcome"] != "completed":
+            failures.append("summary retry response was not a completed HTTP 200")
+        if capture["content_type"] != "text/event-stream":
+            failures.append("successful summary response was not text/event-stream")
+        if capture["utf8"].count(summary_marker) != 1:
+            failures.append("successful response entity did not contain exactly one receipt marker")
+        if not capture["matches_recorded_event"]:
+            failures.append("successful response capture did not match its recorded event")
+    return {
+        "passed": not failures,
+        "error_code_driven": case["refusal_code"],
+        "expected_refusal_body_utf8": expected_body,
+        "expected_refusal_body_bytes": len(expected_body.encode("utf-8")),
+        "expected_refusal_body_sha256": sha256_bytes(expected_body.encode("utf-8")),
+        "summary_attempt_count": len(summary_rows),
+        "actual_retry_count": max(0, len(summary_rows) - 1),
+        "failures": failures,
+    }
+
+
 def completed_ordinary_for_prompt(events, prompt):
     """Return the exact ordinary request/response pair completing a typed prompt."""
     prompt_hash = sha256_bytes(prompt.encode())
@@ -1347,6 +1556,7 @@ def run_case(script, executable, output_root, case, global_deadline):
             "summary_refusals": case["summary_refusals"],
             "summary_delay_seconds": case["summary_delay_seconds"],
             "summary_plan": case.get("summary_plan") or [],
+            "refusal_code": case.get("refusal_code"),
         },
         "harness_watchdog_seconds": case["watchdog_seconds"],
         "notes": [],
@@ -1435,6 +1645,7 @@ def run_case(script, executable, output_root, case, global_deadline):
             "history_marker": history_marker,
             "summary_response_variant": case.get("receipt_marker_position", "legacy"),
             "summary_response_capture": response_capture,
+            "refusal_code": case.get("refusal_code"),
         }
         write_json(case_dir / "invocation.json", invocation)
         session = PtySession(argv, env, str(workspace), case_dir / "pty.raw")
@@ -1658,6 +1869,48 @@ def run_case(script, executable, output_root, case, global_deadline):
                         "first native request capture did not match its recorded event"
                     )
 
+        coded_refusal_enabled = bool(case.get("refusal_code"))
+        retry_request_artifact = None
+        refusal_response_artifact = None
+        successful_summary_response_artifact = None
+        coded_refusal_contract = None
+        if coded_refusal_enabled:
+            first_response_event = (
+                response_for(events, summaries[0]["request_number"])
+                if summaries
+                else None
+            )
+            retry_event = summaries[1] if len(summaries) > 1 else None
+            successful_response_event = next(
+                (
+                    response_for(events, request["request_number"])
+                    for request in summaries
+                    if response_for(events, request["request_number"])
+                    and response_for(events, request["request_number"]).get(
+                        "http_status_sent"
+                    )
+                    == 200
+                ),
+                None,
+            )
+            retry_request_artifact = recorded_request_artifact(
+                case_dir,
+                retry_event,
+                "first native summary request after the completed coded HTTP 503",
+            )
+            refusal_response_artifact = recorded_response_artifact(first_response_event)
+            successful_summary_response_artifact = recorded_response_artifact(
+                successful_response_event
+            )
+            coded_refusal_contract = coded_refusal_retry_contract(
+                case,
+                summary_rows,
+                retry_request_artifact,
+                refusal_response_artifact,
+                successful_summary_response_artifact,
+                summary_marker,
+            )
+
         accepted_and_replaced = (
             terminal_kind == "summary_response_completed"
             and history_verdict
@@ -1678,10 +1931,16 @@ def run_case(script, executable, output_root, case, global_deadline):
             and not native_history["summary_marker_present"]
             and native_history["compact_boundary_count"] == 0
         )
-        if accepted_and_replaced and (
-            not receipt_enabled or receipt_contract and receipt_contract["passed"]
-        ):
+        receipt_passed = not receipt_enabled or receipt_contract and receipt_contract["passed"]
+        coded_refusal_passed = (
+            not coded_refusal_enabled
+            or coded_refusal_contract
+            and coded_refusal_contract["passed"]
+        )
+        if accepted_and_replaced and receipt_passed and coded_refusal_passed:
             terminal_kind = "summary_accepted_and_replaced"
+        elif accepted_and_replaced and coded_refusal_enabled and not coded_refusal_passed:
+            terminal_kind = "coded_refusal_retry_contract_failed"
         elif accepted_and_replaced and receipt_enabled:
             terminal_kind = "receipt_marker_contract_failed"
         elif refusal_retained_history:
@@ -1728,6 +1987,10 @@ def run_case(script, executable, output_root, case, global_deadline):
                 "following_native_request": post_probe_receipt_facts,
                 "native_compact_summary": receipt_transcript_facts,
                 "receipt_marker_contract": receipt_contract,
+                "coded_refusal_retry_contract": coded_refusal_contract,
+                "refusal_response": refusal_response_artifact,
+                "summary_retry_request": retry_request_artifact,
+                "successful_summary_response": successful_summary_response_artifact,
                 "following_request_capture": (
                     {
                         "path": str(body_path),
@@ -1763,6 +2026,7 @@ def run_case(script, executable, output_root, case, global_deadline):
             "model_visible_error",
             "automatic_fallback_after_summary_error",
             "receipt_marker_contract_failed",
+            "coded_refusal_retry_contract_failed",
         ):
             result["measurement"] = "harness_error"
             result["notes"].append(
@@ -1872,9 +2136,54 @@ def receipt_report_markdown(manifest):
     return "\n".join(lines) + "\n"
 
 
+def coded_refusal_report_markdown(manifest):
+    lines = [
+        "# Native Claude Code coded-preservation-refusal verification",
+        "",
+        f"Claude Code: `{manifest['executable']['version']}` (`{manifest['executable']['resolved']}`).",
+        f"Container: `{manifest['container_recipe']['image_ref']}` at "
+        f"`{manifest['container_recipe']['image_id']}`; network mode: "
+        f"`{manifest['isolation']['network_mode']}`.",
+        "",
+        "| case | trigger | 503 response | summary retry | 200 response | first native successor | retries | marker/history | result |",
+        "|---|---|---|---|---|---|---:|---|---|",
+    ]
+    for case in manifest["cases"]:
+        refusal = (case.get("refusal_response") or {}).get("capture") or {}
+        retry = (case.get("summary_retry_request") or {}).get("capture") or {}
+        success = (case.get("successful_summary_response") or {}).get("capture") or {}
+        successor = (case.get("first_native_request_after_summary") or {}).get(
+            "capture"
+        ) or {}
+        marker = (case.get("receipt_marker_contract") or {}).get("passed")
+        history = (case.get("history_contract") or {}).get("passed")
+        lines.append(
+            f"| {case['name']} | {case.get('trigger')} "
+            f"| {refusal.get('bytes')} / `{refusal.get('sha256')}` "
+            f"| #{(case.get('summary_retry_request') or {}).get('request_number')} / `{retry.get('sha256')}` "
+            f"| {success.get('bytes')} / `{success.get('sha256')}` "
+            f"| #{(case.get('first_native_request_after_summary') or {}).get('request_number')} / `{successor.get('sha256')}` "
+            f"| {case.get('actual_retry_count')} | {marker}/{history} "
+            f"| {case.get('measurement')} |"
+        )
+    lines.extend(
+        [
+            "",
+            "Response hashes cover provider-recorded HTTP entity bytes after successful socket writes. Request hashes cover the exact provider-received bodies and must match their request events.",
+            "",
+            "Raw provider logs, request bodies, generated receipt values, transcripts, and PTY output remain in the private evidence root. They are not publication fixtures.",
+            "",
+            "This is a test-only client compatibility experiment. It does not implement or deploy a D5 gateway refusal path.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def report_markdown(manifest):
     if manifest.get("suite") == "receipt-marker":
         return receipt_report_markdown(manifest)
+    if manifest.get("suite") == "coded-refusal":
+        return coded_refusal_report_markdown(manifest)
     lines = [
         "# Native Claude Code compaction calibration",
         "",
@@ -1963,7 +2272,9 @@ def run_probe(args):
         print(f"REFUSED: unknown case {args.case}", file=sys.stderr)
         return 2
     receipt_selected = any(case["suite"] == "receipt-marker" for case in selected)
-    if receipt_selected:
+    coded_refusal_selected = any(case["suite"] == "coded-refusal" for case in selected)
+    d5_selected = receipt_selected or coded_refusal_selected
+    if d5_selected:
         requirements = (
             args.execution_isolation == "container",
             args.network_mode == "none",
@@ -1975,7 +2286,7 @@ def run_probe(args):
         )
         if not all(requirements):
             print(
-                "REFUSED: receipt-marker cases require exact Claude Code 2.1.258, "
+                "REFUSED: D5 client-compatibility cases require exact Claude Code 2.1.258, "
                 "declared container isolation, network none, image identity, and contract pins",
                 file=sys.stderr,
             )
@@ -1993,9 +2304,13 @@ def run_probe(args):
     manifest = {
         "schema": 2,
         "purpose": (
-            "Claude Code 2.1.258 native compaction D5 receipt-marker extraction"
-            if receipt_selected
-            else "current installed Claude Code native compaction refusal, delay, and history calibration"
+            "Claude Code 2.1.258 native compaction coded D5 refusal retry"
+            if coded_refusal_selected
+            else (
+                "Claude Code 2.1.258 native compaction D5 receipt-marker extraction"
+                if receipt_selected
+                else "current installed Claude Code native compaction refusal, delay, and history calibration"
+            )
         ),
         "suite": args.suite,
         "created_at": utc_now(),
@@ -2050,7 +2365,7 @@ def run_probe(args):
     manifest["completed_at"] = utc_now()
     write_json(output / "manifest.json", manifest)
     (output / "REPORT.md").write_text(report_markdown(manifest), encoding="utf-8")
-    if receipt_selected:
+    if d5_selected:
         write_json(output / "private-capture-hashes.json", private_capture_index(output))
     if any(case["measurement"] == "harness_error" for case in manifest["cases"]):
         return 1
@@ -2068,6 +2383,7 @@ def serve(args):
         "log": str(log),
         "summary_dump": args.summary_dump,
         "request_dump_dir": args.request_dump_dir,
+        "response_dump_dir": args.response_dump_dir,
         "summary_refusals": args.summary_refusals,
         "summary_delay_seconds": args.summary_delay_seconds,
         "summary_plan": json.loads(args.summary_plan_json),
@@ -2077,6 +2393,7 @@ def serve(args):
         "auto_input_tokens": args.auto_input_tokens,
         "auto_usage_marker": args.auto_usage_marker,
         "error_message": args.error_message,
+        "error_code": args.error_code,
         "request_count": 0,
         "summary_attempts": 0,
         "state_lock": threading.Lock(),
@@ -2116,7 +2433,9 @@ def parser():
     run.add_argument("--claude", default="claude")
     run.add_argument("--case", default="all", choices=["all"] + [case["name"] for case in CASES])
     run.add_argument(
-        "--suite", default="initial", choices=["initial", "followup", "receipt-marker", "all"]
+        "--suite",
+        default="initial",
+        choices=["initial", "followup", "receipt-marker", "coded-refusal", "all"],
     )
     run.add_argument("--total-watchdog-seconds", type=int, default=1200)
     run.add_argument("--source-sha")
@@ -2140,6 +2459,8 @@ def parser():
     provider.add_argument("--summary-marker", required=True)
     provider.add_argument("--summary-response-text", required=True)
     provider.add_argument("--request-dump-dir", required=True)
+    provider.add_argument("--response-dump-dir", required=True)
+    provider.add_argument("--error-code", default="")
     provider.add_argument("--input-tokens", type=int, required=True)
     provider.add_argument("--auto-input-tokens", type=int, required=True)
     provider.add_argument("--auto-usage-marker", required=True)
