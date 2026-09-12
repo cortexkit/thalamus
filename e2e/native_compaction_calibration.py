@@ -7,6 +7,7 @@ Claude Code's real ``/compact`` command; it never fabricates a summary request.
 """
 
 import argparse
+import base64
 import collections
 import datetime
 import hashlib
@@ -29,6 +30,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 COMPACTION_PREFIX = "CRITICAL: Respond with TEXT ONLY"
+RECEIPT_INNER_TEXT = (
+    "Conversation history compacted and preserved by Magic Context. "
+    "Full context continues to be served automatically."
+)
+RECEIPT_MARKER = re.compile(
+    r" mc-d5:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    r":([a-z2-7]{20})"
+)
 FORBIDDEN_PORTS = {8377, 8378}
 ANSI = re.compile(
     rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][AB012]"
@@ -117,6 +126,36 @@ CASES = (
         ],
         "watchdog_seconds": 300,
     },
+    {
+        "name": "receipt-marker-manual-inside-summary",
+        "suite": "receipt-marker",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "receipt_marker_position": "inside",
+        "expected_marker_in_native_anchor": True,
+        "watchdog_seconds": 90,
+    },
+    {
+        "name": "receipt-marker-auto-inside-summary",
+        "suite": "receipt-marker",
+        "trigger": "auto",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "receipt_marker_position": "inside",
+        "expected_marker_in_native_anchor": True,
+        "watchdog_seconds": 90,
+    },
+    {
+        "name": "receipt-marker-manual-after-summary",
+        "suite": "receipt-marker",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "receipt_marker_position": "after",
+        "expected_marker_in_native_anchor": None,
+        "watchdog_seconds": 90,
+    },
 )
 
 
@@ -143,6 +182,306 @@ def text_blocks(message):
         if isinstance(text, str):
             found.append((index, "text", text))
     return found
+
+
+def generate_receipt_marker():
+    """Create the exact synthetic D5 receipt marker carried by this probe."""
+    receipt_id = str(uuid.uuid4())
+    nonce = base64.b32encode(os.urandom(12)).decode("ascii").rstrip("=").lower()
+    marker = f" mc-d5:{receipt_id}:{nonce}"
+    facts = receipt_marker_facts(marker)
+    if not facts["valid"]:
+        raise RuntimeError(f"generated invalid receipt marker: {facts['errors']}")
+    return marker
+
+
+def receipt_marker_facts(marker):
+    errors = []
+    try:
+        encoded = marker.encode("ascii")
+    except UnicodeEncodeError:
+        encoded = b""
+        errors.append("marker is not ASCII")
+    match = RECEIPT_MARKER.fullmatch(marker)
+    nonce_bytes = None
+    receipt_id = None
+    uuid_version = None
+    if match is None:
+        errors.append("marker does not match the lowercase receipt wire shape")
+    else:
+        receipt_id, nonce = match.groups()
+        parsed = uuid.UUID(receipt_id)
+        uuid_version = parsed.version
+        if str(parsed) != receipt_id:
+            errors.append("receipt UUID is not canonical lowercase hyphenated text")
+        try:
+            nonce_bytes = base64.b32decode((nonce.upper() + "====").encode("ascii"))
+        except ValueError:
+            errors.append("receipt nonce is not unpadded RFC 4648 base32")
+        if nonce_bytes is not None:
+            if len(nonce_bytes) != 12:
+                errors.append("receipt nonce does not decode to 12 bytes")
+            canonical_nonce = (
+                base64.b32encode(nonce_bytes).decode("ascii").rstrip("=").lower()
+            )
+            if canonical_nonce != nonce:
+                errors.append("receipt nonce has non-canonical unused trailing bits")
+    if len(encoded) != 64:
+        errors.append(f"marker is {len(encoded)} ASCII bytes instead of 64")
+    return {
+        "valid": not errors,
+        "errors": errors,
+        "ascii_bytes": len(encoded),
+        "receipt_uuid": receipt_id,
+        "uuid_version": uuid_version,
+        "nonce_bytes": len(nonce_bytes) if nonce_bytes is not None else None,
+    }
+
+
+def receipt_summary_response(marker, position):
+    if position == "inside":
+        return f"<summary>\n{RECEIPT_INNER_TEXT}{marker}\n</summary>"
+    if position == "after":
+        return f"<summary>\n{RECEIPT_INNER_TEXT}\n</summary>{marker}"
+    raise ValueError(f"unsupported receipt marker position: {position}")
+
+
+def summary_payload(response_text):
+    start_tag = "<summary>"
+    end_tag = "</summary>"
+    start = response_text.find(start_tag)
+    end = response_text.find(end_tag, start + len(start_tag))
+    if start < 0 or end < 0:
+        return None
+    return response_text[start + len(start_tag) : end].strip("\n")
+
+
+def native_inner_anchor(text):
+    """Extract the summary payload from Claude's native continuation wrapper."""
+    prefix = "Summary:\n"
+    suffix = "\n\nIf you need specific details"
+    start = text.find(prefix)
+    if start < 0:
+        return None
+    start += len(prefix)
+    end = text.find(suffix, start)
+    if end < 0:
+        return None
+    return text[start:end]
+
+
+def tool_result_marker_count(message, marker):
+    content = message.get("content")
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        value.count(marker)
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "tool_result"
+        for value in strings_in(block.get("content"))
+    )
+
+
+def first_native_user_message_facts(request, marker):
+    """Inspect direct text on the first user message in a native following request."""
+    facts = {
+        "message_index": None,
+        "direct_text_block_count": 0,
+        "direct_text_blocks": [],
+        "direct_marker_count": 0,
+        "native_wrapper_block_index": None,
+        "native_wrapper_utf8_bytes": None,
+        "native_wrapper_sha256": None,
+        "tool_result_marker_count": 0,
+        "inner_anchor": None,
+        "inner_anchor_utf8_bytes": None,
+        "inner_anchor_sha256": None,
+        "inner_anchor_marker_count": 0,
+        "inner_anchor_has_summary_tags": None,
+    }
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return facts
+    for message_index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        direct = text_blocks(message)
+        direct_shapes = [
+            {
+                "block_index": block_index,
+                "block_type": block_type,
+                "utf8_bytes": len(text.encode()),
+                "sha256": sha256_bytes(text.encode()),
+                "marker_count": text.count(marker),
+            }
+            for block_index, block_type, text in direct
+        ]
+        anchors = [
+            (block_index, text, native_inner_anchor(text))
+            for block_index, _, text in direct
+        ]
+        anchors = [
+            (index, text, anchor)
+            for index, text, anchor in anchors
+            if anchor is not None
+        ]
+        wrapper = anchors[0][1] if anchors else None
+        anchor = anchors[0][2] if anchors else None
+        facts.update(
+            {
+                "message_index": message_index,
+                "direct_text_block_count": len(direct),
+                "direct_text_blocks": direct_shapes,
+                "direct_marker_count": sum(text.count(marker) for _, _, text in direct),
+                "tool_result_marker_count": tool_result_marker_count(message, marker),
+                "native_wrapper_block_index": anchors[0][0] if anchors else None,
+                "native_wrapper_utf8_bytes": (
+                    len(wrapper.encode()) if wrapper is not None else None
+                ),
+                "native_wrapper_sha256": (
+                    sha256_bytes(wrapper.encode()) if wrapper is not None else None
+                ),
+                "inner_anchor": anchor,
+                "inner_anchor_block_index": anchors[0][0] if anchors else None,
+                "inner_anchor_utf8_bytes": len(anchor.encode()) if anchor is not None else None,
+                "inner_anchor_sha256": sha256_bytes(anchor.encode()) if anchor is not None else None,
+                "inner_anchor_marker_count": anchor.count(marker) if anchor is not None else 0,
+                "inner_anchor_has_summary_tags": (
+                    "<summary>" in anchor or "</summary>" in anchor
+                    if anchor is not None
+                    else None
+                ),
+            }
+        )
+        return facts
+    return facts
+
+
+def native_compact_summary_facts(path, marker):
+    """Inspect the first compact-summary user row in Claude's native transcript."""
+    facts = {
+        "compact_boundary_count": 0,
+        "compact_summary_count": 0,
+        "direct_text_blocks": [],
+        "direct_marker_count": 0,
+        "native_wrapper_utf8_bytes": None,
+        "native_wrapper_sha256": None,
+        "tool_result_marker_count": 0,
+        "inner_anchor": None,
+        "inner_anchor_utf8_bytes": None,
+        "inner_anchor_sha256": None,
+        "inner_anchor_marker_count": 0,
+        "inner_anchor_has_summary_tags": None,
+    }
+    compact_messages = []
+    with Path(path).open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("type") == "compact_boundary" or (
+                row.get("type") == "system" and row.get("subtype") == "compact_boundary"
+            ):
+                facts["compact_boundary_count"] += 1
+            if row.get("type") == "user" and row.get("isCompactSummary") is True:
+                message = row.get("message")
+                if isinstance(message, dict) and message.get("role") == "user":
+                    compact_messages.append(message)
+    facts["compact_summary_count"] = len(compact_messages)
+    if not compact_messages:
+        return facts
+    message = compact_messages[0]
+    direct = text_blocks(message)
+    direct_shapes = [
+        {
+            "block_index": block_index,
+            "block_type": block_type,
+            "utf8_bytes": len(text.encode()),
+            "sha256": sha256_bytes(text.encode()),
+            "marker_count": text.count(marker),
+        }
+        for block_index, block_type, text in direct
+    ]
+    anchors = [
+        (text, native_inner_anchor(text)) for _, _, text in direct
+    ]
+    anchors = [(text, anchor) for text, anchor in anchors if anchor is not None]
+    wrapper = anchors[0][0] if anchors else None
+    anchor = anchors[0][1] if anchors else None
+    facts.update(
+        {
+            "direct_text_blocks": direct_shapes,
+            "direct_marker_count": sum(text.count(marker) for _, _, text in direct),
+            "native_wrapper_utf8_bytes": (
+                len(wrapper.encode()) if wrapper is not None else None
+            ),
+            "native_wrapper_sha256": (
+                sha256_bytes(wrapper.encode()) if wrapper is not None else None
+            ),
+            "tool_result_marker_count": tool_result_marker_count(message, marker),
+            "inner_anchor": anchor,
+            "inner_anchor_utf8_bytes": len(anchor.encode()) if anchor is not None else None,
+            "inner_anchor_sha256": sha256_bytes(anchor.encode()) if anchor is not None else None,
+            "inner_anchor_marker_count": anchor.count(marker) if anchor is not None else 0,
+            "inner_anchor_has_summary_tags": (
+                "<summary>" in anchor or "</summary>" in anchor
+                if anchor is not None
+                else None
+            ),
+        }
+    )
+    return facts
+
+
+def receipt_response_facts(response_text, marker):
+    encoded = response_text.encode()
+    payload = summary_payload(response_text)
+    return {
+        "utf8_bytes": len(encoded),
+        "sha256": sha256_bytes(encoded),
+        "marker_count": response_text.count(marker),
+        "summary_payload": payload,
+        "summary_payload_marker_count": payload.count(marker) if payload is not None else None,
+    }
+
+
+def receipt_marker_contract(response_facts, request_facts, transcript_facts, marker, expected):
+    response_payload_count = 1 if expected is True else 0
+    observed_count = request_facts["direct_marker_count"]
+    required_count = observed_count if expected is None else (1 if expected else 0)
+    expected_anchor = RECEIPT_INNER_TEXT + (marker if required_count == 1 else "")
+    failures = []
+    if not receipt_marker_facts(marker)["valid"]:
+        failures.append("receipt marker encoding is invalid")
+    if response_facts["marker_count"] != 1:
+        failures.append("provider response did not contain exactly one marker")
+    if response_facts["summary_payload_marker_count"] != response_payload_count:
+        failures.append("provider summary payload marker position did not match the case")
+    if expected is None and observed_count not in (0, 1):
+        failures.append("outside-summary control produced an ambiguous direct marker count")
+    for label, facts in (("following request", request_facts), ("native transcript", transcript_facts)):
+        if facts["direct_marker_count"] != required_count:
+            failures.append(f"{label} direct text marker count was not {required_count}")
+        if facts["tool_result_marker_count"] != 0:
+            failures.append(f"{label} carried the marker in a tool result")
+        if facts["inner_anchor_marker_count"] != required_count:
+            failures.append(f"{label} native inner anchor marker count was not {required_count}")
+        if facts["inner_anchor_has_summary_tags"] is not False:
+            failures.append(f"{label} native inner anchor retained summary tags or was absent")
+        if facts["inner_anchor"] != expected_anchor:
+            failures.append(f"{label} native inner anchor was not the exact extracted payload")
+    if transcript_facts["compact_boundary_count"] < 1:
+        failures.append("native transcript had no compact boundary")
+    if transcript_facts["compact_summary_count"] < 1:
+        failures.append("native transcript had no compact-summary user row")
+    return {
+        "passed": not failures,
+        "expected_marker_in_native_anchor": expected,
+        "observed_marker_in_native_anchor": required_count == 1,
+        "observation": "survived" if required_count == 1 else "absent",
+        "failures": failures,
+    }
 
 
 def compaction_match(messages):
@@ -420,8 +759,7 @@ class CalibrationProvider(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 text = (
-                    f"<summary>\n{PROVIDER['summary_marker']}\n"
-                    "The disposable conversation contained calibration-only turns.\n</summary>"
+                    PROVIDER["summary_response_text"]
                     if match["is_compaction"]
                     else "acknowledged calibration turn"
                 )
@@ -777,7 +1115,27 @@ def provider_for_case(script, case, case_dir):
     dump = Path(case_dir) / "first-summary-request.json"
     request_dump_dir = Path(case_dir) / "request-bodies"
     request_dump_dir.mkdir()
-    summary_marker = f"NATIVE_COMPACTION_SUMMARY::{case['name']}"
+    if case.get("receipt_marker_position"):
+        summary_marker = generate_receipt_marker()
+        history_marker = RECEIPT_INNER_TEXT
+        summary_response_text = receipt_summary_response(
+            summary_marker, case["receipt_marker_position"]
+        )
+    else:
+        summary_marker = f"NATIVE_COMPACTION_SUMMARY::{case['name']}"
+        history_marker = summary_marker
+        summary_response_text = (
+            f"<summary>\n{summary_marker}\n"
+            "The disposable conversation contained calibration-only turns.\n</summary>"
+        )
+    response_bytes = summary_response_text.encode()
+    response_path = Path(case_dir) / "summary-response-text.bin"
+    response_path.write_bytes(response_bytes)
+    response_capture = {
+        "path": str(response_path),
+        "utf8_bytes": len(response_bytes),
+        "sha256": sha256_bytes(response_bytes),
+    }
     auto_usage_marker = f"AUTO_COMPACTION_ARM::{case['name']}"
     stdout = (Path(case_dir) / "provider-terminal.txt").open("w", encoding="utf-8")
     command = [
@@ -800,6 +1158,8 @@ def provider_for_case(script, case, case_dir):
         json.dumps(case.get("summary_plan") or []),
         "--summary-marker",
         summary_marker,
+        "--summary-response-text",
+        summary_response_text,
         "--request-dump-dir",
         str(request_dump_dir),
         "--input-tokens",
@@ -824,7 +1184,17 @@ def provider_for_case(script, case, case_dir):
         process_stop(proc)
         raise RuntimeError(f"provider did not become ready; see {case_dir}/provider-terminal.txt")
     details = json.loads(ready.read_text(encoding="utf-8"))
-    return proc, stdout, command, log, details, summary_marker, auto_usage_marker
+    return (
+        proc,
+        stdout,
+        command,
+        log,
+        details,
+        summary_marker,
+        history_marker,
+        auto_usage_marker,
+        response_capture,
+    )
 
 
 def wait_for_file(path, timeout, proc=None):
@@ -854,6 +1224,73 @@ def request_events(events, kind=None):
     if kind is not None:
         rows = [event for event in rows if event.get("request_kind") == kind]
     return rows
+
+
+def is_auxiliary_title_request(event):
+    prefixes = event.get("newest_authored_text_prefixes") or []
+    return event.get("message_count") == 1 and any(
+        text.startswith("<session>\n")
+        and "Write the title in the predominant" in text
+        for text in prefixes
+        if isinstance(text, str)
+    )
+
+
+def first_actual_ordinary_after_successful_summary(events):
+    """Select the first conversation request after the recorded successful summary."""
+    successful = []
+    for request in request_events(events, "summary"):
+        response = response_for(events, request.get("request_number"))
+        if not response or response.get("http_status_sent") != 200:
+            continue
+        if response.get("outcome") != "completed":
+            continue
+        number = request.get("request_number")
+        if isinstance(number, int):
+            successful.append(number)
+    if not successful:
+        return None
+    # The client can act on received bytes before the provider records completion.
+    # This fixture drives one conversation serially; exclude its independent title call.
+    summary_request_number = min(successful)
+    candidates = [
+        request
+        for request in request_events(events, "ordinary")
+        if (request.get("path") or "").split("?", 1)[0] == "/v1/messages"
+        and request.get("request_number", -1) > summary_request_number
+        and not is_auxiliary_title_request(request)
+    ]
+    return min(
+        candidates,
+        key=lambda request: request["request_number"],
+        default=None,
+    )
+
+
+def receipt_request_artifact(case_dir, event, marker):
+    if event is None:
+        return None
+    path = Path(case_dir) / "request-bodies" / f"request-{event['request_number']}.json"
+    raw = path.read_bytes()
+    body = json.loads(raw)
+    capture_sha256 = sha256_bytes(raw)
+    return {
+        "request_number": event["request_number"],
+        "request_started_monotonic_seconds": event[
+            "request_started_monotonic_seconds"
+        ],
+        "selection": "first subsequent non-title ordinary /v1/messages request in the serialized fixture, paired to a successful summary",
+        "capture": {
+            "path": str(path),
+            "bytes": len(raw),
+            "sha256": capture_sha256,
+            "matches_recorded_event": (
+                len(raw) == event.get("body_bytes")
+                and capture_sha256 == event.get("body_sha256")
+            ),
+        },
+        "native_user_message": first_native_user_message_facts(body, marker),
+    }
 
 
 def completed_ordinary_for_prompt(events, prompt):
@@ -922,7 +1359,9 @@ def run_case(script, executable, output_root, case, global_deadline):
             log,
             ready,
             summary_marker,
+            history_marker,
             auto_usage_marker,
+            response_capture,
         ) = provider_for_case(script, case, case_dir)
         base_url = f"http://{ready['host']}:{ready['port']}"
         proof = loopback_proof(base_url)
@@ -993,6 +1432,9 @@ def run_case(script, executable, output_root, case, global_deadline):
             "fake_credential": True,
             "trigger": case["trigger"],
             "summary_marker": summary_marker,
+            "history_marker": history_marker,
+            "summary_response_variant": case.get("receipt_marker_position", "legacy"),
+            "summary_response_capture": response_capture,
         }
         write_json(case_dir / "invocation.json", invocation)
         session = PtySession(argv, env, str(workspace), case_dir / "pty.raw")
@@ -1163,11 +1605,13 @@ def run_case(script, executable, output_root, case, global_deadline):
         history = None
         history_verdict = None
         native_history = None
+        following_body = None
+        body_path = None
         if post_probe is not None:
             post_request = post_probe[0]
             body_path = case_dir / "request-bodies" / f"request-{post_request['request_number']}.json"
             following_body = json.loads(body_path.read_text(encoding="utf-8"))
-            history = history_facts(following_body, summary_marker, warmup_markers)
+            history = history_facts(following_body, history_marker, warmup_markers)
             history_verdict = history_contract(
                 history,
                 warmup_markers,
@@ -1175,8 +1619,45 @@ def run_case(script, executable, output_root, case, global_deadline):
             )
         if after_count.get("snapshot"):
             native_history = native_transcript_facts(
-                after_count["snapshot"], summary_marker, warmup_markers
+                after_count["snapshot"], history_marker, warmup_markers
             )
+
+        receipt_enabled = bool(case.get("receipt_marker_position"))
+        response_facts = None
+        first_receipt_artifact = None
+        post_probe_receipt_facts = None
+        receipt_transcript_facts = None
+        receipt_contract = None
+        if receipt_enabled:
+            response_text = Path(response_capture["path"]).read_text(encoding="utf-8")
+            response_facts = receipt_response_facts(response_text, summary_marker)
+            first_receipt_artifact = receipt_request_artifact(
+                case_dir,
+                first_actual_ordinary_after_successful_summary(events),
+                summary_marker,
+            )
+            if following_body is not None:
+                post_probe_receipt_facts = first_native_user_message_facts(
+                    following_body, summary_marker
+                )
+            if after_count.get("snapshot"):
+                receipt_transcript_facts = native_compact_summary_facts(
+                    after_count["snapshot"], summary_marker
+                )
+            if first_receipt_artifact is not None and receipt_transcript_facts is not None:
+                receipt_contract = receipt_marker_contract(
+                    response_facts,
+                    first_receipt_artifact["native_user_message"],
+                    receipt_transcript_facts,
+                    summary_marker,
+                    case["expected_marker_in_native_anchor"],
+                )
+                if not first_receipt_artifact["capture"]["matches_recorded_event"]:
+                    receipt_contract["passed"] = False
+                    receipt_contract["failures"].append(
+                        "first native request capture did not match its recorded event"
+                    )
+
         accepted_and_replaced = (
             terminal_kind == "summary_response_completed"
             and history_verdict
@@ -1197,8 +1678,12 @@ def run_case(script, executable, output_root, case, global_deadline):
             and not native_history["summary_marker_present"]
             and native_history["compact_boundary_count"] == 0
         )
-        if accepted_and_replaced:
+        if accepted_and_replaced and (
+            not receipt_enabled or receipt_contract and receipt_contract["passed"]
+        ):
             terminal_kind = "summary_accepted_and_replaced"
+        elif accepted_and_replaced and receipt_enabled:
+            terminal_kind = "receipt_marker_contract_failed"
         elif refusal_retained_history:
             terminal_kind = (
                 "automatic_fallback_history_retained"
@@ -1232,6 +1717,35 @@ def run_case(script, executable, output_root, case, global_deadline):
                 "following_request_history": history,
                 "history_contract": history_verdict,
                 "native_history": native_history,
+                "summary_response_capture": response_capture,
+                "receipt_marker": summary_marker if receipt_enabled else None,
+                "receipt_marker_facts": (
+                    receipt_marker_facts(summary_marker) if receipt_enabled else None
+                ),
+                "receipt_marker_position": case.get("receipt_marker_position"),
+                "receipt_response": response_facts,
+                "first_native_request_after_summary": first_receipt_artifact,
+                "following_native_request": post_probe_receipt_facts,
+                "native_compact_summary": receipt_transcript_facts,
+                "receipt_marker_contract": receipt_contract,
+                "following_request_capture": (
+                    {
+                        "path": str(body_path),
+                        "bytes": body_path.stat().st_size,
+                        "sha256": sha256_bytes(body_path.read_bytes()),
+                    }
+                    if body_path is not None
+                    else None
+                ),
+                "native_transcript_capture": (
+                    {
+                        "path": after_count["snapshot"],
+                        "bytes": Path(after_count["snapshot"]).stat().st_size,
+                        "sha256": sha256_bytes(Path(after_count["snapshot"]).read_bytes()),
+                    }
+                    if after_count.get("snapshot")
+                    else None
+                ),
                 "pty_eof": session.eof,
                 "client_exit_code": session.returncode,
             }
@@ -1248,10 +1762,11 @@ def run_case(script, executable, output_root, case, global_deadline):
             "summary_response_completed",
             "model_visible_error",
             "automatic_fallback_after_summary_error",
+            "receipt_marker_contract_failed",
         ):
             result["measurement"] = "harness_error"
             result["notes"].append(
-                "provider/terminal completion occurred without the required following-body and native-history contract"
+                "provider/terminal completion occurred without the required following-body, native-history, and receipt-marker contract"
             )
         elif terminal_kind in (
             "summary_accepted_and_replaced",
@@ -1290,7 +1805,76 @@ def run_case(script, executable, output_root, case, global_deadline):
         write_json(case_dir / "result.json", result)
 
 
+def private_capture_index(output):
+    """Hash exact case captures without embedding their private contents in reports."""
+    root = Path(output)
+    captures = []
+    for path in sorted((root / "cases").rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        captures.append(
+            {
+                "path": str(path.relative_to(root)),
+                "bytes": len(data),
+                "sha256": sha256_bytes(data),
+            }
+        )
+    return {
+        "schema": 1,
+        "root": str(root),
+        "capture_count": len(captures),
+        "captures": captures,
+    }
+
+
+def receipt_report_markdown(manifest):
+    lines = [
+        "# Native Claude Code D5 receipt-marker verification",
+        "",
+        f"Claude Code: `{manifest['executable']['version']}` (`{manifest['executable']['resolved']}`).",
+        f"Container: `{manifest['container_recipe']['image_ref']}` at "
+        f"`{manifest['container_recipe']['image_id']}`; network mode: "
+        f"`{manifest['isolation']['network_mode']}`.",
+        f"Magic Context correction input: `{manifest['contract_input']['magic_context_revision']}`; "
+        f"contract SHA-256: `{manifest['contract_input']['contract_sha256']}`.",
+        "",
+        "| case | trigger | response placement | response bytes | first actual request | later post-probe request | first-request marker count | transcript marker count | native marker observation | summary tags in native anchors | result |",
+        "|---|---|---|---:|---|---|---:|---:|---|---|---|",
+    ]
+    for case in manifest["cases"]:
+        first_request = case.get("first_native_request_after_summary") or {}
+        request = first_request.get("native_user_message") or {}
+        transcript = case.get("native_compact_summary") or {}
+        response = case.get("receipt_response") or {}
+        tags = bool(request.get("inner_anchor_has_summary_tags")) or bool(
+            transcript.get("inner_anchor_has_summary_tags")
+        )
+        lines.append(
+            f"| {case['name']} | {case.get('trigger')} | {case.get('receipt_marker_position')} "
+            f"| {response.get('utf8_bytes')} | {first_request.get('request_number')} "
+            f"| {case.get('following_request_number')} | {request.get('direct_marker_count')} "
+            f"| {transcript.get('direct_marker_count')} "
+            f"| {(case.get('receipt_marker_contract') or {}).get('observation')} "
+            f"| {str(tags).lower()} | {case.get('measurement')} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Scope and limitations",
+            "",
+            "- The response-text capture, first actual ordinary request, and later explicit post-probe request are separate artifacts and oracles.",
+            "- First-request selection uses the serialized fixture's recorded request order and successful summary outcome, excluding title calls; it does not rely on a completion-log timestamp.",
+            "- Marker assertions inspect direct text on the first native user message and exclude text nested in tool results.",
+            "- This probe observes native compaction extraction only. It does not implement a production recognizer or test future MID, archive, or live-traffic behavior.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def report_markdown(manifest):
+    if manifest.get("suite") == "receipt-marker":
+        return receipt_report_markdown(manifest)
     lines = [
         "# Native Claude Code compaction calibration",
         "",
@@ -1378,6 +1962,24 @@ def run_probe(args):
     if not selected:
         print(f"REFUSED: unknown case {args.case}", file=sys.stderr)
         return 2
+    receipt_selected = any(case["suite"] == "receipt-marker" for case in selected)
+    if receipt_selected:
+        requirements = (
+            args.execution_isolation == "container",
+            args.network_mode == "none",
+            executable["version"] == "2.1.258 (Claude Code)",
+            bool(args.container_image_ref),
+            bool(args.container_image_id),
+            bool(args.mc_revision),
+            bool(args.contract_sha),
+        )
+        if not all(requirements):
+            print(
+                "REFUSED: receipt-marker cases require exact Claude Code 2.1.258, "
+                "declared container isolation, network none, image identity, and contract pins",
+                file=sys.stderr,
+            )
+            return 2
     global_deadline = time.monotonic() + args.total_watchdog_seconds
     source = (
         {
@@ -1390,7 +1992,11 @@ def run_probe(args):
     )
     manifest = {
         "schema": 2,
-        "purpose": "current installed Claude Code native compaction refusal, delay, and history calibration",
+        "purpose": (
+            "Claude Code 2.1.258 native compaction D5 receipt-marker extraction"
+            if receipt_selected
+            else "current installed Claude Code native compaction refusal, delay, and history calibration"
+        ),
         "suite": args.suite,
         "created_at": utc_now(),
         "executable": executable,
@@ -1407,6 +2013,17 @@ def run_probe(args):
             "os_sandbox_claimed": args.execution_isolation == "container",
         },
         "total_harness_watchdog_seconds": args.total_watchdog_seconds,
+        "contract_input": {
+            "magic_context_revision": args.mc_revision,
+            "contract_sha256": args.contract_sha,
+        },
+        "container_recipe": {
+            "image_ref": args.container_image_ref,
+            "image_id": args.container_image_id,
+            "repository_mount": "read-only",
+            "evidence_mount": "dedicated task output under writable evidence root",
+            "network_flag": "--network none" if args.network_mode == "none" else None,
+        },
         "cases": [],
     }
     stop = False
@@ -1433,6 +2050,8 @@ def run_probe(args):
     manifest["completed_at"] = utc_now()
     write_json(output / "manifest.json", manifest)
     (output / "REPORT.md").write_text(report_markdown(manifest), encoding="utf-8")
+    if receipt_selected:
+        write_json(output / "private-capture-hashes.json", private_capture_index(output))
     if any(case["measurement"] == "harness_error" for case in manifest["cases"]):
         return 1
     if any(case["measurement"] != "pass" for case in manifest["cases"]):
@@ -1453,6 +2072,7 @@ def serve(args):
         "summary_delay_seconds": args.summary_delay_seconds,
         "summary_plan": json.loads(args.summary_plan_json),
         "summary_marker": args.summary_marker,
+        "summary_response_text": args.summary_response_text,
         "input_tokens": args.input_tokens,
         "auto_input_tokens": args.auto_input_tokens,
         "auto_usage_marker": args.auto_usage_marker,
@@ -1495,10 +2115,16 @@ def parser():
     run.add_argument("--output", required=True)
     run.add_argument("--claude", default="claude")
     run.add_argument("--case", default="all", choices=["all"] + [case["name"] for case in CASES])
-    run.add_argument("--suite", default="initial", choices=["initial", "followup", "all"])
+    run.add_argument(
+        "--suite", default="initial", choices=["initial", "followup", "receipt-marker", "all"]
+    )
     run.add_argument("--total-watchdog-seconds", type=int, default=1200)
     run.add_argument("--source-sha")
     run.add_argument("--source-modified", choices=["true", "false"], default="true")
+    run.add_argument("--container-image-ref")
+    run.add_argument("--container-image-id")
+    run.add_argument("--mc-revision")
+    run.add_argument("--contract-sha")
     run.add_argument(
         "--execution-isolation", choices=["host-process", "container"], default="host-process"
     )
@@ -1512,6 +2138,7 @@ def parser():
     provider.add_argument("--summary-delay-seconds", type=float, required=True)
     provider.add_argument("--summary-plan-json", required=True)
     provider.add_argument("--summary-marker", required=True)
+    provider.add_argument("--summary-response-text", required=True)
     provider.add_argument("--request-dump-dir", required=True)
     provider.add_argument("--input-tokens", type=int, required=True)
     provider.add_argument("--auto-input-tokens", type=int, required=True)

@@ -110,6 +110,193 @@ class CompactionClassificationTests(unittest.TestCase):
         )
 
 
+class ReceiptMarkerTests(unittest.TestCase):
+    marker = (
+        " mc-d5:123e4567-e89b-42d3-a456-426614174000:aaaaaaaaaaaaaaaaaaaa"
+    )
+
+    @staticmethod
+    def native_wrapper(inner):
+        return (
+            "This session is being continued from a previous conversation.\n\n"
+            f"Summary:\n{inner}\n\n"
+            "If you need specific details from before compaction, read the transcript."
+        )
+
+    def transcript_facts(self, inner):
+        rows = [
+            {"type": "system", "subtype": "compact_boundary"},
+            {
+                "type": "user",
+                "isCompactSummary": True,
+                "message": {
+                    "role": "user",
+                    "content": self.native_wrapper(inner),
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "transcript.jsonl"
+            path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+            return calibration.native_compact_summary_facts(path, self.marker)
+
+    def test_receipt_marker_has_exact_random_wire_encoding_and_byte_count(self):
+        markers = [calibration.generate_receipt_marker() for _ in range(32)]
+        self.assertEqual(len(set(markers)), len(markers))
+        for marker in markers:
+            facts = calibration.receipt_marker_facts(marker)
+            self.assertTrue(facts["valid"], facts["errors"])
+            self.assertEqual(facts["ascii_bytes"], 64)
+            self.assertEqual(facts["uuid_version"], 4)
+            self.assertEqual(facts["nonce_bytes"], 12)
+            self.assertEqual(marker, marker.lower())
+        noncanonical = self.marker[:-1] + "b"
+        rejected = calibration.receipt_marker_facts(noncanonical)
+        self.assertFalse(rejected["valid"])
+        self.assertIn(
+            "receipt nonce has non-canonical unused trailing bits",
+            rejected["errors"],
+        )
+
+    def test_shape_extraction_uses_direct_text_on_first_user_message(self):
+        anchor = calibration.RECEIPT_INNER_TEXT + self.marker
+        request = {
+            "messages": [
+                {"role": "assistant", "content": "earlier"},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_control",
+                            "content": "nested" + self.marker,
+                        },
+                        {"type": "text", "text": self.native_wrapper(anchor)},
+                    ],
+                },
+                {"role": "user", "content": "later" + self.marker},
+            ]
+        }
+        facts = calibration.first_native_user_message_facts(request, self.marker)
+        self.assertEqual(facts["message_index"], 1)
+        self.assertEqual(facts["direct_marker_count"], 1)
+        self.assertEqual(facts["tool_result_marker_count"], 1)
+        self.assertEqual(facts["inner_anchor"], anchor)
+        self.assertFalse(facts["inner_anchor_has_summary_tags"])
+
+    def test_first_actual_request_uses_recorded_order_and_skips_title_call(self):
+        events = [
+            {
+                "event": "request",
+                "request_kind": "summary",
+                "request_number": 7,
+            },
+            {
+                "event": "response",
+                "request_number": 7,
+                "http_status_sent": 200,
+                "outcome": "completed",
+                "response_completed_monotonic_seconds": 10.0,
+            },
+            {
+                "event": "request",
+                "request_kind": "ordinary",
+                "request_number": 8,
+                "message_count": 1,
+                "request_started_monotonic_seconds": 11.0,
+                "path": "/v1/messages?beta=true",
+                "newest_authored_text_prefixes": [
+                    "<session>\nprompt\n</session>\n\nWrite the title in the predominant language"
+                ],
+            },
+            {
+                "event": "request",
+                "request_kind": "ordinary",
+                "request_number": 9,
+                "message_count": 3,
+                "request_started_monotonic_seconds": 11.1,
+                "path": "/v1/messages?beta=true",
+                "newest_authored_text_prefixes": ["actual conversation turn"],
+            },
+            {
+                "event": "request",
+                "request_kind": "ordinary",
+                "request_number": 10,
+                "request_started_monotonic_seconds": 12.0,
+                "path": "/v1/messages?beta=true",
+                "newest_authored_text_prefixes": ["later explicit probe"],
+            },
+        ]
+        first = calibration.first_actual_ordinary_after_successful_summary(events)
+        self.assertEqual(first["request_number"], 9)
+        events[1]["response_completed_monotonic_seconds"] = 11.5
+        self.assertEqual(
+            calibration.first_actual_ordinary_after_successful_summary(events)["request_number"],
+            9,
+        )
+
+    def test_inside_summary_contract_preserves_one_marker_without_tags(self):
+        response = calibration.receipt_summary_response(self.marker, "inside")
+        self.assertEqual(len(response.encode("ascii")), 198)
+        anchor = calibration.RECEIPT_INNER_TEXT + self.marker
+        request = {
+            "messages": [
+                {"role": "user", "content": self.native_wrapper(anchor)},
+            ]
+        }
+        verdict = calibration.receipt_marker_contract(
+            calibration.receipt_response_facts(response, self.marker),
+            calibration.first_native_user_message_facts(request, self.marker),
+            self.transcript_facts(anchor),
+            self.marker,
+            expected=True,
+        )
+        self.assertTrue(verdict["passed"], verdict["failures"])
+
+    def test_after_summary_control_records_either_client_observation(self):
+        response = calibration.receipt_summary_response(self.marker, "after")
+        self.assertEqual(len(response.encode("ascii")), 198)
+        request = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": self.native_wrapper(calibration.RECEIPT_INNER_TEXT),
+                }
+            ]
+        }
+        response_facts = calibration.receipt_response_facts(response, self.marker)
+        request_facts = calibration.first_native_user_message_facts(request, self.marker)
+        verdict = calibration.receipt_marker_contract(
+            response_facts,
+            request_facts,
+            self.transcript_facts(calibration.RECEIPT_INNER_TEXT),
+            self.marker,
+            expected=None,
+        )
+        surviving_anchor = calibration.RECEIPT_INNER_TEXT + self.marker
+        surviving_request = {
+            "messages": [
+                {"role": "user", "content": self.native_wrapper(surviving_anchor)}
+            ]
+        }
+        contrary = calibration.receipt_marker_contract(
+            response_facts,
+            calibration.first_native_user_message_facts(
+                surviving_request, self.marker
+            ),
+            self.transcript_facts(surviving_anchor),
+            self.marker,
+            expected=None,
+        )
+        self.assertEqual(response_facts["marker_count"], 1)
+        self.assertEqual(response_facts["summary_payload"], calibration.RECEIPT_INNER_TEXT)
+        self.assertEqual(request_facts["direct_marker_count"], 0)
+        self.assertEqual(verdict["observation"], "absent")
+        self.assertTrue(verdict["passed"], verdict["failures"])
+        self.assertEqual(contrary["observation"], "survived")
+        self.assertTrue(contrary["passed"], contrary["failures"])
+
+
 class HistoryAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.summary_marker = "NATIVE_COMPACTION_SUMMARY::case"
