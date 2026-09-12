@@ -189,3 +189,7 @@ jobs:
       - name: Cache retention watcher tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes -p 'test_cache*.py'
+
+      - name: Native compaction calibration unit tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest -v e2e/test_native_compaction_calibration.py

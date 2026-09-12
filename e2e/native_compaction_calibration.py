@@ -1,0 +1,1531 @@
+#!/usr/bin/env python3
+"""Measure native Claude Code compaction against a loopback fake provider.
+
+The same file runs the provider child and the PTY driver so request classification,
+fault scheduling, and the evidence schema stay reusable as one probe. The driver uses
+Claude Code's real ``/compact`` command; it never fabricates a summary request.
+"""
+
+import argparse
+import collections
+import datetime
+import hashlib
+import ipaddress
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+COMPACTION_PREFIX = "CRITICAL: Respond with TEXT ONLY"
+FORBIDDEN_PORTS = {8377, 8378}
+ANSI = re.compile(
+    rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][AB012]"
+)
+PROVIDER = None
+LOG_LOCK = threading.Lock()
+
+CASES = (
+    {
+        "name": "normal-200",
+        "suite": "initial",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "watchdog_seconds": 60,
+    },
+    {
+        "name": "first-two-503-then-200",
+        "suite": "initial",
+        "trigger": "manual",
+        "summary_refusals": 2,
+        "summary_delay_seconds": 0,
+        "watchdog_seconds": 240,
+    },
+    {
+        "name": "persistent-summary-503",
+        "suite": "initial",
+        "trigger": "manual",
+        "summary_refusals": -1,
+        "summary_delay_seconds": 0,
+        "watchdog_seconds": 300,
+    },
+    {
+        "name": "delayed-summary-20s",
+        "suite": "initial",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 20,
+        "watchdog_seconds": 90,
+    },
+    {
+        "name": "delayed-summary-125s",
+        "suite": "initial",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 125,
+        "watchdog_seconds": 190,
+    },
+    {
+        "name": "auto-first-two-503-then-200",
+        "suite": "followup",
+        "trigger": "auto",
+        "summary_refusals": 2,
+        "summary_delay_seconds": 0,
+        "watchdog_seconds": 240,
+    },
+    {
+        "name": "auto-persistent-summary-503",
+        "suite": "followup",
+        "trigger": "auto",
+        "summary_refusals": -1,
+        "summary_delay_seconds": 0,
+        "watchdog_seconds": 300,
+    },
+    {
+        "name": "manual-first-120s-503-then-200",
+        "suite": "followup",
+        "trigger": "manual",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "summary_plan": [
+            {"status": 503, "delay_seconds": 120},
+            {"status": 200, "delay_seconds": 0},
+        ],
+        "watchdog_seconds": 300,
+    },
+    {
+        "name": "auto-first-120s-503-then-200",
+        "suite": "followup",
+        "trigger": "auto",
+        "summary_refusals": 0,
+        "summary_delay_seconds": 0,
+        "summary_plan": [
+            {"status": 503, "delay_seconds": 120},
+            {"status": 200, "delay_seconds": 0},
+        ],
+        "watchdog_seconds": 300,
+    },
+)
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def sha256_bytes(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def text_blocks(message):
+    """Return authored text blocks, excluding text nested in tool results."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return [(0, "string", content)]
+    if not isinstance(content, list):
+        return []
+    found = []
+    for index, block in enumerate(content):
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            found.append((index, "text", text))
+    return found
+
+
+def compaction_match(messages):
+    """Classify only a command appended to the newest authored user message."""
+    evidence = {
+        "is_compaction": False,
+        "newest_authored_index": None,
+        "newest_authored_role": None,
+        "matched_block_index": None,
+        "matched_block_type": None,
+        "matched_text_prefix": None,
+        "matched_text_sha256": None,
+    }
+    if not isinstance(messages, list):
+        return evidence
+    for message_index in range(len(messages) - 1, -1, -1):
+        message = messages[message_index]
+        if not isinstance(message, dict) or message.get("role") == "system":
+            continue
+        evidence["newest_authored_index"] = message_index
+        evidence["newest_authored_role"] = message.get("role")
+        if message.get("role") != "user":
+            return evidence
+        for block_index, block_type, text in text_blocks(message):
+            if text.startswith(COMPACTION_PREFIX):
+                evidence.update(
+                    {
+                        "is_compaction": True,
+                        "matched_block_index": block_index,
+                        "matched_block_type": block_type,
+                        "matched_text_prefix": text[:160],
+                        "matched_text_sha256": sha256_bytes(text.encode()),
+                    }
+                )
+                return evidence
+        return evidence
+    return evidence
+
+
+def fault_for_request(
+    messages,
+    summary_attempt,
+    summary_refusals,
+    summary_delay_seconds,
+    summary_plan=None,
+):
+    """Return the fault for this request; ordinary turns are always untouched."""
+    match = compaction_match(messages)
+    if not match["is_compaction"]:
+        return {"status": 200, "delay_seconds": 0, "match": match}
+    if summary_plan:
+        index = min(max(summary_attempt - 1, 0), len(summary_plan) - 1)
+        step = summary_plan[index]
+        return {
+            "status": int(step["status"]),
+            "delay_seconds": float(step.get("delay_seconds", 0)),
+            "match": match,
+        }
+    refuse = summary_refusals < 0 or summary_attempt <= summary_refusals
+    return {
+        "status": 503 if refuse else 200,
+        "delay_seconds": float(summary_delay_seconds),
+        "match": match,
+    }
+
+
+def strings_in(value):
+    """Yield strings from a JSON value without mistaking container metadata for content."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings_in(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings_in(item)
+
+
+def history_facts(request, summary_marker, warmup_markers):
+    """Describe replacement evidence carried by an actual following request body."""
+    text = "\n".join(strings_in({
+        "system": request.get("system") or [],
+        "messages": request.get("messages") or [],
+    }))
+    present = [marker for marker in warmup_markers if marker in text]
+    return {
+        "summary_marker_present": summary_marker in text,
+        "warmup_markers_present": present,
+        "warmup_markers_absent": [marker for marker in warmup_markers if marker not in text],
+        "successful_compact_boundary_present": (
+            "Compacted (ctrl+o" in text or "Conversation compacted" in text
+        ),
+    }
+
+
+def history_contract(facts, warmup_markers, expect_replacement):
+    """Judge success from content replacement, not merely from a provider HTTP 200."""
+    if expect_replacement:
+        passed = facts["summary_marker_present"] and not facts["warmup_markers_present"]
+        reason = "summary marker present and warmup history absent" if passed else (
+            "following request did not carry the unique summary as replacement history"
+        )
+    else:
+        passed = (
+            not facts["summary_marker_present"]
+            and facts["warmup_markers_present"] == warmup_markers
+            and not facts["successful_compact_boundary_present"]
+        )
+        reason = "warmup history retained with no summary or successful compact boundary" if passed else (
+            "failed compaction changed or lost the warmup history"
+        )
+    return {"passed": passed, "reason": reason, "expect_replacement": expect_replacement}
+
+
+def native_transcript_facts(path, summary_marker, warmup_markers):
+    """Read the append-only native transcript for boundary and content evidence."""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    compact_boundary_count = 0
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("type") == "compact_boundary" or (
+            row.get("type") == "system" and row.get("subtype") == "compact_boundary"
+        ):
+            compact_boundary_count += 1
+    return {
+        "summary_marker_present": summary_marker in text,
+        "warmup_markers_present": [marker for marker in warmup_markers if marker in text],
+        "compact_boundary_count": compact_boundary_count,
+    }
+
+
+def append_log(row):
+    row = dict(row)
+    row.setdefault("wall_time", utc_now())
+    row.setdefault("monotonic_seconds", round(time.monotonic(), 6))
+    with LOG_LOCK:
+        with open(PROVIDER["log"], "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+            handle.flush()
+
+
+def sse(kind, payload):
+    return f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def wait_for_delay_or_close(connection, seconds):
+    """Wait before headers while observing a client FIN instead of inferring one."""
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        readable, _, _ = select.select([connection], [], [], min(remaining, 0.05))
+        if not readable:
+            continue
+        try:
+            pending = connection.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except (ConnectionResetError, OSError):
+            return round(time.monotonic(), 6)
+        if pending == b"":
+            return round(time.monotonic(), 6)
+        # A pipelined byte is not a close. Avoid spinning while the current response waits.
+        time.sleep(min(remaining, 0.05))
+
+
+class CalibrationProvider(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        body = b'{"ok":true,"data":[]}'
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or 0)
+        raw = self.rfile.read(length)
+        request_started = round(time.monotonic(), 6)
+        try:
+            request = json.loads(raw)
+        except ValueError:
+            request = {}
+        messages = request.get("messages") or []
+        preliminary = compaction_match(messages)
+        with PROVIDER["state_lock"]:
+            PROVIDER["request_count"] += 1
+            request_number = PROVIDER["request_count"]
+            summary_attempt = None
+            if preliminary["is_compaction"]:
+                PROVIDER["summary_attempts"] += 1
+                summary_attempt = PROVIDER["summary_attempts"]
+        fault = fault_for_request(
+            messages,
+            summary_attempt or 0,
+            PROVIDER["summary_refusals"],
+            PROVIDER["summary_delay_seconds"],
+            PROVIDER["summary_plan"],
+        )
+        match = fault["match"]
+        latest = None
+        if match["newest_authored_index"] is not None:
+            latest = messages[match["newest_authored_index"]]
+        latest_texts = [text for _, _, text in text_blocks(latest or {})]
+        event = {
+            "event": "request",
+            "request_number": request_number,
+            "request_started_monotonic_seconds": request_started,
+            "path": self.path,
+            "body_bytes": len(raw),
+            "body_sha256": sha256_bytes(raw),
+            "model": request.get("model"),
+            "stream": request.get("stream"),
+            "message_count": len(messages),
+            "request_kind": "summary" if match["is_compaction"] else "ordinary",
+            "summary_attempt": summary_attempt,
+            "planned_http_status": fault["status"],
+            "planned_delay_seconds": fault["delay_seconds"],
+            "recognition": match,
+            "newest_authored_text_prefixes": [text[:160] for text in latest_texts],
+            "newest_authored_text_sha256": [sha256_bytes(text.encode()) for text in latest_texts],
+        }
+        append_log(event)
+        request_dump = Path(PROVIDER["request_dump_dir"]) / f"request-{request_number}.json"
+        request_dump.write_bytes(raw)
+
+        if match["is_compaction"] and summary_attempt == 1:
+            dump = Path(PROVIDER["summary_dump"])
+            dump.write_bytes(raw)
+
+        if fault["delay_seconds"]:
+            closed_at = wait_for_delay_or_close(self.connection, fault["delay_seconds"])
+            if closed_at is not None:
+                append_log(
+                    {
+                        "event": "response",
+                        "request_number": request_number,
+                        "request_kind": event["request_kind"],
+                        "summary_attempt": summary_attempt,
+                        "http_status_sent": None,
+                        "outcome": "client_closed_before_status",
+                        "client_close_observed_monotonic_seconds": closed_at,
+                        "elapsed_seconds": round(closed_at - request_started, 6),
+                    }
+                )
+                self.close_connection = True
+                return
+
+        response_started = round(time.monotonic(), 6)
+        try:
+            if fault["status"] == 503:
+                body = json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "overloaded_error",
+                            "message": PROVIDER["error_message"],
+                        },
+                    }
+                ).encode()
+                self.send_response(503)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            else:
+                text = (
+                    f"<summary>\n{PROVIDER['summary_marker']}\n"
+                    "The disposable conversation contained calibration-only turns.\n</summary>"
+                    if match["is_compaction"]
+                    else "acknowledged calibration turn"
+                )
+                self._send_stream(request, request_number, text)
+        except (BrokenPipeError, ConnectionResetError, OSError) as error:
+            closed_at = round(time.monotonic(), 6)
+            append_log(
+                {
+                    "event": "response",
+                    "request_number": request_number,
+                    "request_kind": event["request_kind"],
+                    "summary_attempt": summary_attempt,
+                    "http_status_sent": fault["status"],
+                    "response_started_monotonic_seconds": response_started,
+                    "outcome": "connection_error_while_sending",
+                    "connection_error": type(error).__name__,
+                    "client_close_observed_monotonic_seconds": closed_at,
+                    "elapsed_seconds": round(closed_at - request_started, 6),
+                }
+            )
+            self.close_connection = True
+            return
+        completed = round(time.monotonic(), 6)
+        append_log(
+            {
+                "event": "response",
+                "request_number": request_number,
+                "request_kind": event["request_kind"],
+                "summary_attempt": summary_attempt,
+                "http_status_sent": fault["status"],
+                "response_started_monotonic_seconds": response_started,
+                "response_completed_monotonic_seconds": completed,
+                "outcome": "completed",
+                "elapsed_seconds": round(completed - request_started, 6),
+            }
+        )
+
+    def _send_stream(self, request, request_number, text):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        frames = [
+            sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": f"msg_calibration_{request_number:04d}",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": request.get("model", "fake"),
+                        "content": [],
+                        "stop_reason": None,
+                        "usage": {
+                            "input_tokens": (
+                                PROVIDER["auto_input_tokens"]
+                                if PROVIDER["auto_usage_marker"]
+                                and PROVIDER["auto_usage_marker"]
+                                in "\n".join(strings_in(request.get("messages") or []))
+                                else PROVIDER["input_tokens"]
+                            ),
+                            "output_tokens": 1,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                        },
+                    },
+                },
+            ),
+            sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            sse("ping", {"type": "ping"}),
+            sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text},
+                },
+            ),
+            sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            sse(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 10},
+                },
+            ),
+            sse("message_stop", {"type": "message_stop"}),
+        ]
+        for frame in frames:
+            self.wfile.write(f"{len(frame):X}\r\n".encode() + frame + b"\r\n")
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+
+class PtySession:
+    def __init__(self, argv, env, cwd, raw_path):
+        self.argv = argv
+        self.raw_path = Path(raw_path)
+        self.raw_handle = self.raw_path.open("wb")
+        self.raw = bytearray()
+        self.eof = False
+        self.returncode = None
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(cwd)
+            os.execve(argv[0], argv, env)
+
+    def pump(self, timeout=0.1):
+        if self.eof:
+            self._poll()
+            time.sleep(min(timeout, 0.05))
+            return b""
+        readable, _, _ = select.select([self.fd], [], [], timeout)
+        if not readable:
+            self._poll()
+            return b""
+        try:
+            chunk = os.read(self.fd, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.eof = True
+            self._poll()
+            return b""
+        self.raw.extend(chunk)
+        self.raw_handle.write(chunk)
+        self.raw_handle.flush()
+        self._poll()
+        return chunk
+
+    def send(self, text):
+        os.write(self.fd, text.encode())
+        time.sleep(0.2)
+        os.write(self.fd, b"\r")
+
+    def text(self):
+        text = ANSI.sub(b"", bytes(self.raw)).decode("utf-8", "replace")
+        return text.replace("\r\n", "\n")
+
+    def _poll(self):
+        if self.returncode is not None:
+            return
+        try:
+            waited, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if waited:
+            self.returncode = os.waitstatus_to_exitcode(status)
+
+    def finish(self):
+        if self.returncode is None:
+            try:
+                self.send("/exit")
+            except OSError:
+                pass
+            deadline = time.monotonic() + 4
+            while self.returncode is None and time.monotonic() < deadline:
+                self.pump(0.1)
+        if self.returncode is None:
+            try:
+                if os.getpgid(self.pid) == self.pid:
+                    os.killpg(self.pid, signal.SIGTERM)
+                else:
+                    os.kill(self.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            deadline = time.monotonic() + 3
+            while self.returncode is None and time.monotonic() < deadline:
+                self.pump(0.1)
+        if self.returncode is None:
+            try:
+                if os.getpgid(self.pid) == self.pid:
+                    os.killpg(self.pid, signal.SIGKILL)
+                else:
+                    os.kill(self.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                _, status = os.waitpid(self.pid, 0)
+                self.returncode = os.waitstatus_to_exitcode(status)
+            except ChildProcessError:
+                pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.raw_handle.close()
+
+
+def read_events(path):
+    events = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return events
+
+
+def wait_until(session, predicate, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        session.pump(min(0.1, max(0.0, deadline - time.monotonic())))
+        value = predicate()
+        if value:
+            return value
+        if session.returncode is not None:
+            return predicate()
+    return predicate()
+
+
+def settle_screen(session, seconds=1.5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if session.pump(0.1):
+            deadline = time.monotonic() + seconds
+
+
+def process_stop(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=3)
+
+
+def snapshot_native_transcript(case_dir, config_dir, home_dir, phase):
+    candidates = []
+    for root in (config_dir, home_dir):
+        candidates.extend(Path(root).glob("**/*.jsonl"))
+    candidates = [path for path in candidates if path.is_file()]
+    if not candidates:
+        result = {"phase": phase, "source": None, "line_count": 0, "record_types": {}}
+    else:
+        source = max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.stat().st_size))
+        rows = []
+        with source.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    rows.append({"type": "unparsed"})
+        destination = Path(case_dir) / f"native-transcript-{phase}.jsonl"
+        shutil.copyfile(source, destination)
+        result = {
+            "phase": phase,
+            "source": str(source),
+            "snapshot": str(destination),
+            "line_count": len(rows),
+            "record_types": dict(collections.Counter(row.get("type", "missing") for row in rows)),
+        }
+    with (Path(case_dir) / "native-transcript-counts.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(result, sort_keys=True) + "\n")
+    return result
+
+
+def executable_facts(executable):
+    resolved = str(Path(executable).resolve())
+    version = subprocess.run(
+        [resolved, "--version"], capture_output=True, text=True, timeout=15, check=True
+    ).stdout.strip()
+    return {
+        "requested": executable,
+        "resolved": resolved,
+        "version": version,
+        "sha256": sha256_bytes(Path(resolved).read_bytes()),
+    }
+
+
+def git_facts(repo):
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    return {"source_sha": head, "source_modified": bool(status), "status_entries": status}
+
+
+def safe_environment(case_dir, base_url):
+    home = Path(case_dir) / "home"
+    config = Path(case_dir) / "claude-config"
+    runtime = Path(case_dir) / "runtime"
+    temp = runtime / "tmp"
+    for path in (home, config, runtime, temp):
+        path.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(home),
+        "USER": "calibration",
+        "LOGNAME": "calibration",
+        "SHELL": "/bin/sh",
+        "TMPDIR": str(temp),
+        "TERM": "xterm-256color",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_API_KEY": "fake",
+        "CLAUDE_CONFIG_DIR": str(config),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "DISABLE_TELEMETRY": "1",
+        "NO_PROXY": "127.0.0.1,localhost",
+    }
+    return env, home, config
+
+
+def loopback_proof(url):
+    parsed = urllib.parse.urlparse(url)
+    address = ipaddress.ip_address(parsed.hostname)
+    return {
+        "url": url,
+        "scheme": parsed.scheme,
+        "host": parsed.hostname,
+        "port": parsed.port,
+        "is_loopback": address.is_loopback,
+        "forbidden_port": parsed.port in FORBIDDEN_PORTS,
+    }
+
+
+def write_json(path, value):
+    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def provider_for_case(script, case, case_dir):
+    log = Path(case_dir) / "provider.jsonl"
+    ready = Path(case_dir) / "provider-ready.json"
+    dump = Path(case_dir) / "first-summary-request.json"
+    request_dump_dir = Path(case_dir) / "request-bodies"
+    request_dump_dir.mkdir()
+    summary_marker = f"NATIVE_COMPACTION_SUMMARY::{case['name']}"
+    auto_usage_marker = f"AUTO_COMPACTION_ARM::{case['name']}"
+    stdout = (Path(case_dir) / "provider-terminal.txt").open("w", encoding="utf-8")
+    command = [
+        sys.executable,
+        str(script),
+        "serve",
+        "--port",
+        "0",
+        "--ready-file",
+        str(ready),
+        "--log",
+        str(log),
+        "--summary-dump",
+        str(dump),
+        "--summary-refusals",
+        str(case["summary_refusals"]),
+        "--summary-delay-seconds",
+        str(case["summary_delay_seconds"]),
+        "--summary-plan-json",
+        json.dumps(case.get("summary_plan") or []),
+        "--summary-marker",
+        summary_marker,
+        "--request-dump-dir",
+        str(request_dump_dir),
+        "--input-tokens",
+        str(case.get("input_tokens", 20000)),
+        "--auto-input-tokens",
+        str(case.get("auto_input_tokens", 99000)),
+        "--auto-usage-marker",
+        auto_usage_marker,
+        "--error-message",
+        f"native-compaction-calibration-{case['name']}-summary-overloaded",
+    ]
+    proc = subprocess.Popen(
+        command,
+        stdout=stdout,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    found = wait_for_file(ready, 10, proc)
+    if not found:
+        stdout.close()
+        process_stop(proc)
+        raise RuntimeError(f"provider did not become ready; see {case_dir}/provider-terminal.txt")
+    details = json.loads(ready.read_text(encoding="utf-8"))
+    return proc, stdout, command, log, details, summary_marker, auto_usage_marker
+
+
+def wait_for_file(path, timeout, proc=None):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if Path(path).exists():
+            return True
+        if proc is not None and proc.poll() is not None:
+            return False
+        time.sleep(0.05)
+    return Path(path).exists()
+
+
+def response_for(events, request_number):
+    return next(
+        (
+            event
+            for event in events
+            if event.get("event") == "response" and event.get("request_number") == request_number
+        ),
+        None,
+    )
+
+
+def request_events(events, kind=None):
+    rows = [event for event in events if event.get("event") == "request"]
+    if kind is not None:
+        rows = [event for event in rows if event.get("request_kind") == kind]
+    return rows
+
+
+def completed_ordinary_for_prompt(events, prompt):
+    """Return the exact ordinary request/response pair completing a typed prompt."""
+    prompt_hash = sha256_bytes(prompt.encode())
+    for request in request_events(events, "ordinary"):
+        if prompt_hash not in request["newest_authored_text_sha256"]:
+            continue
+        response = response_for(events, request["request_number"])
+        if response is not None:
+            return request, response
+    return None
+
+
+def send_ordinary_and_wait(session, log, prompt, timeout=20):
+    before = {event.get("request_number") for event in request_events(read_events(log))}
+    prompt_hash = sha256_bytes(prompt.encode())
+    sent_at = round(time.monotonic(), 6)
+    session.send(prompt)
+
+    def completed():
+        events = read_events(log)
+        for request in request_events(events, "ordinary"):
+            number = request["request_number"]
+            if number in before or prompt_hash not in request["newest_authored_text_sha256"]:
+                continue
+            response = response_for(events, number)
+            if response is not None:
+                return request, response
+        return None
+
+    value = wait_until(session, completed, timeout)
+    return sent_at, value
+
+
+def screen_error_excerpt(text, marker):
+    position = text.rfind(marker)
+    if position < 0:
+        return None
+    return text[max(0, position - 160) : position + len(marker) + 240]
+
+
+def run_case(script, executable, output_root, case, global_deadline):
+    case_dir = Path(output_root) / "cases" / case["name"]
+    case_dir.mkdir(parents=True)
+    provider = provider_stdout = session = None
+    started_wall = utc_now()
+    started_mono = time.monotonic()
+    result = {
+        "name": case["name"],
+        "measurement": "incomplete",
+        "started_at": started_wall,
+        "fault": {
+            "summary_refusals": case["summary_refusals"],
+            "summary_delay_seconds": case["summary_delay_seconds"],
+            "summary_plan": case.get("summary_plan") or [],
+        },
+        "harness_watchdog_seconds": case["watchdog_seconds"],
+        "notes": [],
+    }
+    try:
+        (
+            provider,
+            provider_stdout,
+            provider_command,
+            log,
+            ready,
+            summary_marker,
+            auto_usage_marker,
+        ) = provider_for_case(script, case, case_dir)
+        base_url = f"http://{ready['host']}:{ready['port']}"
+        proof = loopback_proof(base_url)
+        if not proof["is_loopback"] or proof["forbidden_port"]:
+            raise RuntimeError(f"unsafe provider endpoint: {proof}")
+        env, home, config = safe_environment(case_dir, base_url)
+        workspace = case_dir / "workspace"
+        workspace.mkdir()
+        initial_claude_state = {
+            "hasCompletedOnboarding": True,
+            "numStartups": 5,
+            "customApiKeyResponses": {
+                "approved": [env["ANTHROPIC_API_KEY"]],
+                "rejected": [],
+            },
+            "bypassPermissionsModeAccepted": True,
+            "projects": {
+                str(workspace): {
+                    "hasTrustDialogAccepted": True,
+                    "projectOnboardingSeenCount": 5,
+                }
+            },
+        }
+        write_json(config / ".claude.json", initial_claude_state)
+        write_json(case_dir / "initial-claude-state.json", initial_claude_state)
+        mcp = case_dir / "empty-mcp.json"
+        settings = case_dir / "settings.json"
+        write_json(mcp, {"mcpServers": {}})
+        write_json(
+            settings,
+            {
+                "autoUpdatesChannel": "stable",
+                "permissions": {"defaultMode": "dontAsk"},
+            },
+        )
+        session_id = str(uuid.uuid4())
+        debug_file = case_dir / "claude-debug.log"
+        argv = [
+            executable["resolved"],
+            "--bare",
+            "--ax-screen-reader",
+            "--tools",
+            "",
+            "--model",
+            "sonnet",
+            "--mcp-config",
+            str(mcp),
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--settings",
+            str(settings),
+            "--session-id",
+            session_id,
+            "--debug-file",
+            str(debug_file),
+        ]
+        if case["trigger"] == "auto":
+            argv.extend(["--autocompact", "100k"])
+        invocation = {
+            "argv": argv,
+            "cwd": str(workspace),
+            "environment": env,
+            "inherited_environment_names": ["PATH"],
+            "provider_command": provider_command,
+            "provider_binding": ready,
+            "base_url_proof": proof,
+            "fake_credential": True,
+            "trigger": case["trigger"],
+            "summary_marker": summary_marker,
+        }
+        write_json(case_dir / "invocation.json", invocation)
+        session = PtySession(argv, env, str(workspace), case_dir / "pty.raw")
+        settle_screen(session, 5)
+        startup = session.text()
+        startup_failures = (
+            "Select login method",
+            "custom API key in your environment",
+            "trust this folder",
+            "Invalid MCP configuration",
+        )
+        flat_startup = startup.lower().replace(" ", "")
+        if any(marker.lower() in startup.lower() for marker in startup_failures) or any(
+            marker in flat_startup
+            for marker in ("choosethetextstyle", "selectloginmethod", "trustthisfolder")
+        ):
+            result["notes"].append("startup menu or configuration error blocked the native command")
+            return result
+
+        warmup_sent = []
+        warmup_markers = []
+        for turn in range(1, 4):
+            warmup_marker = f"WARMUP::{case['name']}::{turn}"
+            warmup_markers.append(warmup_marker)
+            sent_at, warmup = send_ordinary_and_wait(
+                session,
+                log,
+                f"{warmup_marker} Return a short acknowledgement.",
+                timeout=25,
+            )
+            warmup_sent.append(sent_at)
+            if warmup is None:
+                result["notes"].append(
+                    f"ordinary warmup {turn} did not complete through the provider"
+                )
+                return result
+            settle_screen(session)
+        if case["trigger"] == "auto":
+            arm_marker = f"WARMUP::{case['name']}::auto-arm"
+            warmup_markers.append(arm_marker)
+            arm_sent, armed = send_ordinary_and_wait(
+                session,
+                log,
+                f"{arm_marker} {auto_usage_marker} Return a short acknowledgement.",
+                timeout=25,
+            )
+            warmup_sent.append(arm_sent)
+            if armed is None:
+                result["notes"].append("autocompaction usage-arm turn did not complete")
+                return result
+            settle_screen(session)
+        before_count = snapshot_native_transcript(case_dir, config, home, "before-compact")
+
+        compaction_sent = round(time.monotonic(), 6)
+        auto_trigger_prompt = None
+        if case["trigger"] == "manual":
+            session.send("/compact")
+        else:
+            auto_trigger_prompt = (
+                f"AUTO_TRIGGER::{case['name']} Return a short acknowledgement."
+            )
+            session.send(auto_trigger_prompt)
+
+        def first_summary():
+            rows = request_events(read_events(log), "summary")
+            return rows[0] if rows else None
+
+        first = wait_until(session, first_summary, 25)
+        if first is None:
+            result["notes"].append(
+                "native compaction trigger never reached the summary detector; this case is a setup gap"
+            )
+            result["auto_setup_unavailable"] = case["trigger"] == "auto"
+            return result
+
+        marker = f"native-compaction-calibration-{case['name']}-summary-overloaded"
+        watchdog = min(
+            case["watchdog_seconds"], max(0.0, global_deadline - time.monotonic())
+        )
+        outcome_deadline = time.monotonic() + watchdog
+        terminal_kind = None
+        post_probe = None
+        post_probe_sent_at = None
+        while time.monotonic() < outcome_deadline:
+            session.pump(0.1)
+            events = read_events(log)
+            summaries = request_events(events, "summary")
+            completed_success = next(
+                (
+                    (request, response_for(events, request["request_number"]))
+                    for request in summaries
+                    if response_for(events, request["request_number"])
+                    and response_for(events, request["request_number"]).get("http_status_sent") == 200
+                    and response_for(events, request["request_number"]).get("outcome") == "completed"
+                ),
+                None,
+            )
+            if completed_success:
+                terminal_kind = "summary_response_completed"
+                settle_screen(session)
+                post_probe_sent_at, post_probe = send_ordinary_and_wait(
+                    session,
+                    log,
+                    f"Post-compaction probe for {case['name']}: return a short acknowledgement.",
+                    timeout=25,
+                )
+                break
+            if auto_trigger_prompt and summaries:
+                fallback = completed_ordinary_for_prompt(events, auto_trigger_prompt)
+                if fallback:
+                    terminal_kind = "automatic_fallback_after_summary_error"
+                    post_probe_sent_at = fallback[0]["request_started_monotonic_seconds"]
+                    post_probe = fallback
+                    break
+            error_excerpt = screen_error_excerpt(session.text(), marker)
+            if error_excerpt:
+                terminal_kind = "model_visible_error"
+                settle_screen(session)
+                post_probe_sent_at, post_probe = send_ordinary_and_wait(
+                    session,
+                    log,
+                    f"Post-error probe for {case['name']}: return a short acknowledgement.",
+                    timeout=25,
+                )
+                break
+            if session.returncode is not None:
+                terminal_kind = "client_process_exit"
+                break
+        settle_screen(session, 0.5)
+        after_count = snapshot_native_transcript(case_dir, config, home, "after-compact")
+        events = read_events(log)
+        summaries = request_events(events, "summary")
+        ordinary = request_events(events, "ordinary")
+        summary_rows = []
+        for request in summaries:
+            response = response_for(events, request["request_number"])
+            summary_rows.append(
+                {
+                    "attempt": request["summary_attempt"],
+                    "request_number": request["request_number"],
+                    "request_started_monotonic_seconds": request[
+                        "request_started_monotonic_seconds"
+                    ],
+                    "since_previous_attempt_seconds": None,
+                    "planned_http_status": request["planned_http_status"],
+                    "planned_delay_seconds": request["planned_delay_seconds"],
+                    "recognition": request["recognition"],
+                    "response": response,
+                }
+            )
+        for previous, current in zip(summary_rows, summary_rows[1:]):
+            current["since_previous_attempt_seconds"] = round(
+                current["request_started_monotonic_seconds"]
+                - previous["request_started_monotonic_seconds"],
+                6,
+            )
+        ordinary_responses = [
+            response_for(events, request["request_number"]) for request in ordinary
+        ]
+        ordinary_faulted = any(
+            request["planned_http_status"] != 200 or request["planned_delay_seconds"] != 0
+            for request in ordinary
+        ) or any(
+            response is None or response.get("http_status_sent") != 200
+            for response in ordinary_responses
+        )
+        terminal_excerpt = screen_error_excerpt(session.text(), marker)
+        history = None
+        history_verdict = None
+        native_history = None
+        if post_probe is not None:
+            post_request = post_probe[0]
+            body_path = case_dir / "request-bodies" / f"request-{post_request['request_number']}.json"
+            following_body = json.loads(body_path.read_text(encoding="utf-8"))
+            history = history_facts(following_body, summary_marker, warmup_markers)
+            history_verdict = history_contract(
+                history,
+                warmup_markers,
+                expect_replacement=terminal_kind == "summary_response_completed",
+            )
+        if after_count.get("snapshot"):
+            native_history = native_transcript_facts(
+                after_count["snapshot"], summary_marker, warmup_markers
+            )
+        accepted_and_replaced = (
+            terminal_kind == "summary_response_completed"
+            and history_verdict
+            and history_verdict["passed"]
+            and native_history
+            and native_history["summary_marker_present"]
+            and native_history["compact_boundary_count"] > 0
+        )
+        refusal_retained_history = (
+            terminal_kind in (
+                "model_visible_error",
+                "automatic_fallback_after_summary_error",
+            )
+            and history_verdict
+            and history_verdict["passed"]
+            and native_history
+            and native_history["warmup_markers_present"] == warmup_markers
+            and not native_history["summary_marker_present"]
+            and native_history["compact_boundary_count"] == 0
+        )
+        if accepted_and_replaced:
+            terminal_kind = "summary_accepted_and_replaced"
+        elif refusal_retained_history:
+            terminal_kind = (
+                "automatic_fallback_history_retained"
+                if terminal_kind == "automatic_fallback_after_summary_error"
+                else "model_visible_error_history_retained"
+            )
+        result.update(
+            {
+                "ended_at": utc_now(),
+                "elapsed_seconds": round(time.monotonic() - started_mono, 3),
+                "trigger": case["trigger"],
+                "warmup_markers": warmup_markers,
+                "warmup_sent_monotonic_seconds": warmup_sent,
+                "compaction_trigger_sent_monotonic_seconds": compaction_sent,
+                "summary_attempt_count": len(summary_rows),
+                "summary_attempts": summary_rows,
+                "actual_retry_count": max(0, len(summary_rows) - 1),
+                "terminal_outcome": terminal_kind or "harness_watchdog",
+                "model_visible_error": terminal_excerpt,
+                "post_terminal_probe_sent_monotonic_seconds": post_probe_sent_at,
+                "post_terminal_ordinary_completed": post_probe is not None,
+                "ordinary_request_count": len(ordinary),
+                "ordinary_http_statuses": [
+                    response.get("http_status_sent") if response else None
+                    for response in ordinary_responses
+                ],
+                "ordinary_faulted": ordinary_faulted,
+                "native_transcript_before": before_count,
+                "native_transcript_after": after_count,
+                "following_request_number": post_probe[0]["request_number"] if post_probe else None,
+                "following_request_history": history,
+                "history_contract": history_verdict,
+                "native_history": native_history,
+                "pty_eof": session.eof,
+                "client_exit_code": session.returncode,
+            }
+        )
+        if ordinary_faulted:
+            result["measurement"] = "harness_error"
+            result["notes"].append("summary-only fault escaped onto an ordinary turn")
+        elif terminal_kind is None:
+            result["measurement"] = "incomplete"
+            result["notes"].append(
+                "the bounded harness watchdog fired; this is not classified as a client timeout"
+            )
+        elif terminal_kind in (
+            "summary_response_completed",
+            "model_visible_error",
+            "automatic_fallback_after_summary_error",
+        ):
+            result["measurement"] = "harness_error"
+            result["notes"].append(
+                "provider/terminal completion occurred without the required following-body and native-history contract"
+            )
+        elif terminal_kind in (
+            "summary_accepted_and_replaced",
+            "model_visible_error_history_retained",
+            "automatic_fallback_history_retained",
+        ):
+            result["measurement"] = "pass"
+        else:
+            result["measurement"] = "incomplete"
+        write_json(case_dir / "result.json", result)
+        return result
+    except Exception as error:
+        result["measurement"] = "harness_error"
+        result["notes"].append(f"{type(error).__name__}: {error}")
+        return result
+    finally:
+        if session is not None:
+            session.finish()
+            (case_dir / "screen.txt").write_text(session.text(), encoding="utf-8")
+            result["client_exit_code_after_scoped_cleanup"] = session.returncode
+        process_stop(provider)
+        if provider_stdout is not None:
+            provider_stdout.close()
+        removed_fixtures = []
+        for name in ("claude-config", "home", "runtime", "workspace", "latest"):
+            fixture = case_dir / name
+            if fixture.is_symlink():
+                fixture.unlink()
+                removed_fixtures.append(name)
+            elif fixture.is_dir():
+                shutil.rmtree(fixture)
+                removed_fixtures.append(name)
+        result["removed_disposable_fixtures"] = removed_fixtures
+        result.setdefault("ended_at", utc_now())
+        result.setdefault("elapsed_seconds", round(time.monotonic() - started_mono, 3))
+        write_json(case_dir / "result.json", result)
+
+
+def report_markdown(manifest):
+    lines = [
+        "# Native Claude Code compaction calibration",
+        "",
+        f"Claude Code: `{manifest['executable']['version']}` (`{manifest['executable']['resolved']}`)",
+        f"Source at execution: `{manifest['source']['source_sha']}`; modified: "
+        f"`{str(manifest['source']['source_modified']).lower()}`.",
+        f"Isolation: `{manifest['isolation']['execution_isolation']}`; network mode: "
+        f"`{manifest['isolation']['network_mode']}`.",
+        "",
+        "| case | trigger | result | summary statuses | elapsed / close (s) | retry gaps (s) | terminal | history contract |",
+        "|---|---|---:|---|---|---|---|---|",
+    ]
+    for case in manifest["cases"]:
+        statuses = []
+        timings = []
+        gaps = []
+        for attempt in case.get("summary_attempts", []):
+            response = attempt.get("response")
+            if response is None:
+                statuses.append("no response observed")
+                timings.append("not observed")
+            elif response.get("http_status_sent") is None:
+                statuses.append(response.get("outcome", "no status"))
+                timings.append(f"close@{response.get('elapsed_seconds')}s")
+            else:
+                statuses.append(str(response["http_status_sent"]))
+                timings.append(str(response.get("elapsed_seconds")))
+            if attempt.get("since_previous_attempt_seconds") is not None:
+                gaps.append(str(attempt["since_previous_attempt_seconds"]))
+        contract = case.get("history_contract") or {}
+        lines.append(
+            f"| {case['name']} | {case.get('trigger', 'manual')} | {case['measurement']} "
+            f"| {', '.join(statuses) or 'none'} | {', '.join(timings) or 'none'} "
+            f"| {', '.join(gaps) or 'none'} | {case.get('terminal_outcome', 'not run')} "
+            f"| {contract.get('reason', 'not observed')} |"
+        )
+    lines.extend(
+        [
+            "",
+            "Retry counts and gaps are provider-observed requests. A harness watchdog is not a client timeout, and a successful provider send is not called acceptance unless the following request and native transcript prove replacement.",
+            "",
+            "## Recommendation",
+            "",
+            "Keep 120s as the product's provisional preservation budget. A successful response after 125s is evidence that this client tolerated that wait, not evidence that 120s is a client timeout and not a reason by itself to raise the server budget.",
+        ]
+    )
+    policy_cases = [
+        case for case in manifest["cases"] if "first-120s-503-then-200" in case["name"]
+    ]
+    if policy_cases:
+        lines.append(
+            "The bounded 120s-then-503 arms below measure what happens when that server policy expires; use their observed sequence and history contract rather than extrapolating from immediate refusals."
+        )
+    lines.extend(
+        [
+            "",
+            "## Evidence and limitations",
+            "",
+            "- Every case retains raw request bodies, provider monotonic events, PTY output, and native transcript snapshots locally. The tracked sanitized manifest/report should carry checksums and pointers rather than those raw files.",
+            "- Per-case invocation data records the executable, argv, sanitized fake environment, strict empty MCP file, trigger, loopback endpoint, and forbidden-port check.",
+            "- Manual `/compact` and native autocompaction are reported separately. Delays hold response headers, not body chunks.",
+            "- The harness does not infer a timeout from EOF, cancellation, or its own watchdog, and does not claim OS/network isolation unless the invocation declares a container with network mode none.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def run_probe(args):
+    script = Path(__file__).resolve()
+    repo = script.parent.parent
+    output = Path(args.output).resolve()
+    if output.exists():
+        print(f"REFUSED: output already exists: {output}", file=sys.stderr)
+        return 2
+    output.mkdir(parents=True)
+    executable = executable_facts(shutil.which(args.claude) or args.claude)
+    selected = [
+        case
+        for case in CASES
+        if (
+            case["name"] == args.case
+            or (args.case == "all" and (args.suite == "all" or case["suite"] == args.suite))
+        )
+    ]
+    if not selected:
+        print(f"REFUSED: unknown case {args.case}", file=sys.stderr)
+        return 2
+    global_deadline = time.monotonic() + args.total_watchdog_seconds
+    source = (
+        {
+            "source_sha": args.source_sha,
+            "source_modified": args.source_modified == "true",
+            "status_entries": ["caller-declared; repository metadata unavailable in container"],
+        }
+        if args.source_sha
+        else git_facts(repo)
+    )
+    manifest = {
+        "schema": 2,
+        "purpose": "current installed Claude Code native compaction refusal, delay, and history calibration",
+        "suite": args.suite,
+        "created_at": utc_now(),
+        "executable": executable,
+        "source": source,
+        "isolation": {
+            "provider": "local dedicated fake Anthropic provider",
+            "execution_isolation": args.execution_isolation,
+            "network_mode": args.network_mode,
+            "client_environment": "sanitized environment with one loopback base URL, fake API key, and no inherited proxy or credential variables",
+            "forbidden_ports": sorted(FORBIDDEN_PORTS),
+            "mcp": "strict empty per-case configuration",
+            "workspace": "disposable per-case directories under this evidence root",
+            "nonessential_traffic_disabled": True,
+            "os_sandbox_claimed": args.execution_isolation == "container",
+        },
+        "total_harness_watchdog_seconds": args.total_watchdog_seconds,
+        "cases": [],
+    }
+    stop = False
+    for case in selected:
+        if stop or time.monotonic() >= global_deadline:
+            result = {
+                "name": case["name"],
+                "measurement": "incomplete",
+                "terminal_outcome": "not_run_after_suite_stop",
+                "notes": ["an earlier apparatus failure stopped the suite before this case"],
+            }
+        else:
+            print(f"--- {case['name']}", flush=True)
+            result = run_case(script, executable, output, case, global_deadline)
+            print(
+                f"    {result['measurement']}: {result.get('summary_attempt_count', 0)} summary attempt(s), "
+                f"{result.get('terminal_outcome', 'no terminal outcome')}",
+                flush=True,
+            )
+            stop = bool(result.get("stop_suite"))
+        manifest["cases"].append(result)
+        write_json(output / "manifest.json", manifest)
+        (output / "REPORT.md").write_text(report_markdown(manifest), encoding="utf-8")
+    manifest["completed_at"] = utc_now()
+    write_json(output / "manifest.json", manifest)
+    (output / "REPORT.md").write_text(report_markdown(manifest), encoding="utf-8")
+    if any(case["measurement"] == "harness_error" for case in manifest["cases"]):
+        return 1
+    if any(case["measurement"] != "pass" for case in manifest["cases"]):
+        return 3
+    return 0
+
+
+def serve(args):
+    global PROVIDER
+    log = Path(args.log)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("", encoding="utf-8")
+    PROVIDER = {
+        "log": str(log),
+        "summary_dump": args.summary_dump,
+        "request_dump_dir": args.request_dump_dir,
+        "summary_refusals": args.summary_refusals,
+        "summary_delay_seconds": args.summary_delay_seconds,
+        "summary_plan": json.loads(args.summary_plan_json),
+        "summary_marker": args.summary_marker,
+        "input_tokens": args.input_tokens,
+        "auto_input_tokens": args.auto_input_tokens,
+        "auto_usage_marker": args.auto_usage_marker,
+        "error_message": args.error_message,
+        "request_count": 0,
+        "summary_attempts": 0,
+        "state_lock": threading.Lock(),
+    }
+    server = None
+    for _ in range(20):
+        candidate = ThreadingHTTPServer(("127.0.0.1", args.port), CalibrationProvider)
+        if candidate.server_port not in FORBIDDEN_PORTS:
+            server = candidate
+            break
+        candidate.server_close()
+        if args.port:
+            raise RuntimeError(f"port {args.port} is forbidden")
+    if server is None:
+        raise RuntimeError("could not allocate an allowed loopback port")
+    ready = {
+        "host": server.server_address[0],
+        "port": server.server_port,
+        "pid": os.getpid(),
+        "ready_wall_time": utc_now(),
+        "ready_monotonic_seconds": round(time.monotonic(), 6),
+    }
+    write_json(args.ready_file, ready)
+    append_log({"event": "provider_ready", **ready})
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+def parser():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="drive native /compact cases and preserve evidence")
+    run.add_argument("--output", required=True)
+    run.add_argument("--claude", default="claude")
+    run.add_argument("--case", default="all", choices=["all"] + [case["name"] for case in CASES])
+    run.add_argument("--suite", default="initial", choices=["initial", "followup", "all"])
+    run.add_argument("--total-watchdog-seconds", type=int, default=1200)
+    run.add_argument("--source-sha")
+    run.add_argument("--source-modified", choices=["true", "false"], default="true")
+    run.add_argument(
+        "--execution-isolation", choices=["host-process", "container"], default="host-process"
+    )
+    run.add_argument("--network-mode", choices=["not-enforced", "none"], default="not-enforced")
+    provider = sub.add_parser("serve", help=argparse.SUPPRESS)
+    provider.add_argument("--port", type=int, default=0)
+    provider.add_argument("--ready-file", required=True)
+    provider.add_argument("--log", required=True)
+    provider.add_argument("--summary-dump", required=True)
+    provider.add_argument("--summary-refusals", type=int, required=True)
+    provider.add_argument("--summary-delay-seconds", type=float, required=True)
+    provider.add_argument("--summary-plan-json", required=True)
+    provider.add_argument("--summary-marker", required=True)
+    provider.add_argument("--request-dump-dir", required=True)
+    provider.add_argument("--input-tokens", type=int, required=True)
+    provider.add_argument("--auto-input-tokens", type=int, required=True)
+    provider.add_argument("--auto-usage-marker", required=True)
+    provider.add_argument("--error-message", required=True)
+    return ap
+
+
+def main():
+    args = parser().parse_args()
+    if args.command == "serve":
+        return serve(args)
+    return run_probe(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
