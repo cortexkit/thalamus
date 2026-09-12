@@ -1087,7 +1087,7 @@ pub(crate) mod tests {
     #[test]
     fn strip_leaves_opaque_raw_untouched() {
         use broca_ck::{OpaqueBlock, OpaqueSource};
-        let raw = br#"{"type":"server_tool_use","cache_control":{"type":"ephemeral"}}"#.to_vec();
+        let raw = br#"{ "type":"server_tool_use", "z":1e+00, "a":"\u0061", "nested": {"z":2,"a":1}, "cache_control":{"ttl":"1h","type":"ephemeral"} }"#.to_vec();
         let mut msg = CkMessage {
             role: Role::Assistant,
             content: vec![ContentBlock {
@@ -1115,6 +1115,56 @@ pub(crate) mod tests {
         } else {
             panic!("expected Opaque");
         }
+
+        fn decode_block(raw: &[u8]) -> CkMessage {
+            let body = [
+                br#"{"model":"test","messages":[{"role":"assistant","content":["#.as_slice(),
+                raw,
+                br#"]}]}"#.as_slice(),
+            ]
+            .concat();
+            let mut messages = broca_provider::families::anthropic_decode::decode(&body)
+                .expect("fixture decodes")
+                .messages;
+            assert_eq!(messages.len(), 1);
+            let mut message = messages.remove(0);
+            strip_transport_cache_directives(&mut message);
+            message
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RawMessage {
+            content: Vec<Box<serde_json::value::RawValue>>,
+        }
+
+        let decoded = decode_block(&raw);
+        let encoded = broca_provider::families::anthropic_encode::encode_messages(
+            std::slice::from_ref(&decoded),
+        )
+        .expect("opaque fixture encodes");
+        assert_eq!(encoded.len(), 1);
+        let emitted: RawMessage = serde_json::from_str(encoded[0].get()).unwrap();
+        assert_eq!(emitted.content.len(), 1);
+        assert_eq!(emitted.content[0].get().as_bytes(), raw.as_slice());
+
+        // Equal JSON values are not interchangeable opaque identities. Reformatting
+        // changes the bytes carried through decoding, normalization, and encoding.
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let canonical = serde_json::to_vec(&value).unwrap();
+        assert_ne!(canonical, raw);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&canonical).unwrap(),
+            value
+        );
+        let reformatted = decode_block(&canonical);
+        assert_ne!(
+            content_fingerprint_ck(&decoded),
+            content_fingerprint_ck(&reformatted)
+        );
+        assert_ne!(
+            identity_fingerprint_ck(&decoded),
+            identity_fingerprint_ck(&reformatted)
+        );
     }
 
     // Message identity must remain stable when the raw request carries a transport
