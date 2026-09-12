@@ -1245,25 +1245,24 @@ def first_actual_ordinary_after_successful_summary(events):
             continue
         if response.get("outcome") != "completed":
             continue
-        completed = response.get("response_completed_monotonic_seconds")
-        if isinstance(completed, (int, float)):
-            successful.append(completed)
+        number = request.get("request_number")
+        if isinstance(number, int):
+            successful.append(number)
     if not successful:
         return None
-    summary_completed = min(successful)
+    # The client can act on received bytes before the provider records completion.
+    # This fixture drives one conversation serially; exclude its independent title call.
+    summary_request_number = min(successful)
     candidates = [
         request
         for request in request_events(events, "ordinary")
         if (request.get("path") or "").split("?", 1)[0] == "/v1/messages"
-        and request.get("request_started_monotonic_seconds", -1) > summary_completed
+        and request.get("request_number", -1) > summary_request_number
         and not is_auxiliary_title_request(request)
     ]
     return min(
         candidates,
-        key=lambda request: (
-            request["request_started_monotonic_seconds"],
-            request["request_number"],
-        ),
+        key=lambda request: request["request_number"],
         default=None,
     )
 
@@ -1280,7 +1279,7 @@ def receipt_request_artifact(case_dir, event, marker):
         "request_started_monotonic_seconds": event[
             "request_started_monotonic_seconds"
         ],
-        "selection": "first non-title ordinary /v1/messages request after successful summary response completion",
+        "selection": "first subsequent non-title ordinary /v1/messages request in the serialized fixture, paired to a successful summary",
         "capture": {
             "path": str(path),
             "bytes": len(raw),
@@ -1865,7 +1864,7 @@ def receipt_report_markdown(manifest):
             "## Scope and limitations",
             "",
             "- The response-text capture, first actual ordinary request, and later explicit post-probe request are separate artifacts and oracles.",
-            "- First-request selection uses recorded summary completion and ordinary request events, excluding title-generation requests; it never guesses a request number.",
+            "- First-request selection uses the serialized fixture's recorded request order and successful summary outcome, excluding title calls; it does not rely on a completion-log timestamp.",
             "- Marker assertions inspect direct text on the first native user message and exclude text nested in tool results.",
             "- This probe observes native compaction extraction only. It does not implement a production recognizer or test future MID, archive, or live-traffic behavior.",
         ]

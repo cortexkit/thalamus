@@ -229,6 +229,11 @@ class ReceiptMarkerTests(unittest.TestCase):
         ]
         first = calibration.first_actual_ordinary_after_successful_summary(events)
         self.assertEqual(first["request_number"], 9)
+        events[1]["response_completed_monotonic_seconds"] = 11.5
+        self.assertEqual(
+            calibration.first_actual_ordinary_after_successful_summary(events)["request_number"],
+            9,
+        )
 
     def test_inside_summary_contract_preserves_one_marker_without_tags(self):
         response = calibration.receipt_summary_response(self.marker, "inside")
