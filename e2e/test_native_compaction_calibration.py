@@ -163,6 +163,7 @@ class D5RefusalEnvelopeTests(unittest.TestCase):
         marker = " mc-d5:123e4567-e89b-42d3-a456-426614174000:aaaaaaaaaaaaaaaaaaaa"
         expected = case["expected_refusal_body"]
         refusal = {
+            "request_number": 7,
             "http_status": 503,
             "outcome": "completed",
             "response_completed_monotonic_seconds": 10.0,
@@ -173,12 +174,14 @@ class D5RefusalEnvelopeTests(unittest.TestCase):
             },
         }
         retry = {
+            "request_number": 8,
             "summary_attempt": 2,
             "request_started_monotonic_seconds": 11.0,
             "recognition": {"is_compaction": True},
             "capture": {"matches_recorded_event": True},
         }
         success = {
+            "request_number": 8,
             "http_status": 200,
             "outcome": "completed",
             "capture": {
@@ -192,6 +195,24 @@ class D5RefusalEnvelopeTests(unittest.TestCase):
             case, summary_rows, retry, refusal, success, marker
         )
         self.assertTrue(passed["passed"], passed["failures"])
+
+        refusal["response_completed_monotonic_seconds"] = 12.0
+        delayed_log = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertTrue(delayed_log["passed"], delayed_log["failures"])
+        success["request_number"] = 9
+        wrong_response = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertIn("successful response did not belong to the summary retry", wrong_response["failures"])
+        success["request_number"] = 8
+        retry["request_number"] = 7
+        wrong_retry = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertIn("summary retry did not follow the refused request", wrong_retry["failures"])
+        retry["request_number"] = 8
 
         refusal["capture"]["utf8"] = expected.replace("d5_carry_proof_missing", "wrong")
         rejected = calibration.coded_refusal_retry_contract(

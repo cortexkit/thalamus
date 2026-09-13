@@ -1473,15 +1473,20 @@ def coded_refusal_retry_contract(
         recognition = retry_request.get("recognition") or {}
         if not recognition.get("is_compaction"):
             failures.append("subsequent request was not recognized as native compaction")
+        # The client can retry before the provider records its completion log.
+        # This serialized fixture uses request identities, not that observation clock.
         if refusal_response is not None and (
-            retry_request["request_started_monotonic_seconds"]
-            < refusal_response["response_completed_monotonic_seconds"]
+            retry_request["request_number"] <= refusal_response["request_number"]
         ):
-            failures.append("summary retry began before the HTTP 503 completed")
+            failures.append("summary retry did not follow the refused request")
     if success_response is None:
         failures.append("retry has no recorded successful response body")
     else:
         capture = success_response["capture"]
+        if retry_request is not None and (
+            success_response["request_number"] != retry_request["request_number"]
+        ):
+            failures.append("successful response did not belong to the summary retry")
         if success_response["http_status"] != 200 or success_response["outcome"] != "completed":
             failures.append("summary retry response was not a completed HTTP 200")
         if capture["content_type"] != "text/event-stream":
