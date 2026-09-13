@@ -110,6 +110,121 @@ class CompactionClassificationTests(unittest.TestCase):
         )
 
 
+class D5RefusalEnvelopeTests(unittest.TestCase):
+    @staticmethod
+    def fixture():
+        path = Path(__file__).resolve().parent / "fixtures" / "d5-preservation-refusal-envelopes.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_all_four_candidate_envelopes_match_independent_literal_fixtures(self):
+        fixture = self.fixture()
+        self.assertEqual(fixture["status"], 503)
+        self.assertEqual(fixture["content_type"], "application/json")
+        self.assertEqual(
+            {case["code"] for case in fixture["cases"]},
+            set(calibration.D5_REFUSAL_MESSAGES),
+        )
+        self.assertEqual(
+            [case["code"] for case in fixture["cases"] if case["native_case_driven"]],
+            ["d5_carry_proof_missing"],
+        )
+        for case in fixture["cases"]:
+            with self.subTest(code=case["code"]):
+                body = calibration.d5_refusal_body(case["code"])
+                self.assertEqual(body, case["body_utf8"].encode("utf-8"))
+                self.assertEqual(len(body), case["byte_length"])
+                self.assertEqual(calibration.sha256_bytes(body), case["sha256"])
+                self.assertEqual(
+                    json.loads(body),
+                    {
+                        "error": {
+                            "code": case["code"],
+                            "message": case["message"],
+                            "type": "overloaded_error",
+                        },
+                        "type": "error",
+                    },
+                )
+
+    def test_legacy_calibration_envelope_stays_byte_identical_without_opt_in(self):
+        self.assertEqual(
+            calibration.refusal_body("", "legacy refusal"),
+            b'{"type": "error", "error": {"type": "overloaded_error", "message": "legacy refusal"}}',
+        )
+        with self.assertRaisesRegex(ValueError, "unknown D5 refusal code"):
+            calibration.d5_refusal_body("d5_unknown")
+
+    def test_coded_refusal_contract_requires_503_retry_then_200(self):
+        case = next(
+            case
+            for case in calibration.CASES
+            if case["name"] == "d5-coded-refusal-manual-carry-proof-missing"
+        )
+        marker = " mc-d5:123e4567-e89b-42d3-a456-426614174000:aaaaaaaaaaaaaaaaaaaa"
+        expected = case["expected_refusal_body"]
+        refusal = {
+            "request_number": 7,
+            "http_status": 503,
+            "outcome": "completed",
+            "response_completed_monotonic_seconds": 10.0,
+            "capture": {
+                "content_type": "application/json",
+                "utf8": expected,
+                "matches_recorded_event": True,
+            },
+        }
+        retry = {
+            "request_number": 8,
+            "summary_attempt": 2,
+            "request_started_monotonic_seconds": 11.0,
+            "recognition": {"is_compaction": True},
+            "capture": {"matches_recorded_event": True},
+        }
+        success = {
+            "request_number": 8,
+            "http_status": 200,
+            "outcome": "completed",
+            "capture": {
+                "content_type": "text/event-stream",
+                "utf8": "event: content_block_delta\ndata: " + marker + "\n\n",
+                "matches_recorded_event": True,
+            },
+        }
+        summary_rows = [{"attempt": 1}, {"attempt": 2}]
+        passed = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertTrue(passed["passed"], passed["failures"])
+
+        refusal["response_completed_monotonic_seconds"] = 12.0
+        delayed_log = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertTrue(delayed_log["passed"], delayed_log["failures"])
+        success["request_number"] = 9
+        wrong_response = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertIn("successful response did not belong to the summary retry", wrong_response["failures"])
+        success["request_number"] = 8
+        retry["request_number"] = 7
+        wrong_retry = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertIn("summary retry did not follow the refused request", wrong_retry["failures"])
+        retry["request_number"] = 8
+
+        refusal["capture"]["utf8"] = expected.replace("d5_carry_proof_missing", "wrong")
+        rejected = calibration.coded_refusal_retry_contract(
+            case, summary_rows, retry, refusal, success, marker
+        )
+        self.assertFalse(rejected["passed"])
+        self.assertIn(
+            "HTTP 503 bytes did not equal the independently specified literal",
+            rejected["failures"],
+        )
+
+
 class ReceiptMarkerTests(unittest.TestCase):
     marker = (
         " mc-d5:123e4567-e89b-42d3-a456-426614174000:aaaaaaaaaaaaaaaaaaaa"

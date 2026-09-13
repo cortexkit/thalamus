@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "source": "literal target bytes independently transcribed from gateway-refusal-decision-v1.md",
+  "content_type": "application/json",
+  "status": 503,
+  "cases": [
+    {
+      "code": "d5_carry_proof_missing",
+      "message": "Context preservation evidence is missing. This turn was not sent.",
+      "body_utf8": "{\"error\":{\"code\":\"d5_carry_proof_missing\",\"message\":\"Context preservation evidence is missing. This turn was not sent.\",\"type\":\"overloaded_error\"},\"type\":\"error\"}",
+      "byte_length": 162,
+      "sha256": "c6e30a4dcdfd54982e7a629cc6ce6160aa749c3d44f419a5caec6c116213e495",
+      "native_case_driven": true
+    },
+    {
+      "code": "d5_carry_proof_mismatch",
+      "message": "Context preservation evidence does not match this turn. This turn was not sent.",
+      "body_utf8": "{\"error\":{\"code\":\"d5_carry_proof_mismatch\",\"message\":\"Context preservation evidence does not match this turn. This turn was not sent.\",\"type\":\"overloaded_error\"},\"type\":\"error\"}",
+      "byte_length": 177,
+      "sha256": "40ffeee14ba0f51a640496a2357d54edf7bd2261d5a7668e2d7a80fe47af35f4",
+      "native_case_driven": false
+    },
+    {
+      "code": "d5_preservation_unavailable",
+      "message": "Context preservation is unavailable. This turn was not sent.",
+      "body_utf8": "{\"error\":{\"code\":\"d5_preservation_unavailable\",\"message\":\"Context preservation is unavailable. This turn was not sent.\",\"type\":\"overloaded_error\"},\"type\":\"error\"}",
+      "byte_length": 162,
+      "sha256": "c114929acb1df169298eef90883742c3ccf8927be0b8f9cc421aa3ba3cd49622",
+      "native_case_driven": false
+    },
+    {
+      "code": "d5_post_seal_overflow",
+      "message": "The preserved context exceeds this turn's safe request budget. This turn was not sent.",
+      "body_utf8": "{\"error\":{\"code\":\"d5_post_seal_overflow\",\"message\":\"The preserved context exceeds this turn's safe request budget. This turn was not sent.\",\"type\":\"overloaded_error\"},\"type\":\"error\"}",
+      "byte_length": 182,
+      "sha256": "1e401f7c22c485f2557a555c2832e3af6d7459cb54fa4b50818e4cd1db9edadf",
+      "native_case_driven": false
+    }
+  ]
+}
