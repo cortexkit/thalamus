@@ -1937,7 +1937,7 @@ pub fn load_response_fence(
     })
 }
 
-/// Persist the authenticated all-none restart resolve snapshot before admission.
+/// Persist an authenticated restart resolve snapshot with no attempt outcome.
 /// The transport owner must supply the response for this exact requested scope.
 pub fn record_restart_fence(
     store: &MidStore,
@@ -5055,6 +5055,14 @@ mod custody_transfer_tests {
     }
 
     fn hold_receipt(store: &MidStore, setup: ReceiptSetup<'_>) -> HeldReceipt {
+        hold_receipt_with_manifest(store, setup, |_| {})
+    }
+
+    fn hold_receipt_with_manifest(
+        store: &MidStore,
+        setup: ReceiptSetup<'_>,
+        amend: impl FnOnce(&mut crate::d5_protocol::ManifestV1),
+    ) -> HeldReceipt {
         let scope = AttemptScope {
             predecessor_key: setup.predecessor.to_owned(),
             agent: "agent".to_owned(),
@@ -5167,6 +5175,7 @@ mod custody_transfer_tests {
                 }
             }
         }
+        amend(sealed.manifest.as_mut().unwrap());
         bind_fixture_archive(&mut sealed);
         let marker = format!(" mc-d5:{}:{}", sealed.receipt_id, sealed.recognition_token);
         let mut marker_payload = Vec::new();
@@ -5457,6 +5466,13 @@ mod custody_transfer_tests {
     }
 
     fn transfer_fixture(inherited_count: usize) -> TransferFixture {
+        transfer_fixture_with_manifest(inherited_count, |_| {})
+    }
+
+    fn transfer_fixture_with_manifest(
+        inherited_count: usize,
+        amend: impl FnOnce(&mut crate::d5_protocol::ManifestV1),
+    ) -> TransferFixture {
         let (directory, descriptor, store) = tests::new_store();
         let origin = hold_receipt(
             &store,
@@ -5469,7 +5485,7 @@ mod custody_transfer_tests {
             },
         );
         seed_recorded_projection(&store, &origin);
-        let target = hold_receipt(
+        let target = hold_receipt_with_manifest(
             &store,
             ReceiptSetup {
                 predecessor: "successor",
@@ -5478,6 +5494,7 @@ mod custody_transfer_tests {
                 receipt_id: "1f5c2d7e-1234-4abc-8def-0123456789ab",
                 inherited: Some((&origin, inherited_count)),
             },
+            amend,
         );
         let (proof, returned) = frozen_pass(&target);
         accept_carry_pass(
@@ -5735,6 +5752,28 @@ mod custody_transfer_tests {
             }
             assert_transfer_refused(&fixture, &proof, &[&fixture.origin, &fixture.target]);
         }
+    }
+
+    #[test]
+    fn d5_custody_transfer_duplicate_inheritance_preserves_complete_state() {
+        let fixture = transfer_fixture_with_manifest(2, |manifest| {
+            let first = manifest.messages[0].blocks[0].provenance.clone();
+            manifest.messages[1].blocks[0].provenance = first;
+        });
+        let proof = transfer_pass(&fixture.origin, &fixture.target);
+        assert_transfer_refused(&fixture, &proof, &[&fixture.origin, &fixture.target]);
+    }
+
+    #[test]
+    fn d5_custody_transfer_reordered_inheritance_preserves_complete_state() {
+        let fixture = transfer_fixture_with_manifest(2, |manifest| {
+            let first = manifest.messages[0].blocks[0].provenance.clone();
+            let second = manifest.messages[1].blocks[0].provenance.clone();
+            manifest.messages[0].blocks[0].provenance = second;
+            manifest.messages[1].blocks[0].provenance = first;
+        });
+        let proof = transfer_pass(&fixture.origin, &fixture.target);
+        assert_transfer_refused(&fixture, &proof, &[&fixture.origin, &fixture.target]);
     }
 
     #[test]
