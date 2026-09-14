@@ -199,7 +199,7 @@ fn markers_in_text(text: &str) -> Vec<ObservedMarker> {
                 .min(bytes.len());
             let token_continues = bytes
                 .get(end)
-                .is_some_and(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'));
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || !byte.is_ascii());
             if end - start == MARKER_BYTES_WITH_LEADING_SPACE && !token_continues {
                 if let Some(identity) = parse_valid_marker(&text[start..end]) {
                     markers.push(ObservedMarker::Valid { identity });
@@ -405,6 +405,27 @@ mod tests {
             &scan.observed_markers[0],
             ObservedMarker::Malformed { token_prefix } if token_prefix.len() == 64
         ));
+    }
+
+    #[test]
+    fn d5_marker_scan_complete_token_boundary() {
+        let marker = MARKER;
+        for continuation in ["B", "0", "é"] {
+            let messages =
+                [json!({"role":"user","content":format!("continued{marker}{continuation}")})];
+            assert_eq!(
+                scan_receipt_markers(&messages, &assigned(1)).outcome,
+                ReceiptScanOutcome::MalformedMarker
+            );
+        }
+        for delimiter in ["\n", ".", ",", "</summary>", ")"] {
+            let messages =
+                [json!({"role":"user","content":format!("continued{marker}{delimiter}")})];
+            assert_eq!(
+                scan_receipt_markers(&messages, &assigned(1)).outcome,
+                ReceiptScanOutcome::SingleMarker
+            );
+        }
     }
 
     #[test]

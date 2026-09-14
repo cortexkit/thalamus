@@ -6,7 +6,136 @@
 use async_trait::async_trait;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
-use std::{fmt, ops::Deref};
+use std::{cmp::Ordering, fmt, ops::Deref};
+
+fn deserialize_version_one<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = u64::deserialize(deserializer)?;
+    if version == 1 {
+        Ok(version)
+    } else {
+        Err(de::Error::custom("schema_version must be 1"))
+    }
+}
+
+fn serialize_version_one<S>(version: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if *version == 1 {
+        serializer.serialize_u64(1)
+    } else {
+        Err(serde::ser::Error::custom("schema_version must be 1"))
+    }
+}
+
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn valid_utc_rfc3339(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || bytes.last() != Some(&b'Z')
+    {
+        return false;
+    }
+    let parse = |range: std::ops::Range<usize>| {
+        std::str::from_utf8(&bytes[range]).ok()?.parse::<u32>().ok()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse(0..4),
+        parse(5..7),
+        parse(8..10),
+        parse(11..13),
+        parse(14..16),
+        parse(17..19),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    match bytes.get(19..bytes.len() - 1) {
+        Some([]) => true,
+        Some(fraction) => {
+            fraction.len() >= 2
+                && fraction.len() <= 10
+                && fraction[0] == b'.'
+                && fraction[1..].iter().all(u8::is_ascii_digit)
+        }
+        None => false,
+    }
+}
+
+fn serialize_timestamp<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if valid_utc_rfc3339(value) {
+        serializer.serialize_str(value)
+    } else {
+        Err(serde::ser::Error::custom(
+            "timestamp must be canonical UTC RFC3339",
+        ))
+    }
+}
+
+fn deserialize_timestamp<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if valid_utc_rfc3339(&value) {
+        Ok(value)
+    } else {
+        Err(de::Error::custom("timestamp must be canonical UTC RFC3339"))
+    }
+}
+
+fn serialize_option_timestamp<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if value.as_deref().is_none_or(valid_utc_rfc3339) {
+        value.serialize(serializer)
+    } else {
+        Err(serde::ser::Error::custom(
+            "timestamp must be canonical UTC RFC3339",
+        ))
+    }
+}
+
+fn deserialize_option_timestamp<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if value.as_deref().is_none_or(valid_utc_rfc3339) {
+        Ok(value)
+    } else {
+        Err(de::Error::custom("timestamp must be canonical UTC RFC3339"))
+    }
+}
 
 pub type Incarnation = u64;
 pub type FenceGeneration = u64;
@@ -761,6 +890,10 @@ pub enum PFence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppliedStateSnapshot {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     #[serde(with = "base64_bytes")]
     pub canonical_payload: Vec<u8>,
@@ -809,10 +942,18 @@ pub struct GeometryV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvelopeRecordV1 {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub envelope_id: EnvelopeId,
     pub request_id: RequestId,
     pub request_sha256: Digest,
+    #[serde(
+        deserialize_with = "deserialize_timestamp",
+        serialize_with = "serialize_timestamp"
+    )]
     pub captured_at: String,
     pub model: ModelId,
     pub system_bytes: KnownBytes,
@@ -849,8 +990,18 @@ pub enum EnvelopeSlot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnvelopePending {
+    Pending { sequence: IngressSequence },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareBudgetEvidence {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub geometry: GeometryV1,
     pub envelope: EnvelopeSlot,
@@ -917,6 +1068,114 @@ pub struct ReceiptAlias {
     pub ticket: AdmissionTicket,
 }
 
+fn ce1_text(value: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn text_set_key(value: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(8 + value.len());
+    ce1_text(value, &mut key);
+    key
+}
+
+fn receipt_alias_key(alias: &ReceiptAlias) -> Vec<u8> {
+    let mut key = Vec::new();
+    ce1_text(alias.attempt_id.as_str(), &mut key);
+    key.extend_from_slice(&alias.ticket.resolve_generation.to_be_bytes());
+    ce1_text(alias.ticket.predecessor_key.as_str(), &mut key);
+    ce1_text(alias.ticket.agent.as_str(), &mut key);
+    key.extend_from_slice(&alias.ticket.incarnation.to_be_bytes());
+    key
+}
+
+fn validate_ordered_set<T>(values: &[T], key: impl Fn(&T) -> Vec<u8>) -> bool {
+    values
+        .windows(2)
+        .all(|pair| key(&pair[0]).cmp(&key(&pair[1])) == Ordering::Less)
+}
+
+fn deserialize_receipt_aliases<'de, D>(deserializer: D) -> Result<Vec<ReceiptAlias>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<ReceiptAlias>::deserialize(deserializer)?;
+    if validate_ordered_set(&values, receipt_alias_key) {
+        Ok(values)
+    } else {
+        Err(de::Error::custom(
+            "receipt aliases must be a canonical ordered set",
+        ))
+    }
+}
+
+fn serialize_receipt_aliases<S>(
+    values: &Vec<ReceiptAlias>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if !validate_ordered_set(values, receipt_alias_key) {
+        return Err(serde::ser::Error::custom(
+            "receipt aliases must be a canonical ordered set",
+        ));
+    }
+    values.serialize(serializer)
+}
+
+fn deserialize_attempt_set<'de, D>(deserializer: D) -> Result<Vec<AttemptId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<AttemptId>::deserialize(deserializer)?;
+    if validate_ordered_set(&values, |value| text_set_key(value.as_str())) {
+        Ok(values)
+    } else {
+        Err(de::Error::custom(
+            "attempt ids must be a canonical ordered set",
+        ))
+    }
+}
+
+fn serialize_attempt_set<S>(values: &Vec<AttemptId>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if !validate_ordered_set(values, |value| text_set_key(value.as_str())) {
+        return Err(serde::ser::Error::custom(
+            "attempt ids must be a canonical ordered set",
+        ));
+    }
+    values.serialize(serializer)
+}
+
+fn deserialize_retry_set<'de, D>(deserializer: D) -> Result<Vec<RetryIdentity>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<RetryIdentity>::deserialize(deserializer)?;
+    if validate_ordered_set(&values, |value| text_set_key(value.as_str())) {
+        Ok(values)
+    } else {
+        Err(de::Error::custom(
+            "retry ids must be a canonical ordered set",
+        ))
+    }
+}
+
+fn serialize_retry_set<S>(values: &Vec<RetryIdentity>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if !validate_ordered_set(values, |value| text_set_key(value.as_str())) {
+        return Err(serde::ser::Error::custom(
+            "retry ids must be a canonical ordered set",
+        ));
+    }
+    values.serialize(serializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedState {
@@ -966,11 +1225,64 @@ pub enum TokenUnits {
     Tokens,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ratio {
     pub numerator: u64,
     pub denominator: u64,
+}
+
+impl Serialize for Ratio {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.denominator == 0 || gcd(self.numerator, self.denominator) != 1 {
+            return Err(serde::ser::Error::custom(
+                "ratio must be reduced with a nonzero denominator",
+            ));
+        }
+        #[derive(Serialize)]
+        struct Wire {
+            numerator: u64,
+            denominator: u64,
+        }
+        Wire {
+            numerator: self.numerator,
+            denominator: self.denominator,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ratio {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            numerator: u64,
+            denominator: u64,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.denominator == 0 || gcd(wire.numerator, wire.denominator) != 1 {
+            return Err(de::Error::custom(
+                "ratio must be reduced with a nonzero denominator",
+            ));
+        }
+        Ok(Self {
+            numerator: wire.numerator,
+            denominator: wire.denominator,
+        })
+    }
+}
+
+fn gcd(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1071,6 +1383,10 @@ pub struct UnknownInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetRecord {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub geometry_wire: GeometryV1,
     pub reserve_accounting: ReserveAccounting,
@@ -1105,13 +1421,60 @@ pub enum CommandState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommandProvenance {
+    AgentCtxReduce { command_id: CommandId },
+    AgeReclaim {},
+    Supersession {},
+    Emergency { band: EmergencyBand },
+    HistorianFold {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmergencyBand {
+    Force,
+    Backstop95,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProtectionWindow {
+    None {},
+    TokenWindow { floor_snapshot_epoch: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProtectionExempt {
+    None {},
+    MutationExempt {},
+    LineageAnchor {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProtectionExemplar {
+    None {},
+    NewestCtxReduceK3 {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableProtectionState {
+    pub window: ProtectionWindow,
+    pub exempt: ProtectionExempt,
+    pub exemplar: ProtectionExemplar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandTarget {
     pub command_id: CommandId,
     pub target: BlockIdentity,
     pub state: CommandState,
-    pub provenance: String,
-    pub protection: String,
+    pub provenance: CommandProvenance,
+    pub protection: DurableProtectionState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1161,6 +1524,10 @@ pub struct ManifestMessageV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestV1 {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub normalization_version: u64,
     pub encoding_version: u64,
@@ -1170,6 +1537,10 @@ pub struct ManifestV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveV1 {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub archive_id: ArchiveId,
     pub encoding_version: u64,
@@ -1218,6 +1589,10 @@ pub enum CancelAssertion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptV1 {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub receipt_id: ReceiptId,
     pub attempt_id: AttemptId,
@@ -1227,6 +1602,10 @@ pub struct ReceiptV1 {
     pub owner_key: SessionKey,
     pub agent: AgentId,
     pub incarnation: Incarnation,
+    #[serde(
+        deserialize_with = "deserialize_receipt_aliases",
+        serialize_with = "serialize_receipt_aliases"
+    )]
     pub aliases: Vec<ReceiptAlias>,
     #[serde(rename = "F")]
     pub material_fingerprint: MaterialFingerprint,
@@ -1246,7 +1625,17 @@ pub struct ReceiptV1 {
     pub refusal: Option<Refusal>,
     pub negative: Option<NegativeProof>,
     pub edge: Option<LineageEdge>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_timestamp",
+        serialize_with = "serialize_option_timestamp"
+    )]
     pub sealed_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_timestamp",
+        serialize_with = "serialize_option_timestamp"
+    )]
     pub released_at: Option<String>,
     pub cancelled_before_delivery: Option<CancelAssertion>,
 }
@@ -1333,7 +1722,15 @@ pub enum UnrecognizedCause {
 pub struct NeverSendProof {
     pub receipt_id: ReceiptId,
     pub incarnation: Incarnation,
+    #[serde(
+        deserialize_with = "deserialize_attempt_set",
+        serialize_with = "serialize_attempt_set"
+    )]
     pub aliases: Vec<AttemptId>,
+    #[serde(
+        deserialize_with = "deserialize_retry_set",
+        serialize_with = "serialize_retry_set"
+    )]
     pub retries: Vec<RetryIdentity>,
     pub revocation_id: OwnershipId,
 }
@@ -1341,6 +1738,10 @@ pub struct NeverSendProof {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostRedeemRecord {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub overflow_refusals: u64,
     pub last_diagnosis: Option<CapacityDiagnosis>,
@@ -1386,6 +1787,10 @@ pub enum SuccessorReliefState {
     Armed {
         range: OrdinalRange,
         refusal_seq: u64,
+        #[serde(
+            deserialize_with = "deserialize_timestamp",
+            serialize_with = "serialize_timestamp"
+        )]
         armed_at: String,
     },
     Assembled {
@@ -1394,6 +1799,10 @@ pub enum SuccessorReliefState {
     },
     Published {
         compartment_seq: u64,
+        #[serde(
+            deserialize_with = "deserialize_timestamp",
+            serialize_with = "serialize_timestamp"
+        )]
         published_at: String,
     },
     Unavailable {
@@ -1414,6 +1823,10 @@ pub enum ReliefUnavailableReason {
 #[serde(deny_unknown_fields)]
 pub struct OverflowProbe {
     pub attempts: u64,
+    #[serde(
+        deserialize_with = "deserialize_timestamp",
+        serialize_with = "serialize_timestamp"
+    )]
     pub next_probe_at: String,
 }
 
@@ -1424,14 +1837,22 @@ pub struct OverflowRecord {
     pub actual: TokenCount,
     pub actual_source: ActualSource,
     pub usable_hard: TokenCount,
+    #[serde(
+        deserialize_with = "deserialize_timestamp",
+        serialize_with = "serialize_timestamp"
+    )]
     pub at: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarryProjectionV1 {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
     pub schema_version: u64,
     pub receipt_id: ReceiptId,
-    pub archive_id: String,
+    pub archive_id: ArchiveId,
     pub manifest_digest: Digest,
     pub row_version: RowVersion,
     pub coverage_identity: Option<BlockIdentity>,
@@ -1499,7 +1920,7 @@ pub struct UnitCoverageV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnitLocatorV1 {
-    pub mid: String,
+    pub mid: Mid,
     pub index: u64,
 }
 
@@ -1529,7 +1950,7 @@ pub enum DischargeByV1 {
     },
     CustodyTransfer {
         transferee_receipt_id: ReceiptId,
-        edge_id: String,
+        edge_id: EdgeId,
         origin: TransferOriginV1,
     },
 }
@@ -1539,7 +1960,7 @@ pub enum DischargeByV1 {
 pub struct TransferOriginV1 {
     pub receipt_id: ReceiptId,
     pub predecessor_key: SessionKey,
-    pub lineage_id: String,
+    pub lineage_id: LineageId,
     pub manifest_digest: Digest,
 }
 
@@ -1792,11 +2213,24 @@ pub struct ResolveRequest {
     pub predecessor_key: SessionKey,
     pub agent: AgentId,
     pub incarnation: Incarnation,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub attempt_id: Option<AttemptId>,
-    #[serde(rename = "F", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "F",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub material_fingerprint: Option<MaterialFingerprint>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     pub admission_ticket: Option<AdmissionTicket>,
 }
 
@@ -2201,49 +2635,270 @@ mod tests {
     }
 
     #[test]
+    fn d5_resolve_options_omit_none_and_reject_present_null() {
+        let omitted = serde_json::json!({"op":"resolve","P":"p","agent":"a","incarnation":1});
+        let decoded: LineageRequest = serde_json::from_value(omitted.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), omitted);
+        for field in ["attempt_id", "F", "admission_ticket"] {
+            let mut malformed = omitted.clone();
+            malformed
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_owned(), Value::Null);
+            assert!(
+                serde_json::from_value::<LineageRequest>(malformed).is_err(),
+                "{field} accepted null"
+            );
+        }
+    }
+
+    #[test]
+    fn d5_typed_dto_options_accept_omission_and_emit_null() {
+        let omitted = serde_json::json!({"op":"redeem","P":"p","agent":"a","incarnation":1,
+            "observation":{"scan_source":{"kind":"no_candidate_block"},"observed_markers":[],"may_have_replied":false}});
+        let decoded: LineageRequest = serde_json::from_value(omitted).unwrap();
+        let encoded = serde_json::to_value(decoded).unwrap();
+        let observation = &encoded["observation"];
+        for field in [
+            "scanned_identity",
+            "scanned_bytes_sha256",
+            "scanned_role",
+            "scanned_kind",
+            "native_user_index",
+            "ack",
+        ] {
+            assert_eq!(observation[field], Value::Null, "{field}");
+        }
+        assert_eq!(encoded["candidate"], Value::Null);
+    }
+
+    #[test]
+    fn d5_literal_versions_ratios_timestamps_and_ordered_sets_are_closed() {
+        assert!(serde_json::from_str::<AppliedStateSnapshot>(
+            r#"{"schema_version":2,"canonical_payload":""}"#
+        )
+        .is_err());
+        assert!(serde_json::to_value(AppliedStateSnapshot {
+            schema_version: 2,
+            canonical_payload: vec![]
+        })
+        .is_err());
+        assert!(serde_json::from_str::<Ratio>(r#"{"numerator":1,"denominator":0}"#).is_err());
+        assert!(serde_json::from_str::<Ratio>(r#"{"numerator":2,"denominator":4}"#).is_err());
+        assert!(serde_json::to_value(Ratio {
+            numerator: 2,
+            denominator: 4
+        })
+        .is_err());
+        assert_eq!(
+            serde_json::from_str::<Ratio>(r#"{"numerator":3,"denominator":4}"#).unwrap(),
+            Ratio {
+                numerator: 3,
+                denominator: 4
+            }
+        );
+        assert!(serde_json::from_str::<OverflowProbe>(
+            r#"{"attempts":1,"next_probe_at":"2026-09-14T12:00:00+03:00"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<OverflowProbe>(
+            r#"{"attempts":1,"next_probe_at":"2026-02-30T12:00:00Z"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<OverflowProbe>(
+            r#"{"attempts":1,"next_probe_at":"2026-09-14T12:00:00.123Z"}"#
+        )
+        .is_ok());
+
+        let base = serde_json::json!({"receipt_id":"0f5c2d7e-1234-4abc-8def-0123456789ab","incarnation":1,
+            "aliases":["a","a"],"retries":[],"revocation_id":"rev"});
+        assert!(serde_json::from_value::<NeverSendProof>(base.clone()).is_err());
+        let mut out_of_order = base.clone();
+        out_of_order["aliases"] = serde_json::json!(["aa", "z"]);
+        assert!(serde_json::from_value::<NeverSendProof>(out_of_order).is_err());
+        let mut duplicate_retries = base;
+        duplicate_retries["aliases"] = serde_json::json!(["a"]);
+        duplicate_retries["retries"] = serde_json::json!(["retry", "retry"]);
+        assert!(serde_json::from_value::<NeverSendProof>(duplicate_retries).is_err());
+
+        #[derive(Deserialize)]
+        struct AliasSet {
+            #[serde(deserialize_with = "deserialize_receipt_aliases")]
+            aliases: Vec<ReceiptAlias>,
+        }
+        let ticket =
+            serde_json::json!({"resolve_generation":1,"P":"p","agent":"a","incarnation":1});
+        let duplicate = serde_json::json!({"aliases":[{"attempt_id":"a","ticket":ticket},{"attempt_id":"a","ticket":ticket}]});
+        assert!(serde_json::from_value::<AliasSet>(duplicate).is_err());
+        let canonical = serde_json::json!({"aliases":[{"attempt_id":"z","ticket":ticket},{"attempt_id":"aa","ticket":ticket}]});
+        assert_eq!(
+            serde_json::from_value::<AliasSet>(canonical)
+                .unwrap()
+                .aliases
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn d5_r17_identity_leaves_reject_empty_values() {
+        assert!(serde_json::from_str::<UnitLocatorV1>(r#"{"mid":"","index":0}"#).is_err());
+        let custody = serde_json::json!({"kind":"discharged","by":{"kind":"custody_transfer",
+            "transferee_receipt_id":"66666666-7777-4888-8999-aaaaaaaaaaaa","edge_id":"edge",
+            "origin":{"receipt_id":"33333333-4444-4555-8666-777777777777","predecessor_key":"p",
+                "lineage_id":"lineage","manifest_digest":"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"}}});
+        let mut empty_edge = custody.clone();
+        empty_edge["by"]["edge_id"] = Value::String(String::new());
+        assert!(serde_json::from_value::<CoverageProofV1>(empty_edge).is_err());
+        let mut empty_lineage = custody;
+        empty_lineage["by"]["origin"]["lineage_id"] = Value::String(String::new());
+        assert!(serde_json::from_value::<CoverageProofV1>(empty_lineage).is_err());
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/d9eb98de/coverage-proof-vectors-v1.json"
+        ))
+        .unwrap();
+        let mut carry = fixture["vectors"][2]["d5_carry"].clone();
+        for unit in carry["projection_digest"]["units"].as_array_mut().unwrap() {
+            unit.as_object_mut().unwrap().remove("source_text");
+        }
+        carry["archive_id"] = Value::String(String::new());
+        assert!(serde_json::from_value::<CarryProjectionV1>(carry).is_err());
+    }
+
+    #[test]
+    fn d5_command_target_leaves_match_pinned_r20_specimens() {
+        let bytes = include_bytes!(
+            "../../../docs/contracts/d5-preservation/83a9e6076/command-target-leaves-v1.json"
+        );
+        assert_eq!(
+            hex(&Sha256::digest(bytes)),
+            "d1ac664ca317b600597fc044335d2447b0ac23df117b4246cd2b6abb4a3bfd8c"
+        );
+        let fixture: Value = serde_json::from_slice(bytes).unwrap();
+        for specimen in fixture["provenance_variants"].as_array().unwrap() {
+            let decoded: CommandProvenance = serde_json::from_value(specimen.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), *specimen);
+        }
+        for specimen in fixture["protection_specimens"].as_array().unwrap() {
+            let decoded: DurableProtectionState = serde_json::from_value(specimen.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), *specimen);
+        }
+        assert!(
+            serde_json::from_value::<CommandProvenance>(serde_json::json!({"kind":"future"}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<ProtectionWindow>(
+            serde_json::json!({"kind":"none","extra":1})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn d5_coverage_types_match_r17_4_algebra() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../../docs/contracts/d5-preservation/d9eb98de/coverage-proof-vectors-v1.json"
         ))
         .unwrap();
         let vectors = fixture["vectors"].as_array().unwrap();
-        assert_eq!(vectors.len(), 58);
+        let expected = [
+            ("V01", false),
+            ("V02", false),
+            ("V03", true),
+            ("V04", true),
+            ("V05", true),
+            ("V06", true),
+            ("V07", true),
+            ("V08", true),
+            ("V09", true),
+            ("V10", true),
+            ("V11", true),
+            ("V12", true),
+            ("V13", true),
+            ("V14", true),
+            ("V15", true),
+            ("V16", true),
+            ("V17", true),
+            ("V18", true),
+            ("V19", true),
+            ("V20", true),
+            ("V21", true),
+            ("V22", true),
+            ("V23", true),
+            ("V24", true),
+            ("V25", true),
+            ("V26", true),
+            ("V27", true),
+            ("V28", true),
+            ("V29", true),
+            ("V30", true),
+            ("V31", true),
+            ("V32", true),
+            ("V33", true),
+            ("V34", true),
+            ("V35", true),
+            ("V36", true),
+            ("V37", true),
+            ("V38", true),
+            ("V39", true),
+            ("V40", true),
+            ("V41", true),
+            ("V42", true),
+            ("V43", true),
+            ("V44", true),
+            ("V45", true),
+            ("V46", true),
+            ("V47", true),
+            ("V48", true),
+            ("V49", true),
+            ("V50", true),
+            ("V51", true),
+            ("V52", true),
+            ("V53", true),
+            ("V54", true),
+            ("V55", true),
+            ("V56", true),
+            ("V57", true),
+            ("V58", true),
+        ];
+        assert_eq!(vectors.len(), expected.len());
 
-        let raw_unit = &vectors[0]["d5_carry"]["projection_digest"]["units"][0];
-        assert!(serde_json::from_value::<UnitRecordV1>(raw_unit.clone()).is_err());
-
-        let mut decoded_known = 0;
-        let mut rejected_unknown = 0;
-        for vector in vectors {
-            let Some(carry) = vector.get("d5_carry").filter(|value| !value.is_null()) else {
-                continue;
-            };
+        for (vector, (expected_id, expected_ok)) in vectors.iter().zip(expected) {
+            assert_eq!(vector["id"], expected_id);
+            let carry = vector
+                .get("d5_carry")
+                .expect("every selected vector carries the field");
             let mut wire = carry.clone();
             if let Some(units) = wire["projection_digest"]["units"].as_array_mut() {
                 for unit in units {
                     unit.as_object_mut().unwrap().remove("source_text");
                 }
             }
-            match serde_json::from_value::<CarryProjectionV1>(wire) {
-                Ok(_) => decoded_known += 1,
-                Err(error) => {
-                    assert!(
-                        error.to_string().contains("future_coverage")
-                            || carry.get("coverage_proof").is_none()
-                            || carry["coverage_proof"].is_null(),
-                        "unexpected strict-codec error: {error}"
-                    );
-                    rejected_unknown += 1;
-                }
+            let decoded = serde_json::from_value::<CarryProjectionV1>(wire.clone());
+            assert_eq!(
+                decoded.is_ok(),
+                expected_ok,
+                "unexpected disposition for {expected_id}: {decoded:?}"
+            );
+            if let Ok(decoded) = decoded {
+                assert_eq!(
+                    serde_json::to_value(decoded).unwrap(),
+                    wire,
+                    "wire changed for {expected_id}"
+                );
             }
         }
-        assert!(decoded_known > 40);
-        assert!(rejected_unknown >= 1);
 
-        let unknown = r#"{"kind":"future_coverage","covered":[]}"#;
-        assert!(serde_json::from_str::<CoverageProofV1>(unknown).is_err());
-        let unknown_by = r#"{"kind":"discharged","by":{"kind":"future","units":[]}}"#;
-        assert!(serde_json::from_str::<CoverageProofV1>(unknown_by).is_err());
+        let raw_unit = &vectors[0]["d5_carry"]["projection_digest"]["units"][0];
+        assert!(serde_json::from_value::<UnitRecordV1>(raw_unit.clone()).is_err());
+        assert!(serde_json::from_str::<CoverageProofV1>(
+            r#"{"kind":"future_coverage","covered":[]}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<CoverageProofV1>(
+            r#"{"kind":"discharged","by":{"kind":"future","units":[]}}"#
+        )
+        .is_err());
     }
 
     #[test]
