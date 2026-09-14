@@ -275,7 +275,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             agent_id: Some("not-hex!"),
             content_form: "scalar string",
             policy_interpretation:
-                "current raw provider bypass conflicts with managed-turn fail-closed policy; observation only",
+                "configured invalid-agent traffic refuses before transform and provider effects",
             ordinary_provider_shape_control: true,
         },
         CaseSpec {
@@ -895,8 +895,40 @@ async fn gateway_d5_baseline_controls_match_checked_recipes() {
     let observed = observe_all()
         .await
         .unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"));
-    let expected =
+    let mut expected =
         read_checked_recipe().unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"));
+    // The checked recipe preserves the historical invalid-agent bypass as evidence.
+    // Only that explicitly superseded outcome changes: the independent refusal
+    // literal now replaces provider success, and both effect counts must be zero.
+    let literal_fixture: Value = serde_json::from_str(include_str!(
+        "../../../e2e/fixtures/d5-preservation-refusal-envelopes.json"
+    ))
+    .unwrap();
+    let literal = literal_fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["code"] == "d5_preservation_unavailable")
+        .unwrap();
+    let invalid = expected["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "ordinary_wrapped_subagent_with_invalid_agent_id")
+        .unwrap();
+    assert_eq!(
+        invalid["invocations"]["provider"], 1,
+        "historical recipe must still record the original bypass"
+    );
+    invalid["gateway_response"] = json!({
+        "status": 503,
+        "selected_headers": { "content-type": "application/json" },
+        "body": bytes_record(literal["body_utf8"].as_str().unwrap().as_bytes()),
+    });
+    invalid["invocations"] = json!({ "transform": 0, "provider": 0 });
+    invalid["instrumented_input_hashes"] = json!({ "transform": [], "provider": [] });
+    invalid["policy_interpretation"] =
+        json!("configured invalid-agent traffic refuses before transform and provider effects");
     assert_recipe(&expected, &observed)
         .unwrap_or_else(|error| panic!("BASELINE ASSERTION FAILED: {error}"));
 }

@@ -778,9 +778,22 @@ async fn forward(
             body_json,
         )
     });
+    // An invalid native agent cannot be associated with parent custody. This
+    // boundary precedes both the ordinary transform and local summary selection.
+    if state.transform_required
+        && request_identity
+            .as_ref()
+            .is_some_and(|identity| matches!(identity.agent, AgentClass::Untrusted))
+    {
+        return Ok(d5_preservation_unavailable());
+    }
     let is_summary_request = messages_body
         .as_ref()
         .is_some_and(crate::compaction::is_compaction_request);
+    if state.transform_required && is_summary_request && pipeline.is_none() {
+        state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+        return Ok(d5_preservation_unavailable());
+    }
     // A wrapper token identifies traffic launched for context management. Requiring a
     // valid session and at least two wire messages separates conversation turns from
     // one-message title/liveness side requests without guessing from model names or text.
@@ -824,10 +837,9 @@ async fn forward(
     // failure is silent: the provider gets a conversation the agent has not been working
     // in, and the only trace is a health status nobody is reading.
     //
-    // Scoped to what context management would actually have handled. A summary request
-    // bypasses the transform by design and is forwarded byte-identically whether or not a
-    // pipeline exists; single-message side requests and untrusted agents are outside this
-    // pipeline guard, and anything outside the Messages API was never in scope.
+    // Summary requests and invalid agents have their preservation guards above.
+    // This remaining guard covers ordinary compactable turns without a pipeline;
+    // endpoints outside the Messages API never enter this path.
     if pipeline.is_none() && state.transform_required && messages_body.is_some() {
         let is_turn = !is_summary_request
             && request_identity
@@ -1595,6 +1607,23 @@ fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
         .header(HeaderName::from_static("content-type"), "application/json")
         .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
         .expect("static service-unavailable response is always valid")
+}
+
+fn d5_preservation_unavailable() -> Response<ProxyBody> {
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "overloaded_error",
+            "code": "d5_preservation_unavailable",
+            "message": "Context preservation is unavailable. This turn was not sent.",
+        },
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static preservation refusal is valid")
 }
 
 /// The response body type the proxy returns: either a streaming tee of the
@@ -3717,34 +3746,11 @@ mod tests {
         let _ = fs::remove_dir_all(failure_dir);
     }
 
-    /// A request asking for a summary of the conversation must not be treated as a turn.
-    ///
-    /// It arrives on the same endpoint carrying the same conversation, so only its content
-    /// distinguishes it. Letting it reach the transform would change the last message's
-    /// identity and reissue its stable id, and would build the summary from our projection
-    /// of the conversation rather than the harness's own history. Neither leaves a trace,
-    /// so this asserts the absence directly: the transform is never invoked, and the
-    /// request reaches the provider exactly as it arrived.
-    ///
-    /// Reaching the provider is only the expected outcome while answering locally is off,
-    /// and that capability is read from the environment, which the whole process shares.
-    /// Holding it off for the duration is therefore part of the fixture rather than a
-    /// precaution: without it a neighbouring test can switch the capability on midway, the
-    /// request is answered here instead of forwarded, and the resulting failure describes a
-    /// bypass that did not break.
-    /// A gateway configured to manage context, with nothing installed to do it, refuses
-    /// the turn rather than forwarding the harness's own array.
-    ///
-    /// The assertion that carries this is on the UPSTREAM, not the status code. A 503 with
-    /// the request forwarded anyway is the exact defect worth catching, and it is what
-    /// every earlier version of this path did: the refusal machinery lives inside the
-    /// pipeline, so with no pipeline the request fell straight past it to the provider.
-    ///
-    /// The summary request in the same state is the discriminating control. It must still
-    /// go through, because it bypasses the transform by design and is byte-identical
-    /// either way -- refusing it would break a request context management never handled.
+    /// Configured context management cannot delegate destructive compaction to the
+    /// provider when preservation is unavailable. Both refusal paths must precede
+    /// provider dispatch, not merely report an error after forwarding the input.
     #[tokio::test]
-    async fn a_configured_gateway_with_nothing_installed_refuses_turns_but_not_summaries() {
+    async fn a_configured_gateway_with_nothing_installed_refuses_turns_and_summaries() {
         use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3828,19 +3834,19 @@ mod tests {
              forwarding is the defect this test exists for"
         );
 
-        // The control: a summary request in the identical state still goes through.
+        // Summary recognition still runs without an installed pipeline.
         let summary = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
         let summary_response = send(proxy_port, summary).await;
 
         assert!(
-            summary_response.starts_with("HTTP/1.1 200"),
-            "a summary request bypasses the transform and must not be refused: {}",
+            summary_response.starts_with("HTTP/1.1 503"),
+            "configured compaction requires preservation before success: {}",
             summary_response.lines().next().unwrap_or("")
         );
         assert_eq!(
             seen.lock().unwrap().len(),
-            1,
-            "exactly the summary request should have reached the provider"
+            0,
+            "neither unavailable request may reach the provider"
         );
 
         proxy_task.abort();
