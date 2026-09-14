@@ -103,6 +103,51 @@ pub fn compaction_prompt_bytes(body: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// Return the source message array with only the recognized compaction addition
+/// removed. Adjacent authored text, tool results, reasoning and later system
+/// reminders remain in their original order and shape.
+pub fn strip_compaction_addition(body: &Value) -> Option<Vec<Value>> {
+    let messages = body.as_object()?.get("messages")?.as_array()?;
+    let authored_index = messages
+        .iter()
+        .rposition(|message| message.get("role").and_then(Value::as_str) != Some("system"))?;
+    let authored = messages.get(authored_index)?;
+    if authored.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+
+    let mut stripped = messages.clone();
+    match authored.get("content")? {
+        Value::String(text) if is_compact_instruction(text) => {
+            stripped.remove(authored_index);
+        }
+        Value::Array(parts) => {
+            let retained = parts
+                .iter()
+                .filter(|part| {
+                    !part
+                        .as_object()
+                        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .is_some_and(is_compact_instruction)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if retained.len() == parts.len() {
+                return None;
+            }
+            if retained.is_empty() {
+                stripped.remove(authored_index);
+            } else {
+                stripped[authored_index]["content"] = Value::Array(retained);
+            }
+        }
+        _ => return None,
+    }
+    Some(stripped)
+}
+
 /// Whether one piece of text is the compaction instruction.
 fn is_compact_instruction(text: &str) -> bool {
     text.starts_with(COMPACT_PROMPT_PREFIX) && text.contains(COMPACT_PROMPT_TRAILER)
@@ -311,5 +356,56 @@ mod tests {
             ]}]
         });
         assert!(!is_compaction_request(&body));
+    }
+
+    #[test]
+    fn d5_compaction_detector_preserves_adjacent_source() {
+        let instruction = compact_instruction();
+        for positive in [
+            json!({"messages":[{"role":"user","content":instruction.clone()}]}),
+            json!({"messages":[{"role":"user","content":[{"type":"text","text":instruction.clone()}]}]}),
+            json!({"messages":[
+                {"role":"user","content":[
+                    {"type":"tool_use","id":"u1","name":"probe","input":{"n":1}},
+                    {"type":"text","text":instruction.clone()},
+                    {"type":"thinking","thinking":"keep","signature":"sig"},
+                    {"type":"text","text":"authored"},
+                    {"type":"tool_result","tool_use_id":"u1","content":"result"}
+                ]},
+                {"role":"system","content":"reminder"}
+            ]}),
+        ] {
+            assert!(is_compaction_request(&positive));
+            assert!(strip_compaction_addition(&positive).is_some());
+        }
+
+        let mixed = json!({"messages":[
+            {"role":"user","content":[
+                {"type":"tool_use","id":"u1","name":"probe","input":{"n":1}},
+                {"type":"text","text":instruction},
+                {"type":"thinking","thinking":"keep","signature":"sig"},
+                {"type":"text","text":"authored"},
+                {"type":"tool_result","tool_use_id":"u1","content":"result"}
+            ]},
+            {"role":"system","content":"reminder"}
+        ]});
+        let stripped = strip_compaction_addition(&mixed).unwrap();
+        assert_eq!(stripped.len(), 2);
+        let retained = stripped[0]["content"].as_array().unwrap();
+        assert_eq!(retained.len(), 4);
+        assert_eq!(retained[0]["type"], "tool_use");
+        assert_eq!(retained[1]["type"], "thinking");
+        assert_eq!(retained[2]["text"], "authored");
+        assert_eq!(retained[3]["type"], "tool_result");
+        assert_eq!(stripped[1]["content"], "reminder");
+
+        for negative in [
+            json!({"messages":[{"role":"user","content":COMPACT_PROMPT_PREFIX}]}),
+            json!({"messages":[{"role":"user","content":format!("quoted {COMPACT_PROMPT_PREFIX} {COMPACT_PROMPT_TRAILER}")}]}),
+            json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":compact_instruction()}]}]}),
+        ] {
+            assert!(!is_compaction_request(&negative));
+            assert!(strip_compaction_addition(&negative).is_none());
+        }
     }
 }

@@ -335,6 +335,7 @@ impl MidStore {
                 outcome.recorded, outcome.chain_max
             ))));
         }
+        crate::mid::d5_store::register_d5_migrations(&store)?;
         Ok(Self {
             store,
             resolve_publish_lock: Mutex::new(()),
@@ -345,6 +346,15 @@ impl MidStore {
     /// Clone the leased store handle so another repository can share the same writer.
     pub fn shared_store(&self) -> Arc<SqliteStore> {
         Arc::clone(&self.store)
+    }
+
+    /// Run a transaction through the store handle that owns the writer lease.
+    /// D5 composes its rows here rather than opening another SQLite writer.
+    pub(crate) fn with_leased_transaction<T>(
+        &self,
+        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.store.with_conn_fenced(operation)
     }
 
     /// Clone the shared resolve-latency measurements for status reporting.
