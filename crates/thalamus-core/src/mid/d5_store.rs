@@ -1651,7 +1651,8 @@ pub fn record_redeem_result(
     })
 }
 
-/// Validate and publish one accepted carry pass atomically with its applied state.
+/// Validate and publish local carry evidence atomically with its obligation state.
+/// MC owns applied state; this store does not materialize or verify MC history.
 /// Call only after the independent native/provider checks have accepted this pass.
 /// `returned` is the canonical pre-gateway-marker message array, not archive originals.
 pub fn accept_carry_pass(
@@ -1659,12 +1660,8 @@ pub fn accept_carry_pass(
     key: &AttemptKey,
     proof: &crate::d5_protocol::CarryProjectionV1,
     returned: &[crate::d5_protocol::NativeMessage],
-    applied_state: &crate::d5_protocol::AppliedStateSnapshot,
     folded_frontier: Option<u64>,
 ) -> Result<D5AttemptRecord, D5StoreError> {
-    if applied_state.schema_version != 1 {
-        return Err(D5StoreError::SealMaterialMismatch);
-    }
     with_attempt_txn(store, key, |conn| {
         let (allocation_id, _, _) = allocation_for_key(conn, key)?;
         let (custody, edge, outstanding, accepted): (String, String, String, Option<String>) = conn.query_row(
@@ -1702,7 +1699,6 @@ pub fn accept_carry_pass(
         let accepted = AcceptedCarryState {
             proof: proof.clone(),
             units,
-            applied_state: applied_state.clone(),
             folded_frontier,
         };
         if previous
@@ -3577,7 +3573,6 @@ pub struct AcceptedUnit {
 pub struct AcceptedCarryState {
     pub proof: crate::d5_protocol::CarryProjectionV1,
     pub units: Vec<AcceptedUnit>,
-    pub applied_state: crate::d5_protocol::AppliedStateSnapshot,
     pub folded_frontier: Option<u64>,
 }
 
@@ -4475,11 +4470,8 @@ mod closure_tests {
         let edge = edge(&attempt, &receipt);
         record_redeemed_edge(&store, &attempt.key, &edge).unwrap();
         let (proof, returned) = carry_fixture(&receipt, &edge);
-        let applied = AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: vec![],
-        };
-        accept_carry_pass(&store, &attempt.key, &proof, &returned, &applied, None).unwrap();
+
+        accept_carry_pass(&store, &attempt.key, &proof, &returned, None).unwrap();
         let accepted = load_accepted_carry(&store, &attempt.key).unwrap();
         let custody = load_attempt_by_key(&store, &attempt.key).unwrap();
         assert!(
@@ -4496,9 +4488,7 @@ mod closure_tests {
             returned[..1].to_vec(),
             vec![returned[1].clone(), returned[0].clone()],
         ] {
-            assert!(
-                accept_carry_pass(&store, &attempt.key, &proof, &changed, &applied, None).is_err()
-            );
+            assert!(accept_carry_pass(&store, &attempt.key, &proof, &changed, None).is_err());
             assert_eq!(load_accepted_carry(&store, &attempt.key).unwrap(), accepted);
             assert_eq!(load_attempt_by_key(&store, &attempt.key).unwrap(), custody);
         }
@@ -4508,7 +4498,7 @@ mod closure_tests {
                 units: vec![UnitKey::new("unknown").unwrap()],
             },
         }];
-        assert!(accept_carry_pass(&store, &attempt.key, &forged, &[], &applied, Some(99)).is_err());
+        assert!(accept_carry_pass(&store, &attempt.key, &forged, &[], Some(99)).is_err());
         drop(store);
         let reopened = MidStore::open(&descriptor).unwrap();
         assert_eq!(
@@ -4580,36 +4570,22 @@ mod closure_tests {
                 tool_links: vec![],
             }],
         }];
-        let applied = AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: vec![],
-        };
+
         let mut tampered = returned.clone();
         tampered[0].blocks[0].bytes = b"tampered".to_vec();
-        assert!(
-            accept_carry_pass(&store, &attempt.key, &proof, &tampered, &applied, Some(1)).is_err()
-        );
+        assert!(accept_carry_pass(&store, &attempt.key, &proof, &tampered, Some(1)).is_err());
         assert!(load_accepted_carry(&store, &attempt.key).unwrap().is_none());
-        let accepted =
-            accept_carry_pass(&store, &attempt.key, &proof, &returned, &applied, Some(1)).unwrap();
+        let accepted = accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1)).unwrap();
         assert!(accepted.outstanding_carry.unwrap().discharged);
         let previous = load_accepted_carry(&store, &attempt.key).unwrap();
         let mut absent = proof.clone();
         absent.projection_digest.units.clear();
         absent.projection_digest.sha256 = aggregate_projection_digest(2, &[]);
-        assert!(accept_carry_pass(&store, &attempt.key, &absent, &[], &applied, Some(1)).is_err());
+        assert!(accept_carry_pass(&store, &attempt.key, &absent, &[], Some(1)).is_err());
         let mut regression = proof.clone();
         regression.row_version = 1;
         regression.projection_digest.row_version = 1;
-        assert!(accept_carry_pass(
-            &store,
-            &attempt.key,
-            &regression,
-            &returned,
-            &applied,
-            Some(1)
-        )
-        .is_err());
+        assert!(accept_carry_pass(&store, &attempt.key, &regression, &returned, Some(1)).is_err());
         assert_eq!(load_accepted_carry(&store, &attempt.key).unwrap(), previous);
     }
 
@@ -4673,13 +4649,8 @@ mod closure_tests {
                 tool_links: vec![],
             }],
         }];
-        let applied = AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: vec![],
-        };
-        assert!(
-            accept_carry_pass(&store, &attempt.key, &proof, &returned, &applied, Some(1)).is_err()
-        );
+
+        assert!(accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1)).is_err());
         assert!(load_accepted_carry(&store, &attempt.key).unwrap().is_none());
         proof.coverage_identity = Some(BlockIdentity {
             mid: Mid::new("fold-mid").unwrap(),
@@ -4687,13 +4658,13 @@ mod closure_tests {
             ordinal: 2,
         });
         assert!(
-            !accept_carry_pass(&store, &attempt.key, &proof, &returned, &applied, Some(1))
+            !accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1))
                 .unwrap()
                 .outstanding_carry
                 .unwrap()
                 .discharged
         );
-        assert!(accept_carry_pass(&store, &attempt.key, &proof, &[], &applied, Some(1)).is_err());
+        assert!(accept_carry_pass(&store, &attempt.key, &proof, &[], Some(1)).is_err());
     }
 
     #[test]
@@ -4737,23 +4708,20 @@ mod closure_tests {
                 bytes: &[],
             }],
         );
-        let applied = AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: vec![],
-        };
+
         proof.coverage_proof = vec![CoverageProofV1::Discharged {
             by: DischargeByV1::Fold {
                 units: vec![unit.unit.clone()],
             },
         }];
-        assert!(accept_carry_pass(&store, &attempt.key, &proof, &[], &applied, Some(1)).is_err());
+        assert!(accept_carry_pass(&store, &attempt.key, &proof, &[], Some(1)).is_err());
         proof.coverage_proof = vec![CoverageProofV1::Discharged {
             by: DischargeByV1::Reduction {
                 units: vec![unit.unit.clone()],
             },
         }];
         assert!(
-            accept_carry_pass(&store, &attempt.key, &proof, &[], &applied, None)
+            accept_carry_pass(&store, &attempt.key, &proof, &[], None)
                 .unwrap()
                 .outstanding_carry
                 .unwrap()
@@ -5491,10 +5459,7 @@ mod custody_transfer_tests {
                 sha256: Digest::new(UNIT_RED_V7).unwrap(),
             }],
         };
-        accept_carry_pass(store, &held.key, &proof, &returned, &AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: crate::canonical::canonical_json_bytes(&json!({"drops":[],"ledger":[],"tags":[],"units":[{"unit":"u1","row_version":7,"bytes":"red"}]})),
-        }, None).unwrap();
+        accept_carry_pass(store, &held.key, &proof, &returned, None).unwrap();
     }
 
     struct TransferFixture {
@@ -5537,20 +5502,7 @@ mod custody_transfer_tests {
             amend,
         );
         let (proof, returned) = frozen_pass(&target);
-        accept_carry_pass(
-            &store,
-            &target.key,
-            &proof,
-            &returned,
-            &AppliedStateSnapshot {
-                schema_version: 1,
-                canonical_payload: crate::canonical::canonical_json_bytes(
-                    &json!({"drops":[],"ledger":[],"tags":[],"units":[{"unit":"u1","row_version":7,"bytes":"red"}]}),
-                ),
-            },
-            None,
-        )
-        .unwrap();
+        accept_carry_pass(&store, &target.key, &proof, &returned, None).unwrap();
         TransferFixture {
             _directory: directory,
             descriptor,
@@ -5586,15 +5538,6 @@ mod custody_transfer_tests {
             },
         }];
         proof
-    }
-
-    fn transferred_state(target: &HeldReceipt) -> AppliedStateSnapshot {
-        AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: crate::canonical::canonical_json_bytes(
-                &json!({"drops":[],"ledger":[],"tags":[],"units":[],"custody":{"receipt_id":target.sealed.receipt_id,"edge_id":target.edge.edge_id}}),
-            ),
-        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -5637,14 +5580,7 @@ mod custody_transfer_tests {
     ) {
         let before = snapshot(&fixture.store, held);
         assert!(!before.accepted[0].as_ref().unwrap().units.is_empty());
-        let result = accept_carry_pass(
-            &fixture.store,
-            &fixture.origin.key,
-            proof,
-            &[],
-            &transferred_state(&fixture.target),
-            None,
-        );
+        let result = accept_carry_pass(&fixture.store, &fixture.origin.key, proof, &[], None);
         assert_eq!(
             snapshot(&fixture.store, held),
             before,
@@ -5658,15 +5594,8 @@ mod custody_transfer_tests {
         let fixture = transfer_fixture(2);
         let before = snapshot(&fixture.store, &[&fixture.origin, &fixture.target]);
         let proof = transfer_pass(&fixture.origin, &fixture.target);
-        let accepted = accept_carry_pass(
-            &fixture.store,
-            &fixture.origin.key,
-            &proof,
-            &[],
-            &transferred_state(&fixture.target),
-            None,
-        )
-        .unwrap();
+        let accepted =
+            accept_carry_pass(&fixture.store, &fixture.origin.key, &proof, &[], None).unwrap();
         assert!(accepted.outstanding_carry.as_ref().unwrap().discharged);
         assert_eq!(
             accepted.sealed_receipt.as_ref(),
@@ -5678,10 +5607,7 @@ mod custody_transfer_tests {
             after.accepted[0].as_ref().unwrap().units,
             before.accepted[0].as_ref().unwrap().units
         );
-        assert_eq!(
-            after.accepted[0].as_ref().unwrap().applied_state,
-            transferred_state(&fixture.target)
-        );
+        assert_eq!(after.accepted[0].as_ref().unwrap().proof, proof);
         let mut expected_origin = before.attempts[0].clone();
         expected_origin
             .outstanding_carry
@@ -5731,15 +5657,7 @@ mod custody_transfer_tests {
             snapshot(&reopened, &[&fixture.origin, &fixture.target]),
             after
         );
-        accept_carry_pass(
-            &reopened,
-            &fixture.origin.key,
-            &proof,
-            &[],
-            &transferred_state(&fixture.target),
-            None,
-        )
-        .unwrap();
+        accept_carry_pass(&reopened, &fixture.origin.key, &proof, &[], None).unwrap();
         assert_eq!(
             snapshot(&reopened, &[&fixture.origin, &fixture.target]),
             after
@@ -5930,13 +5848,6 @@ mod final_audit_tests {
             .collect()
     }
 
-    fn applied() -> AppliedStateSnapshot {
-        AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: vec![],
-        }
-    }
-
     fn held_carry(
         store: &MidStore,
         two_blocks_one_message: bool,
@@ -5986,7 +5897,6 @@ mod final_audit_tests {
             &attempt.key,
             &frozen_proof(&receipt, &edge, 1),
             &returned_messages(&receipt),
-            &applied(),
             None,
         )
         .unwrap();
@@ -6002,7 +5912,7 @@ mod final_audit_tests {
         returned: &[NativeMessage],
     ) {
         let before = complete_state(store, &[&attempt.key]);
-        let result = accept_carry_pass(store, &attempt.key, invalid, returned, &applied(), None);
+        let result = accept_carry_pass(store, &attempt.key, invalid, returned, None);
         assert_eq!(
             complete_state(store, &[&attempt.key]),
             before,
@@ -6015,7 +5925,6 @@ mod final_audit_tests {
             &attempt.key,
             &valid,
             &returned_messages(receipt),
-            &applied(),
             None,
         )
         .unwrap();
@@ -6026,6 +5935,55 @@ mod final_audit_tests {
                 .proof,
             valid
         );
+    }
+
+    #[test]
+    fn d5_current_pass_records_projection_not_mc_applied_state() {
+        let (_dir, _descriptor, store) = tests::new_store();
+        let (attempt, receipt, edge) = held_carry(&store, false);
+        let returned = returned_messages(&receipt);
+        let prior = load_accepted_carry(&store, &attempt.key).unwrap().unwrap();
+        let custody = load_attempt_by_key(&store, &attempt.key)
+            .unwrap()
+            .unwrap()
+            .sealed_receipt;
+        let next = frozen_proof(&receipt, &edge, 2);
+        accept_carry_pass(&store, &attempt.key, &next, &returned, None).unwrap();
+        let accepted = load_accepted_carry(&store, &attempt.key).unwrap().unwrap();
+        assert_eq!(accepted.proof.row_version, 2);
+        assert_eq!(accepted.units, prior.units);
+        assert!(serde_json::to_value(&accepted)
+            .unwrap()
+            .get("applied_state")
+            .is_none());
+        assert_eq!(
+            load_attempt_by_key(&store, &attempt.key)
+                .unwrap()
+                .unwrap()
+                .sealed_receipt,
+            custody
+        );
+        let before = complete_state(&store, &[&attempt.key]);
+        assert!(accept_carry_pass(&store, &attempt.key, &prior.proof, &returned, None).is_err());
+        assert_eq!(complete_state(&store, &[&attempt.key]), before);
+        let mut conflicting = next.clone();
+        let CoverageProofV1::ReceiptBacked { covered, .. } = &mut conflicting.coverage_proof[0]
+        else {
+            panic!("expected frozen carry proof");
+        };
+        assert_eq!(covered.len(), 2);
+        covered.reverse();
+        assert!(accept_carry_pass(&store, &attempt.key, &conflicting, &returned, None).is_err());
+        assert_eq!(complete_state(&store, &[&attempt.key]), before);
+        conflicting.row_version = 3;
+        conflicting.projection_digest.row_version = 3;
+        assert!(conflicting.projection_digest.units.is_empty());
+        let payload = [3_u64.to_be_bytes(), 0_u64.to_be_bytes()].concat();
+        conflicting.projection_digest.sha256 =
+            Digest::from_hash(&<sha2::Sha256 as sha2::Digest>::digest(
+                crate::d5_protocol::domain_preimage("mc.d5.projection.v1", 1, &payload),
+            ));
+        accept_carry_pass(&store, &attempt.key, &conflicting, &returned, None).unwrap();
     }
 
     #[test]
@@ -6757,13 +6715,8 @@ mod release_allocation_tests {
         assert_eq!(returned[0].position, 0);
         assert_eq!(returned[0].ordinal, 0);
         assert_eq!(returned[0].mid.as_str(), "ccm-10");
-        let state = AppliedStateSnapshot {
-            schema_version: 1,
-            canonical_payload: crate::canonical::canonical_json_bytes(
-                &serde_json::json!({"drops":[],"ledger":[],"tags":[],"units":[]}),
-            ),
-        };
-        accept_carry_pass(&store, &fresh.key, &proof, &returned, &state, None).unwrap();
+
+        accept_carry_pass(&store, &fresh.key, &proof, &returned, None).unwrap();
         assert_eq!(allocation_evidence(&store, "allocation"), old_evidence);
         let before_reopen = complete_database(&store);
         let bytes: i64 = with_d5_txn(&store, |conn| {
@@ -6778,7 +6731,7 @@ mod release_allocation_tests {
         drop(store);
         let reopened = MidStore::open(&descriptor).unwrap();
         assert_eq!(complete_database(&reopened), before_reopen);
-        accept_carry_pass(&reopened, &fresh.key, &proof, &returned, &state, None).unwrap();
+        accept_carry_pass(&reopened, &fresh.key, &proof, &returned, None).unwrap();
         assert_eq!(complete_database(&reopened), before_reopen);
         assert_eq!(allocation_evidence(&reopened, "allocation"), old_evidence);
         assert_eq!(source_sidecar(&reopened), (source_before.0, 11));
