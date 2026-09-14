@@ -52,7 +52,11 @@ fn valid_utc_rfc3339(value: &str) -> bool {
         return false;
     }
     let parse = |range: std::ops::Range<usize>| {
-        std::str::from_utf8(&bytes[range]).ok()?.parse::<u32>().ok()
+        let field = bytes.get(range)?;
+        if !field.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(field).ok()?.parse::<u32>().ok()
     };
     let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
         parse(0..4),
@@ -2974,6 +2978,30 @@ mod tests {
                 &domain_preimage("mc.d5.projection.v1", 1, &preimage)[..27],
                 b"\0\0\0\x13mc.d5.projection.v1\0\0\0\x01"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod timestamp_digit_tests {
+    use super::SuccessorReliefState;
+
+    #[test]
+    fn timestamp_numeric_fields_require_decimal_digits() {
+        let valid = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":"2026-09-14T01:00:00Z"});
+        assert!(serde_json::from_value::<SuccessorReliefState>(valid).is_ok());
+        for timestamp in [
+            "+026-09-14T00:00:00Z",
+            "2026-+9-14T00:00:00Z",
+            "2026-09-14T+1:00:00Z",
+        ] {
+            let value = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":timestamp});
+            assert!(serde_json::from_value::<SuccessorReliefState>(value).is_err());
+            let value = SuccessorReliefState::Published {
+                compartment_seq: 1,
+                published_at: timestamp.to_owned(),
+            };
+            assert!(serde_json::to_value(value).is_err());
         }
     }
 }
