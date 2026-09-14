@@ -41,30 +41,32 @@ where
 
 fn valid_utc_rfc3339(value: &str) -> bool {
     let bytes = value.as_bytes();
-    if bytes.len() < 20
+    if bytes.len() != 24
         || bytes.get(4) != Some(&b'-')
         || bytes.get(7) != Some(&b'-')
         || bytes.get(10) != Some(&b'T')
         || bytes.get(13) != Some(&b':')
         || bytes.get(16) != Some(&b':')
-        || bytes.last() != Some(&b'Z')
+        || bytes.get(19) != Some(&b'.')
+        || bytes.get(23) != Some(&b'Z')
     {
         return false;
     }
     let parse = |range: std::ops::Range<usize>| {
         let field = bytes.get(range)?;
-        if !field.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(field).ok()?.parse::<u32>().ok()
+        field
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| std::str::from_utf8(field).ok()?.parse::<u32>().ok())?
     };
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second), Some(_millis)) = (
         parse(0..4),
         parse(5..7),
         parse(8..10),
         parse(11..13),
         parse(14..16),
         parse(17..19),
+        parse(20..23),
     ) else {
         return false;
     };
@@ -76,19 +78,7 @@ fn valid_utc_rfc3339(value: &str) -> bool {
         2 => 28,
         _ => return false,
     };
-    if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 59 {
-        return false;
-    }
-    match bytes.get(19..bytes.len() - 1) {
-        Some([]) => true,
-        Some(fraction) => {
-            fraction.len() >= 2
-                && fraction.len() <= 10
-                && fraction[0] == b'.'
-                && fraction[1..].iter().all(u8::is_ascii_digit)
-        }
-        None => false,
-    }
+    day != 0 && day <= max_day && hour <= 23 && minute <= 59 && second <= 59
 }
 
 fn serialize_timestamp<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
@@ -2702,11 +2692,11 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<OverflowProbe>(
-            r#"{"attempts":1,"next_probe_at":"2026-09-14T12:00:00+03:00"}"#
+            r#"{"attempts":1,"next_probe_at":"2026-09-14T12:00:00.000+03:00"}"#
         )
         .is_err());
         assert!(serde_json::from_str::<OverflowProbe>(
-            r#"{"attempts":1,"next_probe_at":"2026-02-30T12:00:00Z"}"#
+            r#"{"attempts":1,"next_probe_at":"2026-02-30T12:00:00.000Z"}"#
         )
         .is_err());
         assert!(serde_json::from_str::<OverflowProbe>(
@@ -2988,12 +2978,12 @@ mod timestamp_digit_tests {
 
     #[test]
     fn timestamp_numeric_fields_require_decimal_digits() {
-        let valid = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":"2026-09-14T01:00:00Z"});
+        let valid = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":"2026-09-14T01:00:00.000Z"});
         assert!(serde_json::from_value::<SuccessorReliefState>(valid).is_ok());
         for timestamp in [
-            "+026-09-14T00:00:00Z",
-            "2026-+9-14T00:00:00Z",
-            "2026-09-14T+1:00:00Z",
+            "+026-09-14T00:00:00.000Z",
+            "2026-+9-14T00:00:00.000Z",
+            "2026-09-14T+1:00:00.000Z",
         ] {
             let value = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":timestamp});
             assert!(serde_json::from_value::<SuccessorReliefState>(value).is_err());
@@ -3002,6 +2992,54 @@ mod timestamp_digit_tests {
                 published_at: timestamp.to_owned(),
             };
             assert!(serde_json::to_value(value).is_err());
+        }
+    }
+
+    #[test]
+    fn canonical_timestamp_matches_independent_r23_literal_matrix() {
+        for timestamp in [
+            "2026-09-14T03:07:11.000Z",
+            "2026-09-14T03:07:11.999Z",
+            "0000-01-01T00:00:00.000Z",
+            "9999-12-31T23:59:59.999Z",
+        ] {
+            let value = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":timestamp});
+            assert!(
+                serde_json::from_value::<SuccessorReliefState>(value).is_ok(),
+                "refused {timestamp}"
+            );
+            let value = SuccessorReliefState::Published {
+                compartment_seq: 1,
+                published_at: timestamp.to_owned(),
+            };
+            assert!(
+                serde_json::to_value(value).is_ok(),
+                "failed to emit {timestamp}"
+            );
+        }
+        for timestamp in [
+            "2026-09-14T03:07:11Z",
+            "2026-09-14T03:07:11.1Z",
+            "2026-09-14T03:07:11.123456Z",
+            "2026-09-14T03:07:11.1234567890Z",
+            "2026-09-14T03:07:11.000+00:00",
+            "2026-09-14t03:07:11.000z",
+            "2026-09-14T03:07:11.000",
+            "2026-12-31T23:59:60.000Z",
+            "+026-09-14T03:07:11.000Z",
+            "02026-09-14T03:07:11.000Z",
+            "2026-02-30T00:00:00.000Z",
+        ] {
+            let value = serde_json::json!({"kind":"published","compartment_seq":1,"published_at":timestamp});
+            assert!(
+                serde_json::from_value::<SuccessorReliefState>(value).is_err(),
+                "accepted {timestamp}"
+            );
+            let value = SuccessorReliefState::Published {
+                compartment_seq: 1,
+                published_at: timestamp.to_owned(),
+            };
+            assert!(serde_json::to_value(value).is_err(), "emitted {timestamp}");
         }
     }
 }
