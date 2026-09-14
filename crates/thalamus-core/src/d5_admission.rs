@@ -179,6 +179,354 @@ impl DurableJobGate {
     }
 }
 
+/// Local prerequisite and transport failures are not remote attempt outcomes.
+#[derive(Debug)]
+pub enum RuntimeError {
+    Admission(AdmissionError),
+    Client(crate::d5_protocol::D5ClientError),
+    Store(crate::mid::d5_store::D5StoreError),
+    Job(String),
+    Unavailable(&'static str),
+    RemoteRefusal(crate::d5_protocol::Refusal),
+}
+
+/// Optional production client installation is explicit. Constructing configuration
+/// neither opens an MC scope nor supplies a default incarnation.
+#[derive(Clone)]
+pub struct D5Config {
+    pub store: Arc<crate::MidStore>,
+    pub client: Option<Arc<dyn crate::d5_protocol::D5LineageClient>>,
+    pub durable_jobs: DurableJobGate,
+}
+
+/// A newly CAS-bound attempt. This non-cloneable value is issued only by the live
+/// sampling path; a recovered bound attempt cannot obtain a second dispatch token.
+pub struct BoundAttempt {
+    record: crate::mid::d5_store::D5AttemptRecord,
+    _permit: Arc<ScopePermit>,
+}
+
+impl BoundAttempt {
+    pub fn record(&self) -> &crate::mid::d5_store::D5AttemptRecord {
+        &self.record
+    }
+}
+
+/// Shared request runtime. Registry entries are weak references and are removed
+/// when no active or pending request retains that exact owner gate.
+pub struct D5Runtime {
+    config: D5Config,
+    scopes: tokio::sync::Mutex<
+        std::collections::HashMap<(String, String), std::sync::Weak<ScopeState>>,
+    >,
+}
+
+/// Authenticated opened facts and the reconciled durable owner state. Holding this
+/// value keeps the owner serialized through the caller's subsequent admission work.
+pub struct OpenedScope {
+    pub scope: crate::mid::d5_store::AttemptScope,
+    pub lineage_id: crate::d5_protocol::LineageId,
+    pub resolve_generation: u64,
+    pub fence: crate::mid::d5_store::ResponseFence,
+    pub attempts: Vec<crate::mid::d5_store::D5AttemptRecord>,
+    _permit: Arc<ScopePermit>,
+}
+
+impl D5Runtime {
+    pub fn new(config: D5Config) -> Self {
+        Self {
+            config,
+            scopes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    async fn durable<T, F>(&self, permit: Arc<ScopePermit>, operation: F) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&crate::MidStore) -> Result<T, crate::mid::d5_store::D5StoreError>
+            + Send
+            + 'static,
+    {
+        let store = Arc::clone(&self.config.store);
+        self.config
+            .durable_jobs
+            .submit(move || {
+                let _scope_permit = permit;
+                operation(&store)
+            })
+            .map_err(RuntimeError::Admission)?
+            .await
+            .map_err(|error| RuntimeError::Job(error.to_string()))?
+            .map_err(RuntimeError::Store)
+    }
+
+    /// Bind the fixed gateway admission policy only to new attempt writes. Custody
+    /// and release transactions do not pass through this quota gate.
+    pub async fn persist_attempt(
+        &self,
+        opened: &OpenedScope,
+        attempt: crate::mid::d5_store::D5AttemptRecord,
+    ) -> Result<crate::mid::d5_store::D5AttemptRecord, RuntimeError> {
+        use crate::mid::d5_store::{self as store, AdmissionLimits, AttemptScope};
+        if AttemptScope::from_key(&attempt.key) != opened.scope
+            || attempt.lineage_id != opened.lineage_id.as_str()
+            || attempt.fence_generation != opened.fence.generation
+            || !matches!(
+                opened.fence.p_fence,
+                Some(crate::d5_protocol::PFence::None | crate::d5_protocol::PFence::Sealed { .. })
+            )
+        {
+            return Err(RuntimeError::Unavailable(
+                "attempt does not belong to a current pre-redemption opened scope",
+            ));
+        }
+        self.durable(Arc::clone(&opened._permit), move |db| {
+            store::persist_attempt(
+                db,
+                &attempt,
+                AdmissionLimits {
+                    attempts: std::num::NonZeroU64::new(256)
+                        .expect("fixed positive attempt policy"),
+                    bytes: std::num::NonZeroU64::new(4_194_304)
+                        .expect("fixed positive byte policy"),
+                },
+            )
+        })
+        .await
+    }
+
+    /// Sample only after the durable admission row exists, then CAS-bind exactly
+    /// that sample before exposing a dispatch token. Lost or unused samples carry
+    /// no custody; a cancelled CAS is conservatively recovered as possibly sent.
+    pub async fn sample_and_bind(
+        &self,
+        opened: &OpenedScope,
+        key: crate::d5_protocol::AttemptKey,
+    ) -> Result<BoundAttempt, RuntimeError> {
+        use crate::d5_protocol::{TicketRequest, TicketResult};
+        use crate::mid::d5_store::{self as store, AttemptScope};
+        if AttemptScope::from_key(&key) != opened.scope {
+            return Err(RuntimeError::Unavailable("sampling scope mismatch"));
+        }
+        let lookup = key.clone();
+        let persisted = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                store::load_attempt_by_key(db, &lookup)?.ok_or(store::D5StoreError::Unknown)
+            })
+            .await?;
+        if persisted.admission_ticket.is_some()
+            || persisted.lineage_id != opened.lineage_id.as_str()
+        {
+            return Err(RuntimeError::Unavailable(
+                "bound attempts require original-ticket recovery, not resampling",
+            ));
+        }
+        let client = self
+            .config
+            .client
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable("lineage client is not installed"))?;
+        let sampled = client
+            .ticket(TicketRequest {
+                predecessor_key: key.predecessor_key.clone(),
+                agent: key.agent.clone(),
+                incarnation: key.incarnation,
+            })
+            .await
+            .map_err(RuntimeError::Client)?;
+        let ticket = match sampled {
+            TicketResult::Issued { ticket } => ticket,
+            TicketResult::Refused { refusal } => return Err(RuntimeError::RemoteRefusal(refusal)),
+        };
+        if ticket.resolve_generation < opened.resolve_generation {
+            return Err(RuntimeError::Unavailable(
+                "ticket sample predates the reconciled fence",
+            ));
+        }
+        let record = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                store::bind_ticket_cas(db, &key, &ticket)?;
+                store::load_attempt_by_key(db, &key)?.ok_or(store::D5StoreError::Unknown)
+            })
+            .await?;
+        Ok(BoundAttempt {
+            record,
+            _permit: Arc::clone(&opened._permit),
+        })
+    }
+
+    /// Open first, discover across incarnations, and reconcile original bound
+    /// tickets before publishing fresh scope facts to the request. No boot sweep
+    /// or age-based disposal of unvisited attempts occurs here.
+    pub async fn open_and_reconcile(
+        &self,
+        request: crate::d5_protocol::ScopeRequest,
+    ) -> Result<OpenedScope, RuntimeError> {
+        use crate::d5_protocol::{ResolveRequest, ResolveResult, ScopeResult};
+        use crate::mid::d5_store::{self as store, AttemptScope, LocalAttemptOutcome};
+        let client = self
+            .config
+            .client
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable("lineage client is not installed"))?;
+        let owner = (
+            request.predecessor_key.to_string(),
+            request.agent.to_string(),
+        );
+        let gate = {
+            let mut registry = self
+                .scopes
+                .try_lock()
+                .map_err(|_| RuntimeError::Admission(AdmissionError::Saturated))?;
+            registry.retain(|_, gate| gate.strong_count() != 0);
+            if let Some(gate) = registry.get(&owner).and_then(std::sync::Weak::upgrade) {
+                ScopeAdmissionGate { inner: gate }
+            } else {
+                let gate = ScopeAdmissionGate::default();
+                registry.insert(owner.clone(), Arc::downgrade(&gate.inner));
+                gate
+            }
+        };
+        let permit = Arc::new(gate.acquire().await.map_err(RuntimeError::Admission)?);
+        let opened = client
+            .scope_open(request.clone())
+            .await
+            .map_err(RuntimeError::Client)?;
+        let (incarnation, lineage_id, mut resolve_generation) = match opened {
+            ScopeResult::Opened {
+                incarnation,
+                lineage_id,
+                resolve_generation,
+                created: _,
+            } => (incarnation, lineage_id, resolve_generation),
+            ScopeResult::Refused { refusal } => return Err(RuntimeError::RemoteRefusal(refusal)),
+        };
+        let retained_owner = request.clone();
+        let attempts = self
+            .durable(Arc::clone(&permit), move |db| {
+                store::load_owner_recovery_attempts(
+                    db,
+                    &retained_owner.predecessor_key,
+                    &retained_owner.agent,
+                )
+            })
+            .await?;
+        for attempt in &attempts {
+            let custody = attempt.sealed_receipt.is_some()
+                && attempt.outcome != LocalAttemptOutcome::Released;
+            let uncertain = attempt.outcome == LocalAttemptOutcome::Unknown;
+            if (custody || uncertain)
+                && (attempt.key.incarnation != incarnation
+                    || attempt.lineage_id != lineage_id.as_str())
+            {
+                return Err(RuntimeError::Unavailable(
+                    "opened scope conflicts with retained custody or unresolved attempt",
+                ));
+            }
+            if attempt.key.incarnation != incarnation {
+                continue;
+            }
+            if attempt
+                .admission_ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.resolve_generation > resolve_generation)
+            {
+                return Err(RuntimeError::Unavailable(
+                    "opened resolve generation regressed below retained ticket",
+                ));
+            }
+            if !uncertain {
+                continue;
+            }
+            let Some(ticket) = attempt.admission_ticket.clone() else {
+                // Persist-before-sample has no remote dispatch to resolve. Its row
+                // remains evidence; the owner fence is still read below.
+                continue;
+            };
+            let result = client
+                .resolve(ResolveRequest {
+                    predecessor_key: attempt.key.predecessor_key.clone(),
+                    agent: attempt.key.agent.clone(),
+                    incarnation: attempt.key.incarnation,
+                    attempt_id: Some(attempt.key.attempt_id.clone()),
+                    material_fingerprint: Some(attempt.key.material_fingerprint.clone()),
+                    admission_ticket: Some(ticket),
+                })
+                .await
+                .map_err(RuntimeError::Client)?;
+            let current_generation = match &result {
+                ResolveResult::Resolved {
+                    resolve_generation, ..
+                } => *resolve_generation,
+                ResolveResult::Refused { .. } => {
+                    return Err(RuntimeError::Unavailable(
+                        "bound attempt resolution is not authoritative",
+                    ))
+                }
+            };
+            let key = attempt.key.clone();
+            self.durable(Arc::clone(&permit), move |db| {
+                store::record_resolve_result(db, &key, &result)
+            })
+            .await?;
+            // Preserve a verified positive result before refusing a contradictory
+            // generation; custody writes must not be lost to an admission failure.
+            if current_generation < resolve_generation {
+                return Err(RuntimeError::Unavailable(
+                    "bound resolution generation regressed",
+                ));
+            }
+            resolve_generation = current_generation;
+        }
+        let scope = AttemptScope {
+            predecessor_key: request.predecessor_key.to_string(),
+            agent: request.agent.to_string(),
+            incarnation,
+        };
+        let result = client
+            .resolve(ResolveRequest {
+                predecessor_key: request.predecessor_key,
+                agent: request.agent,
+                incarnation,
+                attempt_id: None,
+                material_fingerprint: None,
+                admission_ticket: None,
+            })
+            .await
+            .map_err(RuntimeError::Client)?;
+        let observed_generation = match &result {
+            ResolveResult::Resolved {
+                resolve_generation: observed,
+                attempt_outcome: None,
+                ..
+            } if *observed >= resolve_generation => *observed,
+            _ => {
+                return Err(RuntimeError::Unavailable(
+                    "restart fence is not a current authenticated snapshot",
+                ))
+            }
+        };
+        let persisted_scope = scope.clone();
+        let (fence, attempts) = self
+            .durable(Arc::clone(&permit), move |db| {
+                store::record_restart_fence(db, &persisted_scope, &result)?;
+                let fence = store::load_response_fence(db, &persisted_scope)?
+                    .ok_or(store::D5StoreError::Unknown)?;
+                let attempts = store::load_recovery_attempts(db, &persisted_scope)?;
+                Ok((fence, attempts))
+            })
+            .await?;
+        Ok(OpenedScope {
+            scope,
+            lineage_id,
+            resolve_generation: observed_generation,
+            fence,
+            attempts,
+            _permit: permit,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +643,455 @@ mod tests {
         first.await.unwrap();
         last.await.unwrap();
         assert_eq!(gate.slots.available_permits(), 2);
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use crate::d5_protocol::*;
+    use crate::mid::d5_store::{self as store, *};
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use std::sync::Mutex;
+
+    struct Peer {
+        opened: ScopeResult,
+        resolves: Mutex<Vec<ResolveRequest>>,
+        bound_result: Option<ResolveResult>,
+        fence: ResolveResult,
+        ticket_probe: Mutex<Option<(Arc<crate::MidStore>, AttemptKey)>>,
+        ticket_samples: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl D5LineageClient for Peer {
+        async fn scope_open(&self, request: ScopeRequest) -> Result<ScopeResult, D5ClientError> {
+            assert_eq!(request, owner());
+            Ok(self.opened.clone())
+        }
+        async fn resolve(&self, request: ResolveRequest) -> Result<ResolveResult, D5ClientError> {
+            self.resolves.lock().unwrap().push(request.clone());
+            if request.attempt_id.is_some() {
+                self.bound_result.clone().ok_or(D5ClientError::Timeout)
+            } else {
+                Ok(self.fence.clone())
+            }
+        }
+        async fn ticket(&self, request: TicketRequest) -> Result<TicketResult, D5ClientError> {
+            let (db, key) = self
+                .ticket_probe
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("recovery must not sample tickets");
+            let persisted = store::load_attempt_by_key(&db, &key)
+                .unwrap()
+                .expect("attempt must exist before sampling");
+            assert!(persisted.admission_ticket.is_none());
+            assert_eq!(request.predecessor_key, owner().predecessor_key);
+            assert_eq!(request.agent, owner().agent);
+            assert_eq!(request.incarnation, 1);
+            self.ticket_samples.fetch_add(1, Ordering::Relaxed);
+            Ok(serde_json::from_str(r#"{"kind":"ISSUED","ticket":{"resolve_generation":0,"incarnation":1,"P":"session-fresh-0001","agent":"agent-main"}}"#).unwrap())
+        }
+        async fn prepare(&self, _: PrepareRequest) -> Result<PrepareResult, D5ClientError> {
+            panic!("recovery must not prepare")
+        }
+        async fn redeem(&self, _: RedeemRequest) -> Result<RedeemResult, D5ClientError> {
+            panic!("scope discovery must not redeem")
+        }
+        async fn release(&self, _: ReleaseRequest) -> Result<ReleaseResult, D5ClientError> {
+            panic!("scope discovery must not release")
+        }
+        async fn cancel(&self, _: CancelRequest) -> Result<CancelResult, D5ClientError> {
+            panic!("scope discovery must not cancel")
+        }
+        async fn begin(&self, _: BeginRequest) -> Result<BeginResult, D5ClientError> {
+            panic!("recovery must not upload")
+        }
+        async fn put(&self, _: PutRequest) -> Result<PutResult, D5ClientError> {
+            panic!("recovery must not upload")
+        }
+        async fn finish(&self, _: FinishRequest) -> Result<FinishResult, D5ClientError> {
+            panic!("recovery must not upload")
+        }
+    }
+
+    fn owner() -> ScopeRequest {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/9959204b6/scope-open-wire-v1.json"
+        ))
+        .unwrap();
+        let wire = fixture["exact"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "E01")
+            .unwrap()["wire"]
+            .as_str()
+            .unwrap();
+        match serde_json::from_str(wire).unwrap() {
+            crate::d5_protocol::LineageRequest::ScopeOpen { request } => request,
+            _ => panic!("independent fixture must supply scope.open"),
+        }
+    }
+
+    fn peer(created: bool) -> Peer {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/9959204b6/scope-open-wire-v1.json"
+        ))
+        .unwrap();
+        let id = if created { "E02" } else { "E03" };
+        let wire = fixture["exact"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap()["wire"]
+            .as_str()
+            .unwrap();
+        let LineageResponse::ScopeOpen { result: opened } = serde_json::from_str(wire).unwrap()
+        else {
+            panic!("scope fixture")
+        };
+        Peer {
+            opened,
+            resolves: Mutex::new(Vec::new()),
+            bound_result: None,
+            ticket_probe: Mutex::new(None),
+            ticket_samples: std::sync::atomic::AtomicUsize::new(0),
+            fence: serde_json::from_str(r#"{"kind":"RESOLVED","attempt_outcome":null,"p_fence":{"kind":"none"},"fence_generation":4,"resolve_generation":0}"#).unwrap(),
+        }
+    }
+
+    fn database() -> (tempfile::TempDir, Arc<crate::MidStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let descriptor = StorageDescriptor {
+            module_id: "thalamus".to_owned(),
+            storage_namespace: "thalamus".to_owned(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.path().join("runtime.db").to_string_lossy().into_owned(),
+            },
+        };
+        let db = Arc::new(crate::MidStore::open(&descriptor).unwrap());
+        (dir, db)
+    }
+
+    fn runtime(db: Arc<crate::MidStore>, client: Option<Arc<Peer>>) -> D5Runtime {
+        D5Runtime::new(D5Config {
+            store: db,
+            client: client.map(|peer| peer as Arc<dyn D5LineageClient>),
+            durable_jobs: DurableJobGate::new(NonZeroUsize::new(2).unwrap()),
+        })
+    }
+
+    fn unbound(db: &crate::MidStore, opened: &OpenedScope) -> D5AttemptRecord {
+        let boot = store::register_ingress_boot(db, &opened.scope, "boot-runtime-test").unwrap();
+        store::record_ingress_ownership(
+            db,
+            &IngressOwnership {
+                scope: opened.scope.clone(),
+                boot_id: boot.boot_id,
+                watermark: boot.durable_watermark,
+                sequence_seen: 1,
+                ownership_id: "owner-runtime-test".to_owned(),
+                fence_generation: opened.fence.generation,
+                acquired_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let mids = db
+            .assign_and_persist_fps(
+                &opened.scope.predecessor_key,
+                &[crate::MessageFps {
+                    content_fp: "test-content".to_owned(),
+                    identity_fp: Some("test-source".to_owned()),
+                }],
+                1,
+            )
+            .unwrap();
+        D5AttemptRecord {
+            sealed_receipt: None,
+            release_authorization: None,
+            key: AttemptKey {
+                predecessor_key: owner().predecessor_key,
+                agent: owner().agent,
+                material_fingerprint: MaterialFingerprint {
+                    digest: Digest::from_hash(&<sha2::Sha256 as sha2::Digest>::digest(
+                        b"independent recovery setup, not source normalization",
+                    )),
+                    normalization_version: 1,
+                    excluded_additions: vec![],
+                },
+                attempt_id: AttemptId::new("original-attempt").unwrap(),
+                incarnation: opened.scope.incarnation,
+            },
+            lineage_id: opened.lineage_id.to_string(),
+            ingress_ownership_id: "owner-runtime-test".to_owned(),
+            allocation: PositionalAllocation {
+                allocation_id: "original-allocation".to_owned(),
+                messages: vec![PositionalIdentity {
+                    source_position: 0,
+                    mid: mids[0].mid.clone(),
+                    ordinal: mids[0].ordinal,
+                    source_digest: "test-source".to_owned(),
+                }],
+                reservation_start: None,
+            },
+            admission_ticket: None,
+            receipt_id: None,
+            outcome: LocalAttemptOutcome::Unknown,
+            attempt_outcome: None,
+            redeemed_edge: None,
+            outstanding_carry: None,
+            aliases: vec![],
+            may_have_replied: false,
+            send_state: SendState::Open,
+            alias_open: true,
+            fence_generation: opened.fence.generation,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_scope_open_created_is_diagnostic_and_fence_is_durable() {
+        for created in [false, true] {
+            let (_dir, db) = database();
+            let client = Arc::new(peer(created));
+            let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+            let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+            assert_eq!(opened.scope.incarnation, 1);
+            assert_eq!(
+                opened.lineage_id.as_str(),
+                "30000000-0000-4000-8000-000000000001"
+            );
+            assert_eq!(opened.fence.p_fence, Some(PFence::None));
+            assert!(opened.attempts.is_empty());
+            let requests = client.resolves.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].predecessor_key, owner().predecessor_key);
+            assert_eq!(requests[0].agent, owner().agent);
+            assert_eq!(requests[0].incarnation, 1);
+            assert!(requests[0].attempt_id.is_none());
+            assert!(requests[0].admission_ticket.is_none());
+            assert_eq!(
+                store::current_fence_generation(&db, &opened.scope).unwrap(),
+                4
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_scope_job_retains_owner_after_caller_drop() {
+        let (_dir, db) = database();
+        let runtime = runtime(db, Some(Arc::new(peer(true))));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let mut job = Box::pin(runtime.durable(Arc::clone(&opened._permit), move |_| {
+            started_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            Ok(())
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(job.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        started_rx.await.unwrap();
+        drop(job);
+        drop(opened);
+        let mut next = Box::pin(runtime.open_and_reconcile(owner()));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(next.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(matches!(
+            runtime.open_and_reconcile(owner()).await,
+            Err(RuntimeError::Admission(AdmissionError::Saturated))
+        ));
+        finish_tx.send(()).unwrap();
+        assert!(next.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn d5_scope_missing_client_creates_no_authority() {
+        let (_dir, db) = database();
+        let runtime = runtime(Arc::clone(&db), None);
+        assert!(matches!(
+            runtime.open_and_reconcile(owner()).await,
+            Err(RuntimeError::Unavailable(_))
+        ));
+        assert!(
+            store::load_owner_recovery_attempts(&db, &owner().predecessor_key, &owner().agent)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_ticket_sampling_requires_durable_attempt_and_cas_before_return() {
+        let (_dir, db) = database();
+        let client = Arc::new(peer(true));
+        let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        let proposal = unbound(&db, &opened);
+        *client.ticket_probe.lock().unwrap() = Some((Arc::clone(&db), proposal.key.clone()));
+        assert!(runtime
+            .sample_and_bind(&opened, proposal.key.clone())
+            .await
+            .is_err());
+        assert_eq!(client.ticket_samples.load(Ordering::Relaxed), 0);
+        let persisted = runtime.persist_attempt(&opened, proposal).await.unwrap();
+        let bound = runtime
+            .sample_and_bind(&opened, persisted.key.clone())
+            .await
+            .unwrap();
+        let ticket = bound
+            .record()
+            .admission_ticket
+            .as_ref()
+            .expect("dispatch token must contain the durable original ticket");
+        assert_eq!(ticket.resolve_generation, 0);
+        assert_eq!(
+            store::load_attempt_by_key(&db, &persisted.key)
+                .unwrap()
+                .unwrap()
+                .admission_ticket
+                .as_ref(),
+            Some(ticket)
+        );
+        assert!(runtime
+            .sample_and_bind(&opened, persisted.key.clone())
+            .await
+            .is_err());
+        assert_eq!(client.ticket_samples.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn d5_scope_unbound_attempt_is_retained_without_resolving_or_sampling() {
+        let (_dir, db) = database();
+        let client = Arc::new(peer(true));
+        let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        let attempt = runtime
+            .persist_attempt(&opened, unbound(&db, &opened))
+            .await
+            .unwrap();
+        drop(opened);
+        client.resolves.lock().unwrap().clear();
+        let reopened = runtime.open_and_reconcile(owner()).await.unwrap();
+        assert_eq!(reopened.attempts.len(), 1);
+        assert_eq!(reopened.attempts[0], attempt);
+        assert_eq!(client.resolves.lock().unwrap().len(), 1);
+        assert!(client.resolves.lock().unwrap()[0].attempt_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn d5_scope_recovery_timeout_keeps_original_ticket_and_attempt() {
+        let (_dir, db) = database();
+        let client = Arc::new(peer(true));
+        let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        let attempt = runtime
+            .persist_attempt(&opened, unbound(&db, &opened))
+            .await
+            .unwrap();
+        let ticket = AdmissionTicket {
+            predecessor_key: attempt.key.predecessor_key.clone(),
+            agent: attempt.key.agent.clone(),
+            incarnation: attempt.key.incarnation,
+            resolve_generation: 0,
+        };
+        store::bind_ticket_cas(&db, &attempt.key, &ticket).unwrap();
+        let before = store::load_attempt_by_key(&db, &attempt.key).unwrap();
+        drop(opened);
+        client.resolves.lock().unwrap().clear();
+        assert!(matches!(
+            runtime.open_and_reconcile(owner()).await,
+            Err(RuntimeError::Client(D5ClientError::Timeout))
+        ));
+        let calls = client.resolves.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].attempt_id.as_ref(), Some(&attempt.key.attempt_id));
+        assert_eq!(
+            calls[0].material_fingerprint.as_ref(),
+            Some(&attempt.key.material_fingerprint)
+        );
+        assert_eq!(calls[0].admission_ticket.as_ref(), Some(&ticket));
+        assert_eq!(
+            store::load_attempt_by_key(&db, &attempt.key).unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_scope_bound_resolution_persists_before_fresh_admission() {
+        let (_dir, db) = database();
+        let initial = runtime(Arc::clone(&db), Some(Arc::new(peer(true))));
+        let opened = initial.open_and_reconcile(owner()).await.unwrap();
+        let attempt = initial
+            .persist_attempt(&opened, unbound(&db, &opened))
+            .await
+            .unwrap();
+        let ticket = AdmissionTicket {
+            predecessor_key: attempt.key.predecessor_key.clone(),
+            agent: attempt.key.agent.clone(),
+            incarnation: attempt.key.incarnation,
+            resolve_generation: 0,
+        };
+        store::bind_ticket_cas(&db, &attempt.key, &ticket).unwrap();
+        drop(opened);
+        let mut resolving = peer(false);
+        resolving.bound_result = Some(serde_json::from_str(r#"{"kind":"RESOLVED","attempt_outcome":{"kind":"REFUSED","refusal":{"reason":"resolved_absent","receipt_id":null,"details":{"kind":"none"}},"negative":{"kind":"generation_fence","incarnation":1,"invalidated_ticket_generation":0,"fenced_by":1}},"p_fence":{"kind":"none"},"fence_generation":5,"resolve_generation":1}"#).unwrap());
+        resolving.fence = serde_json::from_str(r#"{"kind":"RESOLVED","attempt_outcome":null,"p_fence":{"kind":"none"},"fence_generation":5,"resolve_generation":1}"#).unwrap();
+        let client = Arc::new(resolving);
+        let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        assert_eq!(opened.resolve_generation, 1);
+        assert_eq!(opened.fence.generation, 5);
+        assert_eq!(opened.attempts[0].outcome, LocalAttemptOutcome::Refused);
+        assert_eq!(opened.attempts[0].admission_ticket.as_ref(), Some(&ticket));
+        let calls = client.resolves.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].attempt_id.as_ref(), Some(&attempt.key.attempt_id));
+        assert!(calls[1].attempt_id.is_none());
+        assert_eq!(
+            store::load_attempt_by_key(&db, &attempt.key)
+                .unwrap()
+                .unwrap()
+                .outcome,
+            LocalAttemptOutcome::Refused
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_scope_recreation_cannot_hide_unresolved_older_incarnation() {
+        let (_dir, db) = database();
+        let initial = runtime(Arc::clone(&db), Some(Arc::new(peer(true))));
+        let opened = initial.open_and_reconcile(owner()).await.unwrap();
+        let attempt = initial
+            .persist_attempt(&opened, unbound(&db, &opened))
+            .await
+            .unwrap();
+        drop(opened);
+        let mut recreated = peer(true);
+        if let ScopeResult::Opened { incarnation, .. } = &mut recreated.opened {
+            *incarnation = 2;
+        }
+        let recreated = Arc::new(recreated);
+        let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&recreated)));
+        assert!(matches!(
+            runtime.open_and_reconcile(owner()).await,
+            Err(RuntimeError::Unavailable(_))
+        ));
+        assert_eq!(
+            store::load_attempt_by_key(&db, &attempt.key).unwrap(),
+            Some(attempt)
+        );
+        assert!(recreated.resolves.lock().unwrap().is_empty());
     }
 }
