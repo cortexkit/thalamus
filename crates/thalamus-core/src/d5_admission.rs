@@ -216,6 +216,8 @@ impl BoundAttempt {
 /// when no active or pending request retains that exact owner gate.
 pub struct D5Runtime {
     config: D5Config,
+    #[cfg(test)]
+    binding_cut: Option<Arc<BindingCut>>,
     scopes: tokio::sync::Mutex<
         std::collections::HashMap<(String, String), std::sync::Weak<ScopeState>>,
     >,
@@ -229,6 +231,7 @@ pub struct OpenedScope {
     pub resolve_generation: u64,
     pub fence: crate::mid::d5_store::ResponseFence,
     pub attempts: Vec<crate::mid::d5_store::D5AttemptRecord>,
+    sampling: Arc<Semaphore>,
     _permit: Arc<ScopePermit>,
 }
 
@@ -236,6 +239,8 @@ impl D5Runtime {
     pub fn new(config: D5Config) -> Self {
         Self {
             config,
+            #[cfg(test)]
+            binding_cut: None,
             scopes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -308,9 +313,19 @@ impl D5Runtime {
         if AttemptScope::from_key(&key) != opened.scope {
             return Err(RuntimeError::Unavailable("sampling scope mismatch"));
         }
+        // The store deliberately accepts identical CAS replay. Fresh dispatch
+        // ownership therefore spans the lookup, stateless sample and binding job,
+        // rather than treating a successful idempotent CAS as a new grant.
+        let sampling = Arc::new(
+            Arc::clone(&opened.sampling)
+                .try_acquire_owned()
+                .map_err(|_| RuntimeError::Admission(AdmissionError::Saturated))?,
+        );
+        let lookup_ownership = Arc::clone(&sampling);
         let lookup = key.clone();
         let persisted = self
             .durable(Arc::clone(&opened._permit), move |db| {
+                let _sampling = lookup_ownership;
                 store::load_attempt_by_key(db, &lookup)?.ok_or(store::D5StoreError::Unknown)
             })
             .await?;
@@ -343,8 +358,17 @@ impl D5Runtime {
                 "ticket sample predates the reconciled fence",
             ));
         }
+        #[cfg(test)]
+        let binding_cut = self.binding_cut.clone();
         let record = self
             .durable(Arc::clone(&opened._permit), move |db| {
+                // Ownership belongs to the submitted job, including while queued.
+                // Dropping its caller cannot admit another sampler before this ends.
+                let _sampling = sampling;
+                #[cfg(test)]
+                if let Some(cut) = binding_cut {
+                    cut.pause();
+                }
                 store::bind_ticket_cas(db, &key, &ticket)?;
                 store::load_attempt_by_key(db, &key)?.ok_or(store::D5StoreError::Unknown)
             })
@@ -522,8 +546,24 @@ impl D5Runtime {
             resolve_generation: observed_generation,
             fence,
             attempts,
+            sampling: Arc::new(Semaphore::new(1)),
             _permit: permit,
         })
+    }
+}
+
+#[cfg(test)]
+struct BindingCut {
+    entered: Semaphore,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl BindingCut {
+    fn pause(&self) {
+        self.entered.add_permits(1);
+        // Channel closure also releases the worker if its test assertion fails.
+        let _ = self.release.lock().unwrap().recv();
     }
 }
 
@@ -661,6 +701,21 @@ mod runtime_tests {
         fence: ResolveResult,
         ticket_probe: Mutex<Option<(Arc<crate::MidStore>, AttemptKey)>>,
         ticket_samples: std::sync::atomic::AtomicUsize,
+        ticket_pause: Option<Arc<TicketPause>>,
+    }
+
+    struct TicketPause {
+        entered: Semaphore,
+        release: Semaphore,
+    }
+
+    impl TicketPause {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Semaphore::new(0),
+                release: Semaphore::new(0),
+            })
+        }
     }
 
     #[async_trait::async_trait]
@@ -692,6 +747,10 @@ mod runtime_tests {
             assert_eq!(request.agent, owner().agent);
             assert_eq!(request.incarnation, 1);
             self.ticket_samples.fetch_add(1, Ordering::Relaxed);
+            if let Some(pause) = &self.ticket_pause {
+                pause.entered.add_permits(1);
+                pause.release.acquire().await.unwrap().forget();
+            }
             Ok(serde_json::from_str(r#"{"kind":"ISSUED","ticket":{"resolve_generation":0,"incarnation":1,"P":"session-fresh-0001","agent":"agent-main"}}"#).unwrap())
         }
         async fn prepare(&self, _: PrepareRequest) -> Result<PrepareResult, D5ClientError> {
@@ -760,6 +819,7 @@ mod runtime_tests {
             bound_result: None,
             ticket_probe: Mutex::new(None),
             ticket_samples: std::sync::atomic::AtomicUsize::new(0),
+            ticket_pause: None,
             fence: serde_json::from_str(r#"{"kind":"RESOLVED","attempt_outcome":null,"p_fence":{"kind":"none"},"fence_generation":4,"resolve_generation":0}"#).unwrap(),
         }
     }
@@ -853,6 +913,154 @@ mod runtime_tests {
             created_at_ms: 1,
             updated_at_ms: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn d5_concurrent_sampling_issues_one_fresh_dispatch_token() {
+        let (_dir, db) = database();
+        let pause = TicketPause::new();
+        let mut configured = peer(true);
+        configured.ticket_pause = Some(Arc::clone(&pause));
+        let client = Arc::new(configured);
+        let runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        let proposal = unbound(&db, &opened);
+        *client.ticket_probe.lock().unwrap() = Some((Arc::clone(&db), proposal.key.clone()));
+        let persisted = runtime.persist_attempt(&opened, proposal).await.unwrap();
+        let mut first = Box::pin(runtime.sample_and_bind(&opened, persisted.key.clone()));
+        tokio::select! {
+            _ = &mut first => panic!("first sampler must pause inside ticket"),
+            entered = pause.entered.acquire() => entered.unwrap().forget(),
+        }
+        let mut second = Box::pin(runtime.sample_and_bind(&opened, persisted.key.clone()));
+        // A broken ownership gate lets both callers reach the stateless peer. Do
+        // not require a two-party barrier that deadlocks the correctly rejected call.
+        let second_result = tokio::select! {
+            result = &mut second => Some(result),
+            entered = pause.entered.acquire() => { entered.unwrap().forget(); None },
+        };
+        pause.release.add_permits(2);
+        let first_result = first.await;
+        let second_result = match second_result {
+            Some(result) => result,
+            None => second.await,
+        };
+        let issued = usize::from(first_result.is_ok()) + usize::from(second_result.is_ok());
+        assert_eq!(
+            issued, 1,
+            "one original attempt must not yield two fresh dispatch tokens"
+        );
+        assert!(matches!(
+            second_result,
+            Err(RuntimeError::Admission(AdmissionError::Saturated))
+        ));
+        assert_eq!(client.ticket_samples.load(Ordering::Relaxed), 1);
+        assert!(store::load_attempt_by_key(&db, &persisted.key)
+            .unwrap()
+            .unwrap()
+            .admission_ticket
+            .is_some());
+    }
+
+    async fn cancelled_binding_retains_sampling_ownership(queued: bool) {
+        use std::future::Future;
+        use std::task::Poll;
+        let (_dir, db) = database();
+        let pause = TicketPause::new();
+        let mut configured = peer(true);
+        configured.ticket_pause = Some(Arc::clone(&pause));
+        let client = Arc::new(configured);
+        let (release_binding, binding_receiver) = std::sync::mpsc::channel();
+        let cut = Arc::new(BindingCut {
+            entered: Semaphore::new(0),
+            release: Mutex::new(binding_receiver),
+        });
+        let mut runtime = runtime(Arc::clone(&db), Some(Arc::clone(&client)));
+        runtime.binding_cut = Some(Arc::clone(&cut));
+        let opened = runtime.open_and_reconcile(owner()).await.unwrap();
+        let proposal = unbound(&db, &opened);
+        *client.ticket_probe.lock().unwrap() = Some((Arc::clone(&db), proposal.key.clone()));
+        let persisted = runtime.persist_attempt(&opened, proposal).await.unwrap();
+        let mut first = Box::pin(runtime.sample_and_bind(&opened, persisted.key.clone()));
+        tokio::select! {
+            _ = &mut first => panic!("sampler must pause before binding"),
+            entered = pause.entered.acquire() => entered.unwrap().forget(),
+        }
+        let blocker = if queued {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release, receiver) = std::sync::mpsc::channel();
+            let handle = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = receiver.recv();
+            });
+            started_rx.await.unwrap();
+            Some((release, handle))
+        } else {
+            None
+        };
+        pause.release.add_permits(1);
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // The caller has submitted the real CAS job. In the queued variant the
+        // sole blocking worker is occupied, so the closure cannot have started.
+        assert_eq!(runtime.config.durable_jobs.slots.available_permits(), 1);
+        if queued {
+            assert_eq!(cut.entered.available_permits(), 0);
+        } else {
+            cut.entered.acquire().await.unwrap().forget();
+        }
+        drop(first);
+        assert!(store::load_attempt_by_key(&db, &persisted.key)
+            .unwrap()
+            .unwrap()
+            .admission_ticket
+            .is_none());
+        let mut retry = Box::pin(runtime.sample_and_bind(&opened, persisted.key.clone()));
+        std::future::poll_fn(|cx| {
+            assert!(matches!(retry.as_mut().poll(cx), Poll::Ready(Err(RuntimeError::Admission(AdmissionError::Saturated)))), "cancelled caller must not release a queued or running binding job's sampling ownership");
+            Poll::Ready(())
+        }).await;
+        drop(retry);
+        assert_eq!(client.ticket_samples.load(Ordering::Relaxed), 1);
+        if let Some((release, handle)) = blocker {
+            release.send(()).unwrap();
+            handle.await.unwrap();
+            cut.entered.acquire().await.unwrap().forget();
+        }
+        release_binding.send(()).unwrap();
+        let completed = Arc::clone(&runtime.config.durable_jobs.slots)
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        drop(completed);
+        assert!(store::load_attempt_by_key(&db, &persisted.key)
+            .unwrap()
+            .unwrap()
+            .admission_ticket
+            .is_some());
+        assert!(matches!(
+            runtime.sample_and_bind(&opened, persisted.key).await,
+            Err(RuntimeError::Unavailable(_))
+        ));
+        assert_eq!(client.ticket_samples.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn d5_cancelled_running_cas_retains_sampling_ownership() {
+        cancelled_binding_retains_sampling_ownership(false).await;
+    }
+
+    #[test]
+    fn d5_cancelled_queued_cas_retains_sampling_ownership() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(cancelled_binding_retains_sampling_ownership(true));
     }
 
     #[tokio::test]
