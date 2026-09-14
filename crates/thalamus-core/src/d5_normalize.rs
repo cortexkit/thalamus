@@ -5,7 +5,7 @@
 //! decoder-opaque bytes cannot be silently changed before material is sealed.
 
 use crate::d5_protocol::{
-    hex, push_bytes, push_option, push_text, push_u32, push_u64, BlockIdentity, BlockKind,
+    push_bytes, push_option, push_text, push_u32, push_u64, BlockIdentity, BlockKind, Digest,
     MaterialFingerprint, NormalizedBlock, NormalizedEndpoint, NormalizedMessage, NormalizedToolArc,
     ProvenanceTag, Role,
 };
@@ -618,7 +618,7 @@ pub fn compute_material_fingerprint(
     let payload = material_fingerprint_ce1(normalization_version, excluded_additions, messages);
     let preimage = crate::d5_protocol::domain_preimage("mc.d5.F.v1", 1, &payload);
     MaterialFingerprint {
-        digest: hex(&Sha256::digest(preimage)),
+        digest: Digest::from_hash(&Sha256::digest(preimage)),
         normalization_version,
         excluded_additions: excluded_additions.to_vec(),
     }

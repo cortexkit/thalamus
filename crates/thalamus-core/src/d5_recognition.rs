@@ -5,8 +5,8 @@
 //! evidence from marker presence.
 
 use crate::d5_protocol::{
-    hex, BlockIdentity, BlockKind, ObservedMarker, RecognitionIdentity, RecognitionObservation,
-    Role, ScanSource,
+    BlockIdentity, BlockKind, Digest, Mid, ObservedMarker, OwnershipId, ReceiptId,
+    RecognitionIdentity, RecognitionObservation, RecognitionToken, Role, ScanSource,
 };
 use crate::mid::AssignedMid;
 use serde_json::Value;
@@ -29,7 +29,7 @@ pub enum ReceiptScanOutcome {
 pub struct ReceiptScan {
     pub outcome: ReceiptScanOutcome,
     pub scanned_identity: Option<BlockIdentity>,
-    pub scanned_bytes_sha256: Option<String>,
+    pub scanned_bytes_sha256: Option<Digest>,
     pub scanned_role: Option<Role>,
     pub scanned_kind: Option<BlockKind>,
     pub native_user_index: Option<u64>,
@@ -41,7 +41,7 @@ impl ReceiptScan {
     pub fn into_observation(
         self,
         may_have_replied: bool,
-        ack: Option<String>,
+        ack: Option<OwnershipId>,
     ) -> RecognitionObservation {
         RecognitionObservation {
             scanned_identity: self.scanned_identity,
@@ -108,7 +108,7 @@ pub fn scan_receipt_markers(messages: &[Value], assigned: &[AssignedMid]) -> Rec
     let identity = assigned
         .get(message_position)
         .map(|assigned| BlockIdentity {
-            mid: assigned.mid.clone(),
+            mid: Mid::new(assigned.mid.clone()).expect("assigned MIDs are nonempty"),
             index: selected.block_index,
             ordinal: assigned.ordinal,
         });
@@ -141,7 +141,7 @@ pub fn scan_receipt_markers(messages: &[Value], assigned: &[AssignedMid]) -> Rec
     ReceiptScan {
         outcome,
         scanned_identity: identity,
-        scanned_bytes_sha256: Some(hex(&Sha256::digest(selected.text.as_bytes()))),
+        scanned_bytes_sha256: Some(Digest::from_hash(&Sha256::digest(selected.text.as_bytes()))),
         scanned_role: Some(Role::User),
         scanned_kind: Some(BlockKind::Text),
         native_user_index: Some(0),
@@ -197,7 +197,10 @@ fn markers_in_text(text: &str) -> Vec<ObservedMarker> {
             let end = start
                 .saturating_add(MARKER_BYTES_WITH_LEADING_SPACE)
                 .min(bytes.len());
-            if end - start == MARKER_BYTES_WITH_LEADING_SPACE {
+            let token_continues = bytes
+                .get(end)
+                .is_some_and(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'));
+            if end - start == MARKER_BYTES_WITH_LEADING_SPACE && !token_continues {
                 if let Some(identity) = parse_valid_marker(&text[start..end]) {
                     markers.push(ObservedMarker::Valid { identity });
                     cursor = end;
@@ -205,9 +208,10 @@ fn markers_in_text(text: &str) -> Vec<ObservedMarker> {
                 }
             }
         }
-        let end = prefix.saturating_add(64).min(bytes.len());
+        let malformed_start = marker_start.unwrap_or(prefix);
+        let end = malformed_start.saturating_add(64).min(bytes.len());
         markers.push(ObservedMarker::Malformed {
-            token_prefix: String::from_utf8_lossy(&bytes[prefix..end]).into_owned(),
+            token_prefix: String::from_utf8_lossy(&bytes[malformed_start..end]).into_owned(),
         });
         cursor = prefix + MARKER_PREFIX.len();
     }
@@ -228,8 +232,8 @@ fn parse_valid_marker(marker: &str) -> Option<RecognitionIdentity> {
         return None;
     }
     Some(RecognitionIdentity {
-        receipt_id: receipt_id.to_owned(),
-        recognition_token: token.to_owned(),
+        receipt_id: ReceiptId::new(receipt_id).ok()?,
+        recognition_token: RecognitionToken::new(token).ok()?,
     })
 }
 
@@ -301,7 +305,7 @@ mod tests {
         ];
         let scan = scan_receipt_markers(&messages, &assigned(2));
         assert_eq!(scan.native_user_index, Some(0));
-        assert_eq!(scan.scanned_identity.unwrap().mid, "ccm-1");
+        assert_eq!(scan.scanned_identity.unwrap().mid.as_str(), "ccm-1");
     }
 
     #[test]
@@ -314,7 +318,7 @@ mod tests {
         let scan = scan_receipt_markers(&messages, &assigned(3));
         assert_eq!(scan.outcome, ReceiptScanOutcome::NoMarker);
         assert!(scan.observed_markers.is_empty());
-        assert_eq!(scan.scanned_identity.unwrap().mid, "ccm-0");
+        assert_eq!(scan.scanned_identity.unwrap().mid.as_str(), "ccm-0");
     }
 
     #[test]
@@ -375,12 +379,43 @@ mod tests {
         let ObservedMarker::Valid { identity } = &scan.observed_markers[0] else {
             panic!("foreign marker must still be truthfully reported as valid");
         };
-        assert_ne!(identity.receipt_id, "12345678-1234-4abc-8def-123456789abc");
+        assert_ne!(
+            identity.receipt_id.as_str(),
+            "12345678-1234-4abc-8def-123456789abc"
+        );
         let observed_digest = scan.scanned_bytes_sha256.clone().unwrap();
-        assert_ne!(observed_digest, hex(&Sha256::digest(b"tampered")));
+        assert_ne!(
+            observed_digest,
+            Digest::from_hash(&Sha256::digest(b"tampered"))
+        );
         let observation = scan.into_observation(false, None);
         assert!(!observation.may_have_replied);
         assert!(observation.ack.is_none());
+    }
+
+    #[test]
+    fn d5_marker_scan_overlong_token_is_malformed() {
+        let messages = vec![json!({
+            "role":"user",
+            "content":format!("continued{MARKER}b")
+        })];
+        let scan = scan_receipt_markers(&messages, &assigned(1));
+        assert_eq!(scan.outcome, ReceiptScanOutcome::MalformedMarker);
+        assert!(matches!(
+            &scan.observed_markers[0],
+            ObservedMarker::Malformed { token_prefix } if token_prefix.len() == 64
+        ));
+    }
+
+    #[test]
+    fn d5_marker_scan_digest_matches_pinned_r16_vector() {
+        let messages = vec![json!({"role":"user","content":"ordinary successor text"})];
+        let scan = scan_receipt_markers(&messages, &assigned(1));
+        assert_eq!(
+            scan.scanned_bytes_sha256.unwrap(),
+            Digest::new("b5e985fc72446c6d4822c80b4f3c2f133cf0a1bf61a8a771cc0d996dbfc8b81b")
+                .unwrap()
+        );
     }
 
     #[test]
