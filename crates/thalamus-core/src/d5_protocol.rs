@@ -2175,6 +2175,15 @@ impl fmt::Display for D5ClientError {
 
 impl std::error::Error for D5ClientError {}
 
+/// Request MC-owned scope facts without supplying lifecycle authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeRequest {
+    #[serde(rename = "P")]
+    pub predecessor_key: SessionKey,
+    pub agent: AgentId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketRequest {
@@ -2297,6 +2306,51 @@ pub struct UploadRef {
     pub total_bytes: ByteCount,
 }
 
+/// Authenticated scope facts. `created` is diagnostic, never admission authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum ScopeResult {
+    #[serde(rename = "OPENED")]
+    Opened {
+        incarnation: Incarnation,
+        lineage_id: LineageId,
+        resolve_generation: ResolveGeneration,
+        created: bool,
+    },
+    #[serde(rename = "REFUSED")]
+    Refused {
+        #[serde(
+            deserialize_with = "deserialize_scope_refusal",
+            serialize_with = "serialize_scope_refusal"
+        )]
+        refusal: Refusal,
+    },
+}
+
+fn deserialize_scope_refusal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Refusal, D::Error> {
+    let refusal = Refusal::deserialize(deserializer)?;
+    if refusal.reason != RefusalReason::InvalidArguments {
+        return Err(serde::de::Error::custom(
+            "scope.open refusal must be invalid_arguments",
+        ));
+    }
+    Ok(refusal)
+}
+
+fn serialize_scope_refusal<S: serde::Serializer>(
+    refusal: &Refusal,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if refusal.reason != RefusalReason::InvalidArguments {
+        return Err(serde::ser::Error::custom(
+            "scope.open refusal must be invalid_arguments",
+        ));
+    }
+    refusal.serialize(serializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum TicketResult {
@@ -2361,6 +2415,11 @@ pub enum CancelResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum LineageRequest {
+    #[serde(rename = "scope.open")]
+    ScopeOpen {
+        #[serde(flatten)]
+        request: ScopeRequest,
+    },
     Ticket {
         #[serde(flatten)]
         request: TicketRequest,
@@ -2402,20 +2461,43 @@ pub enum LineageRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum LineageResponse {
-    Ticket { result: TicketResult },
-    Prepare { result: PrepareResult },
-    Resolve { result: ResolveResult },
-    Redeem { result: RedeemResult },
-    Release { result: ReleaseResult },
-    Cancel { result: CancelResult },
-    Begin { result: BeginResult },
-    Put { result: PutResult },
-    Finish { result: FinishResult },
+    #[serde(rename = "scope.open")]
+    ScopeOpen {
+        result: ScopeResult,
+    },
+    Ticket {
+        result: TicketResult,
+    },
+    Prepare {
+        result: PrepareResult,
+    },
+    Resolve {
+        result: ResolveResult,
+    },
+    Redeem {
+        result: RedeemResult,
+    },
+    Release {
+        result: ReleaseResult,
+    },
+    Cancel {
+        result: CancelResult,
+    },
+    Begin {
+        result: BeginResult,
+    },
+    Put {
+        result: PutResult,
+    },
+    Finish {
+        result: FinishResult,
+    },
 }
 
-/// Production dependency boundary for the nine normative peer operations.
+/// Production dependency boundary for scope bootstrap and the nine lifecycle operations.
 #[async_trait]
 pub trait D5LineageClient: Send + Sync {
+    async fn scope_open(&self, request: ScopeRequest) -> Result<ScopeResult, D5ClientError>;
     async fn ticket(&self, request: TicketRequest) -> Result<TicketResult, D5ClientError>;
     async fn prepare(&self, request: PrepareRequest) -> Result<PrepareResult, D5ClientError>;
     async fn resolve(&self, request: ResolveRequest) -> Result<ResolveResult, D5ClientError>;
@@ -2440,6 +2522,9 @@ mod tests {
 
     #[async_trait]
     impl D5LineageClient for RefusingClient {
+        async fn scope_open(&self, _: ScopeRequest) -> Result<ScopeResult, D5ClientError> {
+            unavailable()
+        }
         async fn ticket(&self, _: TicketRequest) -> Result<TicketResult, D5ClientError> {
             unavailable()
         }
@@ -3041,5 +3126,166 @@ mod timestamp_digit_tests {
             };
             assert!(serde_json::to_value(value).is_err(), "emitted {timestamp}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn scope_open_matches_all_independently_authored_wire_payloads() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/9959204b6/scope-open-wire-v1.json"
+        ))
+        .unwrap();
+        let exact = fixtures["exact"].as_array().unwrap();
+        let refusals = fixtures["refusals"].as_array().unwrap();
+        assert_eq!(exact.len(), 4);
+        assert_eq!(refusals.len(), 18);
+        for item in exact {
+            let wire = item["wire"].as_str().unwrap();
+            let encoded = if item["kind"] == "request" {
+                serde_json::to_string(&serde_json::from_str::<LineageRequest>(wire).unwrap())
+                    .unwrap()
+            } else {
+                serde_json::to_string(&serde_json::from_str::<LineageResponse>(wire).unwrap())
+                    .unwrap()
+            };
+            assert_eq!(encoded, wire, "{}", item["id"]);
+        }
+        for item in refusals {
+            assert!(
+                serde_json::from_str::<LineageRequest>(item["request"].as_str().unwrap()).is_err(),
+                "{}",
+                item["id"]
+            );
+            let wire = item["response"].as_str().unwrap();
+            let response = serde_json::from_str::<LineageResponse>(wire).unwrap();
+            assert_eq!(
+                serde_json::to_string(&response).unwrap(),
+                wire,
+                "{}",
+                item["id"]
+            );
+        }
+    }
+
+    #[test]
+    fn scope_wire_view_preserves_original_payload_bytes() {
+        let original = include_bytes!(
+            "../../../docs/contracts/d5-preservation/9959204b6/scope-open-vectors-v1.json"
+        );
+        let view: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/9959204b6/scope-open-wire-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            view["source_sha256"].as_str().unwrap(),
+            format!("{:x}", Sha256::digest(original))
+        );
+        let source: serde_json::Value = serde_json::from_slice(original).unwrap();
+        assert_eq!(
+            source["exact_encodings"].as_array().unwrap().len(),
+            view["exact"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            source["refusal_vectors"].as_array().unwrap().len(),
+            view["refusals"].as_array().unwrap().len()
+        );
+        for (source, view) in source["exact_encodings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(view["exact"].as_array().unwrap())
+        {
+            assert_eq!(source["id"], view["id"]);
+            let bytes: WireBytes = serde_json::from_value(source["bytes_base64"].clone()).unwrap();
+            assert_eq!(bytes.0, view["wire"].as_str().unwrap().as_bytes());
+        }
+        for (source, view) in source["refusal_vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(view["refusals"].as_array().unwrap())
+        {
+            assert_eq!(source["id"], view["id"]);
+            for (encoded, decoded) in [
+                ("request_bytes_base64", "request"),
+                ("expected_bytes_base64", "response"),
+            ] {
+                let bytes: WireBytes = serde_json::from_value(source[encoded].clone()).unwrap();
+                assert_eq!(bytes.0, view[decoded].as_str().unwrap().as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn scope_open_request_and_opened_results_match_owner_literals() {
+        let request = br#"{"op":"scope.open","P":"session-fresh-0001","agent":"agent-main"}"#;
+        let decoded: LineageRequest = serde_json::from_slice(request).unwrap();
+        assert!(
+            matches!(&decoded, LineageRequest::ScopeOpen { request } if request.predecessor_key.as_str() == "session-fresh-0001")
+        );
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), request);
+        for literal in [
+            r#"{"scope.open":{"result":{"kind":"OPENED","incarnation":1,"lineage_id":"30000000-0000-4000-8000-000000000001","resolve_generation":0,"created":true}}}"#,
+            r#"{"scope.open":{"result":{"kind":"OPENED","incarnation":1,"lineage_id":"30000000-0000-4000-8000-000000000001","resolve_generation":0,"created":false}}}"#,
+        ] {
+            let response: LineageResponse = serde_json::from_str(literal).unwrap();
+            assert_eq!(serde_json::to_string(&response).unwrap(), literal);
+        }
+    }
+
+    #[test]
+    fn scope_open_does_not_accept_caller_supplied_authority_or_unknown_fields() {
+        for extra in [
+            "incarnation",
+            "lineage_id",
+            "resolve_generation",
+            "created",
+            "args",
+        ] {
+            let mut value = serde_json::json!({"op":"scope.open","P":"session-fresh-0001","agent":"agent-main"});
+            value[extra] = serde_json::json!(1);
+            assert!(
+                serde_json::from_value::<LineageRequest>(value).is_err(),
+                "accepted {extra}"
+            );
+        }
+        for field in ["P", "agent"] {
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!(""),
+                serde_json::json!(false),
+                serde_json::json!(1),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let mut value = serde_json::json!({"op":"scope.open","P":"session-fresh-0001","agent":"agent-main"});
+                value[field] = invalid;
+                assert!(serde_json::from_value::<LineageRequest>(value).is_err());
+            }
+            let mut value = serde_json::json!({"op":"scope.open","P":"session-fresh-0001","agent":"agent-main"});
+            value.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<LineageRequest>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn scope_refusal_retains_shared_dto_null_and_rejects_other_reasons() {
+        let literal = r#"{"scope.open":{"result":{"kind":"REFUSED","refusal":{"reason":"invalid_arguments","receipt_id":null,"details":{"kind":"field","field":"P","reason":"required field is missing"}}}}}"#;
+        let mut response: LineageResponse = serde_json::from_str(literal).unwrap();
+        assert_eq!(serde_json::to_string(&response).unwrap(), literal);
+        let LineageResponse::ScopeOpen {
+            result: ScopeResult::Refused { refusal },
+        } = &mut response
+        else {
+            panic!("wrong result");
+        };
+        refusal.reason = RefusalReason::StaleIncarnation;
+        assert!(serde_json::to_string(&response).is_err());
+        let wrong = literal.replace("invalid_arguments", "stale_incarnation");
+        assert!(serde_json::from_str::<LineageResponse>(&wrong).is_err());
     }
 }

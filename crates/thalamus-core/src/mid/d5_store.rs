@@ -735,6 +735,46 @@ pub fn load_attempt(
     load_attempt_by_key(store, &key)
 }
 
+/// Discover retained recovery work before adopting newly opened scope facts.
+/// This read never selects or changes an incarnation. Callers must reconcile each
+/// original identity and must not treat the new scope's empty slice as absence.
+pub fn load_owner_recovery_attempts(
+    store: &MidStore,
+    predecessor_key: &crate::d5_protocol::SessionKey,
+    agent: &crate::d5_protocol::AgentId,
+) -> Result<Vec<D5AttemptRecord>, D5StoreError> {
+    let keys = with_d5_txn(store, |conn| {
+        let mut statement = conn.prepare(
+            "SELECT a.incarnation,a.attempt_id,a.material_json FROM d5_attempts a JOIN d5_allocations g ON g.allocation_id=a.allocation_id
+             WHERE a.predecessor_key=?1 AND a.agent=?2 AND g.retired=0
+             ORDER BY a.incarnation,a.updated_at_ms,a.attempt_id",
+        )?;
+        let rows = statement
+            .query_map(params![predecessor_key, agent], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    keys.into_iter()
+        .map(|(incarnation, attempt_id, material_json)| {
+            let key = AttemptKey {
+                predecessor_key: predecessor_key.clone(),
+                agent: agent.clone(),
+                material_fingerprint: serde_json::from_str(&material_json)?,
+                attempt_id: AttemptId::new(attempt_id)
+                    .map_err(|error| D5StoreError::InvalidInput(error.to_string()))?,
+                incarnation: i64_to_u64(incarnation)?,
+            };
+            load_attempt_by_key(store, &key)?.ok_or(D5StoreError::Unknown)
+        })
+        .collect()
+}
+
 pub fn load_recovery_attempts(
     store: &MidStore,
     scope: &AttemptScope,
@@ -6742,5 +6782,93 @@ mod release_allocation_tests {
         assert_eq!(complete_database(&reopened), before_reopen);
         assert_eq!(allocation_evidence(&reopened, "allocation"), old_evidence);
         assert_eq!(source_sidecar(&reopened), (source_before.0, 11));
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn new_scope_incarnation_cannot_hide_original_recovery_identity() {
+        let (_dir, descriptor, store) = super::tests::new_store();
+        let positions = super::tests::issue(&store, 1);
+        let proposal = super::tests::attempt("old-attempt", "11", "old-allocation", positions);
+        let retained = super::tests::persist_attempt(&store, &proposal).unwrap();
+        let mut newer_proposal = proposal.clone();
+        newer_proposal.key.attempt_id = AttemptId::new("newer-attempt").unwrap();
+        newer_proposal.key.incarnation += 1;
+        newer_proposal.allocation.allocation_id = "newer-allocation".to_owned();
+        let newer_scope = AttemptScope::from_key(&newer_proposal.key);
+        record_restart_fence(
+            &store,
+            &newer_scope,
+            &crate::d5_protocol::ResolveResult::Resolved {
+                attempt_outcome: None,
+                p_fence: crate::d5_protocol::PFence::None,
+                fence_generation: 4,
+                resolve_generation: 1,
+            },
+        )
+        .unwrap();
+        let boot = register_ingress_boot(&store, &newer_scope, "newer-boot").unwrap();
+        record_ingress_ownership(
+            &store,
+            &IngressOwnership {
+                scope: newer_scope,
+                boot_id: boot.boot_id,
+                watermark: boot.durable_watermark,
+                sequence_seen: 1,
+                ownership_id: newer_proposal.ingress_ownership_id.clone(),
+                fence_generation: 4,
+                acquired_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let newer = super::tests::persist_attempt(&store, &newer_proposal).unwrap();
+        let mut newly_opened = AttemptScope::from_key(&newer.key);
+        newly_opened.incarnation += 1;
+        assert!(load_recovery_attempts(&store, &newly_opened)
+            .unwrap()
+            .is_empty());
+        let before = load_attempt_by_key(&store, &retained.key).unwrap().unwrap();
+        assert_eq!(
+            load_owner_recovery_attempts(
+                &store,
+                &retained.key.predecessor_key,
+                &retained.key.agent
+            )
+            .unwrap(),
+            vec![before.clone(), newer.clone()]
+        );
+        assert!(load_owner_recovery_attempts(
+            &store,
+            &crate::d5_protocol::SessionKey::new("other-owner").unwrap(),
+            &retained.key.agent
+        )
+        .unwrap()
+        .is_empty());
+        assert!(load_owner_recovery_attempts(
+            &store,
+            &retained.key.predecessor_key,
+            &crate::d5_protocol::AgentId::new("other-agent").unwrap()
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            load_attempt_by_key(&store, &retained.key).unwrap(),
+            Some(before.clone())
+        );
+        drop(store);
+        let reopened = MidStore::open(&descriptor).unwrap();
+        assert_eq!(
+            load_owner_recovery_attempts(
+                &reopened,
+                &retained.key.predecessor_key,
+                &retained.key.agent
+            )
+            .unwrap(),
+            vec![before, newer]
+        );
     }
 }
