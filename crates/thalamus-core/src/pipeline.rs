@@ -20,6 +20,9 @@ use crate::{
 /// The forwarding plan produced before the upstream call.
 #[derive(Debug)]
 pub struct ForwardPlan {
+    pub d5_failure: Option<crate::d5_carry::D5Failure>,
+    pub d5_carry: Option<crate::d5_protocol::CarryProjectionV1>,
+    pub d5_returned: Option<crate::d5_carry::ReturnedCarryPass>,
     /// The exact bytes to forward upstream.
     pub bytes: Vec<u8>,
     /// Resolved lineage when available, otherwise the bare session id. Diagnostics and
@@ -277,6 +280,7 @@ impl TransformStats {
 }
 
 pub struct TransformPipeline {
+    d5: Option<Arc<crate::d5_admission::D5Runtime>>,
     transform: Box<dyn Transform>,
     stats: Arc<TransformStats>,
 }
@@ -284,9 +288,19 @@ pub struct TransformPipeline {
 impl TransformPipeline {
     pub fn new(transform: Box<dyn Transform>) -> Self {
         Self {
+            d5: None,
             transform,
             stats: Arc::new(TransformStats::default()),
         }
+    }
+
+    pub fn with_d5(mut self, runtime: Arc<crate::d5_admission::D5Runtime>) -> Self {
+        self.d5 = Some(runtime);
+        self
+    }
+
+    pub fn d5_runtime(&self) -> Option<&Arc<crate::d5_admission::D5Runtime>> {
+        self.d5.as_ref()
     }
 
     /// The conversation a request belongs to, without disturbing it.
@@ -336,6 +350,9 @@ impl TransformPipeline {
         geometry: crate::TransformGeometry,
     ) -> ForwardPlan {
         let TransformResult {
+            d5_failure,
+            d5_carry,
+            d5_returned,
             mut outcome,
             conversation_key,
             resolved_conversation_key,
@@ -347,6 +364,7 @@ impl TransformPipeline {
         } = self
             .transform
             .apply(&TransformInput {
+                d5_runtime: self.d5.clone(),
                 mid_turn,
                 body: raw.to_vec(),
                 wire_message_count,
@@ -388,6 +406,9 @@ impl TransformPipeline {
         };
 
         ForwardPlan {
+            d5_failure,
+            d5_carry,
+            d5_returned,
             channel2_directive,
             bytes,
             scope_key: conversation_key.unwrap_or_else(|| identity.session_id.clone()),
@@ -428,6 +449,9 @@ mod tests {
         let raw = b"{\"messages\":[{\"role\":\"user\",\"content\":\"original\"}]}".to_vec();
 
         let mut plan = ForwardPlan {
+            d5_failure: None,
+            d5_carry: None,
+            d5_returned: None,
             channel2_directive: None,
             bytes: transformed.clone(),
             scope_key: "s1".to_string(),
@@ -526,6 +550,9 @@ mod tests {
                 None
             };
             TransformResult {
+                d5_failure: None,
+                d5_carry: None,
+                d5_returned: None,
                 channel2_directive: None,
                 outcome: self.outcome.clone(),
                 conversation_key: Some("s1␟resolved".to_string()),

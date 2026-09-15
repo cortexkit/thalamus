@@ -1399,6 +1399,17 @@ async fn install_pipeline(
             None
         }
     };
+    let (d5_scopes, d5_jobs) = row_versions.d5_admission_state();
+    let d5_runtime = Arc::new(
+        thalamus_core::d5_admission::D5Runtime::new(thalamus_core::d5_admission::D5Config {
+            profile: thalamus_core::d5_protocol::ProfileId::new(subc_transform::SERIALIZER_PROFILE)
+                .expect("compiled serializer profile is valid"),
+            store: Arc::clone(&mids),
+            client: None,
+            durable_jobs: d5_jobs,
+        })
+        .with_scope_registry(d5_scopes),
+    );
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
@@ -1425,7 +1436,7 @@ async fn install_pipeline(
     let deadline_stats = transform.deadline_stats();
     let ttl_stats = transform.ttl_stats();
     Ok((
-        TransformPipeline::new(Box::new(transform)),
+        TransformPipeline::new(Box::new(transform)).with_d5(d5_runtime),
         deadline_stats,
         ttl_stats,
         guidance,

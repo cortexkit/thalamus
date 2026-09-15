@@ -319,6 +319,92 @@ pub fn capture_compaction_source(body: &[u8]) -> Result<CompactionSource, String
     })
 }
 
+fn allocated_source(
+    messages: Vec<crate::d5_protocol::NormalizedMessage>,
+    excluded_additions: Vec<crate::d5_protocol::ProvenanceTag>,
+    allocation: &crate::mid::d5_store::PositionalAllocation,
+) -> Result<crate::d5_protocol::SourceSegment, RuntimeError> {
+    use crate::d5_protocol as p;
+    let endpoint = |source: p::NormalizedEndpoint| -> Result<p::BlockIdentity, RuntimeError> {
+        if !allocation.messages.iter().any(|position| {
+            position.source_position == source.position && position.ordinal == source.ordinal
+        }) {
+            return Err(RuntimeError::Unavailable(
+                "normalized tool endpoint has no source allocation",
+            ));
+        }
+        Ok(p::BlockIdentity {
+            mid: allocation
+                .native_mid(source.position)
+                .map_err(RuntimeError::Store)?,
+            index: source.index,
+            ordinal: source.ordinal,
+        })
+    };
+    let messages = messages
+        .into_iter()
+        .map(|message| {
+            let mid = allocation
+                .native_mid(message.position)
+                .map_err(RuntimeError::Store)?;
+            let blocks = message
+                .blocks
+                .into_iter()
+                .map(|block| {
+                    let tool_links = block
+                        .tool_links
+                        .into_iter()
+                        .map(|link| {
+                            Ok(p::NativeToolArc {
+                                tool_use_id: link.tool_use_id,
+                                use_identity: link.use_source.map(&endpoint).transpose()?,
+                                result_identity: link.result_source.map(&endpoint).transpose()?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, RuntimeError>>()?;
+                    Ok(p::NativeBlock {
+                        index: block.index,
+                        kind: block.kind,
+                        bytes: block.bytes,
+                        provenance: block.provenance,
+                        tool_links,
+                    })
+                })
+                .collect::<Result<Vec<_>, RuntimeError>>()?;
+            Ok(p::NativeMessage {
+                position: message.position,
+                ordinal: message.ordinal,
+                mid,
+                role: message.role,
+                blocks,
+            })
+        })
+        .collect::<Result<Vec<_>, RuntimeError>>()?;
+    Ok(p::SourceSegment {
+        normalization_version: 1,
+        messages,
+        excluded_additions,
+    })
+}
+
+fn effective_custody_outcome(
+    record: &crate::mid::d5_store::D5AttemptRecord,
+    records: &[crate::mid::d5_store::D5AttemptRecord],
+) -> Result<crate::mid::d5_store::LocalAttemptOutcome, RuntimeError> {
+    let Some(receipt) = &record.sealed_receipt else {
+        return Ok(record.outcome.clone());
+    };
+    let mut winner = record.key.clone();
+    winner.attempt_id = receipt.attempt_id.clone();
+    records
+        .iter()
+        .find(|candidate| candidate.key == winner)
+        .map(|record| record.outcome.clone())
+        .ok_or(RuntimeError::Unavailable(
+            "retained receipt has no winning attempt record",
+        ))
+}
+
 /// Local prerequisite and transport failures are not remote attempt outcomes.
 #[derive(Debug)]
 pub enum RuntimeError {
@@ -334,6 +420,7 @@ pub enum RuntimeError {
 /// neither opens an MC scope nor supplies a default incarnation.
 #[derive(Clone)]
 pub struct D5Config {
+    pub profile: crate::d5_protocol::ProfileId,
     pub store: Arc<crate::MidStore>,
     pub client: Option<Arc<dyn crate::d5_protocol::D5LineageClient>>,
     pub durable_jobs: DurableJobGate,
@@ -352,15 +439,74 @@ impl BoundAttempt {
     }
 }
 
-/// Shared request runtime. Registry entries are weak references and are removed
+/// Write-ahead normal envelope awaiting the final local send commitment.
+/// Dropping it leaves the pending marker intact, so older evidence stays unusable.
+pub struct PreparedNormalEnvelope {
+    record: crate::d5_protocol::EnvelopeRecordV1,
+    boot_epoch: u64,
+    store: Arc<crate::MidStore>,
+    permit: Arc<ScopePermit>,
+}
+
+/// Shared owner gates. Registry entries are weak references and are removed
 /// when no active or pending request retains that exact owner gate.
+#[derive(Debug)]
+pub struct ScopeAdmissionRegistry {
+    source_uploads: Arc<Semaphore>,
+    inner: tokio::sync::Mutex<
+        std::collections::HashMap<(String, String), std::sync::Weak<ScopeState>>,
+    >,
+}
+
+impl Default for ScopeAdmissionRegistry {
+    fn default() -> Self {
+        Self {
+            source_uploads: Arc::new(Semaphore::new(2)),
+            inner: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+pub struct PreparedCompaction {
+    opened: OpenedScope,
+    record: crate::mid::d5_store::D5AttemptRecord,
+    receipt: crate::d5_protocol::ReceiptV1,
+}
+
+/// Owned permission retained until the summary body finishes or is dropped.
+/// Completion never clears MAY_HAVE_REPLIED, including zero-byte disconnects.
+pub struct SummaryPermission {
+    pub authority: crate::mid::d5_store::SendAuthority,
+    opened: Option<OpenedScope>,
+    key: crate::d5_protocol::AttemptKey,
+    runtime: Arc<D5Runtime>,
+}
+
+impl Drop for SummaryPermission {
+    fn drop(&mut self) {
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        let key = self.key.clone();
+        let retry = self.authority.retry_id.clone();
+        let db = Arc::clone(&self.runtime.config.store);
+        // At saturation, retain the conservative durable MAY/in-flight state.
+        // The next scope admission can close the ended local alias; custody stays.
+        if let Ok(job) = self.runtime.config.durable_jobs.submit(move || {
+            let _opened = opened;
+            crate::mid::d5_store::complete_send_retry(&db, &key, &retry)?;
+            crate::mid::d5_store::close_alias(&db, &key, &key.attempt_id)
+        }) {
+            drop(job);
+        }
+    }
+}
+
 pub struct D5Runtime {
     config: D5Config,
     #[cfg(test)]
     binding_cut: Option<Arc<BindingCut>>,
-    scopes: tokio::sync::Mutex<
-        std::collections::HashMap<(String, String), std::sync::Weak<ScopeState>>,
-    >,
+    scopes: Arc<ScopeAdmissionRegistry>,
 }
 
 /// Authenticated opened facts and the reconciled durable owner state. Holding this
@@ -375,14 +521,236 @@ pub struct OpenedScope {
     _permit: Arc<ScopePermit>,
 }
 
+impl std::fmt::Debug for D5Runtime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("D5Runtime")
+            .field("client_installed", &self.config.client.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl D5Runtime {
+    pub fn client(&self) -> Option<&Arc<dyn crate::d5_protocol::D5LineageClient>> {
+        self.config.client.as_ref()
+    }
+    pub fn profile(&self) -> &crate::d5_protocol::ProfileId {
+        &self.config.profile
+    }
+    pub fn jobs(&self) -> &DurableJobGate {
+        &self.config.durable_jobs
+    }
+
+    pub async fn owner_attempts(
+        &self,
+        scope: crate::d5_protocol::ScopeRequest,
+    ) -> Result<Vec<crate::mid::d5_store::D5AttemptRecord>, RuntimeError> {
+        let store = Arc::clone(&self.config.store);
+        self.config
+            .durable_jobs
+            .submit(move || {
+                crate::mid::d5_store::load_owner_recovery_attempts(
+                    &store,
+                    &scope.predecessor_key,
+                    &scope.agent,
+                )
+            })
+            .map_err(RuntimeError::Admission)?
+            .await
+            .map_err(|error| RuntimeError::Job(error.to_string()))?
+            .map_err(RuntimeError::Store)
+    }
+
+    /// Capture the exact ordinary body and write pending then record. No caller
+    /// may dispatch it until commit_normal_send clears this exact pending record.
+    pub async fn prepare_normal_send(
+        &self,
+        opened: &OpenedScope,
+        stamp: crate::RequestStamp,
+        body: bytes::Bytes,
+        geometry: crate::d5_protocol::GeometryV1,
+        guidance: Option<Vec<u8>>,
+    ) -> Result<PreparedNormalEnvelope, crate::d5_carry::D5Failure> {
+        use crate::d5_carry::D5Failure;
+        use crate::mid::d5_store as store;
+        if opened.fence.p_fence != Some(crate::d5_protocol::PFence::None) {
+            return Err(D5Failure::Unavailable);
+        }
+        let reservation = self
+            .config
+            .durable_jobs
+            .try_reserve()
+            .map_err(|_| D5Failure::Unavailable)?;
+        let db = Arc::clone(&self.config.store);
+        let permit = Arc::clone(&opened._permit);
+        let scope = opened.scope.clone();
+        let generation = opened.fence.generation;
+        let context = crate::d5_instrument::EnvelopeContext {
+            predecessor_key: crate::d5_protocol::SessionKey::new(scope.predecessor_key.clone())
+                .map_err(|_| D5Failure::Unavailable)?,
+            agent: crate::d5_protocol::AgentId::new(scope.agent.clone())
+                .map_err(|_| D5Failure::Unavailable)?,
+            lineage_id: opened.lineage_id.clone(),
+            incarnation: scope.incarnation,
+            profile: self.config.profile.clone(),
+            geometry,
+            stamp,
+            guidance,
+        };
+        reservation
+            .submit(move || {
+                let _capture_span = crate::d5_instrument::NormalCaptureSpan::enter();
+                let observed_at = i64::try_from(context.stamp.request_observed_at_ms)
+                    .map_err(|_| D5Failure::Unavailable)?;
+                let record = crate::d5_instrument::capture_normal_envelope(&body, context)
+                    .map_err(|_| D5Failure::Unavailable)?;
+                let fence = store::load_response_fence(&db, &scope)
+                    .map_err(|_| D5Failure::Unavailable)?
+                    .ok_or(D5Failure::Unavailable)?;
+                if fence.generation != generation
+                    || fence.p_fence != Some(crate::d5_protocol::PFence::None)
+                {
+                    return Err(D5Failure::Unavailable);
+                }
+                let registration =
+                    store::register_ingress_boot(&db, &scope, record.gateway_boot_id.as_str())
+                        .map_err(|_| D5Failure::Unavailable)?;
+                store::record_ingress_ownership(
+                    &db,
+                    &store::IngressOwnership {
+                        scope,
+                        boot_id: record.gateway_boot_id.to_string(),
+                        watermark: registration.durable_watermark,
+                        sequence_seen: record.ingress_sequence,
+                        ownership_id: record.request_id.to_string(),
+                        fence_generation: generation,
+                        acquired_at_ms: observed_at,
+                    },
+                )
+                .map_err(|_| D5Failure::Unavailable)?;
+                store::envelope_mark_pending(&db, &record, registration.boot_epoch)
+                    .map_err(|_| D5Failure::Unavailable)?;
+                store::envelope_record(&db, &record, registration.boot_epoch)
+                    .map_err(|_| D5Failure::Unavailable)?;
+                Ok(PreparedNormalEnvelope {
+                    record,
+                    boot_epoch: registration.boot_epoch,
+                    store: db,
+                    permit,
+                })
+            })
+            .await
+            .map_err(|_| D5Failure::Unavailable)?
+    }
+
+    pub async fn commit_normal_send(
+        &self,
+        prepared: PreparedNormalEnvelope,
+    ) -> Result<(), crate::d5_carry::D5Failure> {
+        use crate::d5_carry::D5Failure;
+        self.config
+            .durable_jobs
+            .submit(move || {
+                let _permit = prepared.permit;
+                crate::mid::d5_store::envelope_clear(
+                    &prepared.store,
+                    &prepared.record,
+                    prepared.boot_epoch,
+                )
+                .map_err(|_| D5Failure::Unavailable)
+            })
+            .map_err(|_| D5Failure::Unavailable)?
+            .await
+            .map_err(|_| D5Failure::Unavailable)?
+    }
+
+    pub async fn successor_attempts(
+        &self,
+        successor: crate::d5_protocol::SessionKey,
+        agent: crate::d5_protocol::AgentId,
+    ) -> Result<Vec<crate::mid::d5_store::D5AttemptRecord>, RuntimeError> {
+        let store = Arc::clone(&self.config.store);
+        self.config
+            .durable_jobs
+            .submit(move || {
+                crate::mid::d5_store::load_successor_carry_attempts(&store, &successor, &agent)
+            })
+            .map_err(RuntimeError::Admission)?
+            .await
+            .map_err(|error| RuntimeError::Job(error.to_string()))?
+            .map_err(RuntimeError::Store)
+    }
+
+    /// Publish only after native/provider shape and actual final-body capacity are
+    /// accepted. Aliases share one obligation; distinct receipts are not collapsed.
+    pub async fn publish_carry(
+        &self,
+        successor: crate::d5_protocol::SessionKey,
+        agent: crate::d5_protocol::AgentId,
+        proof: crate::d5_protocol::CarryProjectionV1,
+        returned: crate::d5_carry::ReturnedCarryPass,
+    ) -> Result<(), crate::d5_carry::D5Failure> {
+        use crate::d5_carry::D5Failure;
+        let store = Arc::clone(&self.config.store);
+        self.config
+            .durable_jobs
+            .submit(move || {
+                let records =
+                    crate::mid::d5_store::load_successor_carry_attempts(&store, &successor, &agent)
+                        .map_err(|_| D5Failure::Unavailable)?;
+                let mut obligations = std::collections::BTreeMap::new();
+                for record in records {
+                    if let Some(carry) = &record.outstanding_carry {
+                        if !carry.discharged {
+                            obligations
+                                .entry(carry.receipt_id.clone())
+                                .or_insert(record.key);
+                        }
+                    }
+                }
+                if obligations.is_empty() {
+                    return Ok(());
+                }
+                if obligations.len() != 1 {
+                    return Err(D5Failure::CarryMismatch);
+                }
+                let key = obligations
+                    .get(&proof.receipt_id)
+                    .ok_or(D5Failure::CarryMismatch)?;
+                crate::mid::d5_store::accept_carry_pass(
+                    &store,
+                    key,
+                    &proof,
+                    &returned.messages,
+                    returned.folded_frontier,
+                )
+                .map_err(|error| match error {
+                    crate::mid::d5_store::D5StoreError::SealMaterialMismatch => {
+                        D5Failure::CarryMismatch
+                    }
+                    _ => D5Failure::Unavailable,
+                })?;
+                Ok(())
+            })
+            .map_err(|_| D5Failure::Unavailable)?
+            .await
+            .map_err(|_| D5Failure::Unavailable)?
+    }
+
     pub fn new(config: D5Config) -> Self {
         Self {
             config,
             #[cfg(test)]
             binding_cut: None,
-            scopes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            scopes: Arc::new(ScopeAdmissionRegistry::default()),
         }
+    }
+
+    /// Reattachments must share the process's existing owner gates so an older
+    /// in-flight pipeline cannot race a new pipeline for the same predecessor.
+    pub fn with_scope_registry(mut self, registry: Arc<ScopeAdmissionRegistry>) -> Self {
+        self.scopes = registry;
+        self
     }
 
     async fn durable<T, F>(&self, permit: Arc<ScopePermit>, operation: F) -> Result<T, RuntimeError>
@@ -438,6 +806,428 @@ impl D5Runtime {
             )
         })
         .await
+    }
+
+    /// An ended local reply owner with no durable MAY has cancelled delivery.
+    /// Revoke every future send before recording the optional remote cancel hint
+    /// and releasing custody; a lost release reply keeps its persisted identity.
+    pub async fn release_unreplied(
+        &self,
+        mut opened: OpenedScope,
+    ) -> Result<OpenedScope, RuntimeError> {
+        use crate::d5_protocol as p;
+        use crate::mid::d5_store as store;
+        let Some(p::PFence::Sealed { receipt_id }) = opened.fence.p_fence.clone() else {
+            return Ok(opened);
+        };
+        let record = opened
+            .attempts
+            .iter()
+            .find(|record| {
+                !record.may_have_replied
+                    && !record.alias_open
+                    && record
+                        .sealed_receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.receipt_id == receipt_id)
+            })
+            .ok_or(RuntimeError::Unavailable(
+                "sealed predecessor may have replied or retains a live owner",
+            ))?;
+        let key = record.key.clone();
+        let revoke_key = key.clone();
+        let authorization = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                store::revoke_to_never_send(db, &revoke_key, &receipt_id)
+            })
+            .await?;
+        let client = self
+            .config
+            .client
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable("release client absent"))?;
+        let _ = client
+            .cancel(p::CancelRequest {
+                receipt_id: authorization.proof.receipt_id.clone(),
+                incarnation: key.incarnation,
+                assertion: p::CancelAssertion::CancelledBeforeDelivery,
+            })
+            .await;
+        let released = client
+            .release(p::ReleaseRequest {
+                receipt_id: authorization.proof.receipt_id.clone(),
+                release_attempt_id: authorization.release_attempt_id,
+                incarnation: key.incarnation,
+                never_send_proof: authorization.proof,
+            })
+            .await
+            .map_err(RuntimeError::Client)?;
+        self.durable(Arc::clone(&opened._permit), move |db| {
+            store::record_release_result(db, &key, &released)
+        })
+        .await?;
+        let snapshot = client
+            .resolve(p::ResolveRequest {
+                predecessor_key: p::SessionKey::new(opened.scope.predecessor_key.clone())
+                    .map_err(|_| RuntimeError::Unavailable("invalid release scope"))?,
+                agent: p::AgentId::new(opened.scope.agent.clone())
+                    .map_err(|_| RuntimeError::Unavailable("invalid release agent"))?,
+                incarnation: opened.scope.incarnation,
+                attempt_id: None,
+                material_fingerprint: None,
+                admission_ticket: None,
+            })
+            .await
+            .map_err(RuntimeError::Client)?;
+        let scope = opened.scope.clone();
+        let (fence, records) = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                store::record_restart_fence(db, &scope, &snapshot)?;
+                Ok((
+                    store::load_response_fence(db, &scope)?.ok_or(store::D5StoreError::Unknown)?,
+                    store::load_recovery_attempts(db, &scope)?,
+                ))
+            })
+            .await?;
+        opened.fence = fence;
+        opened.attempts = records;
+        Ok(opened)
+    }
+
+    /// Preserve a captured native request using its exact previously committed
+    /// normal envelope. Summary tools/system/max_tokens are never budget evidence.
+    pub async fn prepare_compaction(
+        &self,
+        material: crate::transform::D5SourceMaterial,
+        stamp: crate::RequestStamp,
+        model: crate::d5_protocol::ModelId,
+        geometry: crate::d5_protocol::GeometryV1,
+    ) -> Result<PreparedCompaction, RuntimeError> {
+        use crate::d5_protocol as p;
+        use crate::mid::d5_store as store;
+        let opened = self
+            .open_and_reconcile(p::ScopeRequest {
+                predecessor_key: material.predecessor_key.clone(),
+                agent: material.agent.clone(),
+            })
+            .await?;
+        if !matches!(
+            opened.fence.p_fence,
+            Some(p::PFence::None | p::PFence::Sealed { .. })
+        ) {
+            return Err(RuntimeError::Unavailable(
+                "predecessor is not available for preservation",
+            ));
+        }
+        let envelope_scope = store::EnvelopeScope {
+            predecessor_key: material.predecessor_key.clone(),
+            agent: material.agent.clone(),
+            lineage_id: opened.lineage_id.clone(),
+            incarnation: opened.scope.incarnation,
+        };
+        let envelope = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                store::load_latest_envelope(db, &envelope_scope)?
+                    .ok_or(store::D5StoreError::Unknown)
+            })
+            .await?;
+        if envelope.model != model
+            || envelope.profile != self.config.profile
+            || envelope.geometry != geometry
+        {
+            return Err(RuntimeError::Unavailable(
+                "intended normal envelope identity or geometry changed",
+            ));
+        }
+        let excluded = vec![p::ProvenanceTag::RecognizedCompaction {
+            addition_kind: "summary_request".to_owned(),
+        }];
+        let fingerprint =
+            crate::d5_normalize::compute_material_fingerprint(1, &excluded, &material.messages);
+        let attempt_id = p::AttemptId::new(format!(
+            "attempt:{}:{:016x}",
+            stamp.boot_id, stamp.request_sequence
+        ))
+        .map_err(|_| RuntimeError::Unavailable("attempt identity exceeds bounds"))?;
+        let key = p::AttemptKey {
+            predecessor_key: material.predecessor_key,
+            agent: material.agent,
+            material_fingerprint: fingerprint,
+            attempt_id,
+            incarnation: opened.scope.incarnation,
+        };
+        let scope = opened.scope.clone();
+        let stamp_for_job = stamp.clone();
+        let generation = opened.fence.generation;
+        let ownership = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                let boot = store::register_ingress_boot(db, &scope, &stamp_for_job.boot_id)?;
+                let ownership = store::IngressOwnership {
+                    scope,
+                    boot_id: stamp_for_job.boot_id.to_string(),
+                    watermark: boot.durable_watermark,
+                    sequence_seen: stamp_for_job.request_sequence,
+                    ownership_id: format!(
+                        "prepare:{}:{:016x}",
+                        stamp_for_job.boot_id, stamp_for_job.request_sequence
+                    ),
+                    fence_generation: generation,
+                    acquired_at_ms: i64::try_from(stamp_for_job.request_observed_at_ms)
+                        .map_err(|_| store::D5StoreError::Unknown)?,
+                };
+                store::record_ingress_ownership(db, &ownership)?;
+                Ok(ownership)
+            })
+            .await?;
+        let ingress = p::IngressEvidence {
+            boot_id: p::BootId::new(ownership.boot_id.clone())
+                .map_err(|_| RuntimeError::Unavailable("invalid ingress boot"))?,
+            watermark: ownership.watermark,
+            sequence_seen: ownership.sequence_seen,
+            ownership_id: p::OwnershipId::new(ownership.ownership_id.clone())
+                .map_err(|_| RuntimeError::Unavailable("invalid ingress ownership"))?,
+        };
+        let mut allocation = store::PositionalAllocation {
+            allocation_id: format!(
+                "allocation:{}:{:016x}",
+                stamp.boot_id, stamp.request_sequence
+            ),
+            messages: material.positions,
+            reservation_start: None,
+        };
+        let mut reused = None;
+        for prior in &opened.attempts {
+            if prior.key.material_fingerprint == key.material_fingerprint
+                && prior.send_state == store::SendState::Open
+            {
+                if prior.allocation.messages != allocation.messages
+                    || reused
+                        .as_ref()
+                        .is_some_and(|id| id != &prior.allocation.allocation_id)
+                {
+                    return Err(RuntimeError::Unavailable(
+                        "same-F source allocation disagrees with retained group",
+                    ));
+                }
+                reused = Some(prior.allocation.allocation_id.clone());
+                allocation = prior.allocation.clone();
+            }
+        }
+        let proposed = store::D5AttemptRecord {
+            sealed_receipt: None,
+            release_authorization: None,
+            key: key.clone(),
+            lineage_id: opened.lineage_id.to_string(),
+            ingress_ownership_id: ownership.ownership_id,
+            allocation,
+            admission_ticket: None,
+            receipt_id: None,
+            outcome: store::LocalAttemptOutcome::Unknown,
+            attempt_outcome: None,
+            redeemed_edge: None,
+            outstanding_carry: None,
+            aliases: vec![],
+            may_have_replied: false,
+            send_state: store::SendState::Open,
+            alias_open: true,
+            fence_generation: generation,
+            created_at_ms: ownership.acquired_at_ms,
+            updated_at_ms: ownership.acquired_at_ms,
+        };
+        let persisted = self.persist_attempt(&opened, proposed).await?;
+        let bound = self.sample_and_bind(&opened, key.clone()).await?;
+        let ticket = bound
+            .record
+            .admission_ticket
+            .clone()
+            .ok_or(RuntimeError::Unavailable("bound ticket is absent"))?;
+        let source = allocated_source(material.messages, excluded, &persisted.allocation)?;
+        let expected_envelope_id = envelope.envelope_id.clone();
+        let expected_request_digest = envelope.request_sha256.clone();
+        let expected_geometry = geometry.clone();
+        let expected_model = model.clone();
+        let budget = p::PrepareBudgetEvidence {
+            schema_version: 1,
+            geometry,
+            intended_normal_projection: p::NormalProjectionIdentities {
+                model,
+                profile: self.config.profile.clone(),
+                tool_surface: envelope.tool_surface.clone(),
+                guidance_surface: envelope.guidance_surface.clone(),
+                system_surface: envelope.system_surface.clone(),
+            },
+            envelope: p::EnvelopeSlot::Available {
+                record: Box::new(envelope),
+            },
+        };
+        let mut request = p::PrepareRequest {
+            predecessor_key: key.predecessor_key.clone(),
+            agent: key.agent.clone(),
+            material_fingerprint: key.material_fingerprint.clone(),
+            source_segment: p::PrepareSource::Inline { segment: source },
+            attempt_id: key.attempt_id.clone(),
+            incarnation: key.incarnation,
+            admission_ticket: ticket.clone(),
+            ingress,
+            budget,
+        };
+        let client = self
+            .config
+            .client
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable("lineage client is absent"))?;
+        if crate::d5_carry::encoded_frame_size("prepare", &request)
+            .map_or(true, |size| size > 1_048_576)
+        {
+            let _upload = Arc::clone(&self.scopes.source_uploads)
+                .try_acquire_owned()
+                .map_err(|_| RuntimeError::Admission(AdmissionError::Saturated))?;
+            let p::PrepareSource::Inline { segment } = &request.source_segment else {
+                return Err(RuntimeError::Unavailable("source is not inline"));
+            };
+            let bytes = serde_json::to_vec(segment).map_err(|error| {
+                RuntimeError::Client(p::D5ClientError::Protocol(error.to_string()))
+            })?;
+            if bytes.len() > 50_331_648 {
+                return Err(RuntimeError::Unavailable("source upload exceeds 48 MiB"));
+            }
+            let digest = p::Digest::from_hash(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+            let begin = p::BeginRequest {
+                attempt: key.clone(),
+                ticket: ticket.clone(),
+                kind: p::UploadKind::SourceSegment,
+                total_bytes: bytes.len() as u64,
+                total_chunks: bytes.len().div_ceil(1_048_576) as u64,
+                digest: digest.clone(),
+            };
+            crate::d5_carry::frame_fits("begin", &begin)
+                .map_err(|_| RuntimeError::Unavailable("source begin frame exceeds bounds"))?;
+            let upload_id = match client.begin(begin).await.map_err(RuntimeError::Client)? {
+                p::BeginResult::Begun { upload_id } => upload_id,
+                p::BeginResult::Refused { refusal } => {
+                    return Err(RuntimeError::RemoteRefusal(refusal))
+                }
+            };
+            for (seq, chunk) in bytes.chunks(1_048_576).enumerate() {
+                let put = p::PutRequest {
+                    upload_id: upload_id.clone(),
+                    seq: seq as u64,
+                    bytes: chunk.to_vec(),
+                };
+                crate::d5_carry::frame_fits("put", &put)
+                    .map_err(|_| RuntimeError::Unavailable("source chunk frame exceeds bounds"))?;
+                match client.put(put).await.map_err(RuntimeError::Client)? {
+                    p::PutResult::Stored {
+                        seq: accepted,
+                        chunk_digest,
+                    } if accepted == seq as u64
+                        && chunk_digest
+                            == p::Digest::from_hash(&<sha2::Sha256 as sha2::Digest>::digest(
+                                chunk,
+                            )) => {}
+                    _ => {
+                        return Err(RuntimeError::Unavailable(
+                            "source chunk acknowledgement mismatch",
+                        ))
+                    }
+                }
+            }
+            let upload = match client
+                .finish(p::FinishRequest {
+                    upload_id: upload_id.clone(),
+                    digest: digest.clone(),
+                })
+                .await
+                .map_err(RuntimeError::Client)?
+            {
+                p::FinishResult::Finished { upload }
+                    if upload.upload_id == upload_id
+                        && upload.digest == digest
+                        && upload.total_bytes == bytes.len() as u64 =>
+                {
+                    upload
+                }
+                _ => return Err(RuntimeError::Unavailable("source upload finish mismatch")),
+            };
+            request.source_segment = p::PrepareSource::Ref { upload };
+        }
+        crate::d5_carry::frame_fits("prepare", &request)
+            .map_err(|_| RuntimeError::Unavailable("prepare frame exceeds bounds"))?;
+        let result = tokio::time::timeout(SCOPE_WAIT, client.prepare(request))
+            .await
+            .map_err(|_| RuntimeError::Client(p::D5ClientError::Timeout))?
+            .map_err(RuntimeError::Client)?;
+        let record_key = key.clone();
+        let record = self
+            .durable(Arc::clone(&opened._permit), move |db| {
+                store::record_prepare_result(db, &record_key, &result)
+            })
+            .await?;
+        let receipt = match &record.attempt_outcome {
+            Some(p::AttemptOutcome::Sealed { receipt }) => (**receipt).clone(),
+            Some(p::AttemptOutcome::Refused { refusal, .. }) => {
+                return Err(RuntimeError::RemoteRefusal(refusal.clone()))
+            }
+            _ => {
+                return Err(RuntimeError::Unavailable(
+                    "prepare did not return verified SEALED custody",
+                ))
+            }
+        };
+        if receipt.budget.envelope_id.as_ref() != Some(&expected_envelope_id)
+            || receipt.budget.request_sha256.as_ref() != Some(&expected_request_digest)
+            || receipt.budget.geometry_wire != expected_geometry
+            || !matches!(&receipt.budget.output_reserve_mc, p::Known::Known { value } if value.model == expected_model)
+            || !matches!(&receipt.budget.estimator, p::Known::Known { value } if value.model == expected_model)
+            || !matches!(&receipt.budget.policy_reserve, p::Known::Known { value } if value.model == expected_model && value.profile == self.config.profile)
+        {
+            return Err(RuntimeError::Unavailable(
+                "sealed budget does not bind the admitted normal envelope",
+            ));
+        }
+        Ok(PreparedCompaction {
+            opened,
+            record,
+            receipt,
+        })
+    }
+
+    pub async fn authorize_summary(
+        self: &Arc<Self>,
+        prepared: PreparedCompaction,
+        stamp: &crate::RequestStamp,
+    ) -> Result<SummaryPermission, RuntimeError> {
+        let retry = crate::d5_protocol::RetryIdentity::new(format!(
+            "reply:{}:{:016x}",
+            stamp.boot_id, stamp.request_sequence
+        ))
+        .map_err(|_| RuntimeError::Unavailable("invalid reply retry identity"))?;
+        let key = prepared.record.key.clone();
+        let ticket = prepared
+            .record
+            .admission_ticket
+            .clone()
+            .ok_or(RuntimeError::Unavailable("summary ticket is absent"))?;
+        let receipt = prepared.receipt;
+        let job_key = key.clone();
+        let authority = self
+            .durable(Arc::clone(&prepared.opened._permit), move |db| {
+                crate::mid::d5_store::acquire_send_authority(
+                    db,
+                    &job_key,
+                    &ticket,
+                    &receipt,
+                    &job_key.attempt_id,
+                    &retry,
+                )
+            })
+            .await?;
+        Ok(SummaryPermission {
+            authority,
+            opened: Some(prepared.opened),
+            key,
+            runtime: Arc::clone(self),
+        })
     }
 
     /// Sample only after the durable admission row exists, then CAS-bind exactly
@@ -540,6 +1330,7 @@ impl D5Runtime {
         let gate = {
             let mut registry = self
                 .scopes
+                .inner
                 .try_lock()
                 .map_err(|_| RuntimeError::Admission(AdmissionError::Saturated))?;
             registry.retain(|_, gate| gate.strong_count() != 0);
@@ -576,9 +1367,11 @@ impl D5Runtime {
             })
             .await?;
         for attempt in &attempts {
-            let custody = attempt.sealed_receipt.is_some()
-                && attempt.outcome != LocalAttemptOutcome::Released;
-            let uncertain = attempt.outcome == LocalAttemptOutcome::Unknown;
+            let effective = effective_custody_outcome(attempt, &attempts)?;
+            let custody =
+                attempt.sealed_receipt.is_some() && effective != LocalAttemptOutcome::Released;
+            let uncertain = attempt.outcome == LocalAttemptOutcome::Unknown
+                && effective != LocalAttemptOutcome::Released;
             if (custody || uncertain)
                 && (attempt.key.incarnation != incarnation
                     || attempt.lineage_id != lineage_id.as_str())
@@ -599,7 +1392,46 @@ impl D5Runtime {
                     "opened resolve generation regressed below retained ticket",
                 ));
             }
-            if !uncertain {
+        }
+        let mut replayed_releases = std::collections::BTreeSet::new();
+        for attempt in &attempts {
+            if attempt.key.incarnation != incarnation {
+                continue;
+            }
+            // Every live reply and submitted durable job retains this owner gate.
+            // Reacquiring it proves these earlier local reply owners have ended;
+            // closing them says nothing about the outcome of remote preparation.
+            if attempt.alias_open {
+                let key = attempt.key.clone();
+                self.durable(Arc::clone(&permit), move |db| {
+                    store::close_alias(db, &key, &key.attempt_id)
+                })
+                .await?;
+            }
+            if let Some(authorization) = &attempt.release_authorization {
+                if effective_custody_outcome(attempt, &attempts)? != LocalAttemptOutcome::Released
+                    && replayed_releases.insert(authorization.proof.receipt_id.clone())
+                {
+                    let result = client
+                        .release(crate::d5_protocol::ReleaseRequest {
+                            receipt_id: authorization.proof.receipt_id.clone(),
+                            release_attempt_id: authorization.release_attempt_id.clone(),
+                            incarnation,
+                            never_send_proof: authorization.proof.clone(),
+                        })
+                        .await
+                        .map_err(RuntimeError::Client)?;
+                    let key = attempt.key.clone();
+                    self.durable(Arc::clone(&permit), move |db| {
+                        store::record_release_result(db, &key, &result)
+                    })
+                    .await?;
+                }
+                continue;
+            }
+            if attempt.outcome != LocalAttemptOutcome::Unknown
+                || effective_custody_outcome(attempt, &attempts)? == LocalAttemptOutcome::Released
+            {
                 continue;
             }
             let Some(ticket) = attempt.admission_ticket.clone() else {
@@ -878,6 +1710,7 @@ mod runtime_tests {
 
     struct Peer {
         opened: ScopeResult,
+        scope_calls: std::sync::atomic::AtomicUsize,
         resolves: Mutex<Vec<ResolveRequest>>,
         bound_result: Option<ResolveResult>,
         fence: ResolveResult,
@@ -922,6 +1755,7 @@ mod runtime_tests {
         }
         async fn scope_open(&self, request: ScopeRequest) -> Result<ScopeResult, D5ClientError> {
             assert_eq!(request, owner());
+            self.scope_calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.opened.clone())
         }
         async fn resolve(&self, request: ResolveRequest) -> Result<ResolveResult, D5ClientError> {
@@ -1015,6 +1849,7 @@ mod runtime_tests {
         };
         Peer {
             opened,
+            scope_calls: std::sync::atomic::AtomicUsize::new(0),
             resolves: Mutex::new(Vec::new()),
             bound_result: None,
             ticket_probe: Mutex::new(None),
@@ -1040,6 +1875,7 @@ mod runtime_tests {
 
     fn runtime(db: Arc<crate::MidStore>, client: Option<Arc<Peer>>) -> D5Runtime {
         D5Runtime::new(D5Config {
+            profile: crate::d5_protocol::ProfileId::new("claude-code-anthropic").unwrap(),
             store: db,
             client: client.map(|peer| peer as Arc<dyn D5LineageClient>),
             durable_jobs: DurableJobGate::new(NonZeroUsize::new(2).unwrap()),
@@ -1113,6 +1949,32 @@ mod runtime_tests {
             created_at_ms: 1,
             updated_at_ms: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn d5_reattached_pipeline_shares_scope_and_job_admission() {
+        let (_directory, db) = database();
+        let versions = crate::RowVersionTracker::default();
+        let (first_registry, first_jobs) = versions.d5_admission_state();
+        let (second_registry, second_jobs) = versions.clone().d5_admission_state();
+        assert!(Arc::ptr_eq(&first_registry, &second_registry));
+        assert!(Arc::ptr_eq(&first_jobs.slots, &second_jobs.slots));
+        let first_peer = Arc::new(peer(true));
+        let second_peer = Arc::new(peer(false));
+        let first = runtime(Arc::clone(&db), Some(first_peer)).with_scope_registry(first_registry);
+        let second =
+            runtime(db, Some(Arc::clone(&second_peer))).with_scope_registry(second_registry);
+        let held = first.open_and_reconcile(owner()).await.unwrap();
+        let mut pending = Box::pin(second.open_and_reconcile(owner()));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(second_peer.scope_calls.load(Ordering::Relaxed), 0);
+        drop(held);
+        assert!(pending.await.is_ok());
+        assert_eq!(second_peer.scope_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1393,7 +2255,9 @@ mod runtime_tests {
         client.resolves.lock().unwrap().clear();
         let reopened = runtime.open_and_reconcile(owner()).await.unwrap();
         assert_eq!(reopened.attempts.len(), 1);
-        assert_eq!(reopened.attempts[0], attempt);
+        let mut closed = attempt;
+        closed.alias_open = false;
+        assert_eq!(reopened.attempts[0], closed);
         assert_eq!(client.resolves.lock().unwrap().len(), 1);
         assert!(client.resolves.lock().unwrap()[0].attempt_id.is_none());
     }
@@ -1415,7 +2279,9 @@ mod runtime_tests {
             resolve_generation: 0,
         };
         store::bind_ticket_cas(&db, &attempt.key, &ticket).unwrap();
-        let before = store::load_attempt_by_key(&db, &attempt.key).unwrap();
+        let mut before = store::load_attempt_by_key(&db, &attempt.key).unwrap();
+        // The prior request owner ended; its immutable attempt/ticket survives.
+        before.as_mut().unwrap().alias_open = false;
         drop(opened);
         client.resolves.lock().unwrap().clear();
         assert!(matches!(

@@ -30,6 +30,8 @@ pub mod compaction_observation;
 pub mod compaction_response;
 pub mod conversation_key;
 pub mod d5_admission;
+pub mod d5_carry;
+pub mod d5_instrument;
 pub mod d5_normalize;
 pub mod d5_protocol;
 pub mod d5_recognition;

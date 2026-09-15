@@ -528,6 +528,14 @@ pub fn default_connection_semaphore() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(max_concurrent_connections()))
 }
 
+/// A distinct job pool bound to the same validated connection-limit configuration.
+pub fn default_durable_job_gate() -> crate::d5_admission::DurableJobGate {
+    crate::d5_admission::DurableJobGate::new(
+        std::num::NonZeroUsize::new(max_concurrent_connections())
+            .expect("connection limit is positive"),
+    )
+}
+
 fn max_concurrent_connections() -> usize {
     std::env::var(MAX_CONCURRENT_CONNECTIONS_ENV)
         .ok()
@@ -733,6 +741,9 @@ async fn forward(
     // conversation with no safe scope is refused below; unrelated or explicit side requests
     // remain raw, while transform failures and fences are refused on the planned path.
     let mut forward_plan = None;
+    let mut d5_successor = None;
+    let mut d5_send_scope = None;
+    let mut d5_carry_publication = None;
     let mut forward_bytes = body_bytes.clone();
     // `no_reduce` is the safe wire fallback for every raw, degraded, fenced, or
     // provider-retried path. `full` is request-local and can be selected only after a
@@ -866,10 +877,6 @@ async fn forward(
                 .get("messages")
                 .and_then(serde_json::Value::as_array)
                 .map_or(usize::MAX, Vec::len);
-            let header_refs: Vec<(&str, &str)> = req_headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
             // The harness's request to summarise its own conversation arrives on this
             // endpoint and carries this conversation, but it is not a turn in it: nobody
             // said anything, and the reply is consumed by the harness rather than shown to
@@ -884,6 +891,68 @@ async fn forward(
             // the transform can run rather than compensated for afterwards.
             if is_summary_request {
                 state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+                if state.transform_required {
+                    let Some(runtime) = pipeline.d5_runtime() else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    if runtime.client().is_none() {
+                        return Ok(d5_preservation_unavailable());
+                    }
+                    let Some(identity) = request_identity.as_ref() else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let Some(stamp) = request_stamp.clone() else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let Some(wire_model) =
+                        body_json.get("model").and_then(serde_json::Value::as_str)
+                    else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let Some(model) = crate::transform::anthropic_model_key(wire_model)
+                        .and_then(|model| crate::d5_protocol::ModelId::new(model).ok())
+                    else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let material = match pipeline
+                        .capture_compaction(&body_bytes, identity, runtime.jobs())
+                        .await
+                    {
+                        Ok(material) => material,
+                        Err(_) => return Ok(d5_preservation_unavailable()),
+                    };
+                    let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
+                    let geometry = crate::d5_protocol::GeometryV1 {
+                        usable_soft: measured.usable_soft,
+                        usable_hard: measured.usable_hard,
+                        absolute_wall: None,
+                        derivation: measured.derivation,
+                        reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
+                    };
+                    let prepared = match runtime
+                        .prepare_compaction(material, stamp.clone(), model, geometry)
+                        .await
+                    {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            if let Ok(mut failure) = state.failure.lock() {
+                                failure
+                                    .fail(format!("preservation preparation refused: {error:?}"));
+                            }
+                            return Ok(d5_preservation_unavailable());
+                        }
+                    };
+                    let permission = match runtime.authorize_summary(prepared, &stamp).await {
+                        Ok(permission) => permission,
+                        Err(_) => return Ok(d5_preservation_unavailable()),
+                    };
+                    return Ok(answer_compaction_locally(
+                        state,
+                        wire_model,
+                        wire_message_count,
+                        permission,
+                    ));
+                }
                 // Noted against the conversation rather than the request, because what
                 // consumes it is the NEXT request: the one whose history the harness has
                 // rebuilt. Identity has not been resolved at this point and cannot be —
@@ -906,14 +975,6 @@ async fn forward(
                 // conversation it will actually see keeps arriving in the messages
                 // forwarded on later turns. Off until a real harness has been watched
                 // accepting a locally built reply.
-                if crate::compaction_response::answer_locally_enabled() {
-                    return Ok(answer_compaction_locally(
-                        state,
-                        &header_refs,
-                        body_json,
-                        wire_message_count,
-                    ));
-                }
             } else if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
                 // A refused definition is correct but otherwise silent: the tool is
@@ -1074,6 +1135,50 @@ async fn forward(
                         });
                     }
 
+                    if let Some(runtime) = pipeline.d5_runtime() {
+                        let Some(key) = plan
+                            .resolved_scope_key
+                            .as_ref()
+                            .and_then(|key| crate::d5_protocol::SessionKey::new(key.clone()).ok())
+                        else {
+                            return Ok(d5_preservation_unavailable());
+                        };
+                        let Some(agent) = identity.agent.d5_agent() else {
+                            return Ok(d5_preservation_unavailable());
+                        };
+                        let records =
+                            match runtime.successor_attempts(key.clone(), agent.clone()).await {
+                                Ok(records) => records,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                        let outstanding = records.iter().any(|record| {
+                            record
+                                .outstanding_carry
+                                .as_ref()
+                                .is_some_and(|carry| !carry.discharged)
+                        });
+                        if outstanding {
+                            if let Some(failure) = plan.d5_failure {
+                                return Ok(d5_refusal(failure));
+                            }
+                        }
+                        if outstanding && plan.d5_carry.is_none() {
+                            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
+                        }
+                        if outstanding
+                            && (plan.degraded
+                                || plan.d5_returned.is_none()
+                                || plan.d5_carry.as_ref().is_some_and(|proof| {
+                                    plan.row_version != Some(proof.row_version)
+                                }))
+                        {
+                            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
+                        }
+                        if !records.is_empty() {
+                            d5_successor = Some((Arc::clone(runtime), key, agent, outstanding));
+                        }
+                    }
+
                     // A degrade means no folded array was produced for a turn that needs
                     // one. Forwarding the harness's own array here is what this refuses:
                     // it is a different conversation, not a larger one.
@@ -1106,6 +1211,152 @@ async fn forward(
             .as_ref()
             .and_then(|plan| plan.channel2_directive.as_ref()),
     ));
+    if let Some((runtime, successor, agent, outstanding)) = d5_successor {
+        let scope_request = crate::d5_protocol::ScopeRequest {
+            predecessor_key: successor.clone(),
+            agent: agent.clone(),
+        };
+        let opened = match runtime.open_and_reconcile(scope_request.clone()).await {
+            Ok(opened) if opened.fence.p_fence == Some(crate::d5_protocol::PFence::None) => opened,
+            _ => return Ok(d5_preservation_unavailable()),
+        };
+        let Some(client) = runtime.client() else {
+            return Ok(d5_preservation_unavailable());
+        };
+        let model = messages_body
+            .as_ref()
+            .and_then(|body| body.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::transform::anthropic_model_key)
+            .and_then(|key| crate::d5_protocol::ModelId::new(key).ok());
+        let Some(model) = model else {
+            return Ok(d5_preservation_unavailable());
+        };
+        let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
+        // geometry_for_request does not carve output reserve and declares no third wall.
+        let geometry = crate::d5_protocol::GeometryV1 {
+            usable_soft: measured.usable_soft,
+            usable_hard: measured.usable_hard,
+            absolute_wall: None,
+            derivation: measured.derivation,
+            reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
+        };
+        let checked = match crate::d5_carry::check_final_body(
+            client.as_ref(),
+            scope_request,
+            opened.scope.incarnation,
+            model,
+            geometry,
+            forward_bytes,
+        )
+        .await
+        {
+            Ok(checked) => checked,
+            Err(error) => return Ok(d5_refusal(error)),
+        };
+        if outstanding {
+            d5_carry_publication = Some((Arc::clone(&runtime), successor, agent));
+        }
+        forward_bytes = checked.into_bytes();
+        d5_send_scope = Some(opened);
+    }
+    let mut normal_commit = None;
+    if let Some(runtime) = pipeline.as_ref().and_then(|pipeline| pipeline.d5_runtime()) {
+        if is_managed_conversation_turn || d5_send_scope.is_some() {
+            let Some(key) = forward_plan
+                .as_ref()
+                .and_then(|plan| plan.resolved_scope_key.as_ref())
+                .and_then(|key| crate::d5_protocol::SessionKey::new(key.clone()).ok())
+            else {
+                return Ok(d5_preservation_unavailable());
+            };
+            let Some(agent) = request_identity
+                .as_ref()
+                .and_then(|identity| identity.agent.d5_agent())
+            else {
+                return Ok(d5_preservation_unavailable());
+            };
+            let owner = crate::d5_protocol::ScopeRequest {
+                predecessor_key: key,
+                agent,
+            };
+            if runtime.client().is_some() {
+                if d5_send_scope.is_none() {
+                    let opened = match runtime.open_and_reconcile(owner).await {
+                        Ok(opened) => opened,
+                        Err(_) => return Ok(d5_preservation_unavailable()),
+                    };
+                    d5_send_scope = match runtime.release_unreplied(opened).await {
+                        Ok(opened)
+                            if opened.fence.p_fence == Some(crate::d5_protocol::PFence::None) =>
+                        {
+                            Some(opened)
+                        }
+                        _ => return Ok(d5_preservation_unavailable()),
+                    };
+                }
+                let Some(stamp) = request_stamp.clone() else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
+                let geometry = crate::d5_protocol::GeometryV1 {
+                    usable_soft: measured.usable_soft,
+                    usable_hard: measured.usable_hard,
+                    absolute_wall: None,
+                    derivation: measured.derivation,
+                    reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
+                };
+                let prepared = match runtime
+                    .prepare_normal_send(
+                        d5_send_scope.as_ref().expect("opened above"),
+                        stamp,
+                        forward_bytes.clone(),
+                        geometry,
+                        primary_guidance.block.clone(),
+                    )
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => return Ok(d5_refusal(error)),
+                };
+                normal_commit = Some((Arc::clone(runtime), prepared));
+            } else {
+                let records = match runtime.owner_attempts(owner).await {
+                    Ok(records) => records,
+                    Err(_) => return Ok(d5_preservation_unavailable()),
+                };
+                if records.iter().any(|record| {
+                    record.sealed_receipt.is_some()
+                        || (record.outcome == crate::mid::d5_store::LocalAttemptOutcome::Unknown
+                            && record.admission_ticket.is_some())
+                }) {
+                    return Ok(d5_preservation_unavailable());
+                }
+            }
+        }
+    }
+    if let Some((runtime, successor, agent)) = d5_carry_publication {
+        let Some(plan) = forward_plan.as_mut() else {
+            return Ok(d5_preservation_unavailable());
+        };
+        let Some(proof) = plan.d5_carry.take() else {
+            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
+        };
+        let Some(returned) = plan.d5_returned.take() else {
+            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
+        };
+        if let Err(error) = runtime
+            .publish_carry(successor, agent, proof, returned)
+            .await
+        {
+            return Ok(d5_refusal(error));
+        }
+    }
+    if let Some((runtime, prepared)) = normal_commit {
+        if let Err(error) = runtime.commit_normal_send(prepared).await {
+            return Ok(d5_refusal(error));
+        }
+    }
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
     // the exact bytes we send (a transform changes the length).
@@ -1305,7 +1556,7 @@ async fn forward(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("request-id"))
         .map(|(_, value)| value.clone());
-    let tee = TeeBody::new(
+    let mut tee = TeeBody::new(
         resp_body,
         state.capture.clone(),
         exchange_id,
@@ -1327,6 +1578,7 @@ async fn forward(
         },
     );
 
+    tee._d5_scope = d5_send_scope;
     let mut response = Response::builder().status(resp_parts.status);
     let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
     for (name, value) in resp_parts.headers.iter() {
@@ -1509,56 +1761,31 @@ fn header_pairs_for_capture(headers: &hyper::HeaderMap) -> Vec<(String, String)>
         .collect()
 }
 
-/// Answer the harness's request to summarise its own conversation.
-///
-/// The reply is identified by the conversation it belongs to and by which request within
-/// that conversation it answered. The conversation is read WITHOUT resolving it: resolving
-/// mints identities and can move the conversation onto a new lineage, which is exactly
-/// what a request that is not a turn must not do.
-///
-/// Naming the lineage rather than the bare session is load-bearing downstream. A reply
-/// minted before the conversation forks must fail to match afterwards, so that anything
-/// correlating the reply back to stored state cannot resolve it onto the superseded
-/// lineage's rows.
+/// Render only an already authorized receipt-bound reply. The response body owns
+/// its permission, so returning headers cannot end the request's send lifetime.
 fn answer_compaction_locally(
     state: &ProxyState,
-    headers: &[(&str, &str)],
-    body: &serde_json::Value,
+    model: &str,
     wire_message_count: usize,
+    permission: crate::d5_admission::SummaryPermission,
 ) -> Response<ProxyBody> {
-    let key = extract_identity(headers.to_vec(), body)
-        .and_then(|identity| {
-            let agent_id = identity.agent.agent_id().map(str::to_string);
-            state
-                .pipeline
-                .read()
-                .ok()
-                .and_then(|slot| slot.clone())
-                .and_then(|pipeline| {
-                    pipeline.conversation_key(&identity.session_id, agent_id.as_deref())
-                })
-                .or(Some(identity.session_id))
-        })
-        .unwrap_or_default();
-
-    let prompt = crate::compaction::compaction_prompt_bytes(body).unwrap_or_default();
-    let message_id =
-        crate::compaction_response::synthetic_message_id(&key, &prompt, wire_message_count);
-    let model = body
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("claude-sonnet-5");
-
+    let message_id = crate::compaction_response::synthetic_message_id(
+        permission.authority.receipt.predecessor_key.as_str(),
+        permission.authority.retry_id.as_str().as_bytes(),
+        wire_message_count,
+    );
+    let bytes = crate::compaction_response::synthesize(model, &message_id, &permission.authority);
     state.compaction_answered.fetch_add(1, Ordering::Relaxed);
     let mut builder = Response::builder().status(StatusCode::OK);
     for (name, value) in crate::compaction_response::response_headers() {
         builder = builder.header(name, value);
     }
     builder
-        .body(ProxyBody::Fixed(Full::new(Bytes::from(
-            crate::compaction_response::synthesize(model, &message_id),
-        ))))
-        .expect("a response built from constant headers is always valid")
+        .body(ProxyBody::Summary(Box::new(SummaryBody {
+            body: Full::new(Bytes::from(bytes)),
+            _permission: permission,
+        })))
+        .expect("constant summary headers are valid")
 }
 
 fn gateway_timeout(reason: &str) -> Response<ProxyBody> {
@@ -1610,12 +1837,16 @@ fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
 }
 
 fn d5_preservation_unavailable() -> Response<ProxyBody> {
+    d5_refusal(crate::d5_carry::D5Failure::Unavailable)
+}
+
+fn d5_refusal(failure: crate::d5_carry::D5Failure) -> Response<ProxyBody> {
     let body = serde_json::json!({
         "type": "error",
         "error": {
             "type": "overloaded_error",
-            "code": "d5_preservation_unavailable",
-            "message": "Context preservation is unavailable. This turn was not sent.",
+            "code": failure.code(),
+            "message": failure.message(),
         },
     })
     .to_string();
@@ -1630,7 +1861,13 @@ fn d5_preservation_unavailable() -> Response<ProxyBody> {
 /// upstream body, or a fixed error body.
 pub enum ProxyBody {
     Tee(Box<TeeBody<Incoming>>),
+    Summary(Box<SummaryBody>),
     Fixed(Full<Bytes>),
+}
+
+pub struct SummaryBody {
+    body: Full<Bytes>,
+    _permission: crate::d5_admission::SummaryPermission,
 }
 
 impl Body for ProxyBody {
@@ -1641,10 +1878,13 @@ impl Body for ProxyBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        // Safety-free projection: both variants are Unpin (Incoming and Full are
-        // Unpin), so we can match on the mutable reference directly.
+        // All variants are Unpin; the owned summary permission follows the body's
+        // lifetime rather than the handler's return or its first successful poll.
         match self.get_mut() {
             ProxyBody::Tee(tee) => Pin::new(tee.as_mut()).poll_frame(cx),
+            ProxyBody::Summary(summary) => Pin::new(&mut summary.body)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
             ProxyBody::Fixed(full) => Pin::new(full)
                 .poll_frame(cx)
                 .map_err(|never| match never {}),
@@ -1672,6 +1912,8 @@ const USAGE_DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
 type ReduceRecord = (Arc<dyn ReduceSink>, Arc<ReduceStats>, String, String);
 
 pub struct TeeBody<B = Incoming> {
+    /// Retain exact D5 ingress ownership through response completion or cancellation.
+    _d5_scope: Option<crate::d5_admission::OpenedScope>,
     upstream: B,
     /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
     /// for disk capture and complete response-tool interception, never for delivery.
@@ -1782,6 +2024,7 @@ impl<B> TeeBody<B> {
             .as_ref()
             .map(|_| EncodedUsageStream::new(Self::content_encoding_from(&resp_headers)));
         Self {
+            _d5_scope: None,
             upstream,
             accumulated: Vec::new(),
             body_len: 0,
@@ -2699,6 +2942,9 @@ mod tests {
                     )
                 });
                 crate::TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: crate::TransformOutcome::Passthrough,
                     conversation_key: Some("sess-timeout".into()),
@@ -2870,6 +3116,9 @@ mod tests {
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
                     .into_bytes();
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-count".to_string()),
@@ -3042,6 +3291,9 @@ mod tests {
                 let (_, send_permit) = self.0.admit("sess-invalid", 1).await;
                 let invalid = br#"{"model":"m","messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]}"#.to_vec();
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(invalid),
                     conversation_key: Some("sess-invalid".to_string()),
@@ -3180,43 +3432,22 @@ mod tests {
         let _ = upstream_task.await;
     }
 
-    /// With it on, the provider never sees the request and the harness gets a real reply.
-    ///
-    /// Both halves matter and neither implies the other: answering while ALSO forwarding
-    /// would bill a request nobody reads and let the provider's own summary compete with
-    /// the reply; forwarding a malformed answer would leave the harness unable to compact.
+    /// The former environment switch cannot authorize an unpreserved local reply.
+    /// Unconfigured forwarding stays intact; configured custody is tested through
+    /// the real preservation client and durable store in the HTTP target.
     #[tokio::test]
-    async fn an_answered_summary_request_never_reaches_the_provider() {
-        // Serialised because the capability is read from the environment, which is
-        // process-wide.
+    async fn unconfigured_summary_environment_cannot_mint_local_authority() {
         let _capability = AnswerCapability::enabled();
-
         let (received, upstream_task, port) = recording_upstream().await;
         let mut state = compaction_test_state(port);
         install_passthrough_transform(&mut state);
         let answered = Arc::clone(&state.compaction_answered);
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
-
         let response = send_compaction_request(proxy_port).await;
-
-        assert!(
-            received.lock().unwrap().is_none(),
-            "the request reached the provider as well as being answered here"
-        );
-        assert_eq!(
-            answered.load(Ordering::Relaxed),
-            1,
-            "the answer must be counted, or an operator cannot tell it from inaction"
-        );
-        assert!(
-            response.contains("message_stop"),
-            "the harness received no terminal frame and would treat the reply as truncated"
-        );
-        assert!(
-            response.contains("text_delta"),
-            "the harness received no summary text to replace its history with"
-        );
-
+        assert!(received.lock().unwrap().is_some());
+        assert_eq!(answered.load(Ordering::Relaxed), 0);
+        assert!(response.contains("data: {}"));
+        assert!(!response.contains("mc-d5:"));
         proxy_task.abort();
         upstream_task.abort();
         let _ = proxy_task.await;
@@ -3350,6 +3581,9 @@ mod tests {
         impl Transform for Declines {
             async fn apply(&self, _input: &TransformInput) -> TransformResult {
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Passthrough,
                     conversation_key: Some("sess-relay".to_string()),
@@ -3373,6 +3607,9 @@ mod tests {
         impl Transform for Passthrough {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compaction".to_string()),
@@ -4121,6 +4358,9 @@ mod tests {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compact".to_string()),
@@ -4355,6 +4595,9 @@ data: {"type":"message_stop"}
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
                     .into_bytes();
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
@@ -4725,6 +4968,9 @@ data: {"type":"message_stop"}
                 input: &crate::transform::TransformInput,
             ) -> crate::transform::TransformResult {
                 crate::transform::TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: crate::transform::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-drift".to_string()),
