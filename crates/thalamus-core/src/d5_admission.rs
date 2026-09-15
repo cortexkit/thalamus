@@ -467,6 +467,12 @@ impl Default for ScopeAdmissionRegistry {
     }
 }
 
+pub struct NativePredecessor {
+    owner: crate::d5_protocol::ScopeRequest,
+    requires_receipt: bool,
+    deadline: tokio::time::Instant,
+}
+
 pub struct PreparedCompaction {
     opened: OpenedScope,
     record: crate::mid::d5_store::D5AttemptRecord,
@@ -570,6 +576,7 @@ impl D5Runtime {
         body: bytes::Bytes,
         geometry: crate::d5_protocol::GeometryV1,
         guidance: Option<Vec<u8>>,
+        session_id: crate::d5_protocol::SessionId,
     ) -> Result<PreparedNormalEnvelope, crate::d5_carry::D5Failure> {
         use crate::d5_carry::D5Failure;
         use crate::mid::d5_store as store;
@@ -586,6 +593,7 @@ impl D5Runtime {
         let scope = opened.scope.clone();
         let generation = opened.fence.generation;
         let context = crate::d5_instrument::EnvelopeContext {
+            session_id,
             predecessor_key: crate::d5_protocol::SessionKey::new(scope.predecessor_key.clone())
                 .map_err(|_| D5Failure::Unavailable)?,
             agent: crate::d5_protocol::AgentId::new(scope.agent.clone())
@@ -806,6 +814,134 @@ impl D5Runtime {
             )
         })
         .await
+    }
+
+    /// Follow exact committed native links only. Already bound successors do not
+    /// redeem again on ordinary appends; unresolved chains never open an inferred
+    /// intermediate MC scope. The original deadline bounds the whole discovery.
+    pub async fn native_predecessor(
+        &self,
+        current: crate::d5_protocol::SessionKey,
+        agent: crate::d5_protocol::AgentId,
+        native_agent_id: Option<String>,
+    ) -> Result<Option<NativePredecessor>, RuntimeError> {
+        if native_agent_id.as_deref().unwrap_or("parent") != agent.as_str() {
+            return Err(RuntimeError::Unavailable("native agent scope mismatch"));
+        }
+        let deadline = tokio::time::Instant::now() + SCOPE_WAIT;
+        tokio::time::timeout_at(deadline, async {
+            if !self
+                .successor_attempts(current.clone(), agent.clone())
+                .await?
+                .is_empty()
+            {
+                return Ok(None);
+            }
+            let mut cursor = current;
+            let mut visited = std::collections::BTreeSet::new();
+            loop {
+                if !visited.insert(cursor.clone()) {
+                    return Err(RuntimeError::Unavailable(
+                        "cyclic native transition history",
+                    ));
+                }
+                let db = Arc::clone(&self.config.store);
+                let key = cursor.to_string();
+                let native_agent = native_agent_id.clone();
+                let link = self
+                    .config
+                    .durable_jobs
+                    .submit(move || db.load_native_transition(&key, native_agent.as_deref()))
+                    .map_err(RuntimeError::Admission)?
+                    .await
+                    .map_err(|error| RuntimeError::Job(error.to_string()))?
+                    .map_err(|error| RuntimeError::Job(format!("native transition: {error:?}")))?;
+                let Some(link) = link else {
+                    return Ok(None);
+                };
+                let prior = crate::d5_protocol::SessionKey::new(link.prior.conversation_key)
+                    .map_err(|_| {
+                        RuntimeError::Unavailable("invalid recorded native predecessor")
+                    })?;
+                let owner = crate::d5_protocol::ScopeRequest {
+                    predecessor_key: prior.clone(),
+                    agent: agent.clone(),
+                };
+                let records = self.owner_attempts(owner.clone()).await?;
+                let inherited = self
+                    .successor_attempts(prior.clone(), agent.clone())
+                    .await?;
+                if !records.is_empty() || !inherited.is_empty() {
+                    return Ok(Some(NativePredecessor {
+                        owner,
+                        requires_receipt: !inherited.is_empty(),
+                        deadline,
+                    }));
+                }
+                cursor = prior;
+            }
+        })
+        .await
+        .map_err(|_| RuntimeError::Client(crate::d5_protocol::D5ClientError::Timeout))?
+    }
+
+    /// Send the complete actual scan, including negative/no-block observations.
+    /// A candidate exists only for one marker bound to locally held receipt facts;
+    /// MC alone decides whether to mint or replay an edge.
+    pub async fn observe_native(
+        &self,
+        prior: NativePredecessor,
+        current: crate::d5_protocol::SessionKey,
+        scan: crate::d5_recognition::ReceiptScan,
+        continuation: Option<crate::d5_protocol::BlockIdentity>,
+    ) -> Result<bool, RuntimeError> {
+        use crate::d5_protocol as p;
+        tokio::time::timeout_at(prior.deadline, async {
+            let opened = self.open_and_reconcile(prior.owner.clone()).await?;
+            if opened.attempts.iter().any(|record| record.redeemed_edge.as_ref().is_some_and(|edge| edge.successor_key == current)) { return Ok(true); }
+            if opened.fence.p_fence == Some(p::PFence::None) {
+                return if prior.requires_receipt { Err(RuntimeError::Unavailable("nested native transition lacks preserved receipt")) } else { Ok(false) };
+            }
+            let mut receipts = std::collections::BTreeMap::new();
+            for record in &opened.attempts {
+                if effective_custody_outcome(record, &opened.attempts)? != crate::mid::d5_store::LocalAttemptOutcome::Released {
+                    if let Some(receipt) = &record.sealed_receipt {
+                        if !matches!(&opened.fence.p_fence, Some(p::PFence::Sealed { receipt_id }) if *receipt_id != receipt.receipt_id) {
+                            receipts.entry(receipt.receipt_id.clone()).or_insert((record, receipt));
+                        }
+                    }
+                }
+            }
+            if receipts.len() != 1 { return Err(RuntimeError::Unavailable("native transition has no unambiguous retained receipt")); }
+            let (record, receipt) = receipts.values().next().copied().ok_or(RuntimeError::Unavailable("native receipt missing"))?;
+            let had_no_markers = scan.observed_markers.is_empty();
+            let candidate = match scan.observed_markers.as_slice() {
+                [p::ObservedMarker::Valid { identity }] if scan.outcome == crate::d5_recognition::ReceiptScanOutcome::SingleMarker && identity.receipt_id == receipt.receipt_id && identity.recognition_token == receipt.recognition_token => {
+                    continuation.map(|native_continuation_identity| p::SuccessorCandidate { successor_key: current.clone(), native_continuation_identity, continuation_identity: identity.clone() })
+                }
+                _ => None,
+            };
+            let may_have_replied = record.may_have_replied;
+            let mut winner_key = record.key.clone(); winner_key.attempt_id = receipt.attempt_id.clone();
+            let expected = candidate.clone();
+            let result = self.config.client.as_ref().ok_or(RuntimeError::Unavailable("redeem client absent"))?.redeem(p::RedeemRequest {
+                predecessor_key: prior.owner.predecessor_key, agent: prior.owner.agent, incarnation: opened.scope.incarnation,
+                observation: scan.into_observation(may_have_replied, None), candidate,
+            }).await.map_err(RuntimeError::Client)?;
+            if let p::RedeemResult::Redeemed { receipt_id, edge, .. } = &result {
+                let candidate = expected.ok_or(RuntimeError::Unavailable("MC redeemed without a bound observed candidate"))?;
+                if *receipt_id != receipt.receipt_id || edge.successor_key != candidate.successor_key || edge.native_continuation_identity != candidate.native_continuation_identity || edge.continuation_identity != candidate.continuation_identity {
+                    return Err(RuntimeError::Unavailable("MC edge contradicts the observed candidate"));
+                }
+                self.durable(Arc::clone(&opened._permit), move |db| crate::mid::d5_store::record_redeem_result(db, &winner_key, &result)).await?;
+                return Ok(true);
+            }
+            if !may_have_replied && had_no_markers && !prior.requires_receipt {
+                let released = self.release_unreplied(opened).await?;
+                if released.fence.p_fence == Some(p::PFence::None) { return Ok(false); }
+            }
+            Err(RuntimeError::Unavailable("native successor was not authoritatively redeemed"))
+        }).await.map_err(|_| RuntimeError::Client(crate::d5_protocol::D5ClientError::Timeout))?
     }
 
     /// An ended local reply owner with no durable MAY has cancelled delivery.
@@ -1085,11 +1221,16 @@ impl D5Runtime {
             let p::PrepareSource::Inline { segment } = &request.source_segment else {
                 return Err(RuntimeError::Unavailable("source is not inline"));
             };
-            let bytes = serde_json::to_vec(segment).map_err(|error| {
+            let size = crate::d5_carry::encoded_value_size(segment, 50_331_648)
+                .map_err(|_| RuntimeError::Unavailable("source upload exceeds 48 MiB"))?;
+            let mut bytes = Vec::with_capacity(size);
+            serde_json::to_writer(&mut bytes, segment).map_err(|error| {
                 RuntimeError::Client(p::D5ClientError::Protocol(error.to_string()))
             })?;
-            if bytes.len() > 50_331_648 {
-                return Err(RuntimeError::Unavailable("source upload exceeds 48 MiB"));
+            if bytes.len() != size {
+                return Err(RuntimeError::Unavailable(
+                    "source encoding changed during capture",
+                ));
             }
             let digest = p::Digest::from_hash(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
             let begin = p::BeginRequest {
@@ -2368,4 +2509,29 @@ mod runtime_tests {
         );
         assert!(recreated.resolves.lock().unwrap().is_empty());
     }
+}
+
+/// Find the first real native content block from the allocator's parallel stamps.
+/// Empty content arrays do not manufacture a block-zero identity.
+pub fn native_continuation_identity(
+    messages: &[serde_json::Value],
+    assigned: &[crate::AssignedMid],
+) -> Option<crate::d5_protocol::BlockIdentity> {
+    for (position, message) in messages.iter().enumerate() {
+        let Some(content) = message.get("content") else {
+            continue;
+        };
+        let has_block =
+            content.is_string() || content.as_array().is_some_and(|blocks| !blocks.is_empty());
+        if !has_block {
+            continue;
+        }
+        let stamp = assigned.get(position)?;
+        return Some(crate::d5_protocol::BlockIdentity {
+            mid: crate::d5_protocol::Mid::new(stamp.mid.clone()).ok()?,
+            index: 0,
+            ordinal: stamp.ordinal,
+        });
+    }
+    None
 }

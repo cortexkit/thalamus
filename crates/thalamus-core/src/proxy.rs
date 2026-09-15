@@ -789,6 +789,15 @@ async fn forward(
             body_json,
         )
     });
+    // Opaque or malformed managed bodies cannot fall through merely because the
+    // ordinary JSON view could not classify a hidden compaction instruction.
+    if state.transform_required
+        && is_messages_request
+        && exact_instance_token.is_some()
+        && messages_body.is_none()
+    {
+        return Ok(d5_preservation_unavailable());
+    }
     // An invalid native agent cannot be associated with parent custody. This
     // boundary precedes both the ordinary transform and local summary selection.
     if state.transform_required
@@ -801,6 +810,17 @@ async fn forward(
     let is_summary_request = messages_body
         .as_ref()
         .is_some_and(crate::compaction::is_compaction_request);
+    // The native resolver does not produce a distinct subagent successor. Refuse
+    // before preservation work rather than emit a marker that cannot be redeemed.
+    if state.transform_required
+        && is_summary_request
+        && request_identity
+            .as_ref()
+            .is_some_and(|identity| matches!(identity.agent, AgentClass::Subagent(_)))
+    {
+        state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+        return Ok(d5_preservation_unavailable());
+    }
     if state.transform_required && is_summary_request && pipeline.is_none() {
         state.compaction_seen.fetch_add(1, Ordering::Relaxed);
         return Ok(d5_preservation_unavailable());
@@ -921,6 +941,46 @@ async fn forward(
                         Ok(material) => material,
                         Err(_) => return Ok(d5_preservation_unavailable()),
                     };
+                    let discovery = match runtime
+                        .native_predecessor(
+                            material.predecessor_key.clone(),
+                            material.agent.clone(),
+                            identity.agent.agent_id().map(str::to_owned),
+                        )
+                        .await
+                    {
+                        Ok(discovery) => discovery,
+                        Err(_) => return Ok(d5_preservation_unavailable()),
+                    };
+                    if let Some(prior) = discovery {
+                        let Some(native) = crate::compaction::strip_compaction_addition(body_json)
+                        else {
+                            return Ok(d5_preservation_unavailable());
+                        };
+                        let assigned = material
+                            .positions
+                            .iter()
+                            .map(|position| crate::AssignedMid {
+                                mid: position.mid.clone(),
+                                ordinal: position.ordinal,
+                            })
+                            .collect::<Vec<_>>();
+                        let scan = crate::d5_recognition::scan_receipt_markers(&native, &assigned);
+                        let continuation =
+                            crate::d5_admission::native_continuation_identity(&native, &assigned);
+                        if runtime
+                            .observe_native(
+                                prior,
+                                material.predecessor_key.clone(),
+                                scan,
+                                continuation,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return Ok(d5_preservation_unavailable());
+                        }
+                    }
                     let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
                     let geometry = crate::d5_protocol::GeometryV1 {
                         usable_soft: measured.usable_soft,
@@ -1136,6 +1196,9 @@ async fn forward(
                     }
 
                     if let Some(runtime) = pipeline.d5_runtime() {
+                        if let Some(failure) = plan.d5_failure {
+                            return Ok(d5_refusal(failure));
+                        }
                         let Some(key) = plan
                             .resolved_scope_key
                             .as_ref()
@@ -1157,11 +1220,6 @@ async fn forward(
                                 .as_ref()
                                 .is_some_and(|carry| !carry.discharged)
                         });
-                        if outstanding {
-                            if let Some(failure) = plan.d5_failure {
-                                return Ok(d5_refusal(failure));
-                            }
-                        }
                         if outstanding && plan.d5_carry.is_none() {
                             return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
                         }
@@ -1306,6 +1364,11 @@ async fn forward(
                     derivation: measured.derivation,
                     reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
                 };
+                let Some(session_id) = request_identity.as_ref().and_then(|identity| {
+                    crate::d5_protocol::SessionId::new(identity.session_id.clone()).ok()
+                }) else {
+                    return Ok(d5_preservation_unavailable());
+                };
                 let prepared = match runtime
                     .prepare_normal_send(
                         d5_send_scope.as_ref().expect("opened above"),
@@ -1313,6 +1376,7 @@ async fn forward(
                         forward_bytes.clone(),
                         geometry,
                         primary_guidance.block.clone(),
+                        session_id,
                     )
                     .await
                 {

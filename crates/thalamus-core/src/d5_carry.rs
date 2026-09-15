@@ -150,13 +150,23 @@ pub(crate) fn encoded_frame_size<T: Serialize>(op: &str, request: &T) -> Result<
         #[serde(flatten)]
         request: &'a T,
     }
-    struct Count(usize);
+    encoded_value_size(&Operation { op, request }, FRAME_BYTES)
+}
+
+pub(crate) fn encoded_value_size<T: Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<usize, D5Failure> {
+    struct Count {
+        size: usize,
+        limit: usize,
+    }
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
+            self.size = self
+                .size
                 .checked_add(bytes.len())
-                .filter(|length| *length <= FRAME_BYTES)
+                .filter(|length| *length <= self.limit)
                 .ok_or_else(|| std::io::Error::other("lineage frame exceeds bound"))?;
             Ok(bytes.len())
         }
@@ -164,10 +174,9 @@ pub(crate) fn encoded_frame_size<T: Serialize>(op: &str, request: &T) -> Result<
             Ok(())
         }
     }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, &Operation { op, request })
-        .map_err(|_| D5Failure::Unavailable)?;
-    Ok(count.0)
+    let mut count = Count { size: 0, limit };
+    serde_json::to_writer(&mut count, value).map_err(|_| D5Failure::Unavailable)?;
+    Ok(count.size)
 }
 
 pub(crate) fn frame_fits<T: Serialize>(op: &str, request: &T) -> Result<(), D5Failure> {

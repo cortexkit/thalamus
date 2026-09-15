@@ -574,6 +574,7 @@ pub struct CommandIntegration {
 
 /// The transform backed by a subc consumer route to magic-context, plus the mid
 /// sidecar it assigns per-message identities with.
+#[derive(Clone)]
 pub struct SubcTransform {
     consumer: Arc<dyn TransformConsumer>,
     module_id: String,
@@ -825,6 +826,100 @@ impl SubcTransform {
         result
     }
 
+    async fn finish_result(
+        &self,
+        mut result: TransformResult,
+        bound: Option<&BoundCommand>,
+        runtime: Option<&Arc<thalamus_core::d5_admission::D5Runtime>>,
+    ) -> TransformResult {
+        let Some(runtime) = runtime else {
+            return self.publish_ready_epilogue(result, bound);
+        };
+        let Some(bound) = bound else {
+            return result;
+        };
+        let reservation = match runtime.jobs().try_reserve() {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                result.outcome = TransformOutcome::Unavailable(format!(
+                    "command publication admission: {error:?}"
+                ));
+                result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                return result;
+            }
+        };
+        let commands = Arc::clone(&self.commands);
+        let wake = Arc::clone(&self.command_wake);
+        let command_id = bound.command_id.clone();
+        match reservation
+            .submit(move || {
+                let now = now_ms();
+                match commands.publish_ready(&command_id, now) {
+                    Ok(true) => wake.wake(&command_id),
+                    Ok(false) => {}
+                    Err(error) => commands
+                        .stats()
+                        .record_error(format!("publish ready: {error:?}"), now),
+                }
+                result
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => TransformResult {
+                d5_failure: Some(thalamus_core::d5_carry::D5Failure::Unavailable),
+                d5_carry: None,
+                d5_returned: None,
+                outcome: TransformOutcome::Unavailable(format!("command publication job: {error}")),
+                conversation_key: None,
+                resolved_conversation_key: None,
+                surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                row_version: None,
+                send_permit: None,
+                lineage_request: None,
+                channel2_directive: None,
+            },
+        }
+    }
+
+    async fn descent_for_input(
+        &self,
+        input: &TransformInput,
+        prior: &Option<thalamus_core::mid::store::PriorLineage>,
+        key: &str,
+        epoch: u64,
+    ) -> Result<Option<WireDescent>, String> {
+        let sequence = input
+            .request_stamp
+            .as_ref()
+            .map(|stamp| stamp.request_sequence);
+        let Some(runtime) = &input.d5_runtime else {
+            return Ok(self.record_descent(
+                &input.session_id,
+                input.agent_id.as_deref(),
+                prior,
+                key,
+                epoch,
+                sequence,
+            ));
+        };
+        let reservation = runtime
+            .jobs()
+            .try_reserve()
+            .map_err(|error| format!("descent admission: {error:?}"))?;
+        let transform = self.clone();
+        let session = input.session_id.clone();
+        let agent = input.agent_id.clone();
+        let prior = prior.clone();
+        let key = key.to_owned();
+        reservation
+            .submit(move || {
+                transform.record_descent(&session, agent.as_deref(), &prior, &key, epoch, sequence)
+            })
+            .await
+            .map_err(|error| format!("descent job: {error}"))
+    }
+
     fn target(&self) -> RouteTarget {
         RouteTarget::ToolProvider {
             module_id: self.module_id.clone(),
@@ -986,17 +1081,20 @@ impl Transform for SubcTransform {
         // appendable.
         let guidance_hash16 = &input.guidance_hash16;
 
-        // A pre-lineage failure reports the current key when it can be read without
-        // mutating lineage. Exact effect scope remains absent until atomic resolution.
+        // D5 failures do not perform synchronous diagnostic SQL or invent a scope.
+        // Exact effect scope remains absent until the admitted resolver job completes.
         let degrade = |outcome: TransformOutcome| TransformResult {
             d5_failure: None,
             d5_carry: None,
             d5_returned: None,
             channel2_directive: None,
-            conversation_key: self
-                .mids
-                .current_conversation_key(&input.session_id, agent_id)
-                .ok(),
+            conversation_key: if input.d5_runtime.is_some() {
+                None
+            } else {
+                self.mids
+                    .current_conversation_key(&input.session_id, agent_id)
+                    .ok()
+            },
             resolved_conversation_key: None,
             surface_state: thalamus_core::TransformSurfaceState::Inactive,
             row_version: None,
@@ -1058,55 +1156,140 @@ impl Transform for SubcTransform {
                 identity_fp: Some(identity_fingerprint_ck(m)),
             })
             .collect();
-        let atomic_command = atomic_command_bind(input, now_ms());
-        let (resolved, bound_command) = match self.mids.resolve_and_assign_fps_with_command(
-            &input.session_id,
-            agent_id,
-            &fps,
-            now_ms(),
-            atomic_command.map(|candidate| (&*self.commands, candidate)),
-            input
-                .instance_map
-                .as_ref()
-                .zip(input.instance_token.as_deref()),
-        ) {
+        let observed_now = now_ms();
+        let atomic_command = atomic_command_bind(input, observed_now);
+        let resolved_result = if let Some(runtime) = &input.d5_runtime {
+            let reservation = match runtime.jobs().try_reserve() {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    return degrade(TransformOutcome::Unavailable(format!(
+                        "lineage admission: {error:?}"
+                    )))
+                }
+            };
+            let mids = Arc::clone(&self.mids);
+            let commands = Arc::clone(&self.commands);
+            let session = input.session_id.clone();
+            let agent = input.agent_id.clone();
+            let instance_map = input.instance_map.clone();
+            let instance_token = input.instance_token.clone();
+            let command = atomic_command.map(|command| {
+                (
+                    command.instance_token.to_owned(),
+                    command.request_boot_id.to_owned(),
+                    command.request_sequence,
+                    command.project_root.to_owned(),
+                    command.harness.to_owned(),
+                    command.now_ms,
+                )
+            });
+            reservation
+                .submit(move || {
+                    let command =
+                        command
+                            .as_ref()
+                            .map(|(token, boot, sequence, root, harness, now)| {
+                                thalamus_core::AtomicCommandBind {
+                                    instance_token: token,
+                                    request_boot_id: boot,
+                                    request_sequence: *sequence,
+                                    project_root: root,
+                                    harness,
+                                    now_ms: *now,
+                                }
+                            });
+                    mids.resolve_and_assign_fps_with_command(
+                        &session,
+                        agent.as_deref(),
+                        &fps,
+                        observed_now,
+                        command.map(|command| (&*commands, command)),
+                        instance_map.as_ref().zip(instance_token.as_deref()),
+                    )
+                })
+                .await
+                .map_err(|error| format!("lineage job: {error}"))
+                .and_then(|result| result.map_err(|error| format!("lineage: {error:?}")))
+        } else {
+            self.mids
+                .resolve_and_assign_fps_with_command(
+                    &input.session_id,
+                    agent_id,
+                    &fps,
+                    observed_now,
+                    atomic_command.map(|candidate| (&*self.commands, candidate)),
+                    input
+                        .instance_map
+                        .as_ref()
+                        .zip(input.instance_token.as_deref()),
+                )
+                .map_err(|error| format!("lineage: {error:?}"))
+        };
+        let (resolved, bound_command) = match resolved_result {
             Ok(result) => result,
-            Err(error) => {
-                return degrade(TransformOutcome::Unavailable(format!("lineage: {error:?}")))
-            }
+            Err(error) => return degrade(TransformOutcome::Unavailable(error)),
         };
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
-        let carry_required = if let Some(runtime) = &input.d5_runtime {
-            let successor = match thalamus_core::d5_protocol::SessionKey::new(key.clone()) {
-                Ok(key) => key,
-                Err(error) => return degrade(TransformOutcome::RawOnlyFence(error.to_string())),
+        let preservation = async {
+            let Some(runtime) = &input.d5_runtime else {
+                return Ok::<_, String>((false, false));
             };
+            let successor = thalamus_core::d5_protocol::SessionKey::new(key.clone())
+                .map_err(|error| error.to_string())?;
             let agent = match &input.agent_id {
                 Some(agent) => thalamus_core::AgentClass::Subagent(agent.clone()),
                 None => thalamus_core::AgentClass::Parent,
             }
-            .d5_agent();
-            let Some(agent) = agent else {
-                return degrade(TransformOutcome::RawOnlyFence(
-                    "invalid preservation agent".to_owned(),
-                ));
+            .d5_agent()
+            .ok_or("invalid preservation agent")?;
+            let discovery = runtime
+                .native_predecessor(successor.clone(), agent.clone(), input.agent_id.clone())
+                .await
+                .map_err(|error| format!("native discovery: {error:?}"))?;
+            let handled = if let Some(prior) = discovery {
+                let body: serde_json::Value = serde_json::from_slice(&input.body)
+                    .map_err(|error| format!("native observation: {error}"))?;
+                let messages = body
+                    .get("messages")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or("native observation has no messages")?;
+                let scan = thalamus_core::d5_recognition::scan_receipt_markers(messages, &assigned);
+                let continuation =
+                    thalamus_core::d5_admission::native_continuation_identity(messages, &assigned);
+                runtime
+                    .observe_native(prior, successor.clone(), scan, continuation)
+                    .await
+                    .map_err(|error| format!("native redemption: {error:?}"))?
+            } else {
+                false
             };
-            match runtime.successor_attempts(successor, agent).await {
-                Ok(records) => records.iter().any(|record| {
+            let records = runtime
+                .successor_attempts(successor, agent)
+                .await
+                .map_err(|error| format!("carry discovery: {error:?}"))?;
+            Ok((
+                records.iter().any(|record| {
                     record
                         .outstanding_carry
                         .as_ref()
                         .is_some_and(|carry| !carry.discharged)
                 }),
-                Err(error) => {
-                    return degrade(TransformOutcome::RawOnlyFence(format!(
-                        "carry discovery: {error:?}"
-                    )))
-                }
+                handled || !records.is_empty(),
+            ))
+        }
+        .await;
+        let (carry_required, d5_descent) = match preservation {
+            Ok(result) => result,
+            Err(reason) => {
+                let mut result = degrade(TransformOutcome::RawOnlyFence(reason));
+                result.conversation_key = Some(key.clone());
+                result.resolved_conversation_key = Some(key);
+                result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                return self
+                    .finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
+                    .await;
             }
-        } else {
-            false
         };
 
         // A replacement is only worth carrying history across if a summary request
@@ -1114,17 +1297,25 @@ impl Transform for SubcTransform {
         // would restore content someone deliberately removed. The observation is claimed
         // here rather than asked about, because the hop is about to be recorded durably
         // and the two must agree.
-        let descent = self.record_descent(
-            &input.session_id,
-            agent_id,
-            &resolved.prior,
-            &key,
-            resolved.epoch,
-            input
-                .request_stamp
-                .as_ref()
-                .map(|stamp| stamp.request_sequence),
-        );
+        let descent = if d5_descent {
+            None
+        } else {
+            match self
+                .descent_for_input(input, &resolved.prior, &key, resolved.epoch)
+                .await
+            {
+                Ok(descent) => descent,
+                Err(reason) => {
+                    let mut result = degrade(TransformOutcome::Unavailable(reason));
+                    result.conversation_key = Some(key.clone());
+                    result.resolved_conversation_key = Some(key);
+                    result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                    return self
+                        .finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
+                        .await;
+                }
+            }
+        };
 
         // Cohort membership starts at exact-lineage resolution and the guard survives
         // every awaited stage. If this future is cancelled or panics before reaching the
@@ -1333,7 +1524,27 @@ impl Transform for SubcTransform {
                 if let Some(disposition) = resp.lineage_descent_disposition.as_deref() {
                     eprintln!("thalamus: lineage descent {consumed} finished as {disposition}");
                 }
-                if let Err(error) = edges.acknowledge(&input.session_id, consumed) {
+                let acknowledged = if let Some(runtime) = &input.d5_runtime {
+                    let edges = Arc::clone(edges);
+                    let session = input.session_id.clone();
+                    match runtime
+                        .jobs()
+                        .submit(move || edges.acknowledge(&session, consumed))
+                    {
+                        Ok(job) => job
+                            .await
+                            .map_err(|error| format!("ack job: {error}"))
+                            .and_then(|result| {
+                                result.map_err(|error| format!("ack store: {error:?}"))
+                            }),
+                        Err(error) => Err(format!("ack admission: {error:?}")),
+                    }
+                } else {
+                    edges
+                        .acknowledge(&input.session_id, consumed)
+                        .map_err(|error| format!("ack store: {error:?}"))
+                };
+                if let Err(error) = acknowledged {
                     // The run stays outstanding and composes again next pass. The far side
                     // recognises a repeat and answers without copying twice, so the cost is
                     // one redundant round trip rather than duplicated work.
@@ -1466,7 +1677,8 @@ impl Transform for SubcTransform {
         }
         .await;
         result.lineage_request = lineage_request;
-        self.publish_ready_epilogue(result, bound_command.as_ref())
+        self.finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
+            .await
     }
 }
 

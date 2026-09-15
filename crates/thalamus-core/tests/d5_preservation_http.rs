@@ -52,6 +52,15 @@ impl Harness {
         pipeline: bool,
         override_pipeline: Option<TransformPipeline>,
     ) -> Self {
+        Self::start_with_boot(configured, pipeline, override_pipeline, "http-control-boot").await
+    }
+
+    async fn start_with_boot(
+        configured: bool,
+        pipeline: bool,
+        override_pipeline: Option<TransformPipeline>,
+        boot_id: &str,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_port = listener.local_addr().unwrap().port();
         let upstream_bodies = Arc::new(Mutex::new(Vec::new()));
@@ -122,9 +131,7 @@ impl Harness {
             guidance: thalamus_core::empty_guidance_slot(),
             reduce_sink: thalamus_core::empty_reduce_sink_slot(),
             reduce_stats: Default::default(),
-            ingress_allocator: Arc::new(thalamus_core::IngressAllocator::with_boot_id(
-                "http-control-boot",
-            )),
+            ingress_allocator: Arc::new(thalamus_core::IngressAllocator::with_boot_id(boot_id)),
         };
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -141,11 +148,34 @@ impl Harness {
     }
 
     async fn send(&self, body: &[u8], agents: &[&str]) -> (StatusCode, hyper::HeaderMap, Bytes) {
-        let stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        self.send_with_timeout(body, agents, std::time::Duration::from_secs(5))
             .await
+    }
+
+    async fn send_with_timeout(
+        &self,
+        body: &[u8],
+        agents: &[&str],
+        timeout: std::time::Duration,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        struct ConnectionTask(tokio::task::JoinHandle<Result<(), hyper::Error>>);
+        impl Drop for ConnectionTask {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let stream = tokio::time::timeout(timeout, TcpStream::connect(("127.0.0.1", self.port)))
+            .await
+            .expect("HTTP connect phase timed out")
             .unwrap();
-        let task = tokio::spawn(connection);
+        let (mut sender, connection) = tokio::time::timeout(
+            timeout,
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+        )
+        .await
+        .expect("HTTP handshake phase timed out")
+        .unwrap();
+        let mut task = ConnectionTask(tokio::spawn(connection));
         let mut builder = Request::builder()
             .method("POST")
             .uri("/v1/messages")
@@ -158,7 +188,7 @@ impl Harness {
             builder = builder.header("x-claude-code-agent-id", *agent);
         }
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            timeout,
             sender.send_request(
                 builder
                     .body(Full::new(Bytes::copy_from_slice(body)))
@@ -166,11 +196,22 @@ impl Harness {
             ),
         )
         .await
-        .unwrap()
+        .expect("HTTP response-header phase timed out")
         .unwrap();
         let (parts, body) = response.into_parts();
-        let bytes = body.collect().await.unwrap().to_bytes();
-        task.await.unwrap().unwrap();
+        let bytes = tokio::time::timeout(timeout, body.collect())
+            .await
+            .expect("HTTP response-body phase timed out")
+            .unwrap()
+            .to_bytes();
+        // No more requests follow. Close the request channel explicitly instead of
+        // depending on a remote keep-alive decision to finish the connection task.
+        drop(sender);
+        tokio::time::timeout(timeout, &mut task.0)
+            .await
+            .expect("HTTP connection-teardown phase timed out")
+            .unwrap()
+            .unwrap();
         (parts.status, parts.headers, bytes)
     }
 }
@@ -252,6 +293,16 @@ async fn d5_configured_valid_parent_and_subagent_ordinary_forward_unchanged() {
         assert_eq!(*harness.upstream_bodies.lock().unwrap(), vec![body]);
         assert_eq!(harness.transform_calls.load(Ordering::Relaxed), 1);
     }
+}
+
+#[tokio::test]
+async fn d5_unclassifiable_managed_body_cannot_hide_a_summary_instruction() {
+    let harness = Harness::start(true, true).await;
+    let body = br#"{"model":"claude","system":"Primary working directory: /tmp","messages":[{"role":"user","content":[{"type":"future","n":1e999}]},{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}]}"#;
+    let (status, headers, bytes) = harness.send(body, &[]).await;
+    assert_unavailable(status, &headers, &bytes);
+    assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+    assert_eq!(harness.transform_calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -504,6 +555,7 @@ mod carry_http {
 
     #[derive(Clone, Copy)]
     enum Mode {
+        EmptyReduction,
         Normal,
         Valid,
         Missing,
@@ -540,13 +592,25 @@ mod carry_http {
     #[async_trait::async_trait]
     impl Transform for Projection {
         async fn apply(&self, input: &TransformInput) -> TransformResult {
-            let (bytes, encoded) = output(&input.body);
+            let (bytes, encoded) = if matches!(self.mode, Mode::EmptyReduction) {
+                let value: serde_json::Value = serde_json::from_slice(&input.body).unwrap();
+                let messages = value["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|message| serde_json::value::to_raw_value(message).unwrap())
+                    .collect();
+                (input.body.clone(), messages)
+            } else {
+                output(&input.body)
+            };
+            let offset = usize::from(matches!(self.mode, Mode::EmptyReduction));
             let identities = encoded
                 .iter()
                 .enumerate()
                 .map(|(index, _)| ReturnedIdentity {
-                    harness_id: Some(format!("ccm-{index}")),
-                    ordinal: Some(index as u64),
+                    harness_id: Some(format!("ccm-{}", index + offset)),
+                    ordinal: Some((index + offset) as u64),
                     synthetic: false,
                 })
                 .collect::<Vec<_>>();
@@ -566,6 +630,24 @@ mod carry_http {
                 None
             } else {
                 let mut proof = self.proof.clone();
+                if matches!(self.mode, Mode::EmptyReduction) {
+                    for member in &mut proof.members {
+                        member.validation = p::CarryMemberValidationV1::Projected {
+                            unit: p::UnitKey::new("reduction-empty").unwrap(),
+                            row_version: 7,
+                            sha256: p::Digest::new(
+                                "b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46",
+                            )
+                            .unwrap(),
+                        };
+                    }
+                    proof.projection_digest.sha256 = p::Digest::new(
+                        "8bd266e82ca0344f38d4f454906b1350df3e53ef61e26f56a13d4cdefb2f569f",
+                    )
+                    .unwrap();
+                    proof.projection_digest.units = serde_json::from_str(r#"[{"unit":"reduction-empty","kind":{"kind":"reduction"},"coverage":{"start":0,"end":0},"locator":null,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}]"#).unwrap();
+                    proof.coverage_proof = serde_json::from_str(r#"[{"kind":"discharged","by":{"kind":"reduction","units":["reduction-empty"]}}]"#).unwrap();
+                }
                 if matches!(self.mode, Mode::Mismatch) {
                     proof.manifest_digest = p::Digest::new("aa".repeat(32)).unwrap();
                 }
@@ -956,6 +1038,49 @@ mod carry_http {
     }
 
     #[tokio::test]
+    async fn d5_current_empty_reduction_discharges_without_faking_a_fold() {
+        let (_directory, db, key, proof) = seed();
+        let body = input();
+        let peer = Arc::new(Peer {
+            mode: Mode::EmptyReduction,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline = TransformPipeline::new(Box::new(Projection {
+            proof,
+            mode: Mode::EmptyReduction,
+            versions: Default::default(),
+        }))
+        .with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        let response = harness.send(&body, &[]).await;
+        assert_eq!(response.0, StatusCode::CREATED);
+        let accepted = store::load_accepted_carry(&db, &key).unwrap().unwrap();
+        assert_eq!(accepted.units.len(), 1);
+        assert!(accepted.units[0].record.locator.is_none());
+        assert!(matches!(
+            accepted.units[0].record.kind,
+            p::UnitKindV1::Reduction
+        ));
+        assert_eq!(accepted.folded_frontier, None);
+        assert!(
+            store::load_attempt_by_key(&db, &key)
+                .unwrap()
+                .unwrap()
+                .outstanding_carry
+                .unwrap()
+                .discharged
+        );
+        assert_eq!(harness.upstream_bodies.lock().unwrap().as_slice(), &[body]);
+    }
+
+    #[tokio::test]
     async fn d5_successor_http_accepts_verified_actual_carry_and_publishes_pass() {
         let (_directory, db, key, proof) = seed();
         let body = input();
@@ -996,6 +1121,7 @@ mod carry_http {
 
 mod preparation_http {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use thalamus_core::d5_admission::{D5Config, D5Runtime};
     use thalamus_core::d5_protocol as p;
     use thalamus_core::mid::d5_store as store;
@@ -1005,6 +1131,7 @@ mod preparation_http {
     const P: &str = "http-preservation-session";
 
     struct SourceProjection {
+        peer: Arc<Peer>,
         db: Arc<thalamus_core::MidStore>,
         versions: thalamus_core::RowVersionTracker,
     }
@@ -1041,11 +1168,52 @@ mod preparation_http {
                 .unwrap()
                 .unwrap();
             let mut result = IdentityTransform.apply(input).await;
-            let (_, permit) = self.versions.admit(&resolved.conversation_key, 1).await;
             result.conversation_key = Some(resolved.conversation_key.clone());
-            result.resolved_conversation_key = Some(resolved.conversation_key);
+            result.resolved_conversation_key = Some(resolved.conversation_key.clone());
+            let current = p::SessionKey::new(resolved.conversation_key.clone()).unwrap();
+            let agent = p::AgentId::new(input.agent_id.as_deref().unwrap_or("parent")).unwrap();
+            let runtime = input.d5_runtime.as_ref().unwrap();
+            let discovery = runtime
+                .native_predecessor(current.clone(), agent, input.agent_id.clone())
+                .await
+                .unwrap();
+            if let Some(prior) = discovery {
+                let messages = body["messages"].as_array().unwrap();
+                let scan = thalamus_core::d5_recognition::scan_receipt_markers(
+                    messages,
+                    &resolved.assigned,
+                );
+                let continuation = thalamus_core::d5_admission::native_continuation_identity(
+                    messages,
+                    &resolved.assigned,
+                );
+                if let Err(error) = runtime
+                    .observe_native(prior, current.clone(), scan, continuation)
+                    .await
+                {
+                    result.outcome =
+                        thalamus_core::TransformOutcome::Unavailable(format!("native: {error:?}"));
+                    result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                    return result;
+                }
+            }
+            let (_, permit) = self.versions.admit(&resolved.conversation_key, 1).await;
             result.row_version = Some(1);
             result.send_permit = Some(permit);
+            if self
+                .peer
+                .edge
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|edge| edge.successor_key == current)
+            {
+                let receipt = self.peer.receipt.lock().unwrap().clone().unwrap();
+                let (bytes, returned, proof) = rendered_carry(body, &resolved.assigned, &receipt);
+                result.outcome = thalamus_core::TransformOutcome::Rewritten(bytes);
+                result.d5_returned = Some(returned);
+                result.d5_carry = Some(proof);
+            }
             result
         }
         async fn capture_compaction(
@@ -1110,15 +1278,83 @@ mod preparation_http {
         }
     }
 
+    fn rendered_carry(
+        mut body: serde_json::Value,
+        assigned: &[thalamus_core::AssignedMid],
+        receipt: &p::ReceiptV1,
+    ) -> (
+        Vec<u8>,
+        thalamus_core::d5_carry::ReturnedCarryPass,
+        p::CarryProjectionV1,
+    ) {
+        let messages = body["messages"].as_array_mut().unwrap();
+        messages.insert(0, serde_json::json!({"role":"assistant","content":"reply"}));
+        messages.insert(0, serde_json::json!({"role":"user","content":"kept"}));
+        let encoded = messages
+            .iter()
+            .map(|message| serde_json::value::to_raw_value(message).unwrap())
+            .collect::<Vec<_>>();
+        let mut stamps = vec![
+            thalamus_core::d5_carry::ReturnedIdentity {
+                harness_id: Some("ccm-0".to_owned()),
+                ordinal: Some(0),
+                synthetic: false,
+            },
+            thalamus_core::d5_carry::ReturnedIdentity {
+                harness_id: Some("ccm-1".to_owned()),
+                ordinal: Some(1),
+                synthetic: false,
+            },
+        ];
+        stamps.extend(
+            assigned
+                .iter()
+                .map(|assigned| thalamus_core::d5_carry::ReturnedIdentity {
+                    harness_id: Some(assigned.mid.clone()),
+                    ordinal: Some(assigned.ordinal),
+                    synthetic: false,
+                }),
+        );
+        let returned = thalamus_core::d5_carry::ReturnedCarryPass {
+            messages: thalamus_core::d5_carry::capture_returned(&stamps, &encoded).unwrap(),
+            folded_frontier: None,
+        };
+        let proof = serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":receipt.receipt_id,"archive_id":receipt.refs.as_ref().unwrap().archive_id,"manifest_digest":MANIFEST,"row_version":1,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-2","index":0,"ordinal":2},"members":[{"identity":{"mid":"ccm-0","index":0,"ordinal":0},"validation":{"kind":"frozen","served_sha256":"b669cfeaebf735597688f9216162d72ac102cd69f76dc1aba4760791e77c3a69"}},{"identity":{"mid":"ccm-1","index":0,"ordinal":1},"validation":{"kind":"frozen","served_sha256":"93f5d77b513d7a74b5f58af3e90321ce1d46490f11c11e997519d1bbcee6bbca"}}],"projection_digest":{"sha256":"9a1f6b40b573a877279f33c6e43539088ac62c4b4d52c1e949651400a71b959e","row_version":1,"units":[]},"coverage_proof":[{"kind":"receipt_backed","covered":[{"mid":"ccm-0","index":0,"ordinal":0},{"mid":"ccm-1","index":0,"ordinal":1}]}]})).unwrap();
+        (serde_json::to_vec(&body).unwrap(), returned, proof)
+    }
+
+    struct SourceUploadControl {
+        expected: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+    }
+    impl SourceUploadControl {
+        fn reference(&self) -> p::UploadRef {
+            p::UploadRef {
+                upload_id: p::UploadId::new("source-upload-fixture").unwrap(),
+                digest: p::Digest::new(format!("{:x}", Sha256::digest(&self.expected))).unwrap(),
+                total_bytes: self.expected.len() as u64,
+            }
+        }
+    }
+
     struct Peer {
+        source_upload: Mutex<Option<SourceUploadControl>>,
         db: Arc<thalamus_core::MidStore>,
         template: p::ReceiptV1,
-        receipt: Mutex<Option<p::ReceiptV1>>,
+        receipt: Arc<Mutex<Option<p::ReceiptV1>>>,
+        delay_prepare: std::sync::atomic::AtomicBool,
+        prepare_started: Mutex<Option<std::time::Instant>>,
+        late_seal: Arc<tokio::sync::Notify>,
         calls: Mutex<Vec<String>>,
         lose_prepare: std::sync::atomic::AtomicBool,
         released: std::sync::atomic::AtomicBool,
         lose_release: std::sync::atomic::AtomicBool,
         release_ids: Mutex<Vec<p::ReleaseAttemptId>>,
+        edge: Mutex<Option<p::LineageEdge>>,
+        redeems: Mutex<Vec<p::RedeemRequest>>,
+        lose_redeem: std::sync::atomic::AtomicBool,
+        expected_marker_text: Mutex<Option<String>>,
+        expected_successor_body: Mutex<Option<Vec<u8>>>,
     }
     #[async_trait::async_trait]
     impl p::D5LineageClient for Peer {
@@ -1126,7 +1362,34 @@ mod preparation_http {
             &self,
             request: p::ScopeRequest,
         ) -> Result<p::ScopeResult, p::D5ClientError> {
-            assert_eq!(request.predecessor_key.as_str(), P);
+            if request.predecessor_key.as_str() != P {
+                if request.agent.as_str() == "abcdef0123456789" {
+                    assert_eq!(
+                        request.predecessor_key.as_str(),
+                        format!("{P}␟abcdef0123456789␟0")
+                    );
+                } else {
+                    assert_eq!(
+                        self.edge
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .expect("MC must not open an unredeemed candidate scope")
+                            .successor_key,
+                        request.predecessor_key
+                    );
+                }
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("open:{}", request.predecessor_key));
+                return Ok(p::ScopeResult::Opened {
+                    incarnation: 1,
+                    lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+                    resolve_generation: 1,
+                    created: false,
+                });
+            }
             assert_eq!(request.agent.as_str(), "parent");
             self.calls.lock().unwrap().push("open".to_owned());
             Ok(p::ScopeResult::Opened {
@@ -1144,7 +1407,17 @@ mod preparation_http {
             &self,
             request: p::ResolveRequest,
         ) -> Result<p::ResolveResult, p::D5ClientError> {
-            assert_eq!(request.predecessor_key.as_str(), P);
+            if request.predecessor_key.as_str() != P {
+                assert!(request.attempt_id.is_none());
+                assert!(request.admission_ticket.is_none());
+                return Ok(p::ResolveResult::Resolved {
+                    attempt_outcome: None,
+                    p_fence: p::PFence::None,
+                    fence_generation: 4,
+                    resolve_generation: 1,
+                });
+            }
+            let edge = self.edge.lock().unwrap().clone();
             let receipt = self.receipt.lock().unwrap().clone();
             let released = self.released.load(Ordering::SeqCst);
             let attempt_outcome = if let Some(attempt) = &request.attempt_id {
@@ -1169,7 +1442,11 @@ mod preparation_http {
             };
             Ok(p::ResolveResult::Resolved {
                 attempt_outcome,
-                p_fence: if released {
+                p_fence: if let Some(edge) = &edge {
+                    p::PFence::Redeemed {
+                        successor_key: edge.successor_key.clone(),
+                    }
+                } else if released {
                     p::PFence::None
                 } else {
                     receipt
@@ -1178,7 +1455,7 @@ mod preparation_http {
                             receipt_id: receipt.receipt_id.clone(),
                         })
                 },
-                fence_generation: if released {
+                fence_generation: if released || edge.is_some() {
                     6
                 } else if receipt.is_some() {
                     5
@@ -1224,6 +1501,37 @@ mod preparation_http {
             &self,
             request: p::PrepareRequest,
         ) -> Result<p::PrepareResult, p::D5ClientError> {
+            if let p::PrepareSource::Ref { upload } = &request.source_segment {
+                assert_eq!(
+                    upload,
+                    &self
+                        .source_upload
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("unexpected source upload")
+                        .reference()
+                );
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push("prepared-source-ref".to_owned());
+                return Ok(p::PrepareResult {
+                    attempt_outcome: p::AttemptOutcome::Refused {
+                        refusal: p::Refusal {
+                            reason: p::RefusalReason::BudgetUnknown,
+                            receipt_id: None,
+                            details: p::RefusalDetails::None,
+                        },
+                        negative: p::NegativeProof::TombstoneRow {
+                            attempt_id: request.attempt_id,
+                            incarnation: request.incarnation,
+                        },
+                    },
+                    p_fence: p::PFence::None,
+                    fence_generation: 4,
+                });
+            }
             if request.material_fingerprint.digest.as_str() != F {
                 self.calls
                     .lock()
@@ -1303,78 +1611,104 @@ mod preparation_http {
                 "env:http-control-boot:0000000000000001"
             );
             assert_eq!(envelope.model.as_str(), "anthropic/claude-sonnet-4");
-            let mut slot = self.receipt.lock().unwrap();
-            let mut receipt = if let Some(receipt) = slot.as_ref() {
-                receipt.clone()
-            } else {
-                assert_eq!(
-                    request.attempt_id.as_str(),
-                    "attempt:http-control-boot:0000000000000002"
-                );
-                let mut receipt = self.template.clone();
-                receipt.predecessor_key = request.predecessor_key.clone();
-                receipt.owner_key = request.predecessor_key.clone();
-                receipt.attempt_id = request.attempt_id.clone();
-                receipt.agent = request.agent.clone();
-                receipt.incarnation = request.incarnation;
-                receipt.material_fingerprint = request.material_fingerprint.clone();
-                receipt.admission_ticket = request.admission_ticket.clone();
-                receipt.ingress = request.ingress.clone();
-                receipt.aliases.clear();
-                receipt.budget.geometry_wire = request.budget.geometry.clone();
-                receipt.budget.reserve_accounting = p::ReserveAccounting::NoneDeclared;
-                receipt.budget.fit_soft = p::Known::Known { value: 147000 };
-                receipt.budget.hard_required = p::Known::Known { value: 20569 };
-                receipt.budget.estimates.carry = p::Known::Known { value: 4 };
-                receipt.budget.estimates.total_input_x = p::Known::Known { value: 569 };
-                receipt.budget.envelope_id = Some(envelope.envelope_id.clone());
-                receipt.budget.request_sha256 = Some(envelope.request_sha256.clone());
-                let manifest = receipt.manifest.as_mut().unwrap();
-                let mut first = manifest.messages[0].clone();
-                first.blocks[0].provenance = p::ManifestProvenance::Native {
-                    attempt_id: request.attempt_id.clone(),
-                    predecessor_key: request.predecessor_key.clone(),
-                    message_position: 0,
+            let delayed = self.delay_prepare.swap(false, Ordering::SeqCst);
+            let receipt = {
+                let mut slot = self.receipt.lock().unwrap();
+                let mut receipt = if let Some(receipt) = slot.as_ref() {
+                    receipt.clone()
+                } else {
+                    assert_eq!(
+                        request.attempt_id.as_str(),
+                        "attempt:http-control-boot:0000000000000002"
+                    );
+                    let mut receipt = self.template.clone();
+                    receipt.predecessor_key = request.predecessor_key.clone();
+                    receipt.owner_key = request.predecessor_key.clone();
+                    receipt.attempt_id = request.attempt_id.clone();
+                    receipt.agent = request.agent.clone();
+                    receipt.incarnation = request.incarnation;
+                    receipt.material_fingerprint = request.material_fingerprint.clone();
+                    receipt.admission_ticket = request.admission_ticket.clone();
+                    receipt.ingress = request.ingress.clone();
+                    receipt.aliases.clear();
+                    let frontiers = receipt.frontiers.as_mut().unwrap();
+                    frontiers.source_frontier = Some(1);
+                    frontiers.lineage_anchor = 2;
+                    frontiers.rebase_base = 1;
+                    frontiers.native_continuation_identity = p::BlockIdentity {
+                        mid: p::Mid::new("ccm-2").unwrap(),
+                        index: 0,
+                        ordinal: 2,
+                    };
+                    receipt.budget.geometry_wire = request.budget.geometry.clone();
+                    receipt.budget.reserve_accounting = p::ReserveAccounting::NoneDeclared;
+                    receipt.budget.fit_soft = p::Known::Known { value: 147000 };
+                    receipt.budget.hard_required = p::Known::Known { value: 20569 };
+                    receipt.budget.estimates.carry = p::Known::Known { value: 4 };
+                    receipt.budget.estimates.total_input_x = p::Known::Known { value: 569 };
+                    receipt.budget.envelope_id = Some(envelope.envelope_id.clone());
+                    receipt.budget.request_sha256 = Some(envelope.request_sha256.clone());
+                    let manifest = receipt.manifest.as_mut().unwrap();
+                    let mut first = manifest.messages[0].clone();
+                    first.blocks[0].provenance = p::ManifestProvenance::Native {
+                        attempt_id: request.attempt_id.clone(),
+                        predecessor_key: request.predecessor_key.clone(),
+                        message_position: 0,
+                    };
+                    let mut second = first.clone();
+                    second.native_mid = p::Mid::new("ccm-1").unwrap();
+                    second.ordinal = 1;
+                    second.native_position = Some(1);
+                    second.role = p::Role::Assistant;
+                    second.blocks[0].predecessor_identity = p::BlockIdentity {
+                        mid: p::Mid::new("ccm-1").unwrap(),
+                        index: 0,
+                        ordinal: 1,
+                    };
+                    second.blocks[0].provenance = p::ManifestProvenance::Native {
+                        attempt_id: request.attempt_id.clone(),
+                        predecessor_key: request.predecessor_key.clone(),
+                        message_position: 1,
+                    };
+                    second.blocks[0].source = p::ManifestBlockSource {
+                        len: 16,
+                        sha256: p::Digest::new(
+                            "262bdd589dca7c5d47946ed0499d58459af51e99475ab73c900c95a447751147",
+                        )
+                        .unwrap(),
+                    };
+                    second.blocks[0].served = p::ManifestBlockSource {
+                        len: 16,
+                        sha256: p::Digest::new(
+                            "93f5d77b513d7a74b5f58af3e90321ce1d46490f11c11e997519d1bbcee6bbca",
+                        )
+                        .unwrap(),
+                    };
+                    manifest.messages = vec![first, second];
+                    receipt.refs.as_mut().unwrap().manifest_digest =
+                        p::Digest::new(MANIFEST).unwrap();
+                    receipt
                 };
-                let mut second = first.clone();
-                second.native_mid = p::Mid::new("ccm-1").unwrap();
-                second.ordinal = 1;
-                second.native_position = Some(1);
-                second.role = p::Role::Assistant;
-                second.blocks[0].predecessor_identity = p::BlockIdentity {
-                    mid: p::Mid::new("ccm-1").unwrap(),
-                    index: 0,
-                    ordinal: 1,
-                };
-                second.blocks[0].provenance = p::ManifestProvenance::Native {
-                    attempt_id: request.attempt_id.clone(),
-                    predecessor_key: request.predecessor_key.clone(),
-                    message_position: 1,
-                };
-                second.blocks[0].source = p::ManifestBlockSource {
-                    len: 16,
-                    sha256: p::Digest::new(
-                        "262bdd589dca7c5d47946ed0499d58459af51e99475ab73c900c95a447751147",
-                    )
-                    .unwrap(),
-                };
-                second.blocks[0].served = p::ManifestBlockSource {
-                    len: 16,
-                    sha256: p::Digest::new(
-                        "93f5d77b513d7a74b5f58af3e90321ce1d46490f11c11e997519d1bbcee6bbca",
-                    )
-                    .unwrap(),
-                };
-                manifest.messages = vec![first, second];
-                receipt.refs.as_mut().unwrap().manifest_digest = p::Digest::new(MANIFEST).unwrap();
+                receipt.aliases.push(p::ReceiptAlias {
+                    attempt_id: request.attempt_id,
+                    ticket: request.admission_ticket,
+                });
+                if !delayed {
+                    *slot = Some(receipt.clone());
+                }
                 receipt
             };
-            receipt.aliases.push(p::ReceiptAlias {
-                attempt_id: request.attempt_id,
-                ticket: request.admission_ticket,
-            });
-            *slot = Some(receipt.clone());
-            drop(slot);
+            if delayed {
+                *self.prepare_started.lock().unwrap() = Some(std::time::Instant::now());
+                let target = Arc::clone(&self.receipt);
+                let completed = Arc::clone(&self.late_seal);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+                    *target.lock().unwrap() = Some(receipt);
+                    completed.notify_one();
+                });
+                return std::future::pending().await;
+            }
             if self.lose_prepare.swap(false, Ordering::SeqCst) {
                 return Err(p::D5ClientError::Timeout);
             }
@@ -1388,8 +1722,97 @@ mod preparation_http {
                 fence_generation: 5,
             })
         }
-        async fn redeem(&self, _: p::RedeemRequest) -> Result<p::RedeemResult, p::D5ClientError> {
-            panic!("summary must not speculate a successor")
+        async fn redeem(
+            &self,
+            request: p::RedeemRequest,
+        ) -> Result<p::RedeemResult, p::D5ClientError> {
+            self.redeems.lock().unwrap().push(request.clone());
+            assert_eq!(request.predecessor_key.as_str(), P);
+            assert_eq!(request.agent.as_str(), "parent");
+            let receipt = self.receipt.lock().unwrap().clone().unwrap();
+            assert!(request.observation.may_have_replied);
+            if let Some(existing) = self.edge.lock().unwrap().clone() {
+                let expected = p::SuccessorCandidate {
+                    successor_key: existing.successor_key.clone(),
+                    native_continuation_identity: existing.native_continuation_identity.clone(),
+                    continuation_identity: existing.continuation_identity.clone(),
+                };
+                if request.candidate.as_ref() != Some(&expected) {
+                    return Ok(p::RedeemResult::Refused {
+                        refusal: p::Refusal {
+                            reason: p::RefusalReason::AlreadyRedeemed,
+                            receipt_id: Some(receipt.receipt_id),
+                            details: p::RefusalDetails::None,
+                        },
+                    });
+                }
+            }
+            let Some(candidate) = request.candidate else {
+                let cause = if request.observation.scan_source == p::ScanSource::NoCandidateBlock {
+                    assert!(request.observation.scanned_identity.is_none());
+                    assert!(request.observation.scanned_bytes_sha256.is_none());
+                    assert!(request.observation.scanned_kind.is_none());
+                    assert!(request.observation.observed_markers.is_empty());
+                    p::UnrecognizedCause::NoCandidateBlock
+                } else {
+                    assert!(request.observation.scanned_identity.is_some());
+                    p::UnrecognizedCause::NoMarker
+                };
+                return Ok(p::RedeemResult::Unrecognized {
+                    receipt_id: receipt.receipt_id,
+                    cause,
+                });
+            };
+            assert_eq!(request.observation.scanned_role, Some(p::Role::User));
+            assert_eq!(request.observation.native_user_index, Some(0));
+            assert_eq!(request.observation.scan_source, p::ScanSource::TextBlock);
+            assert_eq!(request.observation.scanned_kind, Some(p::BlockKind::Text));
+            assert_eq!(
+                request.observation.scanned_identity.as_ref().unwrap().index,
+                1
+            );
+            assert_eq!(
+                candidate.native_continuation_identity,
+                receipt
+                    .frontiers
+                    .as_ref()
+                    .unwrap()
+                    .native_continuation_identity
+            );
+            assert_eq!(
+                request.observation.scanned_identity.as_ref().unwrap().mid,
+                candidate.native_continuation_identity.mid
+            );
+            let expected_text = self.expected_marker_text.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                request
+                    .observation
+                    .scanned_bytes_sha256
+                    .as_ref()
+                    .unwrap()
+                    .as_str(),
+                format!("{:x}", Sha256::digest(expected_text.as_bytes()))
+            );
+            let edge = p::LineageEdge {
+                edge_id: p::EdgeId::new("native-fixture-edge").unwrap(),
+                predecessor_key: request.predecessor_key,
+                successor_key: candidate.successor_key,
+                agent: request.agent,
+                material_fingerprint: receipt.material_fingerprint,
+                lineage_id: receipt.lineage_id,
+                continuation_identity: candidate.continuation_identity,
+                native_continuation_identity: candidate.native_continuation_identity,
+            };
+            let existing = self.edge.lock().unwrap().replace(edge.clone()).is_some();
+            if self.lose_redeem.swap(false, Ordering::SeqCst) {
+                return Err(p::D5ClientError::Timeout);
+            }
+            Ok(p::RedeemResult::Redeemed {
+                receipt_id: receipt.receipt_id,
+                edge: Box::new(edge),
+                existing,
+                fence_generation: 6,
+            })
         }
         async fn release(
             &self,
@@ -1449,14 +1872,64 @@ mod preparation_http {
                 receipt_state: p::ReceiptState::Sealed,
             })
         }
-        async fn begin(&self, _: p::BeginRequest) -> Result<p::BeginResult, p::D5ClientError> {
-            panic!("tiny source stays inline")
+        async fn begin(
+            &self,
+            request: p::BeginRequest,
+        ) -> Result<p::BeginResult, p::D5ClientError> {
+            let controls = self.source_upload.lock().unwrap();
+            let control = controls.as_ref().expect("tiny source stays inline");
+            assert_eq!(request.kind, p::UploadKind::SourceSegment);
+            assert_eq!(request.total_bytes, control.expected.len() as u64);
+            assert_eq!(
+                request.total_chunks,
+                control.expected.len().div_ceil(1_048_576) as u64
+            );
+            assert_eq!(request.digest, control.reference().digest);
+            assert_eq!(
+                store::load_attempt_by_key(&self.db, &request.attempt)
+                    .unwrap()
+                    .unwrap()
+                    .admission_ticket
+                    .as_ref(),
+                Some(&request.ticket)
+            );
+            self.calls.lock().unwrap().push("source-begin".to_owned());
+            Ok(p::BeginResult::Begun {
+                upload_id: control.reference().upload_id,
+            })
         }
-        async fn put(&self, _: p::PutRequest) -> Result<p::PutResult, p::D5ClientError> {
-            panic!("tiny source stays inline")
+        async fn put(&self, request: p::PutRequest) -> Result<p::PutResult, p::D5ClientError> {
+            let mut controls = self.source_upload.lock().unwrap();
+            let control = controls.as_mut().expect("tiny source stays inline");
+            assert_eq!(request.upload_id, control.reference().upload_id);
+            assert_eq!(request.seq as usize, control.chunks.len());
+            let expected = control
+                .expected
+                .chunks(1_048_576)
+                .nth(control.chunks.len())
+                .unwrap();
+            assert_eq!(request.bytes, expected);
+            let chunk_digest = p::Digest::new(format!("{:x}", Sha256::digest(expected))).unwrap();
+            control.chunks.push(request.bytes);
+            self.calls.lock().unwrap().push("source-put".to_owned());
+            Ok(p::PutResult::Stored {
+                seq: request.seq,
+                chunk_digest,
+            })
         }
-        async fn finish(&self, _: p::FinishRequest) -> Result<p::FinishResult, p::D5ClientError> {
-            panic!("tiny source stays inline")
+        async fn finish(
+            &self,
+            request: p::FinishRequest,
+        ) -> Result<p::FinishResult, p::D5ClientError> {
+            let controls = self.source_upload.lock().unwrap();
+            let control = controls.as_ref().expect("tiny source stays inline");
+            assert_eq!(request.upload_id, control.reference().upload_id);
+            assert_eq!(request.digest, control.reference().digest);
+            assert_eq!(control.chunks.concat(), control.expected);
+            self.calls.lock().unwrap().push("source-finish".to_owned());
+            Ok(p::FinishResult::Finished {
+                upload: control.reference(),
+            })
         }
         async fn capacity_begin(
             &self,
@@ -1475,9 +1948,40 @@ mod preparation_http {
         }
         async fn capacity_check(
             &self,
-            _: p::CapacityCheckRequest,
+            request: p::CapacityCheckRequest,
         ) -> Result<p::CapacityResult, p::D5ClientError> {
-            panic!("pre-seal summary is not a successor body")
+            let p::CapacityBody::Inline { bytes } = request.body else {
+                panic!("small successor is inline")
+            };
+            assert_eq!(
+                Some(&bytes),
+                self.expected_successor_body.lock().unwrap().as_ref()
+            );
+            Ok(p::CapacityResult::Checked {
+                estimate: p::CapacityEstimateV1 {
+                    schema_version: 1,
+                    body_sha256: p::Digest::new(format!("{:x}", Sha256::digest(&bytes))).unwrap(),
+                    body_bytes: bytes.len() as u64,
+                    model: request.model.clone(),
+                    reserve_accounting: request.geometry.reserve_accounting.clone(),
+                    geometry_wire: request.geometry,
+                    estimator: p::CapacityEstimatorIdentity {
+                        identity: "mc-tokenizer".to_owned(),
+                        version: "scripted-r16-fixture".to_owned(),
+                    },
+                    x: 569,
+                    reserve: p::Known::Known {
+                        value: p::ReserveRecord {
+                            model: request.model,
+                            tokens: 20000,
+                            source: p::ReserveSource::Config,
+                            units: p::TokenUnits::Tokens,
+                        },
+                    },
+                    soft_bounded: 167000,
+                    fit: p::CapacityFit::Fits,
+                },
+            })
         }
     }
 
@@ -1490,6 +1994,542 @@ mod preparation_http {
         body["tools"] = serde_json::json!([]);
         body["max_tokens"] = serde_json::json!(1);
         serde_json::to_vec(&body).unwrap()
+    }
+
+    async fn setup_native(
+        lose_redeem: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<thalamus_core::MidStore>,
+        Arc<Peer>,
+        Harness,
+    ) {
+        let (_template_dir, template_db, template_key, _) = super::carry_http::seed();
+        let template = store::load_attempt_by_key(&template_db, &template_key)
+            .unwrap()
+            .unwrap()
+            .sealed_receipt
+            .unwrap();
+        let (directory, db) = super::carry_http::database();
+        let peer = Arc::new(Peer {
+            db: Arc::clone(&db),
+            template,
+            receipt: Arc::new(Mutex::new(None)),
+            delay_prepare: std::sync::atomic::AtomicBool::new(false),
+            prepare_started: Mutex::new(None),
+            late_seal: Arc::new(tokio::sync::Notify::new()),
+            calls: Mutex::new(Vec::new()),
+            lose_prepare: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            lose_release: std::sync::atomic::AtomicBool::new(false),
+            release_ids: Mutex::new(Vec::new()),
+            edge: Mutex::new(None),
+            redeems: Mutex::new(Vec::new()),
+            lose_redeem: std::sync::atomic::AtomicBool::new(lose_redeem),
+            expected_marker_text: Mutex::new(None),
+            expected_successor_body: Mutex::new(None),
+            source_upload: Mutex::new(None),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline = thalamus_core::TransformPipeline::new(Box::new(SourceProjection {
+            peer: Arc::clone(&peer),
+            db: Arc::clone(&db),
+            versions: Default::default(),
+        }))
+        .with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        (directory, db, peer, harness)
+    }
+
+    fn reply_text(bytes: &[u8]) -> String {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|frame| {
+                frame
+                    .get("delta")
+                    .and_then(|delta| delta.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap()
+    }
+
+    fn expected_successor(body: &serde_json::Value) -> Vec<u8> {
+        let mut expected = body.clone();
+        let mut messages = vec![
+            serde_json::json!({"role":"user","content":"kept"}),
+            serde_json::json!({"role":"assistant","content":"reply"}),
+        ];
+        messages.extend(expected["messages"].as_array().unwrap().iter().cloned());
+        expected["messages"] = serde_json::Value::Array(messages);
+        serde_json::to_vec(&expected).unwrap()
+    }
+
+    #[tokio::test]
+    async fn d5_native_redemption_replays_lost_reply_and_normal_appends_do_not_redeem_again() {
+        for lose_reply in [false, true] {
+            let (_directory, db, peer, mut harness) = setup_native(lose_reply).await;
+            assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+            let summary_reply = harness.send(&summary(), &[]).await;
+            assert_eq!(summary_reply.0, StatusCode::OK);
+            let marker_text = format!("Native wrapper containing {}", reply_text(&summary_reply.2));
+            *peer.expected_marker_text.lock().unwrap() = Some(marker_text.clone());
+            let mut native = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":[{"type":"text","text":"native preface"},{"type":"text","text":marker_text}]},{"role":"user","content":"continue"}]});
+            *peer.expected_successor_body.lock().unwrap() = Some(expected_successor(&native));
+            let mut response = harness
+                .send(&serde_json::to_vec(&native).unwrap(), &[])
+                .await;
+            if lose_reply {
+                assert_unavailable(response.0, &response.1, &response.2);
+                let current = db.current_conversation_key(P, None).unwrap();
+                assert!(db.load_native_transition(&current, None).unwrap().is_some());
+                assert!(store::load_successor_carry_attempts(
+                    &db,
+                    &p::SessionKey::new(current).unwrap(),
+                    &p::AgentId::new("parent").unwrap()
+                )
+                .unwrap()
+                .is_empty());
+                let restarted = Arc::new(D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client: Some(peer.clone()),
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                }));
+                let pipeline = TransformPipeline::new(Box::new(SourceProjection {
+                    peer: Arc::clone(&peer),
+                    db: Arc::clone(&db),
+                    versions: Default::default(),
+                }))
+                .with_d5(restarted);
+                harness =
+                    Harness::start_with_boot(true, false, Some(pipeline), "http-restarted-boot")
+                        .await;
+                response = harness
+                    .send(&serde_json::to_vec(&native).unwrap(), &[])
+                    .await;
+            }
+            assert_eq!(response.0, StatusCode::CREATED);
+            assert_eq!(
+                harness.upstream_bodies.lock().unwrap().last().unwrap(),
+                &expected_successor(&native)
+            );
+            let current = db.current_conversation_key(P, None).unwrap();
+            let records = store::load_successor_carry_attempts(
+                &db,
+                &p::SessionKey::new(current.clone()).unwrap(),
+                &p::AgentId::new("parent").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outcome, store::LocalAttemptOutcome::Redeemed);
+            let envelope = store::load_latest_envelope(
+                &db,
+                &store::EnvelopeScope {
+                    predecessor_key: p::SessionKey::new(current.clone()).unwrap(),
+                    agent: p::AgentId::new("parent").unwrap(),
+                    lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+                    incarnation: 1,
+                },
+            )
+            .unwrap();
+            let envelope = envelope.expect("successor normal envelope must be committed");
+            assert_eq!(envelope.session_id.as_str(), P);
+            assert_eq!(envelope.predecessor_key.as_str(), current);
+            assert_eq!(
+                store::load_accepted_carry(&db, &records[0].key)
+                    .unwrap()
+                    .unwrap()
+                    .proof
+                    .row_version,
+                1
+            );
+            assert!(db.load_native_transition(&current, None).unwrap().is_some());
+            let count = peer.redeems.lock().unwrap().len();
+            assert_eq!(count, if lose_reply { 2 } else { 1 });
+            native["messages"].as_array_mut().unwrap().extend([
+                serde_json::json!({"role":"assistant","content":"done"}),
+                serde_json::json!({"role":"user","content":"next"}),
+            ]);
+            *peer.expected_successor_body.lock().unwrap() = Some(expected_successor(&native));
+            assert_eq!(
+                harness
+                    .send(&serde_json::to_vec(&native).unwrap(), &[])
+                    .await
+                    .0,
+                StatusCode::CREATED
+            );
+            assert_eq!(peer.redeems.lock().unwrap().len(), count);
+            assert_eq!(
+                harness.upstream_bodies.lock().unwrap().len(),
+                if lose_reply { 2 } else { 3 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_native_negative_observations_survive_retry_without_opening_successor_scope() {
+        for shape in ["no-marker", "no-block", "no-user"] {
+            let (_directory, db, peer, harness) = setup_native(false).await;
+            assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+            assert_eq!(harness.send(&summary(), &[]).await.0, StatusCode::OK);
+            let messages = match shape {
+                "no-marker" => {
+                    serde_json::json!([{"role":"user","content":"no marker"},{"role":"user","content":"continue"}])
+                }
+                "no-block" => {
+                    serde_json::json!([{"role":"user","content":[{"type":"tool_result","tool_use_id":"orphan","content":"not a scanned text block"}]},{"role":"user","content":"continue"}])
+                }
+                _ => {
+                    serde_json::json!([{"role":"assistant","content":"no user"},{"role":"assistant","content":"still no user"}])
+                }
+            };
+            let body = serde_json::to_vec(&serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":messages})).unwrap();
+            for _ in 0..2 {
+                let response = harness.send(&body, &[]).await;
+                assert_unavailable(response.0, &response.1, &response.2);
+            }
+            assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+            assert!(peer.edge.lock().unwrap().is_none());
+            let requests = peer.redeems.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            for request in requests.iter() {
+                assert!(request.candidate.is_none());
+                assert!(request.observation.may_have_replied);
+                assert_eq!(
+                    request.observation.native_user_index,
+                    if shape == "no-user" { None } else { Some(0) }
+                );
+                assert_eq!(
+                    request.observation.scanned_role,
+                    if shape == "no-user" {
+                        None
+                    } else {
+                        Some(p::Role::User)
+                    }
+                );
+                if shape != "no-marker" {
+                    assert_eq!(
+                        request.observation.scan_source,
+                        p::ScanSource::NoCandidateBlock
+                    );
+                }
+            }
+            let current = db.current_conversation_key(P, None).unwrap();
+            assert_eq!(
+                db.load_native_transition(&current, None)
+                    .unwrap()
+                    .unwrap()
+                    .prior
+                    .conversation_key,
+                P
+            );
+            assert!(!peer
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.starts_with("open:")));
+            assert_eq!(
+                store::load_owner_recovery_attempts(
+                    &db,
+                    &p::SessionKey::new(P).unwrap(),
+                    &p::AgentId::new("parent").unwrap()
+                )
+                .unwrap()[0]
+                    .outcome,
+                store::LocalAttemptOutcome::Sealed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_chained_native_cuts_retain_original_owner_without_minting_a_replacement_edge() {
+        let (_directory, db, peer, harness) = setup_native(true).await;
+        assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let summary_reply = harness.send(&summary(), &[]).await;
+        let text = format!("Native wrapper {}", reply_text(&summary_reply.2));
+        *peer.expected_marker_text.lock().unwrap() = Some(text.clone());
+        let first = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":[{"type":"text","text":"preface"},{"type":"text","text":text}]},{"role":"user","content":"continue"}]});
+        let response = harness
+            .send(&serde_json::to_vec(&first).unwrap(), &[])
+            .await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        let original_edge = peer.edge.lock().unwrap().clone().unwrap();
+        let first_key = db.current_conversation_key(P, None).unwrap();
+        let second = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":"another native replacement with no marker"},{"role":"user","content":"continue"}]});
+        let response = harness
+            .send(&serde_json::to_vec(&second).unwrap(), &[])
+            .await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        let current = db.current_conversation_key(P, None).unwrap();
+        assert_ne!(first_key, current);
+        assert_eq!(
+            db.load_native_transition(&current, None)
+                .unwrap()
+                .unwrap()
+                .prior
+                .conversation_key,
+            first_key
+        );
+        assert_eq!(
+            db.load_native_transition(&first_key, None)
+                .unwrap()
+                .unwrap()
+                .prior
+                .conversation_key,
+            P
+        );
+        assert_eq!(peer.edge.lock().unwrap().as_ref(), Some(&original_edge));
+        let requests = peer.redeems.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].predecessor_key.as_str(), P);
+        assert!(requests[1].candidate.is_none());
+        assert_eq!(
+            requests[1]
+                .observation
+                .scanned_identity
+                .as_ref()
+                .unwrap()
+                .ordinal,
+            db.pins(&current).unwrap()[0].ordinal
+        );
+        assert!(!peer
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("open:")));
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn d5_subagent_summary_refuses_before_store_or_client_effects_but_ordinary_succeeds() {
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        let mut body: serde_json::Value = serde_json::from_slice(&normal()).unwrap();
+        body["system"] =
+            serde_json::json!("cc_is_subagent=true\nPrimary working directory: /tmp/project");
+        let ordinary = serde_json::to_vec(&body).unwrap();
+        assert_eq!(
+            harness.send(&ordinary, &["abcdef0123456789"]).await.0,
+            StatusCode::CREATED
+        );
+        let key = db
+            .current_conversation_key(P, Some("abcdef0123456789"))
+            .unwrap();
+        let before = db.pins(&key).unwrap();
+        let calls = peer.calls.lock().unwrap().clone();
+        body["messages"].as_array_mut().unwrap().push(serde_json::json!({"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}));
+        let response = harness
+            .send(&serde_json::to_vec(&body).unwrap(), &["abcdef0123456789"])
+            .await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        assert_eq!(db.pins(&key).unwrap(), before);
+        assert_eq!(*peer.calls.lock().unwrap(), calls);
+        assert!(store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(key).unwrap(),
+            &p::AgentId::new("abcdef0123456789").unwrap()
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().as_slice(),
+            &[ordinary]
+        );
+        assert!(!std::str::from_utf8(&response.2).unwrap().contains("mc-d5:"));
+    }
+
+    #[tokio::test]
+    async fn d5_large_source_http_upload_binds_original_ticket_and_exact_bytes() {
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        let payload = "z".repeat(800_000);
+        let mut body: serde_json::Value = serde_json::from_slice(&normal()).unwrap();
+        body["messages"][0]["content"] = serde_json::json!(payload);
+        let segment = p::SourceSegment {
+            normalization_version: 1,
+            excluded_additions: vec![p::ProvenanceTag::RecognizedCompaction {
+                addition_kind: "summary_request".to_owned(),
+            }],
+            messages: vec![
+                p::NativeMessage {
+                    mid: p::Mid::new("ccm-0").unwrap(),
+                    ordinal: 0,
+                    position: 0,
+                    role: p::Role::User,
+                    blocks: vec![p::NativeBlock {
+                        index: 0,
+                        kind: p::BlockKind::Text,
+                        bytes: format!("{{\"text\":\"{payload}\"}}").into_bytes(),
+                        tool_links: vec![],
+                        provenance: p::ProvenanceTag::Native,
+                    }],
+                },
+                p::NativeMessage {
+                    mid: p::Mid::new("ccm-1").unwrap(),
+                    ordinal: 1,
+                    position: 1,
+                    role: p::Role::Assistant,
+                    blocks: vec![p::NativeBlock {
+                        index: 0,
+                        kind: p::BlockKind::Text,
+                        bytes: br#"{"text":"reply"}"#.to_vec(),
+                        tool_links: vec![],
+                        provenance: p::ProvenanceTag::Native,
+                    }],
+                },
+            ],
+        };
+        *peer.source_upload.lock().unwrap() = Some(SourceUploadControl {
+            expected: serde_json::to_vec(&segment).unwrap(),
+            chunks: Vec::new(),
+        });
+        let normal_bytes = serde_json::to_vec(&body).unwrap();
+        assert_eq!(
+            harness.send(&normal_bytes, &[]).await.0,
+            StatusCode::CREATED
+        );
+        let instruction: serde_json::Value = serde_json::from_slice(&summary()).unwrap();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(instruction["messages"][2].clone());
+        let response = harness.send(&serde_json::to_vec(&body).unwrap(), &[]).await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().as_slice(),
+            &[normal_bytes]
+        );
+        assert_eq!(
+            peer.source_upload
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .chunks
+                .len(),
+            2
+        );
+        let calls = peer.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "source-begin")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "source-put")
+                .count(),
+            2
+        );
+        assert!(
+            calls
+                .iter()
+                .position(|call| call == "source-finish")
+                .unwrap()
+                < calls
+                    .iter()
+                    .position(|call| call == "prepared-source-ref")
+                    .unwrap()
+        );
+        let records = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(records[0].outcome, store::LocalAttemptOutcome::Refused);
+        assert!(!records[0].may_have_replied);
+    }
+
+    #[tokio::test]
+    async fn d5_prepare_deadline_keeps_late_seal_recoverable() {
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        peer.delay_prepare.store(true, Ordering::SeqCst);
+        assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let response = harness
+            .send_with_timeout(&summary(), &[], std::time::Duration::from_secs(150))
+            .await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        assert!(
+            peer.prepare_started.lock().unwrap().unwrap().elapsed()
+                >= std::time::Duration::from_secs(120)
+        );
+        let records = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, store::LocalAttemptOutcome::Unknown);
+        assert!(!records[0].may_have_replied);
+        assert!(records[0].admission_ticket.is_some());
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+        peer.late_seal.notified().await;
+        let recovered = harness.send(&summary(), &[]).await;
+        assert_eq!(recovered.0, StatusCode::OK);
+        assert_eq!(reply_text(&recovered.2).len(), 198);
+        assert_eq!(peer.calls.lock().unwrap().iter().filter(|call| call.as_str() == "prepare:attempt:http-control-boot:0000000000000002").count(), 1);
+        assert_eq!(
+            store::load_owner_recovery_attempts(
+                &db,
+                &p::SessionKey::new(P).unwrap(),
+                &p::AgentId::new("parent").unwrap()
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_partial_summary_disconnect_keeps_may_and_never_releases() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let body = summary();
+        let mut socket = TcpStream::connect(("127.0.0.1", harness.port))
+            .await
+            .unwrap();
+        let headers = format!("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nx-claude-code-session-id: {P}\r\nx-ck-instance: http-preservation-instance\r\nContent-Length: {}\r\n\r\n", body.len());
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(&body).await.unwrap();
+        let mut reader = tokio::io::BufReader::new(socket);
+        let mut status = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.contains("200"));
+        drop(reader);
+        let blocked = harness.send(&normal(), &[]).await;
+        assert_unavailable(blocked.0, &blocked.1, &blocked.2);
+        let records = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].may_have_replied);
+        assert_eq!(records[0].outcome, store::LocalAttemptOutcome::Sealed);
+        assert!(peer.release_ids.lock().unwrap().is_empty());
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1505,12 +2545,21 @@ mod preparation_http {
             let peer = Arc::new(Peer {
                 db: Arc::clone(&db),
                 template,
-                receipt: Mutex::new(None),
+                receipt: Arc::new(Mutex::new(None)),
+                delay_prepare: std::sync::atomic::AtomicBool::new(false),
+                prepare_started: Mutex::new(None),
+                late_seal: Arc::new(tokio::sync::Notify::new()),
                 calls: Mutex::new(Vec::new()),
                 lose_prepare: std::sync::atomic::AtomicBool::new(true),
                 released: std::sync::atomic::AtomicBool::new(false),
                 lose_release: std::sync::atomic::AtomicBool::new(lose_release),
                 release_ids: Mutex::new(Vec::new()),
+                edge: Mutex::new(None),
+                redeems: Mutex::new(Vec::new()),
+                lose_redeem: std::sync::atomic::AtomicBool::new(false),
+                expected_marker_text: Mutex::new(None),
+                expected_successor_body: Mutex::new(None),
+                source_upload: Mutex::new(None),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {
                 profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
@@ -1519,6 +2568,7 @@ mod preparation_http {
                 durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
             }));
             let pipeline = TransformPipeline::new(Box::new(SourceProjection {
+                peer: Arc::clone(&peer),
                 db: Arc::clone(&db),
                 versions: Default::default(),
             }))
@@ -1579,12 +2629,21 @@ mod preparation_http {
             let peer = Arc::new(Peer {
                 db: Arc::clone(&db),
                 template,
-                receipt: Mutex::new(None),
+                receipt: Arc::new(Mutex::new(None)),
+                delay_prepare: std::sync::atomic::AtomicBool::new(false),
+                prepare_started: Mutex::new(None),
+                late_seal: Arc::new(tokio::sync::Notify::new()),
                 calls: Mutex::new(Vec::new()),
                 lose_prepare: std::sync::atomic::AtomicBool::new(lose_first),
                 released: std::sync::atomic::AtomicBool::new(false),
                 lose_release: std::sync::atomic::AtomicBool::new(false),
                 release_ids: Mutex::new(Vec::new()),
+                edge: Mutex::new(None),
+                redeems: Mutex::new(Vec::new()),
+                lose_redeem: std::sync::atomic::AtomicBool::new(false),
+                expected_marker_text: Mutex::new(None),
+                expected_successor_body: Mutex::new(None),
+                source_upload: Mutex::new(None),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {
                 profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
@@ -1593,6 +2652,7 @@ mod preparation_http {
                 durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
             }));
             let pipeline = TransformPipeline::new(Box::new(SourceProjection {
+                peer: Arc::clone(&peer),
                 db: Arc::clone(&db),
                 versions: Default::default(),
             }))

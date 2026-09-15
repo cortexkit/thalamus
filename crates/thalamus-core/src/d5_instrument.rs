@@ -32,6 +32,7 @@ pub fn normal_capture_attempts() -> u64 {
 }
 
 pub(crate) struct EnvelopeContext {
+    pub session_id: SessionId,
     pub predecessor_key: SessionKey,
     pub agent: AgentId,
     pub lineage_id: LineageId,
@@ -247,8 +248,7 @@ pub(crate) fn capture_normal_envelope(
         reserve_accounting: context.geometry.reserve_accounting.clone(),
         geometry: context.geometry,
         profile: context.profile,
-        session_id: SessionId::new(context.predecessor_key.as_str())
-            .map_err(|_| "normal session identity is invalid")?,
+        session_id: context.session_id,
         predecessor_key: context.predecessor_key,
         agent: context.agent,
         lineage_id: context.lineage_id,
