@@ -7775,3 +7775,7 @@ mod sealed_budget_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/d5_canonical_transfer_bridge.rs"]
+mod d5_canonical_transfer_bridge;
