@@ -3748,3 +3748,142 @@ mod capacity_wire_tests {
         }
     }
 }
+
+/// Encoding or fingerprinting failed because the stored digest does not match
+/// the bytes, or their length cannot be represented by CE1's u64 length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownBytesError {
+    DigestMismatch,
+    LengthOverflow,
+}
+
+impl std::fmt::Display for KnownBytesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DigestMismatch => "KnownBytes content digest does not match its bytes",
+            Self::LengthOverflow => "KnownBytes length exceeds the CE1 range",
+        })
+    }
+}
+impl std::error::Error for KnownBytesError {}
+
+impl KnownBytes {
+    /// Own captured bytes and compute their plain content digest. The outer
+    /// domain-separated fingerprint is not stored in the `sha256` field.
+    pub fn present(bytes: Vec<u8>) -> Self {
+        let sha256 = Digest::from_hash(&Sha256::digest(&bytes));
+        Self::Present { bytes, sha256 }
+    }
+
+    fn emit_ce1_checked(&self, mut write: impl FnMut(&[u8])) -> Result<(), KnownBytesError> {
+        match self {
+            Self::Present { bytes, sha256 } => {
+                let digest = Sha256::digest(bytes);
+                if *sha256 != Digest::from_hash(&digest) {
+                    return Err(KnownBytesError::DigestMismatch);
+                }
+                let len =
+                    u64::try_from(bytes.len()).map_err(|_| KnownBytesError::LengthOverflow)?;
+                write(&0_u32.to_be_bytes());
+                write(&len.to_be_bytes());
+                write(bytes);
+                write(&digest);
+            }
+            Self::Unknown { reason } => {
+                let len =
+                    u64::try_from(reason.len()).map_err(|_| KnownBytesError::LengthOverflow)?;
+                write(&1_u32.to_be_bytes());
+                write(&len.to_be_bytes());
+                write(reason.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode_ce1_checked(&self) -> Result<Vec<u8>, KnownBytesError> {
+        let mut bytes = Vec::new();
+        self.emit_ce1_checked(|part| bytes.extend_from_slice(part))?;
+        Ok(bytes)
+    }
+
+    /// Hash the complete union without building a second copy of its payload.
+    pub fn fingerprint_checked(&self) -> Result<Digest, KnownBytesError> {
+        let tag = b"mc.d5.known-bytes.v1";
+        let mut hash = Sha256::new();
+        hash.update((tag.len() as u32).to_be_bytes());
+        hash.update(tag);
+        hash.update(1_u32.to_be_bytes());
+        self.emit_ce1_checked(|part| hash.update(part))?;
+        Ok(Digest::from_hash(&hash.finalize()))
+    }
+}
+
+#[cfg(test)]
+mod known_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn known_bytes_pinned_preimages_and_fingerprints() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/c40fa48f4/known-bytes-vectors.json"
+        ))
+        .unwrap();
+        assert_eq!(vectors.as_array().unwrap().len(), 3);
+        for vector in vectors.as_array().unwrap() {
+            let value = match vector["case"].as_str().unwrap() {
+                "system" => KnownBytes::present(b"system".to_vec()),
+                "empty" => KnownBytes::present(Vec::new()),
+                "unknown" => KnownBytes::Unknown {
+                    reason: "not_captured".to_owned(),
+                },
+                _ => unreachable!(),
+            };
+            let ce1 = value.encode_ce1_checked().unwrap();
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            assert_eq!(hex(&ce1), vector["ce1_hex"].as_str().unwrap());
+            assert_eq!(
+                hex(&domain_preimage("mc.d5.known-bytes.v1", 1, &ce1)),
+                vector["preimage_hex"].as_str().unwrap()
+            );
+            assert_eq!(
+                value.fingerprint_checked().unwrap().as_str(),
+                vector["outer_fingerprint"].as_str().unwrap()
+            );
+            if let KnownBytes::Present { sha256, .. } = value {
+                assert_eq!(
+                    sha256.as_str(),
+                    vector["inner_plain_sha256"].as_str().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_inner_digest_cannot_be_encoded_or_fingerprinted() {
+        let good = KnownBytes::present(b"system".to_vec());
+        let bad = KnownBytes::Present {
+            bytes: b"system".to_vec(),
+            sha256: good.fingerprint_checked().unwrap(),
+        };
+        assert_eq!(
+            bad.encode_ce1_checked(),
+            Err(KnownBytesError::DigestMismatch)
+        );
+        assert_eq!(
+            bad.fingerprint_checked(),
+            Err(KnownBytesError::DigestMismatch)
+        );
+    }
+
+    #[test]
+    fn captured_buffer_is_owned_without_reconstruction() {
+        let bytes = b" { non-json evidence } \n".to_vec();
+        let pointer = bytes.as_ptr();
+        let value = KnownBytes::present(bytes);
+        let KnownBytes::Present { bytes, .. } = value else {
+            unreachable!()
+        };
+        assert_eq!(bytes.as_ptr(), pointer);
+        assert_eq!(bytes, b" { non-json evidence } \n");
+    }
+}
