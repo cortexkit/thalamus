@@ -1,6 +1,8 @@
 //! Isolated ordinary-HTTP workload and allocation attribution for the envelope
-//! producer. Backtrace attribution also sees direct serde calls that bypass any
-//! library event counter. No estimate or fixture here certifies MC custody.
+//! producer's synchronous admitted job. Backtraces identify direct serde calls
+//! inside that span, including calls outside the capture helper. Async prefixes,
+//! other threads without the span, peak memory and commit-normal-send are not
+//! measured. No estimate or fixture here certifies MC custody.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -42,14 +44,13 @@ fn observe(size: usize) {
             return;
         }
         let trace = std::backtrace::Backtrace::force_capture().to_string();
-        if trace.contains("thalamus_core::d5_instrument::capture_normal_envelope")
-            || trace.contains("thalamus_core::d5_admission::D5Runtime::prepare_normal_send")
-        {
-            BYTES.fetch_add(size as u64, Ordering::Relaxed);
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            if trace.contains("serde_json::value") {
-                VALUE_PARSE.store(true, Ordering::Relaxed);
-            }
+        // The thread-local span surrounds this synchronous job, including direct
+        // calls before the capture helper. Do not filter out compiler-renamed async
+        // closure frames; the stack is evidence of parsing, not the ownership gate.
+        BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if trace.contains("serde_json::value") {
+            VALUE_PARSE.store(true, Ordering::Relaxed);
         }
     });
 }
@@ -210,6 +211,8 @@ impl p::D5LineageClient for Peer {
 }
 
 pub struct Workload {
+    pub runtime: Arc<thalamus_core::d5_admission::D5Runtime>,
+    sent: std::sync::atomic::AtomicU64,
     body: Bytes,
     port: u16,
     db: Arc<thalamus_core::MidStore>,
@@ -278,13 +281,15 @@ impl Workload {
                 profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
                 store: Arc::clone(&db),
                 client: Some(Arc::new(Peer)),
-                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                durable_jobs: thalamus_core::d5_admission::DurableJobGate::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                ),
             },
         ));
         let slot = thalamus_core::empty_pipeline_slot();
         *slot.write().unwrap() = Some(Arc::new(
             thalamus_core::TransformPipeline::new(Box::new(Healthy(Default::default())))
-                .with_d5(runtime),
+                .with_d5(Arc::clone(&runtime)),
         ));
         let upstream = thalamus_core::Upstream::http_loopback(upstream_port);
         let state = thalamus_core::ProxyState {
@@ -324,6 +329,8 @@ impl Workload {
             thalamus_core::run_listener(listener, state).await.unwrap();
         });
         Self {
+            runtime,
+            sent: std::sync::atomic::AtomicU64::new(0),
             body,
             port,
             db,
@@ -335,7 +342,8 @@ impl Workload {
     pub fn body_len(&self) -> usize {
         self.body.len()
     }
-    pub async fn run(&self) -> p::EnvelopeRecordV1 {
+    async fn request(&self) -> (hyper::StatusCode, Bytes) {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
             .await
             .unwrap();
@@ -354,18 +362,43 @@ impl Workload {
             .body(Full::new(self.body.clone()))
             .unwrap();
         let response = sender.send_request(request).await.unwrap();
-        assert_eq!(response.status(), 201);
-        assert_eq!(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .as_ref(),
-            b"byte-honest\0response"
-        );
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        drop(sender);
         task.abort();
+        (status, bytes)
+    }
+
+    pub async fn refused_without_publication(&self) {
+        let before = thalamus_core::d5_instrument::normal_capture_attempts();
+        let (status, bytes) = self.request().await;
+        assert_eq!(status, hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("d5_preservation_unavailable"));
+        assert_eq!(self.received.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            thalamus_core::d5_instrument::normal_capture_attempts(),
+            before
+        );
+    }
+
+    pub fn no_envelope_published(&self) -> bool {
+        let scope = store::EnvelopeScope {
+            predecessor_key: p::SessionKey::new("d5-perf").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+            lineage_id: p::LineageId::new("30000000-0000-4000-8000-000000000001").unwrap(),
+            incarnation: 1,
+        };
+        store::load_latest_envelope(&self.db, &scope)
+            .unwrap()
+            .is_none()
+    }
+
+    pub async fn run(&self) -> p::EnvelopeRecordV1 {
+        let (status, bytes) = self.request().await;
+        assert_eq!(status, 201);
+        assert_eq!(bytes.as_ref(), b"byte-honest\0response");
         assert_eq!(self.received.load(std::sync::atomic::Ordering::SeqCst), 1);
         let scope = store::EnvelopeScope {
             predecessor_key: p::SessionKey::new("d5-perf").unwrap(),
@@ -376,7 +409,10 @@ impl Workload {
         let envelope = store::load_latest_envelope(&self.db, &scope)
             .unwrap()
             .expect("actual production feature must publish before sending");
-        assert_eq!(envelope.ingress_sequence, 1);
+        assert_eq!(
+            envelope.ingress_sequence,
+            self.sent.load(std::sync::atomic::Ordering::SeqCst)
+        );
         use sha2::{Digest as _, Sha256};
         let mut hash = Sha256::new();
         hash.update(25_u32.to_be_bytes());
