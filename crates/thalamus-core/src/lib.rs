@@ -32,6 +32,7 @@ pub mod conversation_key;
 pub mod d5_normalize;
 pub mod d5_protocol;
 pub mod d5_recognition;
+pub mod d5_returned;
 pub mod decision_log;
 pub mod deferred_command;
 pub mod descent_edge;

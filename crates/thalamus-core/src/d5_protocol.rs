@@ -819,6 +819,7 @@ pub enum RefusalReason {
     AlreadyRedeemed,
     InvalidTerminalState,
     UploadDeclarationConflict,
+    UploadConflict,
     ChunkConflict,
     UploadDigestMismatch,
     UploadIncomplete,
@@ -843,6 +844,10 @@ pub enum RefusalDetails {
     },
     Winner {
         receipt_id: ReceiptId,
+    },
+    Live {
+        upload_id: UploadId,
+        digest: Digest,
     },
     ResolvedAbsent {
         attempt_id: AttemptId,
@@ -2415,6 +2420,26 @@ pub enum CancelResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum LineageRequest {
+    #[serde(rename = "capacity.begin")]
+    CapacityBegin {
+        #[serde(flatten)]
+        request: CapacityBeginRequest,
+    },
+    #[serde(rename = "capacity.put")]
+    CapacityPut {
+        #[serde(flatten)]
+        request: PutRequest,
+    },
+    #[serde(rename = "capacity.finish")]
+    CapacityFinish {
+        #[serde(flatten)]
+        request: FinishRequest,
+    },
+    #[serde(rename = "capacity.check")]
+    CapacityCheck {
+        #[serde(flatten)]
+        request: CapacityCheckRequest,
+    },
     #[serde(rename = "scope.open")]
     ScopeOpen {
         #[serde(flatten)]
@@ -2461,6 +2486,22 @@ pub enum LineageRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum LineageResponse {
+    #[serde(rename = "capacity.begin")]
+    CapacityBegin {
+        result: BeginResult,
+    },
+    #[serde(rename = "capacity.put")]
+    CapacityPut {
+        result: PutResult,
+    },
+    #[serde(rename = "capacity.finish")]
+    CapacityFinish {
+        result: FinishResult,
+    },
+    #[serde(rename = "capacity.check")]
+    CapacityCheck {
+        result: CapacityResult,
+    },
     #[serde(rename = "scope.open")]
     ScopeOpen {
         result: ScopeResult,
@@ -2494,9 +2535,19 @@ pub enum LineageResponse {
     },
 }
 
-/// Production dependency boundary for scope bootstrap and the nine lifecycle operations.
+/// Production dependency boundary for scope bootstrap, lifecycle and capacity operations.
 #[async_trait]
 pub trait D5LineageClient: Send + Sync {
+    async fn capacity_begin(
+        &self,
+        request: CapacityBeginRequest,
+    ) -> Result<BeginResult, D5ClientError>;
+    async fn capacity_put(&self, request: PutRequest) -> Result<PutResult, D5ClientError>;
+    async fn capacity_finish(&self, request: FinishRequest) -> Result<FinishResult, D5ClientError>;
+    async fn capacity_check(
+        &self,
+        request: CapacityCheckRequest,
+    ) -> Result<CapacityResult, D5ClientError>;
     async fn scope_open(&self, request: ScopeRequest) -> Result<ScopeResult, D5ClientError>;
     async fn ticket(&self, request: TicketRequest) -> Result<TicketResult, D5ClientError>;
     async fn prepare(&self, request: PrepareRequest) -> Result<PrepareResult, D5ClientError>;
@@ -2522,6 +2573,24 @@ mod tests {
 
     #[async_trait]
     impl D5LineageClient for RefusingClient {
+        async fn capacity_begin(
+            &self,
+            _: CapacityBeginRequest,
+        ) -> Result<BeginResult, D5ClientError> {
+            unavailable()
+        }
+        async fn capacity_put(&self, _: PutRequest) -> Result<PutResult, D5ClientError> {
+            unavailable()
+        }
+        async fn capacity_finish(&self, _: FinishRequest) -> Result<FinishResult, D5ClientError> {
+            unavailable()
+        }
+        async fn capacity_check(
+            &self,
+            _: CapacityCheckRequest,
+        ) -> Result<CapacityResult, D5ClientError> {
+            unavailable()
+        }
         async fn scope_open(&self, _: ScopeRequest) -> Result<ScopeResult, D5ClientError> {
             unavailable()
         }
@@ -3287,5 +3356,395 @@ mod scope_bootstrap_tests {
         assert!(serde_json::to_string(&response).is_err());
         let wrong = literal.replace("invalid_arguments", "stale_incarnation");
         assert!(serde_json::from_str::<LineageResponse>(&wrong).is_err());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityBeginRequest {
+    #[serde(rename = "P")]
+    pub predecessor_key: SessionKey,
+    pub agent: AgentId,
+    pub incarnation: Incarnation,
+    pub total_bytes: ByteCount,
+    pub total_chunks: u64,
+    pub digest: Digest,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub expected_open: Option<UploadId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityCheckRequest {
+    #[serde(rename = "P")]
+    pub predecessor_key: SessionKey,
+    pub agent: AgentId,
+    pub incarnation: Incarnation,
+    pub body: CapacityBody,
+    pub model: ModelId,
+    pub geometry: GeometryV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapacityBody {
+    Inline {
+        #[serde(with = "base64_bytes")]
+        bytes: Vec<u8>,
+    },
+    Upload {
+        #[serde(rename = "ref")]
+        upload_ref: UploadRef,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityEstimatorIdentity {
+    pub identity: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityEstimateV1 {
+    #[serde(
+        deserialize_with = "deserialize_version_one",
+        serialize_with = "serialize_version_one"
+    )]
+    pub schema_version: u64,
+    pub body_sha256: Digest,
+    pub body_bytes: ByteCount,
+    pub model: ModelId,
+    pub geometry_wire: GeometryV1,
+    pub reserve_accounting: ReserveAccounting,
+    pub estimator: CapacityEstimatorIdentity,
+    #[serde(rename = "X")]
+    pub x: TokenCount,
+    #[serde(rename = "R")]
+    pub reserve: Known<ReserveRecord>,
+    pub soft_bounded: TokenCount,
+    pub fit: CapacityFit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapacityFit {
+    Fits,
+    Overflow { hard_required: TokenCount },
+    Unknown { reason: CapacityUnknownReason },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityUnknownReason {
+    ReserveUnknown,
+    EstimatorUnavailable,
+    GeometryMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum CapacityResult {
+    #[serde(rename = "CHECKED")]
+    Checked { estimate: CapacityEstimateV1 },
+    #[serde(rename = "REFUSED")]
+    Refused {
+        #[serde(
+            deserialize_with = "deserialize_capacity_refusal",
+            serialize_with = "serialize_capacity_refusal"
+        )]
+        refusal: Refusal,
+    },
+}
+
+fn deserialize_capacity_refusal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Refusal, D::Error> {
+    let refusal = Refusal::deserialize(deserializer)?;
+    if !matches!(
+        refusal.reason,
+        RefusalReason::InvalidArguments | RefusalReason::ByteCap
+    ) {
+        return Err(de::Error::custom(
+            "capacity.check refusal must be invalid_arguments or byte_cap",
+        ));
+    }
+    Ok(refusal)
+}
+
+fn serialize_capacity_refusal<S: Serializer>(
+    refusal: &Refusal,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !matches!(
+        refusal.reason,
+        RefusalReason::InvalidArguments | RefusalReason::ByteCap
+    ) {
+        return Err(serde::ser::Error::custom(
+            "capacity.check refusal must be invalid_arguments or byte_cap",
+        ));
+    }
+    refusal.serialize(serializer)
+}
+
+#[cfg(test)]
+mod capacity_wire_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../docs/contracts/d5-preservation/55f7a8771/capacity-estimate-vectors-v1.json"
+        ))
+        .unwrap()
+    }
+
+    fn visit_wire(value: &Value, visit: &mut impl FnMut(Value, Vec<u8>)) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if key.ends_with("_bytes_base64") && value.is_string() {
+                        let bytes: WireBytes = serde_json::from_value(value.clone()).unwrap();
+                        if let Ok(wire) = serde_json::from_slice::<Value>(&bytes.0) {
+                            visit(wire, bytes.0);
+                        }
+                    } else {
+                        visit_wire(value, visit);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    visit_wire(value, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn capacity_independent_four_operation_envelopes_roundtrip() {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        visit_wire(&fixture(), &mut |wire, original| {
+            if let Some(op) = wire["op"].as_str() {
+                if [
+                    "capacity.begin",
+                    "capacity.put",
+                    "capacity.finish",
+                    "capacity.check",
+                ]
+                .contains(&op)
+                {
+                    if op == "capacity.check" && wire["model"] == "" {
+                        // The invalid-model specimen is rejected by the shared ModelId
+                        // constructor, before a typed request can reach the client.
+                        assert!(serde_json::from_value::<LineageRequest>(wire).is_err());
+                        *counts.entry("invalid-model".to_owned()).or_default() += 1;
+                        return;
+                    }
+                    let decoded: LineageRequest = serde_json::from_value(wire.clone()).unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&decoded).unwrap(),
+                        original,
+                        "exact bytes for {op}"
+                    );
+                    assert_eq!(serde_json::to_value(decoded).unwrap(), wire, "{op}");
+                    *counts.entry(format!("request:{op}")).or_default() += 1;
+                }
+            } else if let Some(op) = wire.as_object().and_then(|fields| fields.keys().next()) {
+                if [
+                    "capacity.begin",
+                    "capacity.put",
+                    "capacity.finish",
+                    "capacity.check",
+                ]
+                .contains(&op.as_str())
+                {
+                    let decoded: LineageResponse = serde_json::from_value(wire.clone()).unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&decoded).unwrap(),
+                        original,
+                        "exact bytes for {op}"
+                    );
+                    assert_eq!(serde_json::to_value(decoded).unwrap(), wire, "{op}");
+                    *counts.entry(format!("response:{op}")).or_default() += 1;
+                }
+            }
+        });
+        for op in [
+            "capacity.begin",
+            "capacity.put",
+            "capacity.finish",
+            "capacity.check",
+        ] {
+            for direction in ["request", "response"] {
+                assert!(
+                    counts[&format!("{direction}:{op}")] > 0,
+                    "no independent {direction} for {op}"
+                );
+            }
+        }
+    }
+
+    fn begin_request_wire() -> Value {
+        let fixture = fixture();
+        let encoded = &fixture["capacity_begin_vectors"][0]["request_bytes_base64"];
+        let bytes: WireBytes = serde_json::from_value(encoded.clone()).unwrap();
+        serde_json::from_slice(&bytes.0).unwrap()
+    }
+
+    #[test]
+    fn capacity_begin_none_is_omitted() {
+        let wire = begin_request_wire();
+        assert!(wire.get("expected_open").is_none());
+        let decoded: LineageRequest = serde_json::from_value(wire.clone()).unwrap();
+        let LineageRequest::CapacityBegin { request } = &decoded else {
+            panic!("wrong operation");
+        };
+        assert_eq!(request.expected_open, None);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+
+    #[test]
+    fn capacity_begin_present_null_is_rejected() {
+        let mut wire = begin_request_wire();
+        wire["expected_open"] = Value::Null;
+        assert!(serde_json::from_value::<LineageRequest>(wire.clone()).is_err());
+        wire.as_object_mut().unwrap().remove("op");
+        assert!(serde_json::from_value::<CapacityBeginRequest>(wire).is_err());
+    }
+
+    #[test]
+    fn capacity_upload_results_reuse_full_shared_refusals() {
+        let digest = "ab".repeat(32);
+        for wire in [
+            json!({"capacity.put":{"result":{"kind":"STORED","seq":1,"chunk_digest":digest}}}),
+            json!({"capacity.finish":{"result":{"kind":"FINISHED","upload":{"upload_id":"u","digest":digest,"total_bytes":4}}}}),
+        ] {
+            assert_eq!(
+                serde_json::to_value(
+                    serde_json::from_value::<LineageResponse>(wire.clone()).unwrap()
+                )
+                .unwrap(),
+                wire
+            );
+        }
+        let reasons = [
+            "invalid_arguments",
+            "ticket_invalid",
+            "stale_incarnation",
+            "budget_unknown",
+            "budget_model_mismatch",
+            "budget_evidence_mismatch",
+            "token_cap",
+            "byte_cap",
+            "p_already_sealed",
+            "seal_material_mismatch",
+            "resolved_absent",
+            "seal_after_tombstone",
+            "seal_after_resolve",
+            "attempt_quota",
+            "sealed_unredeemed",
+            "lineage_corrupt",
+            "successor_overflow",
+            "already_redeemed",
+            "invalid_terminal_state",
+            "upload_declaration_conflict",
+            "upload_conflict",
+            "chunk_conflict",
+            "upload_digest_mismatch",
+            "upload_incomplete",
+            "upload_quota",
+            "d5_receipt_required",
+            "d5_downgrade_refused",
+        ];
+        for op in ["capacity.begin", "capacity.put", "capacity.finish"] {
+            for reason in reasons {
+                let wire = json!({op:{"result":{"kind":"REFUSED","refusal":{"reason":reason,"receipt_id":null,"details":{"kind":"none"}}}}});
+                assert_eq!(
+                    serde_json::to_value(
+                        serde_json::from_value::<LineageResponse>(wire.clone()).unwrap()
+                    )
+                    .unwrap(),
+                    wire
+                );
+            }
+        }
+        for reason in ["invalid_arguments", "byte_cap"] {
+            let wire = json!({"capacity.check":{"result":{"kind":"REFUSED","refusal":{"reason":reason,"receipt_id":null,"details":{"kind":"none"}}}}});
+            assert_eq!(
+                serde_json::to_value(
+                    serde_json::from_value::<LineageResponse>(wire.clone()).unwrap()
+                )
+                .unwrap(),
+                wire
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_shared_refusals_and_contextual_nulls_are_preserved() {
+        let refusal = json!({"reason":"upload_conflict","receipt_id":null,"details":{"kind":"live","upload_id":"live-upload","digest":"ab".repeat(32)}});
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Refusal>(refusal.clone()).unwrap())
+                .unwrap(),
+            refusal
+        );
+        for op in ["capacity.begin", "capacity.put", "capacity.finish"] {
+            let response = json!({op:{"result":{"kind":"REFUSED","refusal":refusal}}});
+            assert_eq!(
+                serde_json::to_value(
+                    serde_json::from_value::<LineageResponse>(response.clone()).unwrap()
+                )
+                .unwrap(),
+                response
+            );
+        }
+        let mut details = json!({"kind":"upload"});
+        let parsed: RefusalDetails = serde_json::from_value(details.clone()).unwrap();
+        for field in ["upload_id", "seq", "declared_digest", "actual_digest"] {
+            details[field] = Value::Null;
+        }
+        assert_eq!(serde_json::to_value(parsed).unwrap(), details);
+        let invalid_check =
+            json!({"capacity.check":{"result":{"kind":"REFUSED","refusal":refusal}}});
+        assert!(serde_json::from_value::<LineageResponse>(invalid_check).is_err());
+        let invalid_check = CapacityResult::Refused {
+            refusal: serde_json::from_value(refusal).unwrap(),
+        };
+        assert!(serde_json::to_value(invalid_check).is_err());
+    }
+
+    #[test]
+    fn capacity_closed_types_reject_unpinned_fields_literals_and_versions() {
+        let mut checked = None;
+        visit_wire(&fixture(), &mut |wire, _| {
+            if wire["capacity.check"]["result"]["kind"] == "CHECKED" && checked.is_none() {
+                checked = Some(wire);
+            }
+        });
+        let checked = checked.unwrap();
+        let mut unknown = checked.clone();
+        unknown["capacity.check"]["result"]["estimate"]["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<LineageResponse>(unknown).is_err());
+        let mut version = checked.clone();
+        version["capacity.check"]["result"]["estimate"]["schema_version"] = json!(2);
+        assert!(serde_json::from_value::<LineageResponse>(version).is_err());
+        let mut fit = checked;
+        fit["capacity.check"]["result"]["estimate"]["fit"] =
+            json!({"kind":"unknown","reason":"guessed"});
+        assert!(serde_json::from_value::<LineageResponse>(fit).is_err());
+        for wire in [
+            json!({"op":"capacity.put","upload_id":"u","seq":0,"bytes":"YQ"}),
+            json!({"op":"capacity.put","upload_id":"u","seq":0,"bytes":"YQ==","extra":true}),
+            json!({"op":"capacity.finish","upload_id":"u","digest":"bad"}),
+        ] {
+            assert!(serde_json::from_value::<LineageRequest>(wire).is_err());
+        }
     }
 }
