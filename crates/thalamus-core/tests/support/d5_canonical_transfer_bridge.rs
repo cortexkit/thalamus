@@ -16,14 +16,15 @@ const INPUT_SHA256: &str = "3db608a76607eeac1046fe091578da07660f65285ae5445f4eff
 const NORMALIZATION_FIXTURE_SHA256: &str =
     "f3403a17b855d2ade6d7aa1cbd0478c56ab4fd6c94576d8489154212dbd619e2";
 const MC_SOURCE_COMMIT: &str = "4f0808d347cb0841a17c0bd88571b0ce7e69cd89";
+const GENERATOR_SOURCE_PATH: &str =
+    "crates/thalamus-core/tests/support/d5_canonical_transfer_bridge.rs";
+const D5_STORE_SOURCE_PATH: &str = "crates/thalamus-core/src/mid/d5_store.rs";
 const INPUT_BYTES: &[u8] = include_bytes!(
     "../../../../docs/contracts/d5-preservation/canonical-transfer-bridge/input-algebra.json"
 );
 const NORMALIZATION_FIXTURE_BYTES: &[u8] = include_bytes!(
     "../../../../docs/contracts/d5-preservation/855193ccd/canonical-json-vectors-compact-v1.json"
 );
-const GENERATOR_SOURCE_BYTES: &[u8] = include_bytes!("d5_canonical_transfer_bridge.rs");
-const D5_STORE_SOURCE_BYTES: &[u8] = include_bytes!("../../src/mid/d5_store.rs");
 
 #[derive(Deserialize)]
 struct NormalizationFixture {
@@ -172,12 +173,19 @@ fn build_payload_artifact(input: &Value) -> (Value, GenerationStats) {
                     "original_native_position": message["native_position"],
                     "view": returned_view_json(&returned)
                 }],
-                "name": side,
+                "owner_metadata_side": side,
                 "position_rule": "ReturnedMessageViewV1 position is the zero-based array index; the owner native_position and manifest block index remain separate above.",
                 "validation": {
-                    "outcome": "accepted",
+                    "carrier_conformance": "passed",
+                    "manifest": {
+                        "applied_unit": null,
+                        "classification": "constructed_frozen_validation_manifest",
+                        "owner_transfer_manifest": false,
+                        "source_equals_served": true
+                    },
+                    "owner_expected_verdict_relation": "none; this check does not execute or corroborate the owner transfer predicate",
                     "path": "mid::d5_store::validate_carry_pass",
-                    "scope": "constructed returned identity, role, ordinal, block order, and normalizer-produced served bytes only; not the owner transfer verdict"
+                    "scope": "constructed returned identity, role, ordinal, block order, and normalizer-produced bytes against the constructed frozen manifest only"
                 },
                 "view_type": "thalamus_core::d5_returned::ReturnedMessageViewV1"
             }));
@@ -226,12 +234,20 @@ fn build_payload_artifact(input: &Value) -> (Value, GenerationStats) {
         json!({
             "carrier_policy": {
                 "message_backed_payloads": "constructed standard provider text blocks normalized with normalize_provider_block and cross-checked with normalize_scalar_content",
+                "returned_view_validation": {
+                    "applied_unit": null,
+                    "manifest_classification": "constructed_frozen_validation_manifest",
+                    "owner_side_labels_are_metadata_only": true,
+                    "owner_transfer_predicate_exercised": false,
+                    "source_equals_served": true
+                },
                 "source_classification": "constructed test carriers, not captured provider or HTTP traffic",
                 "unit_payloads": "constructed scalar-content carriers normalized with normalize_scalar_content because the owner evidence does not supply an enclosing returned-message role"
             },
             "claims": {
                 "does_not_establish": [
-                    "owner transfer verdict correctness",
+                    "owner transfer verdict correctness or corroboration",
+                    "a held_m1 or successor_m2 transfer manifest",
                     "full HTTP transport or custody evidence",
                     "production adapter behavior",
                     "transfer authorization"
@@ -239,7 +255,7 @@ fn build_payload_artifact(input: &Value) -> (Value, GenerationStats) {
                 "establishes": [
                     "byte-exact owner input handoff",
                     "normalizer-produced canonical payload bytes",
-                    "constructed ReturnedMessageViewV1 conformance through the existing private validator",
+                    "constructed ReturnedMessageViewV1 conformance against a constructed frozen validation manifest through the existing private validator",
                     "owner source, served, and unit-projection digest/preimage consistency"
                 ]
             },
@@ -698,17 +714,22 @@ fn build_manifest(
     provenance: (String, bool),
 ) -> Value {
     let readme = std::fs::read(artifact_dir().join("README.md")).expect("read bridge README");
+    let historical_sources = [GENERATOR_SOURCE_PATH, D5_STORE_SOURCE_PATH].map(|path| {
+        let bytes = std::fs::read(repo_root().join(path))
+            .unwrap_or_else(|error| panic!("read historical source {path}: {error}"));
+        file_record(path, &bytes)
+    });
     json!({
         "artifacts": [
             file_record("input-algebra.json", INPUT_BYTES),
             file_record("canonical-payloads.json", payload_bytes),
             file_record("README.md", &readme)
         ],
-        "generator": {
-            "d5_store_include_sha256": sha256_hex(D5_STORE_SOURCE_BYTES),
+        "historical_source_provenance": {
+            "classification": "historical_generation_provenance",
+            "files": historical_sources,
             "source_commit": provenance.0,
-            "source_path": "crates/thalamus-core/tests/support/d5_canonical_transfer_bridge.rs",
-            "source_sha256": sha256_hex(GENERATOR_SOURCE_BYTES),
+            "verification": "These hashes are checked against Git blobs at source_commit, never against current worktree files; current behavior is checked by running the test.",
             "working_tree_modified_before_output": provenance.1
         },
         "independent_cross_check": {
@@ -731,6 +752,7 @@ fn build_manifest(
             "owner_verdict_literals": 10,
             "payload_occurrences": stats.payload_occurrences,
             "provider_normalizations": stats.provider_normalizations,
+            "returned_view_validation_fixture": "constructed frozen manifest with source=served and applied_unit=None; owner transfer predicate not exercised",
             "returned_view_validations": stats.returned_view_validations,
             "scalar_normalizations": stats.scalar_normalizations,
             "test": "d5_canonical_transfer_bridge_matches_checked_artifacts"
@@ -739,6 +761,7 @@ fn build_manifest(
             "no_production_behavior_api_or_schema_change": true,
             "normal_test_requires_environment": false,
             "output_requires_explicit_environment": OUTPUT_ENV,
+            "owner_transfer_predicate_exercised": false,
             "transfer_authorization": false
         }
     })
@@ -764,28 +787,7 @@ fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) {
         manifest["independent_cross_check"]["disagreements"],
         json!([])
     );
-    assert_eq!(
-        manifest["generator"]["source_sha256"],
-        sha256_hex(GENERATOR_SOURCE_BYTES)
-    );
-    assert_eq!(
-        manifest["generator"]["d5_store_include_sha256"],
-        sha256_hex(D5_STORE_SOURCE_BYTES)
-    );
-    let source_commit = manifest["generator"]["source_commit"]
-        .as_str()
-        .expect("manifest generator source commit");
-    assert!(
-        source_commit.len() == 40
-            && source_commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
-        "generator source commit must be a full lowercase Git SHA"
-    );
-    assert!(
-        manifest["generator"]["working_tree_modified_before_output"].is_boolean(),
-        "manifest must state whether the source worktree was modified"
-    );
+    validate_historical_source_provenance(&manifest);
     assert_eq!(
         manifest["verification_scope"],
         json!({
@@ -793,6 +795,7 @@ fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) {
             "owner_verdict_literals": 10,
             "payload_occurrences": stats.payload_occurrences,
             "provider_normalizations": stats.provider_normalizations,
+            "returned_view_validation_fixture": "constructed frozen manifest with source=served and applied_unit=None; owner transfer predicate not exercised",
             "returned_view_validations": stats.returned_view_validations,
             "scalar_normalizations": stats.scalar_normalizations,
             "test": "d5_canonical_transfer_bridge_matches_checked_artifacts"
@@ -802,6 +805,58 @@ fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) {
     assert_manifest_file(&manifest, "canonical-payloads.json", payload_bytes);
     let readme = std::fs::read(artifact_dir().join("README.md")).expect("read bridge README");
     assert_manifest_file(&manifest, "README.md", &readme);
+}
+
+fn validate_historical_source_provenance(manifest: &Value) {
+    let provenance = &manifest["historical_source_provenance"];
+    assert_eq!(
+        provenance["classification"],
+        "historical_generation_provenance"
+    );
+    assert_eq!(
+        provenance["working_tree_modified_before_output"], false,
+        "checked artifacts must be generated from a clean committed source tree"
+    );
+    let source_commit = provenance["source_commit"]
+        .as_str()
+        .expect("historical source commit");
+    assert!(
+        source_commit.len() == 40
+            && source_commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+        "historical source commit must be a full lowercase Git SHA"
+    );
+    let files = provenance["files"]
+        .as_array()
+        .expect("historical source files");
+    assert_eq!(files.len(), 2);
+    for expected_path in [GENERATOR_SOURCE_PATH, D5_STORE_SOURCE_PATH] {
+        let record = files
+            .iter()
+            .find(|record| record["path"] == expected_path)
+            .unwrap_or_else(|| panic!("historical source record for {expected_path}"));
+        let object = format!("{source_commit}:{expected_path}");
+        let blob = Command::new("git")
+            .args(["show", object.as_str()])
+            .current_dir(repo_root())
+            .output()
+            .unwrap_or_else(|error| panic!("read historical Git blob {object}: {error}"));
+        assert!(
+            blob.status.success(),
+            "historical Git blob is unavailable: {object}"
+        );
+        assert_eq!(
+            record["byte_len"],
+            blob.stdout.len() as u64,
+            "historical {expected_path} byte length"
+        );
+        assert_eq!(
+            record["sha256"],
+            sha256_hex(&blob.stdout),
+            "historical {expected_path} hash"
+        );
+    }
 }
 
 fn assert_manifest_file(manifest: &Value, path: &str, bytes: &[u8]) {
