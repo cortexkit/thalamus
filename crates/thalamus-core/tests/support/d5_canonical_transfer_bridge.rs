@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const OUTPUT_ENV: &str = "THALAMUS_D5_CANONICAL_TRANSFER_OUTPUT";
+const AUDIT_ENV: &str = "THALAMUS_D5_CANONICAL_TRANSFER_AUDIT";
 const INPUT_SHA256: &str = "3db608a76607eeac1046fe091578da07660f65285ae5445f4eff4975e09bdaa6";
 const NORMALIZATION_FIXTURE_SHA256: &str =
     "f3403a17b855d2ade6d7aa1cbd0478c56ab4fd6c94576d8489154212dbd619e2";
@@ -88,6 +89,10 @@ fn d5_canonical_transfer_bridge_matches_checked_artifacts() {
 
     let output_provenance = std::env::var_os(OUTPUT_ENV).map(|output| {
         let provenance = git_provenance();
+        assert!(
+            !provenance.1,
+            "artifact generation requires a clean committed source tree"
+        );
         let output = PathBuf::from(output);
         std::fs::create_dir_all(&output)
             .unwrap_or_else(|error| panic!("create {}: {error}", output.display()));
@@ -106,12 +111,17 @@ fn d5_canonical_transfer_bridge_matches_checked_artifacts() {
 
     if let Some(provenance) = output_provenance {
         let manifest = build_manifest(&payload_bytes, &stats, provenance);
+        audit_historical_source_bytes(&manifest);
         let output = PathBuf::from(std::env::var_os(OUTPUT_ENV).expect("output env disappeared"));
         std::fs::write(output.join("manifest.json"), pretty_json(&manifest))
             .unwrap_or_else(|error| panic!("write manifest: {error}"));
     }
 
-    validate_checked_manifest(&payload_bytes, &stats);
+    let manifest = validate_checked_manifest(&payload_bytes, &stats);
+    if let Some(value) = std::env::var_os(AUDIT_ENV) {
+        assert_eq!(value, "1", "{AUDIT_ENV} must be exactly 1 when enabled");
+        audit_historical_source_bytes(&manifest);
+    }
 }
 
 fn build_payload_artifact(input: &Value) -> (Value, GenerationStats) {
@@ -727,9 +737,11 @@ fn build_manifest(
         ],
         "historical_source_provenance": {
             "classification": "historical_generation_provenance",
+            "default_check": "record schema only; no Git command or historical object access",
+            "explicit_audit_environment": AUDIT_ENV,
             "files": historical_sources,
             "source_commit": provenance.0,
-            "verification": "These hashes are checked against Git blobs at source_commit, never against current worktree files; current behavior is checked by running the test.",
+            "source_byte_verification": "Generation and the explicit audit check these hashes against Git blobs at source_commit. The default conformance test does not claim to validate historical bytes.",
             "working_tree_modified_before_output": provenance.1
         },
         "independent_cross_check": {
@@ -758,8 +770,11 @@ fn build_manifest(
             "test": "d5_canonical_transfer_bridge_matches_checked_artifacts"
         },
         "verification_status": {
+            "historical_source_bytes_verified_by_default": false,
+            "historical_source_audit_environment": AUDIT_ENV,
             "no_production_behavior_api_or_schema_change": true,
             "normal_test_requires_environment": false,
+            "normal_test_requires_git_history": false,
             "output_requires_explicit_environment": OUTPUT_ENV,
             "owner_transfer_predicate_exercised": false,
             "transfer_authorization": false
@@ -767,7 +782,7 @@ fn build_manifest(
     })
 }
 
-fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) {
+fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) -> Value {
     let path = artifact_dir().join("manifest.json");
     let bytes =
         std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
@@ -787,7 +802,7 @@ fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) {
         manifest["independent_cross_check"]["disagreements"],
         json!([])
     );
-    validate_historical_source_provenance(&manifest);
+    validate_historical_source_record(&manifest);
     assert_eq!(
         manifest["verification_scope"],
         json!({
@@ -801,17 +816,39 @@ fn validate_checked_manifest(payload_bytes: &[u8], stats: &GenerationStats) {
             "test": "d5_canonical_transfer_bridge_matches_checked_artifacts"
         })
     );
+    assert_eq!(
+        manifest["verification_status"]["normal_test_requires_git_history"],
+        false
+    );
+    assert_eq!(
+        manifest["verification_status"]["historical_source_bytes_verified_by_default"],
+        false
+    );
+    assert_eq!(
+        manifest["verification_status"]["historical_source_audit_environment"],
+        AUDIT_ENV
+    );
     assert_manifest_file(&manifest, "input-algebra.json", INPUT_BYTES);
     assert_manifest_file(&manifest, "canonical-payloads.json", payload_bytes);
     let readme = std::fs::read(artifact_dir().join("README.md")).expect("read bridge README");
     assert_manifest_file(&manifest, "README.md", &readme);
+    manifest
 }
 
-fn validate_historical_source_provenance(manifest: &Value) {
+fn validate_historical_source_record(manifest: &Value) {
     let provenance = &manifest["historical_source_provenance"];
     assert_eq!(
         provenance["classification"],
         "historical_generation_provenance"
+    );
+    assert_eq!(
+        provenance["default_check"],
+        "record schema only; no Git command or historical object access"
+    );
+    assert_eq!(provenance["explicit_audit_environment"], AUDIT_ENV);
+    assert_eq!(
+        provenance["source_byte_verification"],
+        "Generation and the explicit audit check these hashes against Git blobs at source_commit. The default conformance test does not claim to validate historical bytes."
     );
     assert_eq!(
         provenance["working_tree_modified_before_output"], false,
@@ -821,11 +858,8 @@ fn validate_historical_source_provenance(manifest: &Value) {
         .as_str()
         .expect("historical source commit");
     assert!(
-        source_commit.len() == 40
-            && source_commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
-        "historical source commit must be a full lowercase Git SHA"
+        is_lower_hex(source_commit, 40),
+        "historical source commit shape"
     );
     let files = provenance["files"]
         .as_array()
@@ -836,7 +870,32 @@ fn validate_historical_source_provenance(manifest: &Value) {
             .iter()
             .find(|record| record["path"] == expected_path)
             .unwrap_or_else(|| panic!("historical source record for {expected_path}"));
-        let object = format!("{source_commit}:{expected_path}");
+        assert!(
+            record["byte_len"].as_u64().is_some_and(|length| length > 0),
+            "historical {expected_path} byte length shape"
+        );
+        let sha256 = record["sha256"]
+            .as_str()
+            .unwrap_or_else(|| panic!("historical {expected_path} hash string"));
+        assert!(
+            is_lower_hex(sha256, 64),
+            "historical {expected_path} hash shape"
+        );
+    }
+}
+
+fn audit_historical_source_bytes(manifest: &Value) {
+    validate_historical_source_record(manifest);
+    let provenance = &manifest["historical_source_provenance"];
+    let source_commit = provenance["source_commit"]
+        .as_str()
+        .expect("historical source commit");
+    let files = provenance["files"]
+        .as_array()
+        .expect("historical source files");
+    for record in files {
+        let path = record["path"].as_str().expect("historical source path");
+        let object = format!("{source_commit}:{path}");
         let blob = Command::new("git")
             .args(["show", object.as_str()])
             .current_dir(repo_root())
@@ -849,12 +908,12 @@ fn validate_historical_source_provenance(manifest: &Value) {
         assert_eq!(
             record["byte_len"],
             blob.stdout.len() as u64,
-            "historical {expected_path} byte length"
+            "historical {path} byte length"
         );
         assert_eq!(
             record["sha256"],
             sha256_hex(&blob.stdout),
-            "historical {expected_path} hash"
+            "historical {path} hash"
         );
     }
 }
@@ -929,6 +988,13 @@ fn pretty_json(value: &Value) -> Vec<u8> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn hex(bytes: &[u8]) -> String {
