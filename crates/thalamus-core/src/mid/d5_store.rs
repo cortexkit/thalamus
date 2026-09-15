@@ -557,6 +557,10 @@ pub fn persist_attempt(
             "SELECT json_object('scope',json_object('predecessor_key',predecessor_key,'agent',agent,'incarnation',incarnation),'boot_id',boot_id,'watermark',watermark,'sequence_seen',sequence_seen,'ownership_id',ownership_id,'fence_generation',fence_generation,'acquired_at_ms',acquired_at_ms) FROM d5_ingress_ownership WHERE predecessor_key=?1 AND agent=?2 AND incarnation=?3 AND ownership_id=?4",
             params![scope.predecessor_key,scope.agent,u64_to_i64(scope.incarnation)?,attempt.ingress_ownership_id], |row| row.get(0)).optional()?;
         let ownership_json = ownership_json.ok_or(D5StoreError::Unknown)?;
+        let ownership: IngressOwnership = serde_json::from_str(&ownership_json)?;
+        if ownership.scope != scope || ownership.ownership_id != attempt.ingress_ownership_id {
+            return Err(D5StoreError::SealMaterialMismatch);
+        }
         let live: Option<(String,String,String)> = conn.query_row(
             "SELECT allocation_id,canonical_attempt_id,CASE WHEN retired=1 THEN 'retired' ELSE send_state END FROM d5_allocations WHERE predecessor_key=?1 AND agent=?2 AND incarnation=?3 AND material_json=?4 AND live=1",
             params![scope.predecessor_key,scope.agent,u64_to_i64(scope.incarnation)?,material_json], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
@@ -566,14 +570,11 @@ pub fn persist_attempt(
             if state != "open" {
                 return Err(D5StoreError::SendRevoked);
             }
-            let (stored, ingress, lineage, outcome): (String,String,String,Option<String>) = conn.query_row(
-                "SELECT g.allocation_json,a.ingress_json,a.lineage_id,g.attempt_outcome_json FROM d5_allocations g JOIN d5_attempts a ON a.allocation_id=g.allocation_id AND a.attempt_id=g.canonical_attempt_id WHERE g.allocation_id=?1",
-                params![allocation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+            let (stored, lineage, outcome): (String,String,Option<String>) = conn.query_row(
+                "SELECT g.allocation_json,a.lineage_id,g.attempt_outcome_json FROM d5_allocations g JOIN d5_attempts a ON a.allocation_id=g.allocation_id AND a.attempt_id=g.canonical_attempt_id WHERE g.allocation_id=?1",
+                params![allocation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
             let stored: PositionalAllocation = serde_json::from_str(&stored)?;
-            if !same_allocation_proposal(&allocation, &stored)
-                || ingress != ownership_json
-                || lineage != attempt.lineage_id
-            {
+            if !same_allocation_proposal(&allocation, &stored) || lineage != attempt.lineage_id {
                 return Err(D5StoreError::SealMaterialMismatch);
             }
             if outcome
@@ -1176,7 +1177,7 @@ fn validate_sealed_budget(budget: &crate::d5_protocol::BudgetRecord) -> Result<(
     let estimates = &budget.estimates;
     if budget.schema_version != 1
         || budget.geometry_wire.usable_soft == 0
-        || budget.geometry_wire.usable_hard < budget.geometry_wire.usable_soft
+        || budget.geometry_wire.usable_hard == 0
         || budget.reserve_accounting != budget.geometry_wire.reserve_accounting
         || budget.envelope_id.is_none()
         || budget.request_sha256.is_none()
@@ -1207,6 +1208,38 @@ fn validate_sealed_budget(budget: &crate::d5_protocol::BudgetRecord) -> Result<(
         || !budget.unknown_inputs.is_empty()
     {
         return Err(D5StoreError::SealMaterialMismatch);
+    }
+    fn value<T>(known: &Known<T>) -> Result<&T, D5StoreError> {
+        match known {
+            Known::Known { value } => Ok(value),
+            Known::Unknown { .. } => Err(D5StoreError::SealMaterialMismatch),
+        }
+    }
+    let mismatch = D5StoreError::SealMaterialMismatch;
+    let soft = budget.geometry_wire.usable_soft;
+    let hard = budget.geometry_wire.usable_hard;
+    let bounded = soft.min(hard);
+    let reserve = value(&budget.output_reserve_mc)?.tokens;
+    let input = *value(&estimates.total_input_x)?;
+    if reserve > bounded {
+        return Err(mismatch);
+    }
+    let fit_soft = match budget.reserve_accounting {
+        crate::d5_protocol::ReserveAccounting::OnceCarved => bounded,
+        crate::d5_protocol::ReserveAccounting::NoneDeclared => {
+            bounded.checked_sub(reserve).ok_or(mismatch.clone())?
+        }
+    };
+    let hard_required = input.checked_add(reserve).ok_or(mismatch.clone())?;
+    if *value(&budget.soft_declared)? != soft
+        || *value(&budget.hard_declared)? != hard
+        || *value(&budget.soft_bounded)? != bounded
+        || *value(&budget.fit_soft)? != fit_soft
+        || *value(&budget.hard_required)? != hard_required
+        || input > fit_soft
+        || hard_required > hard
+    {
+        return Err(mismatch);
     }
     Ok(())
 }
@@ -1359,12 +1392,17 @@ fn validate_sealed_custody(
         let ownership: IngressOwnership = serde_json::from_str(&ingress)?;
         let ticket: AdmissionTicket = serde_json::from_str(&ticket.ok_or(mismatch.clone())?)?;
         if lineage != receipt.lineage_id.as_str()
-            || ownership.ownership_id != receipt.ingress.ownership_id.as_str()
-            || ownership.boot_id != receipt.ingress.boot_id.as_str()
-            || ownership.watermark != receipt.ingress.watermark
-            || ownership.sequence_seen != receipt.ingress.sequence_seen
+            || ownership.scope != AttemptScope::from_key(key)
             || alias.ticket != ticket
-            || (alias.attempt_id == receipt.attempt_id && ticket != receipt.admission_ticket)
+        {
+            return Err(mismatch);
+        }
+        if alias.attempt_id == receipt.attempt_id
+            && (ownership.ownership_id != receipt.ingress.ownership_id.as_str()
+                || ownership.boot_id != receipt.ingress.boot_id.as_str()
+                || ownership.watermark != receipt.ingress.watermark
+                || ownership.sequence_seen != receipt.ingress.sequence_seen
+                || ticket != receipt.admission_ticket)
         {
             return Err(mismatch);
         }
@@ -3032,7 +3070,7 @@ mod tests {
             "estimator":known(json!({"identity":"mc-tokenizer","version":"fixture","model":"model","units":"tokens"})),
             "envelope_id":"envelope","request_sha256":digest("77"),"budget_evidence":{"kind":"fresh"},
             "estimates":{"system":known(json!(1)),"tools":known(json!(1)),"m0":known(json!(1)),"m1":known(json!(1)),"carry":known(json!(count*2)),"policy":known(json!(561)),"total_input_X":known(json!(565+count*2))},
-            "soft_declared":known(json!(10000)),"hard_declared":known(json!(20000)),"soft_bounded":known(json!(10000)),"fit_soft":known(json!(10000)),"hard_required":known(json!(565+count*2)),"clamp_applied":known(json!(false)),"soft_ok":known(json!(true)),"hard_ok":known(json!(true)),
+            "soft_declared":known(json!(10000)),"hard_declared":known(json!(20000)),"soft_bounded":known(json!(10000)),"fit_soft":known(json!(10000)),"hard_required":known(json!(575+count*2)),"clamp_applied":known(json!(false)),"soft_ok":known(json!(true)),"hard_ok":known(json!(true)),
             "encoded_bytes":known(json!({"archive":1000,"carry_frame":1000,"gateway_limit":1048576,"mc_frame_page_limit":67108864,"configured_archive_limit":1048576})),"failed_caps":[],"unknown_inputs":[]
         })).unwrap();
         receipt
@@ -7384,5 +7422,356 @@ mod returned_identity_tests {
         );
         assert_eq!(load_attempt_by_key(&store, &key).unwrap(), before);
         assert!(load_accepted_carry(&store, &key).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod alias_ingress_tests {
+    use super::*;
+    use crate::d5_protocol::*;
+
+    fn admit(
+        store: &MidStore,
+        id: &str,
+        sequence: u64,
+        fence: u64,
+    ) -> (D5AttemptRecord, IngressOwnership) {
+        let positions = tests::issue(store, 1);
+        let mut proposal = tests::attempt(id, "11", "shared-ingress-allocation", positions);
+        proposal.ingress_ownership_id = format!("owner-{id}");
+        proposal.fence_generation = fence;
+        proposal.created_at_ms = (sequence * 10) as i64;
+        proposal.updated_at_ms = proposal.created_at_ms;
+        let scope = AttemptScope::from_key(&proposal.key);
+        let boot = register_ingress_boot(store, &scope, "boot").unwrap();
+        let ingress = IngressOwnership {
+            scope,
+            boot_id: boot.boot_id,
+            watermark: boot.durable_watermark,
+            sequence_seen: sequence,
+            ownership_id: proposal.ingress_ownership_id.clone(),
+            fence_generation: fence,
+            acquired_at_ms: proposal.created_at_ms,
+        };
+        record_ingress_ownership(store, &ingress).unwrap();
+        let record = persist_attempt(store, &proposal, tests::limits()).unwrap();
+        (record, ingress)
+    }
+
+    fn ingress_evidence(ingress: &IngressOwnership) -> crate::d5_protocol::IngressEvidence {
+        serde_json::from_value(serde_json::json!({"boot_id":ingress.boot_id,"watermark":ingress.watermark,"sequence_seen":ingress.sequence_seen,"ownership_id":ingress.ownership_id})).unwrap()
+    }
+
+    fn receipt_for(
+        store: &MidStore,
+        winner: &D5AttemptRecord,
+        ingress: &IngressOwnership,
+        keys: &[&AttemptKey],
+    ) -> ReceiptV1 {
+        let record = load_attempt_by_key(store, &winner.key).unwrap().unwrap();
+        let mut receipt = tests::sealed_receipt(&record, record.admission_ticket.as_ref().unwrap());
+        receipt.attempt_id = winner.key.attempt_id.clone();
+        receipt.ingress = ingress_evidence(ingress);
+        let aliases = keys.iter().map(|key| {
+            let record = load_attempt_by_key(store, key).unwrap().unwrap();
+            serde_json::json!({"attempt_id":key.attempt_id,"ticket":record.admission_ticket.unwrap()})
+        }).collect::<Vec<_>>();
+        receipt.aliases = serde_json::from_value(serde_json::json!(aliases)).unwrap();
+        let mut manifest = serde_json::to_value(receipt.manifest.as_ref().unwrap()).unwrap();
+        for message in manifest["messages"].as_array_mut().unwrap() {
+            for block in message["blocks"].as_array_mut().unwrap() {
+                block["provenance"]["attempt_id"] =
+                    serde_json::to_value(&winner.key.attempt_id).unwrap();
+            }
+        }
+        receipt.manifest = Some(serde_json::from_value(manifest).unwrap());
+        receipt.refs.as_mut().unwrap().manifest_digest =
+            manifest_digest(receipt.manifest.as_ref().unwrap());
+        receipt
+    }
+
+    fn publish(
+        store: &MidStore,
+        key: &AttemptKey,
+        receipt: ReceiptV1,
+        generation: u64,
+    ) -> Result<D5AttemptRecord, D5StoreError> {
+        record_prepare_result(
+            store,
+            key,
+            &PrepareResult {
+                p_fence: PFence::Sealed {
+                    receipt_id: receipt.receipt_id.clone(),
+                },
+                attempt_outcome: AttemptOutcome::Sealed {
+                    receipt: Box::new(receipt),
+                },
+                fence_generation: generation,
+            },
+        )
+    }
+
+    #[test]
+    fn either_alias_can_seal_and_newer_observer_keeps_its_own_ingress() {
+        for later_wins in [false, true] {
+            let (_dir, descriptor, store) = tests::new_store();
+            let (a, ia) = admit(&store, "a", 2, 4);
+            let (b, ib) = admit(&store, "b", 3, 4);
+            bind_ticket_cas(&store, &a.key, &tests::ticket(1)).unwrap();
+            bind_ticket_cas(&store, &b.key, &tests::ticket(2)).unwrap();
+            let (winner, ingress) = if later_wins { (&b, &ib) } else { (&a, &ia) };
+            let receipt = receipt_for(&store, winner, ingress, &[&a.key, &b.key]);
+            publish(&store, &winner.key, receipt.clone(), 5).unwrap();
+            let observer = if later_wins { &a } else { &b };
+            publish(&store, &observer.key, receipt.clone(), 5).unwrap();
+            let scope = AttemptScope::from_key(&a.key);
+            record_restart_fence(
+                &store,
+                &scope,
+                &ResolveResult::Resolved {
+                    attempt_outcome: None,
+                    p_fence: PFence::Sealed {
+                        receipt_id: receipt.receipt_id.clone(),
+                    },
+                    fence_generation: 6,
+                    resolve_generation: 3,
+                },
+            )
+            .unwrap();
+            let (c, ic) = admit(&store, "c", 4, 6);
+            bind_ticket_cas(&store, &c.key, &tests::ticket(4)).unwrap();
+            let mut observed = receipt.clone();
+            let c_record = load_attempt_by_key(&store, &c.key).unwrap().unwrap();
+            observed.aliases.push(serde_json::from_value(serde_json::json!({"attempt_id":c.key.attempt_id,"ticket":c_record.admission_ticket})).unwrap());
+            publish(&store, &c.key, observed.clone(), 6).unwrap();
+            let before = load_attempt_by_key(&store, &c.key).unwrap().unwrap();
+            let mut rewritten = observed;
+            rewritten.ingress = ingress_evidence(&ic);
+            assert_eq!(
+                publish(&store, &c.key, rewritten, 6),
+                Err(D5StoreError::SealMaterialMismatch)
+            );
+            assert_eq!(
+                load_attempt_by_key(&store, &c.key).unwrap().unwrap(),
+                before
+            );
+            for (record, ownership) in [(&a, &ia), (&b, &ib), (&c, &ic)] {
+                let loaded = load_attempt_by_key(&store, &record.key).unwrap().unwrap();
+                assert_eq!(loaded.ingress_ownership_id, ownership.ownership_id);
+                assert_eq!(
+                    loaded.sealed_receipt.as_ref().unwrap().ingress,
+                    ingress_evidence(ingress)
+                );
+            }
+            drop(store);
+            let reopened = MidStore::open(&descriptor).unwrap();
+            assert_eq!(
+                load_attempt_by_key(&reopened, &c.key).unwrap().unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn seal_winner_must_be_represented_and_match_its_own_ingress() {
+        let (_dir, _descriptor, store) = tests::new_store();
+        let (a, ia) = admit(&store, "a", 2, 4);
+        let (b, ib) = admit(&store, "b", 3, 4);
+        bind_ticket_cas(&store, &a.key, &tests::ticket(1)).unwrap();
+        bind_ticket_cas(&store, &b.key, &tests::ticket(2)).unwrap();
+        let receipt = receipt_for(&store, &b, &ib, &[&a.key, &b.key]);
+        let before = load_attempt_by_key(&store, &a.key).unwrap();
+        let mut wrong_ingress = receipt.clone();
+        wrong_ingress.ingress = ingress_evidence(&ia);
+        assert_eq!(
+            publish(&store, &a.key, wrong_ingress, 5),
+            Err(D5StoreError::SealMaterialMismatch)
+        );
+        assert_eq!(load_attempt_by_key(&store, &a.key).unwrap(), before);
+        let mut missing_winner = receipt.clone();
+        missing_winner
+            .aliases
+            .retain(|alias| alias.attempt_id != b.key.attempt_id);
+        assert_eq!(
+            publish(&store, &a.key, missing_winner, 5),
+            Err(D5StoreError::SealMaterialMismatch)
+        );
+        assert_eq!(load_attempt_by_key(&store, &a.key).unwrap(), before);
+        publish(&store, &a.key, receipt, 5).unwrap();
+    }
+
+    #[test]
+    fn later_same_material_request_retains_its_own_ingress() {
+        let (_dir, descriptor, store) = tests::new_store();
+        let positions = tests::issue(&store, 1);
+        let mut first =
+            tests::attempt("ingress-a", "11", "ingress-allocation-a", positions.clone());
+        first.ingress_ownership_id = "owner-a".to_owned();
+        let scope = AttemptScope::from_key(&first.key);
+        record_restart_fence(
+            &store,
+            &scope,
+            &ResolveResult::Resolved {
+                attempt_outcome: None,
+                p_fence: PFence::None,
+                fence_generation: 4,
+                resolve_generation: 0,
+            },
+        )
+        .unwrap();
+        let boot = register_ingress_boot(&store, &scope, "boot").unwrap();
+        for (id, sequence, at) in [("owner-a", 2, 20), ("owner-b", 3, 30)] {
+            record_ingress_ownership(
+                &store,
+                &IngressOwnership {
+                    scope: scope.clone(),
+                    boot_id: boot.boot_id.clone(),
+                    watermark: boot.durable_watermark,
+                    sequence_seen: sequence,
+                    ownership_id: id.to_owned(),
+                    fence_generation: 4,
+                    acquired_at_ms: at,
+                },
+            )
+            .unwrap();
+            if id == "owner-a" {
+                persist_attempt(&store, &first, tests::limits()).unwrap();
+            }
+        }
+        let mut second = tests::attempt("ingress-b", "11", "ingress-allocation-a", positions);
+        second.ingress_ownership_id = "owner-b".to_owned();
+        second.created_at_ms = 30;
+        second.updated_at_ms = 30;
+        let later = persist_attempt(&store, &second, tests::limits())
+            .expect("a later alias must retain its truthful new ingress");
+        let original = load_attempt_by_key(&store, &first.key).unwrap().unwrap();
+        assert_eq!(original.ingress_ownership_id, "owner-a");
+        assert_eq!(later.ingress_ownership_id, "owner-b");
+        assert_eq!(original.allocation, later.allocation);
+        drop(store);
+        let reopened = MidStore::open(&descriptor).unwrap();
+        assert_eq!(
+            load_attempt_by_key(&reopened, &first.key).unwrap().unwrap(),
+            original
+        );
+        assert_eq!(
+            load_attempt_by_key(&reopened, &second.key)
+                .unwrap()
+                .unwrap(),
+            later
+        );
+    }
+}
+
+#[cfg(test)]
+mod sealed_budget_tests {
+    use super::*;
+    use crate::d5_protocol::ReserveAccounting;
+    use crate::d5_protocol::*;
+
+    fn candidate(store: &MidStore, mode: ReserveAccounting) -> (D5AttemptRecord, ReceiptV1) {
+        let positions = tests::issue(store, 1);
+        let record = tests::persist_attempt(
+            store,
+            &tests::attempt("geometry", "11", "geometry-allocation", positions),
+        )
+        .unwrap();
+        let ticket = tests::ticket(1);
+        bind_ticket_cas(store, &record.key, &ticket).unwrap();
+        let record = load_attempt_by_key(store, &record.key).unwrap().unwrap();
+        let mut receipt = tests::sealed_receipt(&record, &ticket);
+        let budget = &mut receipt.budget;
+        budget.geometry_wire.usable_soft = 250_000;
+        budget.geometry_wire.usable_hard = 200_000;
+        budget.geometry_wire.reserve_accounting = mode.clone();
+        budget.reserve_accounting = mode.clone();
+        budget.soft_declared = Known::Known { value: 250_000 };
+        budget.hard_declared = Known::Known { value: 200_000 };
+        budget.soft_bounded = Known::Known { value: 200_000 };
+        budget.fit_soft = Known::Known {
+            value: if mode == ReserveAccounting::OnceCarved {
+                200_000
+            } else {
+                199_990
+            },
+        };
+        (record, receipt)
+    }
+
+    fn publish(
+        store: &MidStore,
+        key: &AttemptKey,
+        receipt: ReceiptV1,
+    ) -> Result<D5AttemptRecord, D5StoreError> {
+        record_prepare_result(
+            store,
+            key,
+            &PrepareResult {
+                p_fence: PFence::Sealed {
+                    receipt_id: receipt.receipt_id.clone(),
+                },
+                attempt_outcome: AttemptOutcome::Sealed {
+                    receipt: Box::new(receipt),
+                },
+                fence_generation: 5,
+            },
+        )
+    }
+
+    #[test]
+    fn declared_soft_above_hard_seals_without_rewriting_geometry() {
+        for mode in [
+            ReserveAccounting::OnceCarved,
+            ReserveAccounting::NoneDeclared,
+        ] {
+            let (_dir, descriptor, store) = tests::new_store();
+            let (record, receipt) = candidate(&store, mode);
+            let expected = receipt.clone();
+            publish(&store, &record.key, receipt).unwrap();
+            drop(store);
+            let reopened = MidStore::open(&descriptor).unwrap();
+            assert_eq!(
+                load_attempt_by_key(&reopened, &record.key)
+                    .unwrap()
+                    .unwrap()
+                    .sealed_receipt,
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn inconsistent_bounded_budget_cannot_publish_seal_or_fence() {
+        for defect in 0..6 {
+            let (_dir, _descriptor, store) = tests::new_store();
+            let (record, mut receipt) = candidate(&store, ReserveAccounting::NoneDeclared);
+            match defect {
+                0 => receipt.budget.soft_bounded = Known::Known { value: 250_000 },
+                1 => receipt.budget.fit_soft = Known::Known { value: 200_000 },
+                2 => receipt.budget.hard_required = Known::Known { value: 567 },
+                3 => {
+                    receipt.budget.estimates.total_input_x = Known::Known { value: 199_991 };
+                    receipt.budget.hard_required = Known::Known { value: 200_001 };
+                }
+                4 => receipt.budget.estimates.total_input_x = Known::Known { value: u64::MAX },
+                5 => {
+                    let Known::Known { value } = &mut receipt.budget.output_reserve_mc else {
+                        unreachable!()
+                    };
+                    value.tokens = 200_001;
+                }
+                _ => unreachable!(),
+            }
+            let scope = AttemptScope::from_key(&record.key);
+            let before = load_attempt_by_key(&store, &record.key).unwrap();
+            let fence = load_response_fence(&store, &scope).unwrap();
+            assert_eq!(
+                publish(&store, &record.key, receipt),
+                Err(D5StoreError::SealMaterialMismatch),
+                "defect {defect}"
+            );
+            assert_eq!(load_attempt_by_key(&store, &record.key).unwrap(), before);
+            assert_eq!(load_response_fence(&store, &scope).unwrap(), fence);
+        }
     }
 }
