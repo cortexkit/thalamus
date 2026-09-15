@@ -161,6 +161,16 @@ impl DurableJobGate {
         }
     }
 
+    /// Reserve a distinct job slot before constructing its owned input. Rejection
+    /// needs no request clone or staging buffer; dropping an unused reservation
+    /// returns its capacity without ever submitting work.
+    pub fn try_reserve(&self) -> Result<DurableJobReservation, AdmissionError> {
+        let token = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| AdmissionError::Saturated)?;
+        Ok(DurableJobReservation { token })
+    }
+
     /// Nonblocking admission happens before spawn. The closure, not the awaiting
     /// caller, owns the token until the job returns or unwinds. Dropping a Tokio
     /// join handle detaches a running blocking job rather than releasing its slot.
@@ -169,14 +179,144 @@ impl DurableJobGate {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let token = Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .map_err(|_| AdmissionError::Saturated)?;
-        Ok(tokio::task::spawn_blocking(move || {
-            let _token = token;
+        Ok(self.try_reserve()?.submit(job))
+    }
+}
+
+/// One unsubmitted durable job, never shared across child submissions.
+#[must_use]
+pub struct DurableJobReservation {
+    token: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl DurableJobReservation {
+    pub fn submit<T, F>(self, job: F) -> tokio::task::JoinHandle<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let _token = self.token;
             job()
+        })
+    }
+}
+
+/// Captured summary input with only the recognized instruction removed. Raw
+/// message/block values are retained; opaque numbers and payloads are not rebuilt
+/// through serde_json::Value. This path is never needed for an ordinary turn.
+pub struct CompactionSource {
+    pub body: Vec<u8>,
+    pub messages: Vec<Box<serde_json::value::RawValue>>,
+}
+
+pub fn capture_compaction_source(body: &[u8]) -> Result<CompactionSource, String> {
+    use serde_json::value::RawValue;
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        messages: Vec<&'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Message<'a> {
+        role: String,
+        #[serde(borrow)]
+        content: &'a RawValue,
+    }
+    #[derive(serde::Deserialize)]
+    struct TextBlock<'a> {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(borrow)]
+        text: Option<&'a RawValue>,
+    }
+    fn recognized(text: &str) -> bool {
+        crate::compaction::is_compaction_request(&serde_json::json!({
+            "messages": [{ "role": "user", "content": text }]
         }))
     }
+    let envelope: Envelope<'_> = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+    let decoded: Vec<Message<'_>> = envelope
+        .messages
+        .iter()
+        .map(|raw| serde_json::from_str(raw.get()).map_err(|error| error.to_string()))
+        .collect::<Result<_, _>>()?;
+    let authored = decoded
+        .iter()
+        .rposition(|message| message.role != "system")
+        .ok_or("no authored compaction request")?;
+    if decoded[authored].role != "user" {
+        return Err("newest authored message is not a user compaction request".to_owned());
+    }
+    let content = decoded[authored].content;
+    let replacement = if content.get().starts_with('"') {
+        let text: String =
+            serde_json::from_str(content.get()).map_err(|error| error.to_string())?;
+        if !recognized(&text) {
+            return Err("scalar is not a compaction instruction".to_owned());
+        }
+        None
+    } else {
+        let parts: Vec<&RawValue> =
+            serde_json::from_str(content.get()).map_err(|error| error.to_string())?;
+        let mut retained = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let is_instruction = serde_json::from_str::<TextBlock<'_>>(part.get())
+                .ok()
+                .filter(|block| block.kind.as_deref() == Some("text"))
+                .and_then(|block| block.text)
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+                .is_some_and(|text| recognized(&text));
+            if !is_instruction {
+                retained.push(*part);
+            }
+        }
+        if retained.len() == parts.len() {
+            return Err("no recognized compaction addition".to_owned());
+        }
+        if retained.is_empty() {
+            None
+        } else {
+            let array = serde_json::to_vec(&retained).map_err(|error| error.to_string())?;
+            let message = envelope.messages[authored].get().as_bytes();
+            let start = (content.get().as_ptr() as usize)
+                .checked_sub(message.as_ptr() as usize)
+                .ok_or("content is not borrowed from the captured message")?;
+            let end = start
+                .checked_add(content.get().len())
+                .ok_or("content range overflow")?;
+            if message.get(start..end) != Some(content.get().as_bytes()) {
+                return Err("content range is outside the captured message".to_owned());
+            }
+            let mut replacement = Vec::with_capacity(message.len() - (end - start) + array.len());
+            replacement.extend_from_slice(&message[..start]);
+            replacement.extend_from_slice(&array);
+            replacement.extend_from_slice(&message[end..]);
+            Some(
+                RawValue::from_string(
+                    String::from_utf8(replacement).map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?,
+            )
+        }
+    };
+    let mut messages: Vec<Box<RawValue>> = envelope
+        .messages
+        .iter()
+        .map(|raw| (*raw).to_owned())
+        .collect();
+    match replacement {
+        Some(message) => messages[authored] = message,
+        None => {
+            messages.remove(authored);
+        }
+    }
+    let stripped =
+        crate::replace_messages_array(body, &messages).map_err(|error| error.to_string())?;
+    Ok(CompactionSource {
+        body: stripped,
+        messages,
+    })
 }
 
 /// Local prerequisite and transport failures are not remote attempt outcomes.
@@ -580,6 +720,48 @@ mod tests {
             Poll::Ready(())
         })
         .await;
+    }
+
+    #[test]
+    fn d5_source_capture_removes_only_instruction_and_keeps_raw_payloads() {
+        let body = br#"{ "model":"claude", "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"read","input":{"n":1e-5}}]},{ "role":"user", "content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","opaque":1e999}]},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."},{"type":"thinking","thinking":"retained","signature":"original"}], "extra":1.00 },{"role":"system","content":"later reminder"}], "tools":[{"raw":1e-5}] }"#;
+        let captured = capture_compaction_source(body).unwrap();
+        assert_eq!(captured.messages.len(), 3);
+        assert_eq!(
+            captured.messages[0].get(),
+            r#"{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"read","input":{"n":1e-5}}]}"#
+        );
+        assert_eq!(
+            captured.messages[1].get(),
+            r#"{ "role":"user", "content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","opaque":1e999}]},{"type":"thinking","thinking":"retained","signature":"original"}], "extra":1.00 }"#
+        );
+        assert_eq!(
+            captured.messages[2].get(),
+            r#"{"role":"system","content":"later reminder"}"#
+        );
+        assert!(captured
+            .body
+            .starts_with(br#"{ "model":"claude", "messages":"#));
+        assert!(captured.body.ends_with(br#", "tools":[{"raw":1e-5}] }"#));
+        let source =
+            crate::d5_normalize::SourceMessage::from_raw(1, 7, &captured.messages[1]).unwrap();
+        let normalized = crate::d5_normalize::normalize_messages(&[source]).unwrap();
+        assert!(normalized[0].blocks[0]
+            .bytes
+            .windows(5)
+            .any(|bytes| bytes == b"1e999"));
+    }
+
+    #[test]
+    fn d5_source_capture_scalar_instruction_does_not_discard_later_reminder() {
+        let captured = capture_compaction_source(br#"{"messages":[{"role":"user","content":"kept"},{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."},{"role":"system","content":"later reminder"}]}"#).unwrap();
+        assert_eq!(captured.body, br#"{"messages":[{"role":"user","content":"kept"},{"role":"system","content":"later reminder"}]}"#);
+        assert_eq!(captured.messages.len(), 2);
+        for body in [
+            br#"{"messages":[{"role":"user","content":"quoted CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. REMINDER: Do NOT call any tools."}]}"#.as_slice(),
+            br#"{"messages":[{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."}]}"#.as_slice(),
+            br#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. REMINDER: Do NOT call any tools."}]}]}"#.as_slice(),
+        ] { assert!(capture_compaction_source(body).is_err()); }
     }
 
     #[tokio::test]

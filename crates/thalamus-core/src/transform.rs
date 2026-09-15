@@ -187,11 +187,30 @@ impl TransformOutcome {
     }
 }
 
-/// The transform seam. A single async method: given a request, decide how to
-/// forward it (or report unavailable).
+/// Native source coordinates resolved through the same MID sidecar as ordinary
+/// transforms, before any remote preservation attempt is admitted.
+pub struct D5SourceMaterial {
+    pub predecessor_key: crate::d5_protocol::SessionKey,
+    pub agent: crate::d5_protocol::AgentId,
+    pub messages: Vec<crate::d5_protocol::NormalizedMessage>,
+    pub positions: Vec<crate::mid::d5_store::PositionalIdentity>,
+}
+
+/// The transform seam for ordinary forwarding and native preservation capture.
 #[async_trait]
 pub trait Transform: Send + Sync {
     async fn apply(&self, input: &TransformInput) -> TransformResult;
+
+    /// Resolve only the native source after removing a recognized compaction
+    /// addition. Implementations without durable positional identity cannot capture.
+    async fn capture_compaction(
+        &self,
+        _body: &[u8],
+        _identity: &crate::RequestIdentity,
+        _jobs: &crate::d5_admission::DurableJobGate,
+    ) -> Result<D5SourceMaterial, String> {
+        Err("durable native source capture is unavailable".to_owned())
+    }
 
     /// The conversation a request belongs to, without disturbing it.
     ///

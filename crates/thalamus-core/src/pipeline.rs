@@ -297,6 +297,19 @@ impl TransformPipeline {
         self.transform.conversation_key(session_id, agent_id)
     }
 
+    /// Capture preservation source through the installed transform's authoritative
+    /// MID allocator, not the diagnostic conversation-key fallback.
+    pub async fn capture_compaction(
+        &self,
+        body: &[u8],
+        identity: &RequestIdentity,
+        jobs: &crate::d5_admission::DurableJobGate,
+    ) -> Result<crate::transform::D5SourceMaterial, String> {
+        self.transform
+            .capture_compaction(body, identity, jobs)
+            .await
+    }
+
     pub fn record_final_plan(&self, plan: &ForwardPlan) {
         self.stats.record_plan(plan);
     }

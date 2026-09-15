@@ -898,6 +898,94 @@ impl Transform for SubcTransform {
             .ok()
     }
 
+    async fn capture_compaction(
+        &self,
+        body: &[u8],
+        identity: &thalamus_core::RequestIdentity,
+        jobs: &thalamus_core::d5_admission::DurableJobGate,
+    ) -> Result<thalamus_core::transform::D5SourceMaterial, String> {
+        let agent = identity
+            .agent
+            .d5_agent()
+            .ok_or("untrusted preservation agent")?;
+        if identity.project_root.is_none() {
+            return Err("preservation project scope is missing".to_owned());
+        }
+        let reservation = jobs
+            .try_reserve()
+            .map_err(|error| format!("preservation job admission: {error:?}"))?;
+        let captured = thalamus_core::d5_admission::capture_compaction_source(body)?;
+        let mids = Arc::clone(&self.mids);
+        let session_id = identity.session_id.clone();
+        let agent_id = identity.agent.agent_id().map(str::to_owned);
+        reservation
+            .submit(move || {
+                let decoded = anthropic_decode::decode(&captured.body)
+                    .map_err(|error| format!("decode preservation source: {error}"))?;
+                let mut conversation =
+                    take_wire_conversation(captured.messages.len(), decoded.messages)?;
+                for message in &mut conversation {
+                    strip_transport_cache_directives(message);
+                }
+                let fps = conversation
+                    .iter()
+                    .map(|message| thalamus_core::MessageFps {
+                        content_fp: content_fingerprint_ck(message),
+                        identity_fp: Some(identity_fingerprint_ck(message)),
+                    })
+                    .collect::<Vec<_>>();
+                let resolved = mids
+                    .resolve_and_assign_fps(&session_id, agent_id.as_deref(), &fps, now_ms())
+                    .map_err(|error| format!("resolve preservation source: {error:?}"))?;
+                if resolved.assigned.len() != captured.messages.len() {
+                    return Err("preservation source assignment cardinality mismatch".to_owned());
+                }
+                let sources = captured
+                    .messages
+                    .iter()
+                    .zip(&resolved.assigned)
+                    .enumerate()
+                    .map(|(position, (raw, assigned))| {
+                        thalamus_core::d5_normalize::SourceMessage::from_raw(
+                            position as u64,
+                            assigned.ordinal,
+                            raw,
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let messages = thalamus_core::d5_normalize::normalize_messages(&sources)
+                    .map_err(|error| error.to_string())?;
+                let positions = resolved
+                    .assigned
+                    .into_iter()
+                    .zip(fps)
+                    .enumerate()
+                    .map(|(position, (assigned, fp))| {
+                        Ok(thalamus_core::mid::d5_store::PositionalIdentity {
+                            source_position: position as u64,
+                            mid: assigned.mid,
+                            ordinal: assigned.ordinal,
+                            source_digest: fp
+                                .identity_fp
+                                .ok_or("preservation source identity missing")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(thalamus_core::transform::D5SourceMaterial {
+                    predecessor_key: thalamus_core::d5_protocol::SessionKey::new(
+                        resolved.conversation_key,
+                    )
+                    .map_err(|error| error.to_string())?,
+                    agent,
+                    messages,
+                    positions,
+                })
+            })
+            .await
+            .map_err(|error| format!("preservation source job failed: {error}"))?
+    }
+
     async fn apply(&self, input: &TransformInput) -> TransformResult {
         let agent_id = input.agent_id.as_deref();
 
@@ -1912,6 +2000,71 @@ mod tests {
                 ordinal: o,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn d5_capture_uses_real_mid_history_without_transform_peer_calls() {
+        let (mut transform, _, _, _) = transform_and_store_for_apply_test(
+            "d5-capture",
+            MockTransformMode::Unavailable,
+            RowVersionTracker::default(),
+            None,
+        );
+        let peer = Arc::new(MockTransformConsumer {
+            mode: Mutex::new(Some(MockTransformMode::Unavailable)),
+            seen: Mutex::new(Vec::new()),
+        });
+        transform.consumer = peer.clone();
+        let identity = thalamus_core::RequestIdentity {
+            session_id: "d5-capture-session".to_owned(),
+            agent: thalamus_core::AgentClass::Parent,
+            project_root: Some("/tmp/project".to_owned()),
+        };
+        let jobs = thalamus_core::d5_admission::DurableJobGate::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        );
+        let occupied_a = jobs.try_reserve().unwrap();
+        let occupied_b = jobs.try_reserve().unwrap();
+        let error = transform
+            .capture_compaction(b"not JSON", &identity, &jobs)
+            .await
+            .err()
+            .expect("saturated capture must refuse");
+        assert!(
+            error.starts_with("preservation job admission:"),
+            "admission must precede source parsing: {error}"
+        );
+        drop(occupied_a);
+        drop(occupied_b);
+        let first = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"spinner"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}]}]}"#;
+        let second = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"replacement"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}]}]}"#;
+        let initial = transform
+            .capture_compaction(first, &identity, &jobs)
+            .await
+            .unwrap();
+        let changed = transform
+            .capture_compaction(second, &identity, &jobs)
+            .await
+            .unwrap();
+        let retry = transform
+            .capture_compaction(second, &identity, &jobs)
+            .await
+            .unwrap();
+        assert_eq!(initial.predecessor_key, changed.predecessor_key);
+        assert_eq!(changed.predecessor_key, retry.predecessor_key);
+        assert_eq!(changed.agent.as_str(), "parent");
+        assert_eq!(initial.positions[1].ordinal, 1);
+        assert_eq!(changed.positions[1].source_position, 1);
+        assert_eq!(changed.positions[1].ordinal, 2);
+        assert_eq!(changed.messages[1].ordinal, 2);
+        assert_eq!(
+            changed.messages[1].blocks[0].bytes,
+            br#"{"text":"replacement"}"#
+        );
+        assert_eq!(changed.positions, retry.positions);
+        assert_eq!(changed.messages, retry.messages);
+        assert!(peer.seen.lock().unwrap().is_empty());
+        assert!(peer.mode.lock().unwrap().is_some());
     }
 
     #[test]
