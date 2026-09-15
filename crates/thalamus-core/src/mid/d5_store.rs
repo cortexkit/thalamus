@@ -50,6 +50,7 @@ const D5_MIGRATIONS: &[Migration] = &[Migration {
             PRIMARY KEY (allocation_id)
         );
         CREATE UNIQUE INDEX d5_live_material ON d5_allocations(predecessor_key,agent,incarnation,material_json) WHERE live=1;
+        CREATE INDEX d5_redeemed_successor ON d5_allocations(agent,json_extract(redeemed_edge_json,'$.successor_key')) WHERE redeemed_edge_json IS NOT NULL;
         CREATE TABLE d5_attempts (
             attempt_outcome_json TEXT,
             admission_bytes INTEGER NOT NULL DEFAULT 0,
@@ -773,6 +774,61 @@ pub fn load_owner_recovery_attempts(
             load_attempt_by_key(store, &key)?.ok_or(D5StoreError::Unknown)
         })
         .collect()
+}
+
+/// Find every retained original attempt whose durable redeemed edge targets this
+/// successor and agent. This includes aliases and discharged records: callers
+/// must inspect the original obligation, not infer one from the result count.
+/// Source identities and incarnation are retained unchanged; no cache or legacy
+/// descent hop participates in this discovery.
+pub fn load_successor_carry_attempts(
+    store: &MidStore,
+    successor_key: &crate::d5_protocol::SessionKey,
+    agent: &crate::d5_protocol::AgentId,
+) -> Result<Vec<D5AttemptRecord>, D5StoreError> {
+    with_domain_txn(store, |conn| {
+        let mut statement = conn.prepare(
+            "SELECT a.predecessor_key,a.incarnation,a.attempt_id,a.material_json FROM d5_attempts a JOIN d5_allocations g ON g.allocation_id=a.allocation_id
+             WHERE g.agent=?1 AND g.redeemed_edge_json IS NOT NULL AND json_extract(g.redeemed_edge_json,'$.successor_key')=?2
+             ORDER BY a.predecessor_key,a.incarnation,a.attempt_id",
+        )?;
+        let keys = statement
+            .query_map(params![agent, successor_key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        keys.into_iter()
+            .map(|(predecessor, incarnation, attempt_id, material_json)| {
+                let key = AttemptKey {
+                    predecessor_key: crate::d5_protocol::SessionKey::new(predecessor)
+                        .map_err(|error| D5StoreError::InvalidInput(error.to_string()))?,
+                    agent: agent.clone(),
+                    incarnation: i64_to_u64(incarnation)?,
+                    attempt_id: AttemptId::new(attempt_id)
+                        .map_err(|error| D5StoreError::InvalidInput(error.to_string()))?,
+                    material_fingerprint: serde_json::from_str(&material_json)?,
+                };
+                let record = load_attempt_on(conn, &key)?.ok_or(D5StoreError::Unknown)?;
+                let edge = record
+                    .redeemed_edge
+                    .as_ref()
+                    .ok_or(D5StoreError::SealMaterialMismatch)?;
+                if &edge.successor_key != successor_key
+                    || &edge.agent != agent
+                    || record.outstanding_carry.is_none()
+                {
+                    return Err(D5StoreError::SealMaterialMismatch);
+                }
+                Ok(record)
+            })
+            .collect()
+    })
 }
 
 pub fn load_recovery_attempts(
@@ -5135,10 +5191,19 @@ mod custody_transfer_tests {
         setup: ReceiptSetup<'_>,
         amend: impl FnOnce(&mut crate::d5_protocol::ManifestV1),
     ) -> HeldReceipt {
+        hold_receipt_in_incarnation(store, setup, 1, amend)
+    }
+
+    fn hold_receipt_in_incarnation(
+        store: &MidStore,
+        setup: ReceiptSetup<'_>,
+        incarnation: u64,
+        amend: impl FnOnce(&mut crate::d5_protocol::ManifestV1),
+    ) -> HeldReceipt {
         let scope = AttemptScope {
             predecessor_key: setup.predecessor.to_owned(),
             agent: "agent".to_owned(),
-            incarnation: 1,
+            incarnation,
         };
         record_restart_fence(
             store,
@@ -5191,6 +5256,7 @@ mod custody_transfer_tests {
             positions,
         );
         observed.key.predecessor_key = SessionKey::new(setup.predecessor).unwrap();
+        observed.key.incarnation = incarnation;
         let admitted = persist_attempt(store, &observed, tests::limits()).unwrap();
         let ticket = AdmissionTicket {
             predecessor_key: admitted.key.predecessor_key.clone(),
@@ -5206,6 +5272,7 @@ mod custody_transfer_tests {
         sealed.receipt_id = ReceiptId::new(setup.receipt_id).unwrap();
         sealed.predecessor_key = admitted.key.predecessor_key.clone();
         sealed.owner_key = admitted.key.predecessor_key.clone();
+        sealed.incarnation = admitted.key.incarnation;
         sealed.recognition_token = RecognitionToken::new(if setup.inherited.is_some() {
             "baisem2ekvthpcezvk5q"
         } else {
@@ -5651,6 +5718,71 @@ mod custody_transfer_tests {
             "rejected transfer published accepted state, recorded units, or custody"
         );
         assert_eq!(result, Err(D5StoreError::SealMaterialMismatch));
+    }
+
+    #[test]
+    fn successor_lookup_preserves_all_original_scopes_across_reopen() {
+        let (_directory, descriptor, store) = tests::new_store();
+        let first = hold_receipt_in_incarnation(
+            &store,
+            ReceiptSetup {
+                predecessor: "lookup-origin-one",
+                successor: "lookup-successor",
+                attempt_id: "lookup-one",
+                receipt_id: "00000000-0000-4000-8000-000000000041",
+                inherited: None,
+            },
+            1,
+            |_| {},
+        );
+        let second = hold_receipt_in_incarnation(
+            &store,
+            ReceiptSetup {
+                predecessor: "lookup-origin-two",
+                successor: "lookup-successor",
+                attempt_id: "lookup-two",
+                receipt_id: "00000000-0000-4000-8000-000000000042",
+                inherited: None,
+            },
+            2,
+            |_| {},
+        );
+        let successor = SessionKey::new("lookup-successor").unwrap();
+        let agent = AgentId::new("agent").unwrap();
+        assert!(load_owner_recovery_attempts(&store, &successor, &agent)
+            .unwrap()
+            .is_empty());
+        let records = load_successor_carry_attempts(&store, &successor, &agent).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
+            vec![first.key.clone(), second.key.clone()]
+        );
+        assert_eq!(records[0].key.incarnation, 1);
+        assert_eq!(records[1].key.incarnation, 2);
+        assert!(records
+            .iter()
+            .all(|r| r.outstanding_carry.as_ref().is_some_and(|o| !o.discharged)));
+        assert!(load_successor_carry_attempts(
+            &store,
+            &SessionKey::new("unrelated").unwrap(),
+            &agent
+        )
+        .unwrap()
+        .is_empty());
+        assert!(load_successor_carry_attempts(
+            &store,
+            &successor,
+            &AgentId::new("unrelated-agent").unwrap()
+        )
+        .unwrap()
+        .is_empty());
+        drop(store);
+        let reopened = MidStore::open(&descriptor).unwrap();
+        assert_eq!(
+            load_successor_carry_attempts(&reopened, &successor, &agent).unwrap(),
+            records
+        );
     }
 
     #[test]

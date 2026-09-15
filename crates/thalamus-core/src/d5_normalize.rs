@@ -222,6 +222,42 @@ fn unique_endpoint(endpoints: Option<&Vec<NormalizedEndpoint>>) -> Option<Normal
         .and_then(|endpoints| endpoints.first().cloned())
 }
 
+/// Canonical block payload without source or serving coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalBlock {
+    pub kind: BlockKind,
+    pub bytes: Vec<u8>,
+}
+
+/// Normalize one top-level provider content block using the shared D5 boundary
+/// rules. Nested opaque bytes retain their original representation. This function
+/// assigns no message ordinal, block index, MID, provenance, or tool-arc endpoints.
+pub fn normalize_provider_block(
+    role: &str,
+    raw: &RawValue,
+) -> Result<CanonicalBlock, D5NormalizeError> {
+    let normalized = normalize_boundary(
+        BlockContext::TopLevel,
+        role,
+        &Value::Null,
+        Some(raw.get()),
+        "top-level",
+    )?;
+    Ok(CanonicalBlock {
+        kind: normalized.kind,
+        bytes: normalized.bytes,
+    })
+}
+
+/// Normalize scalar message content as text, without confusing a scalar content
+/// carrier with an opaque scalar value inside a provider block array.
+pub fn normalize_scalar_content(text: &str) -> CanonicalBlock {
+    CanonicalBlock {
+        kind: BlockKind::Text,
+        bytes: canonical_scalar_text(text),
+    }
+}
+
 fn normalize_source_block(
     index: u64,
     role: &str,
@@ -1439,5 +1475,70 @@ mod tests {
                 limit: MAX_KNOWN_JSON_DEPTH
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod coordinate_free_tests {
+    use super::*;
+
+    #[test]
+    fn provider_payload_matches_source_path_without_coordinates() {
+        let large_integer = "1".to_owned() + &"0".repeat(400);
+        let cases = vec![
+            ("user", r#"{"text":"hello","type":"text"}"#.to_owned()),
+            ("assistant", r#"{"signature":"sig","thinking":"reason","type":"thinking"}"#.to_owned()),
+            ("assistant", format!(r#"{{"type":"tool_use","id":"call","name":"f","input":{{"n":{large_integer}}}}}"#)),
+            ("user", r#"{"type":"tool_result","tool_use_id":"call","content":[{"type":"future", "n":1e400}] }"#.to_owned()),
+            ("user", r#"{ "type":"future", "n":1e400, "s":"\u0061" }"#.to_owned()),
+        ];
+        for (role, raw) in cases {
+            let provider = RawValue::from_string(raw.clone()).unwrap();
+            let actual = normalize_provider_block(role, &provider).unwrap();
+            for (position, ordinal) in [(0, 0), (17, 400)] {
+                let message = SourceMessage {
+                    position,
+                    ordinal,
+                    role: role.to_owned(),
+                    content: SourceContent::Blocks(vec![SourceBlock::from_raw(
+                        RawValue::from_string(raw.clone()).unwrap(),
+                    )
+                    .unwrap()]),
+                };
+                let normalized = normalize_messages(&[message]).unwrap();
+                assert_eq!(actual.kind, normalized[0].blocks[0].kind);
+                assert_eq!(actual.bytes, normalized[0].blocks[0].bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_provider_payload_is_byte_exact() {
+        let original = r#"{ "type":"future", "n":1e400, "s":"\u0061" }"#;
+        let raw = RawValue::from_string(original.to_owned()).unwrap();
+        let actual = normalize_provider_block("user", &raw).unwrap();
+        assert_eq!(
+            actual.kind,
+            BlockKind::Other {
+                wire_kind: "future".to_owned()
+            }
+        );
+        assert_eq!(actual.bytes, original.as_bytes());
+    }
+
+    #[test]
+    fn scalar_content_is_text_but_scalar_array_block_stays_opaque() {
+        let actual = normalize_scalar_content("hello");
+        assert_eq!(actual.kind, BlockKind::Text);
+        assert_eq!(actual.bytes, br#"{"text":"hello"}"#);
+        let raw = RawValue::from_string(r#""hello""#.to_owned()).unwrap();
+        let block = normalize_provider_block("user", &raw).unwrap();
+        assert_eq!(
+            block.kind,
+            BlockKind::Other {
+                wire_kind: "unknown".to_owned()
+            }
+        );
+        assert_eq!(block.bytes, raw.get().as_bytes());
     }
 }
