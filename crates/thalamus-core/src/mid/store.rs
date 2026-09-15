@@ -49,11 +49,8 @@ pub struct ResolvedLineage {
     pub switched: bool,
     /// The conversation this one replaced, present only on a switch.
     ///
-    /// A switch abandons the previous key and starts fresh, so without naming it here
-    /// the link between the two is lost the moment the new epoch is minted: the
-    /// previous epoch is overwritten in the same transaction, and nothing else records
-    /// what it was. A consumer that wants to carry the earlier conversation's history
-    /// forward needs both ends, and only this resolution ever holds them together.
+    /// This immediate result is absent on retries. The local native-transition journal
+    /// retains both ends atomically for discovery after a crash or a later switch.
     pub prior: Option<PriorLineage>,
 }
 
@@ -62,6 +59,17 @@ pub struct ResolvedLineage {
 pub struct PriorLineage {
     pub conversation_key: String,
     pub epoch: u64,
+}
+
+/// One durable, local native switch, not an MC edge, receipt, or send authority.
+/// Historical links remain true even after a consumer redeems them elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeTransition {
+    pub session_id: String,
+    pub native_agent_id: Option<String>,
+    pub prior: PriorLineage,
+    pub resolved: PriorLineage,
+    pub observed_at_ms: i64,
 }
 
 /// Metadata needed to bind a parent command to the lineage resolved by this request.
@@ -241,6 +249,27 @@ const MIGRATIONS: &[Migration] = &[
         // in the raw request. Cached output can therefore resurrect removed context.
         statements: "
         DROP TABLE IF EXISTS lkg;
+    ",
+    },
+    Migration {
+        version: 5,
+        // Partial indexes preserve the distinction between a parent NULL and every
+        // subagent string, including the empty string, without NULL uniqueness gaps.
+        statements: "
+        CREATE TABLE mid_native_transition (
+            session_id TEXT NOT NULL,
+            native_agent_id TEXT,
+            prior_key TEXT NOT NULL,
+            prior_epoch INTEGER NOT NULL CHECK(prior_epoch >= 0),
+            resolved_key TEXT NOT NULL,
+            resolved_epoch INTEGER NOT NULL CHECK(resolved_epoch > prior_epoch),
+            observed_at_ms INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX mid_native_transition_parent
+            ON mid_native_transition(resolved_key) WHERE native_agent_id IS NULL;
+        CREATE UNIQUE INDEX mid_native_transition_agent
+            ON mid_native_transition(resolved_key, native_agent_id)
+            WHERE native_agent_id IS NOT NULL;
     ",
     },
 ];
@@ -487,15 +516,19 @@ impl MidStore {
                     let fresh = assign_mids(&[], &[], current, next_ordinal)
                         .map_err(assign_error_to_sqlite)?;
                     persist_pins(conn, &key_new, &fresh, now_ms)?;
+                    // Discovery must commit with the switch, before any publication.
+                    conn.execute(
+                        "INSERT INTO mid_native_transition
+                         (session_id, native_agent_id, prior_key, prior_epoch,
+                          resolved_key, resolved_epoch, observed_at_ms)
+                         VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)",
+                        (session_id, &key_current, epoch, &key_new, new_epoch, now_ms),
+                    )?;
                     ResolvedLineage {
                         conversation_key: key_new,
                         assigned: fresh.assigned,
                         epoch: new_epoch,
                         switched: true,
-                        // Captured before `key_current` goes out of scope: the epoch it
-                        // was built from has already been overwritten in this same
-                        // transaction, so this is the last point at which the
-                        // conversation being replaced can still be named.
                         prior: Some(PriorLineage {
                             conversation_key: key_current,
                             epoch,
@@ -586,6 +619,63 @@ impl MidStore {
         self.store.with_conn(|conn| {
             let epoch = load_epoch(conn, session_id)?;
             Ok(conversation_key(session_id, agent_id, epoch))
+        })
+    }
+
+    /// Load exactly one incoming local switch at this key and exact agent address.
+    /// Missing history stays missing; callers may follow prior keys one hop at a time
+    /// under their own deadline. This lookup grants no MC or send authority.
+    pub fn load_native_transition(
+        &self,
+        current_key: &str,
+        native_agent_id: Option<&str>,
+    ) -> Result<Option<NativeTransition>, StoreError> {
+        self.store.with_conn(|conn| {
+            let transition = conn
+                .query_row(
+                    "SELECT session_id, native_agent_id, prior_key, prior_epoch,
+                        resolved_key, resolved_epoch, observed_at_ms
+                 FROM mid_native_transition
+                 WHERE resolved_key = ?1 AND native_agent_id IS ?2",
+                    (current_key, native_agent_id),
+                    |row| {
+                        Ok(NativeTransition {
+                            session_id: row.get(0)?,
+                            native_agent_id: row.get(1)?,
+                            prior: PriorLineage {
+                                conversation_key: row.get(2)?,
+                                epoch: row.get(3)?,
+                            },
+                            resolved: PriorLineage {
+                                conversation_key: row.get(4)?,
+                                epoch: row.get(5)?,
+                            },
+                            observed_at_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(t) = &transition {
+                // Only parent switches are minted. Refuse fabricated subagent events,
+                // ambiguous identities, and inconsistent or non-increasing ancestry.
+                if t.native_agent_id.is_some()
+                    || t.native_agent_id.as_deref() != native_agent_id
+                    || t.session_id.contains(crate::conversation_key::KEY_DELIM)
+                    || t.resolved.conversation_key != current_key
+                    || t.resolved.epoch <= t.prior.epoch
+                    || conversation_key(&t.session_id, None, t.prior.epoch)
+                        != t.prior.conversation_key
+                    || conversation_key(&t.session_id, None, t.resolved.epoch)
+                        != t.resolved.conversation_key
+                {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        Type::Text,
+                        Box::new(std::io::Error::other("inconsistent native transition")),
+                    ));
+                }
+            }
+            Ok(transition)
         })
     }
 
@@ -836,6 +926,314 @@ mod tests {
             .collect()
     }
 
+    fn transition_count(store: &MidStore) -> i64 {
+        store
+            .store
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM mid_native_transition", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn native_transition_persists_and_traverses_after_reopen() {
+        let shared = temp_store("native-reopen");
+        let path: String = shared
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        let store = MidStore::from_shared(shared).unwrap();
+        let p = store
+            .resolve_and_assign_fps("sid", None, &fps(&["p"]), 10)
+            .unwrap();
+        assert!(store
+            .load_native_transition(&p.conversation_key, None)
+            .unwrap()
+            .is_none());
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["p", "append"]), 11)
+            .unwrap();
+        assert_eq!(transition_count(&store), 0);
+        let s = store
+            .resolve_and_assign_fps("sid", None, &fps(&["s"]), 20)
+            .unwrap();
+        let expected = NativeTransition {
+            session_id: "sid".into(),
+            native_agent_id: None,
+            prior: PriorLineage {
+                conversation_key: "sid".into(),
+                epoch: 0,
+            },
+            resolved: PriorLineage {
+                conversation_key: "sid\u{241f}20".into(),
+                epoch: 20,
+            },
+            observed_at_ms: 20,
+        };
+        assert_eq!(
+            store
+                .load_native_transition(&s.conversation_key, None)
+                .unwrap(),
+            Some(expected.clone())
+        );
+        drop(store);
+        let store = MidStore::open(&StorageDescriptor {
+            module_id: "thalamus".into(),
+            storage_namespace: "thalamus".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite { path },
+        })
+        .unwrap();
+        let retry = store
+            .resolve_and_assign_fps("sid", None, &fps(&["s"]), 21)
+            .unwrap();
+        assert_eq!(retry.prior, None);
+        assert_eq!(transition_count(&store), 1);
+        assert_eq!(
+            store
+                .load_native_transition(&s.conversation_key, None)
+                .unwrap(),
+            Some(expected.clone())
+        );
+        let t = store
+            .resolve_and_assign_fps("sid", None, &fps(&["t"]), 30)
+            .unwrap();
+        let ts = store
+            .load_native_transition(&t.conversation_key, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ts.prior, expected.resolved);
+        assert_eq!(
+            store
+                .load_native_transition(&ts.prior.conversation_key, None)
+                .unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            store
+                .load_native_transition(&p.conversation_key, None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(transition_count(&store), 2);
+    }
+
+    #[test]
+    fn native_transition_exact_addresses_and_no_subagent_events() {
+        let store = MidStore::from_shared(temp_store("native-isolation")).unwrap();
+        for sid in ["one", "two"] {
+            store
+                .resolve_and_assign_fps(sid, None, &fps(&["p"]), 10)
+                .unwrap();
+            store
+                .resolve_and_assign_fps(sid, None, &fps(&["s"]), 20)
+                .unwrap();
+            let key = conversation_key(sid, None, 20);
+            let row = store.load_native_transition(&key, None).unwrap().unwrap();
+            assert_eq!(row.session_id, sid);
+            assert_eq!(row.prior.conversation_key, sid);
+            for agent in ["", "aa", "bb"] {
+                assert_eq!(
+                    store.load_native_transition(&key, Some(agent)).unwrap(),
+                    None
+                );
+                store
+                    .resolve_and_assign_fps(sid, Some(agent), &fps(&["a"]), 21)
+                    .unwrap();
+                let sub = store
+                    .resolve_and_assign_fps(sid, Some(agent), &fps(&["b"]), 22)
+                    .unwrap();
+                assert!(!sub.switched);
+                assert_eq!(
+                    store
+                        .load_native_transition(&sub.conversation_key, Some(agent))
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    store
+                        .load_native_transition(&sub.conversation_key, None)
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+        assert_eq!(store.load_native_transition("missing", None).unwrap(), None);
+        assert_eq!(transition_count(&store), 2);
+    }
+
+    #[test]
+    fn native_transition_insert_failure_rolls_back_switch_and_publication() {
+        let shared = temp_store("native-atomic");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        let instances = InstanceMap::new();
+        store
+            .resolve_and_assign_fps_with_command(
+                "sid",
+                None,
+                &fps(&["p"]),
+                10,
+                None,
+                Some((&instances, "token")),
+            )
+            .unwrap();
+        let mapping = instances.resolve("token");
+        let pins = store.pins("sid").unwrap();
+        shared
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER abort_native BEFORE INSERT ON mid_native_transition
+             BEGIN SELECT RAISE(ABORT, 'native journal failure'); END;",
+                )
+            })
+            .unwrap();
+        let error = store
+            .resolve_and_assign_fps_with_command(
+                "sid",
+                None,
+                &fps(&["s"]),
+                20,
+                None,
+                Some((&instances, "token")),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("native journal failure"));
+        assert_eq!(store.current_conversation_key("sid", None).unwrap(), "sid");
+        assert_eq!(store.pins("sid").unwrap(), pins);
+        assert!(store.pins("sid\u{241f}20").unwrap().is_empty());
+        assert_eq!(instances.resolve("token"), mapping);
+        assert_eq!(transition_count(&store), 0);
+        assert_eq!(
+            shared
+                .with_conn(|conn| load_next_ordinal(conn, "sid"))
+                .unwrap(),
+            1
+        );
+        shared
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER abort_native;"))
+            .unwrap();
+        let retry = store
+            .resolve_and_assign_fps("sid", None, &fps(&["s"]), 20)
+            .unwrap();
+        assert_eq!(retry.assigned[0].ordinal, 1);
+        assert!(store
+            .load_native_transition(&retry.conversation_key, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn native_transition_migrates_v4_without_inventing_history() {
+        let shared = temp_store("native-v4");
+        shared.migrate(MID_NAMESPACE, &MIGRATIONS[..4]).unwrap();
+        shared
+            .with_conn(|conn| {
+                persist_epoch(conn, "sid", 10, 10)?;
+                conn.execute(
+                    "INSERT INTO mid_sidecar
+                (session_id, next_ordinal, pins_json, history_json, updated_at_ms)
+                VALUES ('sid', 42, '[]', '[]', 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        assert_eq!(transition_count(&store), 0);
+        assert_eq!(
+            store.load_native_transition("sid\u{241f}10", None).unwrap(),
+            None
+        );
+        assert_eq!(
+            shared
+                .with_conn(|conn| load_next_ordinal(conn, "sid"))
+                .unwrap(),
+            42
+        );
+        drop(store);
+        let store = MidStore::from_shared(shared).unwrap();
+        assert_eq!(transition_count(&store), 0);
+    }
+
+    #[test]
+    fn native_transition_refuses_corruption_and_duplicate_incoming_links() {
+        let shared = temp_store("native-corruption");
+        let store = MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["p"]), 10)
+            .unwrap();
+        let s = store
+            .resolve_and_assign_fps("sid", None, &fps(&["s"]), 20)
+            .unwrap();
+        assert!(shared
+            .with_conn(|conn| conn.execute_batch(
+                "INSERT INTO mid_native_transition SELECT * FROM mid_native_transition;"
+            ))
+            .is_err());
+        assert!(shared
+            .with_conn(|conn| conn
+                .execute_batch("UPDATE mid_native_transition SET resolved_epoch = prior_epoch;"))
+            .is_err());
+        for damage in [
+            "prior_key = 'unrelated'",
+            "session_id = 'other'",
+            "prior_epoch = -1",
+            "prior_epoch = 20, prior_key = resolved_key",
+            "prior_epoch = 30",
+            "resolved_epoch = 21",
+        ] {
+            shared
+                .with_conn(|conn| {
+                    conn.execute_batch(&format!(
+                        "PRAGMA ignore_check_constraints = ON;
+                 UPDATE mid_native_transition SET {damage};"
+                    ))
+                })
+                .unwrap();
+            assert!(
+                store
+                    .load_native_transition(&s.conversation_key, None)
+                    .is_err(),
+                "{damage}"
+            );
+            shared
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "UPDATE mid_native_transition SET session_id = 'sid', prior_key = 'sid',
+                 prior_epoch = 0, resolved_epoch = 20;
+                 PRAGMA ignore_check_constraints = OFF;",
+                    )
+                })
+                .unwrap();
+        }
+        shared
+            .with_conn(|conn| {
+                conn.execute_batch("UPDATE mid_native_transition SET native_agent_id = 'aa';")
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .load_native_transition(&s.conversation_key, None)
+                .unwrap(),
+            None
+        );
+        assert!(store
+            .load_native_transition(&s.conversation_key, Some("aa"))
+            .is_err());
+        assert!(shared
+            .with_conn(|conn| conn.execute_batch(
+                "INSERT INTO mid_native_transition SELECT * FROM mid_native_transition;"
+            ))
+            .is_err());
+    }
+
     #[test]
     fn latency_snapshot_computes_percentiles_max_and_count() {
         let stats = MidLatencyStats::default();
@@ -899,7 +1297,7 @@ mod tests {
         db.migrate(
             MID_NAMESPACE,
             &[Migration {
-                version: 5,
+                version: 6,
                 statements: "SELECT 1;",
             }],
         )
@@ -908,8 +1306,8 @@ mod tests {
             Ok(_) => panic!("a newer MID schema must not expose an identity writer"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("version 5"));
-        assert!(error.to_string().contains("chain 4"));
+        assert!(error.to_string().contains("version 6"));
+        assert!(error.to_string().contains("chain 5"));
         let ordinal: i64 = db
             .with_conn(|conn| {
                 conn.query_row(
