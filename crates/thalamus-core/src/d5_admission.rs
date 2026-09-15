@@ -7,7 +7,36 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 
+/// Clause 31 bounds admission waiting independently of request preparation.
 pub const SCOPE_WAIT: Duration = Duration::from_secs(120);
+const PREPARATION_WAIT: Duration = Duration::from_secs(120);
+
+/// One clause-34 budget, created at eligible summary handling before capture.
+/// Queue admission retains its own maximum, but waiting there also consumes this
+/// request's remaining preparation time; dequeuing never starts a second budget.
+/// Expiry cancels only the local wait, not MC work or durable custody.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparationDeadline(tokio::time::Instant);
+impl PreparationDeadline {
+    pub fn start() -> Self {
+        Self(tokio::time::Instant::now() + PREPARATION_WAIT)
+    }
+    pub async fn wait<T>(
+        &self,
+        future: impl std::future::Future<Output = T>,
+    ) -> Result<T, crate::d5_protocol::D5ClientError> {
+        if tokio::time::Instant::now() >= self.0 {
+            return Err(crate::d5_protocol::D5ClientError::Timeout);
+        }
+        let result = tokio::time::timeout_at(self.0, future)
+            .await
+            .map_err(|_| crate::d5_protocol::D5ClientError::Timeout)?;
+        if tokio::time::Instant::now() >= self.0 {
+            return Err(crate::d5_protocol::D5ClientError::Timeout);
+        }
+        Ok(result)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -1038,6 +1067,21 @@ impl D5Runtime {
         stamp: crate::RequestStamp,
         model: crate::d5_protocol::ModelId,
         geometry: crate::d5_protocol::GeometryV1,
+        deadline: PreparationDeadline,
+    ) -> Result<PreparedCompaction, RuntimeError> {
+        deadline
+            .wait(self.prepare_compaction_inner(material, stamp, model, geometry, deadline))
+            .await
+            .map_err(RuntimeError::Client)?
+    }
+
+    async fn prepare_compaction_inner(
+        &self,
+        material: crate::transform::D5SourceMaterial,
+        stamp: crate::RequestStamp,
+        model: crate::d5_protocol::ModelId,
+        geometry: crate::d5_protocol::GeometryV1,
+        deadline: PreparationDeadline,
     ) -> Result<PreparedCompaction, RuntimeError> {
         use crate::d5_protocol as p;
         use crate::mid::d5_store as store;
@@ -1294,9 +1338,10 @@ impl D5Runtime {
         }
         crate::d5_carry::frame_fits("prepare", &request)
             .map_err(|_| RuntimeError::Unavailable("prepare frame exceeds bounds"))?;
-        let result = tokio::time::timeout(SCOPE_WAIT, client.prepare(request))
+        let result = deadline
+            .wait(client.prepare(request))
             .await
-            .map_err(|_| RuntimeError::Client(p::D5ClientError::Timeout))?
+            .map_err(RuntimeError::Client)?
             .map_err(RuntimeError::Client)?;
         let record_key = key.clone();
         let record = self
@@ -1735,6 +1780,30 @@ mod tests {
             br#"{"messages":[{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."}]}"#.as_slice(),
             br#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. REMINDER: Do NOT call any tools."}]}]}"#.as_slice(),
         ] { assert!(capture_compaction_source(body).is_err()); }
+    }
+
+    #[tokio::test]
+    async fn d5_preparation_deadline_is_shared_and_expired_work_is_not_polled() {
+        let deadline = PreparationDeadline(tokio::time::Instant::now() + Duration::from_millis(20));
+        assert_eq!(deadline.wait(async { 17 }).await.unwrap(), 17);
+        tokio::time::sleep_until(deadline.0).await;
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let result = deadline
+            .wait(async {
+                polled.store(true, Ordering::SeqCst);
+                23
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::d5_protocol::D5ClientError::Timeout)
+        ));
+        assert!(!polled.load(Ordering::SeqCst));
+        let fresh = PreparationDeadline(tokio::time::Instant::now() + Duration::from_millis(20));
+        assert!(matches!(
+            fresh.wait(std::future::pending::<()>()).await,
+            Err(crate::d5_protocol::D5ClientError::Timeout)
+        ));
     }
 
     #[tokio::test]

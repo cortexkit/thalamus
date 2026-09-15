@@ -934,84 +934,104 @@ async fn forward(
                     else {
                         return Ok(d5_preservation_unavailable());
                     };
-                    let material = match pipeline
-                        .capture_compaction(&body_bytes, identity, runtime.jobs())
-                        .await
-                    {
-                        Ok(material) => material,
-                        Err(_) => return Ok(d5_preservation_unavailable()),
-                    };
-                    let discovery = match runtime
-                        .native_predecessor(
-                            material.predecessor_key.clone(),
-                            material.agent.clone(),
-                            identity.agent.agent_id().map(str::to_owned),
-                        )
-                        .await
-                    {
-                        Ok(discovery) => discovery,
-                        Err(_) => return Ok(d5_preservation_unavailable()),
-                    };
-                    if let Some(prior) = discovery {
-                        let Some(native) = crate::compaction::strip_compaction_addition(body_json)
-                        else {
-                            return Ok(d5_preservation_unavailable());
-                        };
-                        let assigned = material
-                            .positions
-                            .iter()
-                            .map(|position| crate::AssignedMid {
-                                mid: position.mid.clone(),
-                                ordinal: position.ordinal,
-                            })
-                            .collect::<Vec<_>>();
-                        let scan = crate::d5_recognition::scan_receipt_markers(&native, &assigned);
-                        let continuation =
-                            crate::d5_admission::native_continuation_identity(&native, &assigned);
-                        if runtime
-                            .observe_native(
-                                prior,
-                                material.predecessor_key.clone(),
-                                scan,
-                                continuation,
-                            )
-                            .await
-                            .is_err()
-                        {
-                            return Ok(d5_preservation_unavailable());
-                        }
-                    }
-                    let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
-                    let geometry = crate::d5_protocol::GeometryV1 {
-                        usable_soft: measured.usable_soft,
-                        usable_hard: measured.usable_hard,
-                        absolute_wall: None,
-                        derivation: measured.derivation,
-                        reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
-                    };
-                    let prepared = match runtime
-                        .prepare_compaction(material, stamp.clone(), model, geometry)
-                        .await
-                    {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            if let Ok(mut failure) = state.failure.lock() {
-                                failure
-                                    .fail(format!("preservation preparation refused: {error:?}"));
+                    let deadline = crate::d5_admission::PreparationDeadline::start();
+                    return deadline
+                        .wait(async {
+                            let material = match pipeline
+                                .capture_compaction(&body_bytes, identity, runtime.jobs())
+                                .await
+                            {
+                                Ok(material) => material,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                            let discovery = match runtime
+                                .native_predecessor(
+                                    material.predecessor_key.clone(),
+                                    material.agent.clone(),
+                                    identity.agent.agent_id().map(str::to_owned),
+                                )
+                                .await
+                            {
+                                Ok(discovery) => discovery,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                            if let Some(prior) = discovery {
+                                let Some(native) =
+                                    crate::compaction::strip_compaction_addition(body_json)
+                                else {
+                                    return Ok(d5_preservation_unavailable());
+                                };
+                                let assigned = material
+                                    .positions
+                                    .iter()
+                                    .map(|position| crate::AssignedMid {
+                                        mid: position.mid.clone(),
+                                        ordinal: position.ordinal,
+                                    })
+                                    .collect::<Vec<_>>();
+                                let scan =
+                                    crate::d5_recognition::scan_receipt_markers(&native, &assigned);
+                                let continuation =
+                                    crate::d5_admission::native_continuation_identity(
+                                        &native, &assigned,
+                                    );
+                                if runtime
+                                    .observe_native(
+                                        prior,
+                                        material.predecessor_key.clone(),
+                                        scan,
+                                        continuation,
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(d5_preservation_unavailable());
+                                }
                             }
-                            return Ok(d5_preservation_unavailable());
-                        }
-                    };
-                    let permission = match runtime.authorize_summary(prepared, &stamp).await {
-                        Ok(permission) => permission,
-                        Err(_) => return Ok(d5_preservation_unavailable()),
-                    };
-                    return Ok(answer_compaction_locally(
-                        state,
-                        wire_model,
-                        wire_message_count,
-                        permission,
-                    ));
+                            let measured =
+                                geometry_for_request(state.context_limit_tokens, &req_headers);
+                            let geometry = crate::d5_protocol::GeometryV1 {
+                                usable_soft: measured.usable_soft,
+                                usable_hard: measured.usable_hard,
+                                absolute_wall: None,
+                                derivation: measured.derivation,
+                                reserve_accounting:
+                                    crate::d5_protocol::ReserveAccounting::NoneDeclared,
+                            };
+                            let prepared = match runtime
+                                .prepare_compaction(
+                                    material,
+                                    stamp.clone(),
+                                    model,
+                                    geometry,
+                                    deadline,
+                                )
+                                .await
+                            {
+                                Ok(prepared) => prepared,
+                                Err(error) => {
+                                    if let Ok(mut failure) = state.failure.lock() {
+                                        failure.fail(format!(
+                                            "preservation preparation refused: {error:?}"
+                                        ));
+                                    }
+                                    return Ok(d5_preservation_unavailable());
+                                }
+                            };
+                            let permission = match runtime.authorize_summary(prepared, &stamp).await
+                            {
+                                Ok(permission) => permission,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                            Ok(answer_compaction_locally(
+                                state,
+                                wire_model,
+                                wire_message_count,
+                                permission,
+                            ))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Ok(d5_preservation_unavailable()));
                 }
                 // Noted against the conversation rather than the request, because what
                 // consumes it is the NEXT request: the one whose history the harness has

@@ -1222,6 +1222,14 @@ mod preparation_http {
             identity: &thalamus_core::RequestIdentity,
             jobs: &thalamus_core::d5_admission::DurableJobGate,
         ) -> Result<thalamus_core::transform::D5SourceMaterial, String> {
+            if self.peer.stalled_stage.load(Ordering::SeqCst) == 5 {
+                self.peer
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .push("stalled-capture".to_owned());
+                return std::future::pending().await;
+            }
             let reservation = jobs.try_reserve().map_err(|error| format!("{error:?}"))?;
             let captured = thalamus_core::d5_admission::capture_compaction_source(body)?;
             let values = captured
@@ -1343,6 +1351,7 @@ mod preparation_http {
         template: p::ReceiptV1,
         receipt: Arc<Mutex<Option<p::ReceiptV1>>>,
         delay_prepare: std::sync::atomic::AtomicBool,
+        stalled_stage: std::sync::atomic::AtomicU8,
         prepare_started: Mutex<Option<std::time::Instant>>,
         late_seal: Arc<tokio::sync::Notify>,
         calls: Mutex<Vec<String>>,
@@ -1392,6 +1401,10 @@ mod preparation_http {
             }
             assert_eq!(request.agent.as_str(), "parent");
             self.calls.lock().unwrap().push("open".to_owned());
+            if self.stalled_stage.load(Ordering::SeqCst) == 4 {
+                self.calls.lock().unwrap().push("slow-open".to_owned());
+                tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+            }
             Ok(p::ScopeResult::Opened {
                 incarnation: 1,
                 lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
@@ -1416,6 +1429,25 @@ mod preparation_http {
                     fence_generation: 4,
                     resolve_generation: 1,
                 });
+            }
+            if request.attempt_id.is_some() && self.stalled_stage.load(Ordering::SeqCst) == 1 {
+                assert_eq!(
+                    request.admission_ticket.as_ref(),
+                    Some(
+                        &self
+                            .receipt
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .admission_ticket
+                    )
+                );
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push("stalled-original-resolve".to_owned());
+                return std::future::pending().await;
             }
             let edge = self.edge.lock().unwrap().clone();
             let receipt = self.receipt.lock().unwrap().clone();
@@ -1484,6 +1516,17 @@ mod preparation_http {
                 .lock()
                 .unwrap()
                 .push(format!("ticket:{}", pending[0].key.attempt_id));
+            match self.stalled_stage.load(Ordering::SeqCst) {
+                2 => {
+                    self.calls.lock().unwrap().push("stalled-ticket".to_owned());
+                    return std::future::pending().await;
+                }
+                4 => {
+                    self.calls.lock().unwrap().push("slow-ticket".to_owned());
+                    tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+                }
+                _ => {}
+            }
             Ok(p::TicketResult::Issued {
                 ticket: p::AdmissionTicket {
                     predecessor_key: request.predecessor_key,
@@ -1899,6 +1942,13 @@ mod preparation_http {
             })
         }
         async fn put(&self, request: p::PutRequest) -> Result<p::PutResult, p::D5ClientError> {
+            if self.stalled_stage.load(Ordering::SeqCst) == 3 {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push("stalled-source-put".to_owned());
+                return std::future::pending().await;
+            }
             let mut controls = self.source_upload.lock().unwrap();
             let control = controls.as_mut().expect("tiny source stays inline");
             assert_eq!(request.upload_id, control.reference().upload_id);
@@ -2016,6 +2066,7 @@ mod preparation_http {
             template,
             receipt: Arc::new(Mutex::new(None)),
             delay_prepare: std::sync::atomic::AtomicBool::new(false),
+            stalled_stage: std::sync::atomic::AtomicU8::new(0),
             prepare_started: Mutex::new(None),
             late_seal: Arc::new(tokio::sync::Notify::new()),
             calls: Mutex::new(Vec::new()),
@@ -2351,9 +2402,7 @@ mod preparation_http {
         assert!(!std::str::from_utf8(&response.2).unwrap().contains("mc-d5:"));
     }
 
-    #[tokio::test]
-    async fn d5_large_source_http_upload_binds_original_ticket_and_exact_bytes() {
-        let (_directory, db, peer, harness) = setup_native(false).await;
+    fn large_source_case(peer: &Peer) -> serde_json::Value {
         let payload = "z".repeat(800_000);
         let mut body: serde_json::Value = serde_json::from_slice(&normal()).unwrap();
         body["messages"][0]["content"] = serde_json::json!(payload);
@@ -2395,6 +2444,13 @@ mod preparation_http {
             expected: serde_json::to_vec(&segment).unwrap(),
             chunks: Vec::new(),
         });
+        body
+    }
+
+    #[tokio::test]
+    async fn d5_large_source_http_upload_binds_original_ticket_and_exact_bytes() {
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        let mut body = large_source_case(&peer);
         let normal_bytes = serde_json::to_vec(&body).unwrap();
         assert_eq!(
             harness.send(&normal_bytes, &[]).await.0,
@@ -2456,19 +2512,123 @@ mod preparation_http {
         assert!(!records[0].may_have_replied);
     }
 
+    async fn whole_preparation_deadline_case(stage: u8) {
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        let mut body = if stage == 3 {
+            large_source_case(&peer)
+        } else {
+            serde_json::from_slice(&normal()).unwrap()
+        };
+        assert_eq!(
+            harness
+                .send(&serde_json::to_vec(&body).unwrap(), &[])
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        let instruction: serde_json::Value = serde_json::from_slice(&summary()).unwrap();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(instruction["messages"][2].clone());
+        let request = serde_json::to_vec(&body).unwrap();
+        let original = if stage == 1 {
+            peer.lose_prepare.store(true, Ordering::SeqCst);
+            let response = harness.send(&request, &[]).await;
+            assert_unavailable(response.0, &response.1, &response.2);
+            Some(
+                store::load_owner_recovery_attempts(
+                    &db,
+                    &p::SessionKey::new(P).unwrap(),
+                    &p::AgentId::new("parent").unwrap(),
+                )
+                .unwrap()[0]
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        peer.stalled_stage.store(stage, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let response = harness
+            .send_with_timeout(&request, &[], std::time::Duration::from_secs(125))
+            .await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(120));
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+        let records = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        let calls = peer.calls.lock().unwrap();
+        let marker = match stage {
+            1 => "stalled-original-resolve",
+            2 => "stalled-ticket",
+            3 => "stalled-source-put",
+            4 => "slow-ticket",
+            5 => "stalled-capture",
+            _ => unreachable!(),
+        };
+        assert!(
+            calls.iter().any(|call| call == marker),
+            "defining stage must execute: {stage}"
+        );
+        if stage == 5 {
+            assert!(records.is_empty());
+        } else {
+            assert_eq!(records.len(), 1);
+            assert!(!records[0].may_have_replied);
+            assert_eq!(records[0].outcome, store::LocalAttemptOutcome::Unknown);
+            if matches!(stage, 2 | 4) {
+                assert!(records[0].admission_ticket.is_none());
+            }
+            if stage == 3 {
+                assert!(records[0].admission_ticket.is_some());
+                assert!(peer
+                    .source_upload
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .chunks
+                    .is_empty());
+            }
+        }
+        if let Some(original) = original {
+            assert_eq!(records[0].key, original.key);
+            assert_eq!(records[0].admission_ticket, original.admission_ticket);
+        }
+        if stage == 4 {
+            assert!(calls.iter().any(|call| call == "slow-open"));
+            assert!(!calls.iter().any(|call| call.starts_with("prepare:")));
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_one_deadline_bounds_capture_recovery_ticket_put_and_cumulative_waits() {
+        tokio::join!(
+            whole_preparation_deadline_case(1),
+            whole_preparation_deadline_case(2),
+            whole_preparation_deadline_case(3),
+            whole_preparation_deadline_case(4),
+            whole_preparation_deadline_case(5)
+        );
+    }
+
     #[tokio::test]
     async fn d5_prepare_deadline_keeps_late_seal_recoverable() {
         let (_directory, db, peer, harness) = setup_native(false).await;
         peer.delay_prepare.store(true, Ordering::SeqCst);
         assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let started = std::time::Instant::now();
         let response = harness
             .send_with_timeout(&summary(), &[], std::time::Duration::from_secs(150))
             .await;
         assert_unavailable(response.0, &response.1, &response.2);
-        assert!(
-            peer.prepare_started.lock().unwrap().unwrap().elapsed()
-                >= std::time::Duration::from_secs(120)
-        );
+        assert!(peer.prepare_started.lock().unwrap().is_some());
+        assert!(started.elapsed() >= std::time::Duration::from_secs(120));
         let records = store::load_owner_recovery_attempts(
             &db,
             &p::SessionKey::new(P).unwrap(),
@@ -2550,6 +2710,7 @@ mod preparation_http {
                 template,
                 receipt: Arc::new(Mutex::new(None)),
                 delay_prepare: std::sync::atomic::AtomicBool::new(false),
+                stalled_stage: std::sync::atomic::AtomicU8::new(0),
                 prepare_started: Mutex::new(None),
                 late_seal: Arc::new(tokio::sync::Notify::new()),
                 calls: Mutex::new(Vec::new()),
@@ -2634,6 +2795,7 @@ mod preparation_http {
                 template,
                 receipt: Arc::new(Mutex::new(None)),
                 delay_prepare: std::sync::atomic::AtomicBool::new(false),
+                stalled_stage: std::sync::atomic::AtomicU8::new(0),
                 prepare_started: Mutex::new(None),
                 late_seal: Arc::new(tokio::sync::Notify::new()),
                 calls: Mutex::new(Vec::new()),
