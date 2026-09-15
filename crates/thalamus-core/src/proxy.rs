@@ -1521,7 +1521,7 @@ async fn forward(
                 "upstream rejected rewritten body with {status}; refused the turn"
             ));
         }
-        return Ok(transform_unavailable("rewritten body rejected upstream"));
+        return Ok(provider_rejected_rewrite(status));
     }
 
     // Counted rather than acted on: a 429 is the provider's answer to give the harness,
@@ -1878,16 +1878,22 @@ fn bad_gateway(reason: &str) -> Response<ProxyBody> {
 /// that silently substitutes a different conversation for the one the agent has been
 /// working in, so the turn is refused instead.
 ///
-/// The status and body shape are chosen from measured harness behaviour rather than
-/// convention. 503 is retried with backoff, so a transform that returns within the retry
-/// window costs the user nothing at all; and this body shape is rendered verbatim in the
-/// interactive UI beside the retry countdown, which is what lets the reason reach a human
-/// rather than surfacing as a bare failure.
+/// The measured client renders this overload response and may retry with backoff.
+/// That delay has a cost; neither a retry nor conversation integrity is guaranteed.
+/// This constructor is reserved for failures before provider dispatch.
 fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
     let message = format!(
         "Context management is unavailable, so this turn was not sent. \
-         Your conversation is intact and retrying usually clears it. ({detail})"
+         Retry later. ({detail})"
     );
+    overloaded_response(message)
+}
+
+fn provider_rejected_rewrite(status: u16) -> Response<ProxyBody> {
+    overloaded_response(format!("The provider received this turn and rejected the transformed request (HTTP {status}). The original request was not resent."))
+}
+
+fn overloaded_response(message: String) -> Response<ProxyBody> {
     let body = serde_json::json!({
         "type": "error",
         "error": { "type": "overloaded_error", "message": message },
@@ -4542,6 +4548,15 @@ mod tests {
     /// different guidance variant in the system prompt.
     #[tokio::test]
     async fn rewritten_upstream_400_refuses_rather_than_resending_the_harness_array() {
+        assert_rewritten_rejection(400).await;
+    }
+
+    #[tokio::test]
+    async fn rewritten_upstream_422_refuses_rather_than_resending_the_harness_array() {
+        assert_rewritten_rejection(422).await;
+    }
+
+    async fn assert_rewritten_rejection(rejected_status: u16) {
         use crate::{
             pipeline::TransformPipeline,
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
@@ -4588,7 +4603,11 @@ mod tests {
                                 .unwrap()
                                 .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
                             let (status, content_type, response_body) = if n == 0 {
-                                (400, "text/plain", Bytes::from_static(b"rejected"))
+                                (
+                                    rejected_status,
+                                    "text/plain",
+                                    Bytes::from_static(b"rejected"),
+                                )
                             } else {
                                 (
                                     200,
@@ -4681,7 +4700,7 @@ data: {"type":"message_stop"}
         let slot = empty_pipeline_slot();
         *slot.write().unwrap() = Some(pipeline.clone());
 
-        let capture_dir = temp_capture_dir("retry-proxy");
+        let capture_dir = temp_capture_dir(&format!("retry-proxy-{rejected_status}"));
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","description":"reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}],"messages":[{"role":"user","content":"hi"}]}"#;
         let no_reduce_block = br#"{"type":"text","text":"no reduce"}"#;
         let expected_raw_retry = append_guidance_to_body(raw_body, Some(no_reduce_block));
@@ -4752,6 +4771,11 @@ data: {"type":"message_stop"}
             head.starts_with("HTTP/1.1 503"),
             "a turn whose array the provider rejected must be refused, not served: {head}"
         );
+        assert!(head.contains("The provider received this turn"));
+        assert!(head.contains(&format!("HTTP {rejected_status}")));
+        assert!(head.contains("The original request was not resent"));
+        assert!(!head.contains("this turn was not sent"));
+        assert!(!head.contains("conversation is intact"));
         let bodies = calls.1.lock().unwrap().clone();
         assert_eq!(
             bodies.len(),
@@ -4794,7 +4818,10 @@ data: {"type":"message_stop"}
             1,
             "a rejected rewrite must still be counted as one"
         );
-        assert_eq!(pipeline.stats().last_raw_retry_status(), Some(400));
+        assert_eq!(
+            pipeline.stats().last_raw_retry_status(),
+            Some(rejected_status)
+        );
         assert_eq!(
             pipeline.stats().refusals(),
             1,
@@ -4837,7 +4864,7 @@ data: {"type":"message_stop"}
         let refusal = fs::read_to_string(capture_dir.join("000-fwd-refusal.json"))
             .expect("no refusal record was written beside the kept body");
         assert!(
-            refusal.contains("\"upstream_status\":400"),
+            refusal.contains(&format!("\"upstream_status\":{rejected_status}")),
             "the refusal record does not name the status: {refusal}"
         );
         let _ = fs::remove_dir_all(capture_dir);

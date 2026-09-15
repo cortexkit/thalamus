@@ -2047,19 +2047,22 @@ mod preparation_http {
     }
 
     fn reply_text(bytes: &[u8]) -> String {
-        std::str::from_utf8(bytes)
+        let mut text = String::new();
+        let mut deltas = 0;
+        for data in std::str::from_utf8(bytes)
             .unwrap()
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find_map(|frame| {
-                frame
-                    .get("delta")
-                    .and_then(|delta| delta.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap()
+        {
+            let frame: serde_json::Value =
+                serde_json::from_str(data).expect("summary SSE data must be valid JSON");
+            if frame["type"] == "content_block_delta" && frame["delta"]["type"] == "text_delta" {
+                text.push_str(frame["delta"]["text"].as_str().expect("text delta payload"));
+                deltas += 1;
+            }
+        }
+        assert!(deltas > 0, "summary response must contain text deltas");
+        text
     }
 
     fn expected_successor(body: &serde_json::Value) -> Vec<u8> {
@@ -2675,19 +2678,7 @@ mod preparation_http {
                 response.1["content-type"],
                 "text/event-stream; charset=utf-8"
             );
-            let text = std::str::from_utf8(&response.2)
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.strip_prefix("data: "))
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .find_map(|frame| {
-                    frame
-                        .get("delta")
-                        .and_then(|delta| delta.get("text"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap();
+            let text = reply_text(&response.2);
             assert_eq!(text, "<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:0f5c2d7e-1234-4abc-8def-0123456789ab:aaisem2ekvthpcezvk5q\n</summary>");
             assert_eq!(text.len(), 198);
             assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
