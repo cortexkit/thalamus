@@ -633,11 +633,8 @@ impl MidStore {
         self.store.with_conn(|conn| {
             let transition = conn
                 .query_row(
-                    "SELECT session_id, native_agent_id, prior_key, prior_epoch,
-                        resolved_key, resolved_epoch, observed_at_ms
-                 FROM mid_native_transition
-                 WHERE resolved_key = ?1 AND native_agent_id IS ?2",
-                    (current_key, native_agent_id),
+                    native_transition_lookup_sql(native_agent_id),
+                    rusqlite::params_from_iter(std::iter::once(current_key).chain(native_agent_id)),
                     |row| {
                         Ok(NativeTransition {
                             session_id: row.get(0)?,
@@ -688,6 +685,26 @@ impl MidStore {
             let next_ordinal = load_next_ordinal(conn, key)?;
             load_pins(conn, key, next_ordinal)
         })
+    }
+}
+
+// SQLite cannot infer a partial index's NULL predicate from `IS ?2`. Separate
+// parent and agent forms make both exact-address lookups use their unique index
+// rather than scan the append-only journal as historical transitions accumulate.
+fn native_transition_lookup_sql(native_agent_id: Option<&str>) -> &'static str {
+    match native_agent_id {
+        None => {
+            "SELECT session_id, native_agent_id, prior_key, prior_epoch,
+                        resolved_key, resolved_epoch, observed_at_ms
+                 FROM mid_native_transition
+                 WHERE resolved_key = ?1 AND native_agent_id IS NULL"
+        }
+        Some(_) => {
+            "SELECT session_id, native_agent_id, prior_key, prior_epoch,
+                           resolved_key, resolved_epoch, observed_at_ms
+                    FROM mid_native_transition
+                    WHERE resolved_key = ?1 AND native_agent_id = ?2"
+        }
     }
 }
 
@@ -1023,6 +1040,64 @@ mod tests {
             None
         );
         assert_eq!(transition_count(&store), 2);
+    }
+
+    #[test]
+    fn native_transition_lookup_uses_exact_address_indexes() {
+        let store = MidStore::from_shared(temp_store("native-plan")).unwrap();
+        store
+            .resolve_and_assign_fps("sid", None, &fps(&["p"]), 10)
+            .unwrap();
+        let switched = store
+            .resolve_and_assign_fps("sid", None, &fps(&["s"]), 20)
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                for (agent, index) in [
+                    (None, "mid_native_transition_parent"),
+                    (Some("aa"), "mid_native_transition_agent"),
+                    (Some(""), "mid_native_transition_agent"),
+                ] {
+                    let mut stmt = conn.prepare(&format!(
+                        "EXPLAIN QUERY PLAN {}",
+                        native_transition_lookup_sql(agent)
+                    ))?;
+                    let plans = stmt
+                        .query_map(
+                            rusqlite::params_from_iter(
+                                std::iter::once(switched.conversation_key.as_str()).chain(agent),
+                            ),
+                            |r| r.get::<_, String>(3),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    println!("SQLite {}, agent {agent:?}: {plans:?}", rusqlite::version());
+                    assert_eq!(plans.len(), 1, "unexpected lookup plan: {plans:?}");
+                    assert!(
+                        plans[0]
+                            .contains(&format!("SEARCH mid_native_transition USING INDEX {index}")),
+                        "lookup must seek its exact-address index, not scan: {plans:?}"
+                    );
+                    assert!(plans[0].contains("resolved_key=?"), "{plans:?}");
+                    if agent.is_some() {
+                        assert!(plans[0].contains("native_agent_id=?"), "{plans:?}");
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(store
+            .load_native_transition(&switched.conversation_key, None)
+            .unwrap()
+            .is_some());
+        for agent in ["aa", ""] {
+            assert_eq!(
+                store
+                    .load_native_transition(&switched.conversation_key, Some(agent))
+                    .unwrap(),
+                None
+            );
+        }
     }
 
     #[test]
