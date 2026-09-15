@@ -720,6 +720,24 @@ mod runtime_tests {
 
     #[async_trait::async_trait]
     impl D5LineageClient for Peer {
+        async fn capacity_begin(
+            &self,
+            _: CapacityBeginRequest,
+        ) -> Result<BeginResult, D5ClientError> {
+            panic!("scope recovery must not begin a capacity upload")
+        }
+        async fn capacity_put(&self, _: PutRequest) -> Result<PutResult, D5ClientError> {
+            panic!("scope recovery must not upload capacity bytes")
+        }
+        async fn capacity_finish(&self, _: FinishRequest) -> Result<FinishResult, D5ClientError> {
+            panic!("scope recovery must not finish a capacity upload")
+        }
+        async fn capacity_check(
+            &self,
+            _: CapacityCheckRequest,
+        ) -> Result<CapacityResult, D5ClientError> {
+            panic!("scope recovery must not check capacity")
+        }
         async fn scope_open(&self, request: ScopeRequest) -> Result<ScopeResult, D5ClientError> {
             assert_eq!(request, owner());
             Ok(self.opened.clone())

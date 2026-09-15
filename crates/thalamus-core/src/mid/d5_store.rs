@@ -1655,14 +1655,22 @@ pub fn record_redeem_result(
 /// MC owns applied state; this store does not materialize or verify MC history.
 /// Call only after the independent native/provider checks have accepted this pass.
 /// `returned` is the canonical pre-gateway-marker message array, not archive originals.
+/// Ordinary callers must check local outstanding custody before constructing this
+/// view or calling this method. With no retained carry, this method is write-free
+/// and does not inspect the view. An explicit proof replay for retained, discharged
+/// custody still validates current bytes and versions; discharge is not a waiver.
 pub fn accept_carry_pass(
     store: &MidStore,
     key: &AttemptKey,
     proof: &crate::d5_protocol::CarryProjectionV1,
-    returned: &[crate::d5_protocol::NativeMessage],
+    returned: &[crate::d5_returned::ReturnedMessageViewV1],
     folded_frontier: Option<u64>,
 ) -> Result<D5AttemptRecord, D5StoreError> {
     with_attempt_txn(store, key, |conn| {
+        let current = load_attempt_on(conn, key)?.ok_or(D5StoreError::SealMaterialMismatch)?;
+        if current.outstanding_carry.is_none() {
+            return Ok(());
+        }
         let (allocation_id, _, _) = allocation_for_key(conn, key)?;
         let (custody, edge, outstanding, accepted): (String, String, String, Option<String>) = conn.query_row(
             "SELECT sealed_receipt_json,redeemed_edge_json,outstanding_json,accepted_carry_json FROM d5_allocations WHERE allocation_id=?1 AND attempt_outcome_json IS NOT NULL",
@@ -2677,6 +2685,35 @@ fn hex_bytes(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Legacy source fixtures predate the separate observed-output boundary.
+    // Keep this conversion test-only; production must use actual returned stamps.
+    pub(super) fn accept_carry_pass(
+        store: &super::MidStore,
+        key: &crate::d5_protocol::AttemptKey,
+        proof: &crate::d5_protocol::CarryProjectionV1,
+        returned: &[crate::d5_protocol::NativeMessage],
+        folded_frontier: Option<u64>,
+    ) -> Result<super::D5AttemptRecord, super::D5StoreError> {
+        let returned = returned
+            .iter()
+            .map(|message| crate::d5_returned::ReturnedMessageViewV1 {
+                harness_id: Some(message.mid.clone()),
+                ordinal: Some(message.ordinal),
+                synthetic: false,
+                role: message.role.clone(),
+                blocks: message
+                    .blocks
+                    .iter()
+                    .map(|block| crate::d5_returned::ReturnedBlockV1 {
+                        index: block.index,
+                        kind: block.kind.clone(),
+                        bytes: block.bytes.clone(),
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        super::accept_carry_pass(store, key, proof, &returned, folded_frontier)
+    }
     use super::*;
     use crate::d5_protocol::*;
     use crate::mid::MessageFps;
@@ -3607,7 +3644,7 @@ fn validate_carry_pass(
     edge: &LineageEdge,
     previous: Option<&AcceptedCarryState>,
     proof: &crate::d5_protocol::CarryProjectionV1,
-    returned: &[crate::d5_protocol::NativeMessage],
+    returned: &[crate::d5_returned::ReturnedMessageViewV1],
     folded_frontier: Option<u64>,
 ) -> Result<bool, D5StoreError> {
     use crate::d5_protocol::{
@@ -3627,15 +3664,41 @@ fn validate_carry_pass(
     {
         return Err(mismatch);
     }
+    let mut seen_mids = std::collections::BTreeSet::new();
+    for message in returned {
+        let mid = message.harness_id.as_ref().ok_or(mismatch.clone())?;
+        if !seen_mids.insert(mid) {
+            return Err(mismatch);
+        }
+        if let Some(named) = manifest
+            .messages
+            .iter()
+            .find(|entry| &entry.native_mid == mid)
+        {
+            if message.synthetic || message.ordinal != Some(named.ordinal) {
+                return Err(mismatch);
+            }
+        } else if message.synthetic == message.ordinal.is_some() {
+            return Err(mismatch);
+        }
+        for (position, block) in message.blocks.iter().enumerate() {
+            if block.index != u64::try_from(position).map_err(|_| mismatch.clone())? {
+                return Err(mismatch);
+            }
+        }
+    }
     let mut blocks = Vec::new();
     for message in returned {
+        // Identity validation above accounts for empty messages as well as blocks.
+        let mid = message.harness_id.as_ref().map_or("", |mid| mid.as_str());
         for block in &message.blocks {
             if blocks.iter().any(|(mid, index, _): &(&str, u64, &[u8])| {
-                *mid == message.mid.as_str() && *index == block.index
+                *mid == message.harness_id.as_ref().map_or("", |mid| mid.as_str())
+                    && *index == block.index
             }) {
                 return Err(mismatch);
             }
-            blocks.push((message.mid.as_str(), block.index, block.bytes.as_slice()));
+            blocks.push((mid, block.index, block.bytes.as_slice()));
         }
     }
     let locate = |mid: &str, index: u64| {
@@ -3906,7 +3969,7 @@ fn validate_carry_pass(
 /// duplicate messages, or interleave unrelated messages into their carry run.
 fn validate_manifest_run(
     manifest: &crate::d5_protocol::ManifestV1,
-    returned: &[crate::d5_protocol::NativeMessage],
+    returned: &[crate::d5_returned::ReturnedMessageViewV1],
     member_locations: &[Option<usize>],
 ) -> Result<(), D5StoreError> {
     let mismatch = D5StoreError::SealMaterialMismatch;
@@ -3926,10 +3989,9 @@ fn validate_manifest_run(
         let named = manifest
             .messages
             .iter()
-            .position(|entry| entry.native_mid == message.mid);
+            .position(|entry| Some(&entry.native_mid) == message.harness_id.as_ref());
         if let Some(index) = named {
             if last_manifest_message.is_some_and(|prior| prior >= index)
-                || message.ordinal != manifest.messages[index].ordinal
                 || message.role != manifest.messages[index].role
                 || message.blocks.is_empty()
             {
@@ -4104,6 +4166,7 @@ pub fn retire_terminal_groups(
 
 #[cfg(test)]
 mod closure_tests {
+    use super::tests::accept_carry_pass;
     use super::tests::{
         attempt, edge, envelope, ingress, issue, limits, new_store, record_attempt_outcome,
         record_redeemed_edge, record_released, seal, ticket,
@@ -5031,6 +5094,7 @@ mod closure_tests {
 
 #[cfg(test)]
 mod custody_transfer_tests {
+    use super::tests::accept_carry_pass;
     use super::*;
     use crate::d5_protocol::*;
     use crate::mid::MessageFps;
@@ -5744,6 +5808,7 @@ mod custody_transfer_tests {
 
 #[cfg(test)]
 mod final_audit_tests {
+    use super::tests::accept_carry_pass;
     use super::*;
     use crate::d5_protocol::*;
 
@@ -6385,6 +6450,7 @@ mod final_audit_tests {
 
 #[cfg(test)]
 mod release_allocation_tests {
+    use super::tests::accept_carry_pass;
     use super::*;
     use crate::d5_protocol::*;
     use rusqlite::types::Value;
@@ -6823,5 +6889,368 @@ mod bootstrap_lookup_tests {
             .unwrap(),
             vec![before, newer]
         );
+    }
+}
+
+#[cfg(test)]
+mod returned_identity_tests {
+    use super::*;
+    use crate::d5_protocol::*;
+    use crate::d5_returned::{ReturnedBlockV1, ReturnedMessageViewV1};
+    use serde_json::{json, Value};
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../docs/contracts/d5-preservation/46696059/output-identity-vectors-v1.json"
+        ))
+        .unwrap()
+    }
+
+    fn bytes(value: &Value) -> Vec<u8> {
+        serde_json::from_value::<WireBytes>(value.clone())
+            .unwrap()
+            .0
+    }
+
+    fn array(fixture: &Value, id: &str) -> Vec<Value> {
+        let record = fixture["returned_arrays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap();
+        let own = record["messages"].as_array().unwrap().clone();
+        if let Some(base) = record["base"].as_str() {
+            let mut messages = array(fixture, base);
+            let position = record["insert_before_position"].as_u64().unwrap() as usize;
+            messages.splice(position..position, own);
+            messages
+        } else {
+            own
+        }
+    }
+
+    fn observe(messages: &[Value]) -> Vec<ReturnedMessageViewV1> {
+        messages
+            .iter()
+            .map(|message| {
+                let meta = &message["meta"];
+                ReturnedMessageViewV1 {
+                    harness_id: serde_json::from_value(meta["harness_id"].clone()).unwrap(),
+                    ordinal: serde_json::from_value(meta["ordinal"].clone()).unwrap(),
+                    synthetic: serde_json::from_value(meta["synthetic"].clone()).unwrap(),
+                    role: serde_json::from_value(message["role"].clone()).unwrap(),
+                    blocks: message["blocks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|block| ReturnedBlockV1 {
+                            index: block["index"].as_u64().unwrap(),
+                            kind: serde_json::from_value(block["kind"].clone()).unwrap(),
+                            bytes: bytes(&block["bytes_base64"]),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn mutate(messages: &mut [Value], mutations: &Value) {
+        for mutation in mutations.as_array().unwrap() {
+            let pos = mutation["position"].as_u64().unwrap_or(0) as usize;
+            match mutation["kind"].as_str().unwrap() {
+                "remove_harness_id" => {
+                    messages[pos]["meta"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("harness_id");
+                }
+                "duplicate_mid" => {
+                    let from = mutation["from_position"].as_u64().unwrap() as usize;
+                    let to = mutation["to_position"].as_u64().unwrap() as usize;
+                    messages[to]["meta"]["harness_id"] =
+                        messages[from]["meta"]["harness_id"].clone();
+                }
+                "set_stamp" => {
+                    for field in ["harness_id", "ordinal", "synthetic"] {
+                        messages[pos]["meta"][field] = mutation[field].clone();
+                    }
+                }
+                "alter_bytes" => {
+                    let block = messages[pos]["blocks"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|b| b["index"] == mutation["index"])
+                        .unwrap();
+                    block["bytes_base64"] = mutation["bytes_base64"].clone();
+                }
+                "swap_mids" => {
+                    let first = mutation["first_position"].as_u64().unwrap() as usize;
+                    let second = mutation["second_position"].as_u64().unwrap() as usize;
+                    let mid = messages[first]["meta"]["harness_id"].clone();
+                    messages[first]["meta"]["harness_id"] =
+                        messages[second]["meta"]["harness_id"].clone();
+                    messages[second]["meta"]["harness_id"] = mid;
+                }
+                other => panic!("unhandled fixture mutation {other}"),
+            }
+        }
+    }
+
+    fn held(store: &MidStore, fixture: &Value) -> (AttemptKey, ReceiptV1, LineageEdge) {
+        let positions = tests::issue(store, 1825).into_iter().skip(1823).collect();
+        let attempt = tests::persist_attempt(
+            store,
+            &tests::attempt("returned", "11", "returned", positions),
+        )
+        .unwrap();
+        bind_ticket_cas(store, &attempt.key, &tests::ticket(1)).unwrap();
+        let mut receipt = tests::sealed_receipt(
+            &load_attempt_by_key(store, &attempt.key).unwrap().unwrap(),
+            &tests::ticket(1),
+        );
+        // Only the sealed fixture is assembled here. Observed output below is read
+        // independently from the specimen array, never from this receipt or proof.
+        let source = observe(&array(fixture, "specimen-main"));
+        for (message, observed) in receipt
+            .manifest
+            .as_mut()
+            .unwrap()
+            .messages
+            .iter_mut()
+            .zip(&source[2..4])
+        {
+            assert_eq!(Some(&message.native_mid), observed.harness_id.as_ref());
+            assert_eq!(Some(message.ordinal), observed.ordinal);
+            message.role = observed.role.clone();
+            message.blocks[0].served.len = observed.blocks[0].bytes.len() as u64;
+            message.blocks[0].served.sha256 = served_digest(&observed.blocks[0].bytes);
+        }
+        receipt.refs.as_mut().unwrap().manifest_digest =
+            manifest_digest(receipt.manifest.as_ref().unwrap());
+        tests::record_attempt_outcome(
+            store,
+            &attempt.key,
+            &AttemptOutcome::Sealed {
+                receipt: Box::new(receipt.clone()),
+            },
+        )
+        .unwrap();
+        let edge = tests::edge(&attempt, &receipt);
+        tests::record_redeemed_edge(store, &attempt.key, &edge).unwrap();
+        (attempt.key, receipt, edge)
+    }
+
+    fn proof(
+        receipt: &ReceiptV1,
+        edge: &LineageEdge,
+        fixture: &Value,
+        vector: &Value,
+    ) -> CarryProjectionV1 {
+        let mut proof = super::final_audit_tests::frozen_proof(receipt, edge, 1);
+        if let Some(id) = vector["unit_locator"].as_str() {
+            let locator = fixture["unit_locators"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["id"] == id)
+                .unwrap();
+            let committed = bytes(&locator["expected_bytes_base64"]);
+            let unit = UnitRecordV1 {
+                unit: UnitKey::new(locator["unit"].as_str().unwrap()).unwrap(),
+                kind: UnitKindV1::Reduction,
+                coverage: UnitCoverageV1 {
+                    start: 1823,
+                    end: 1824,
+                },
+                locator: Some(UnitLocatorV1 {
+                    mid: serde_json::from_value(locator["mid"].clone()).unwrap(),
+                    index: locator["index"].as_u64().unwrap(),
+                }),
+                sha256: unit_projection_digest(locator["unit"].as_str().unwrap(), 1, &committed),
+            };
+            proof.projection_digest.sha256 = aggregate_projection_digest(
+                1,
+                &[AggregateUnit {
+                    unit: unit.unit.as_str(),
+                    kind: &unit.kind,
+                    coverage: &unit.coverage,
+                    bytes: &committed,
+                }],
+            );
+            proof.projection_digest.units.push(unit);
+        }
+        proof
+    }
+
+    #[test]
+    fn returned_unit_locator_cannot_use_a_false_block_index() {
+        let fixture = fixture();
+        let vector = fixture["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"].as_str().unwrap().starts_with("V06"))
+            .unwrap();
+        let (_dir, _descriptor, store) = tests::new_store();
+        let (key, receipt, edge) = held(&store, &fixture);
+        let proof = proof(&receipt, &edge, &fixture, vector);
+        let mut returned = observe(&array(&fixture, vector["array"].as_str().unwrap()));
+        accept_carry_pass(&store, &key, &proof, &returned, None).unwrap();
+        let before = load_accepted_carry(&store, &key).unwrap();
+        let locator = proof.projection_digest.units[0].locator.as_ref().unwrap();
+        let message = returned
+            .iter_mut()
+            .find(|m| m.harness_id.as_ref() == Some(&locator.mid))
+            .unwrap();
+        assert!(message.synthetic);
+        assert_eq!(message.blocks.len(), 1);
+        assert_eq!(message.blocks[0].index, 0);
+        message.blocks.insert(
+            0,
+            ReturnedBlockV1 {
+                index: 99,
+                kind: BlockKind::Text,
+                bytes: br#"{"type":"text","text":"different actual block zero"}"#.to_vec(),
+            },
+        );
+        assert!(
+            accept_carry_pass(&store, &key, &proof, &returned, None).is_err(),
+            "unit locator zero must not select block one merely because it is labeled zero"
+        );
+        assert_eq!(load_accepted_carry(&store, &key).unwrap(), before);
+    }
+
+    fn run_vector(id: &str) {
+        let fixture = fixture();
+        let vector = fixture["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap();
+        let (_dir, descriptor, store) = tests::new_store();
+        let (key, receipt, edge) = held(&store, &fixture);
+        let proof = proof(&receipt, &edge, &fixture, vector);
+        let mut messages = array(&fixture, vector["array"].as_str().unwrap());
+        mutate(&mut messages, &vector["mutations"]);
+        let returned = observe(&messages);
+        let before = load_attempt_by_key(&store, &key).unwrap();
+        let result = super::accept_carry_pass(&store, &key, &proof, &returned, None);
+        if vector["expected"]["outcome"] == "accepted" {
+            result.unwrap();
+            let positions = returned.iter().enumerate().map(|(position, message)| json!({"position":position,"mid":message.harness_id,"ordinal":message.ordinal,"synthetic":message.synthetic})).collect::<Vec<_>>();
+            assert_eq!(json!(positions), vector["expected"]["positions"]);
+            assert_eq!(
+                load_accepted_carry(&store, &key).unwrap().unwrap().proof,
+                proof
+            );
+        } else {
+            assert_eq!(result, Err(D5StoreError::SealMaterialMismatch), "{id}");
+            assert_eq!(load_attempt_by_key(&store, &key).unwrap(), before);
+            assert!(load_accepted_carry(&store, &key).unwrap().is_none());
+        }
+        let accepted = load_accepted_carry(&store, &key).unwrap();
+        let custody = load_attempt_by_key(&store, &key).unwrap();
+        drop(store);
+        let reopened = MidStore::open(&descriptor).unwrap();
+        assert_eq!(load_accepted_carry(&reopened, &key).unwrap(), accepted);
+        assert_eq!(load_attempt_by_key(&reopened, &key).unwrap(), custody);
+    }
+
+    macro_rules! vector_test {
+        ($name:ident, $id:literal) => {
+            #[test]
+            fn $name() {
+                run_vector($id);
+            }
+        };
+    }
+    vector_test!(returned_v01_positive, "V01_well_formed");
+    vector_test!(returned_v02_missing, "V02_unstamped");
+    vector_test!(returned_v03_duplicate, "V03_duplicate_mid");
+    vector_test!(returned_v04_synthetic_carry, "V04_carry_claims_synthetic");
+    vector_test!(returned_v05_source_ordinal, "V05_carry_wrong_ordinal");
+    vector_test!(
+        returned_v06_synthetic_unit_positive,
+        "V06_synthetic_todo_locator"
+    );
+    vector_test!(
+        returned_v07_actual_unit_bytes,
+        "V07_synthetic_todo_locator_altered"
+    );
+    vector_test!(returned_v08_rebased, "V08_descent_rebased_ordinal");
+    vector_test!(returned_v09_synthetic_ordinal, "V09_synthetic_with_ordinal");
+    vector_test!(
+        returned_v10_missing_before_duplicate,
+        "V10_precedence_unstamped_before_later_duplicate"
+    );
+    vector_test!(returned_v11_swapped, "V11_swapped_carry_mids");
+
+    #[test]
+    fn returned_v12_no_outstanding_carry_no_view() {
+        let fixture = fixture();
+        let (_dir, _, store) = tests::new_store();
+        let positions = tests::issue(&store, 1);
+        let attempt = tests::persist_attempt(
+            &store,
+            &tests::attempt("no-carry", "11", "no-carry", positions),
+        )
+        .unwrap();
+        let receipt = tests::sealed_receipt(&attempt, &tests::ticket(1));
+        let edge = tests::edge(&attempt, &receipt);
+        let proof = super::final_audit_tests::frozen_proof(&receipt, &edge, 1);
+        let mut returned = observe(&array(&fixture, "no-outstanding-carry"));
+        for missing in [false, true] {
+            if missing {
+                returned[0].harness_id = None;
+            }
+            assert_eq!(
+                super::accept_carry_pass(&store, &attempt.key, &proof, &returned, None).unwrap(),
+                attempt
+            );
+            assert!(load_accepted_carry(&store, &attempt.key).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn returned_missing_noncarry_stamp_cannot_disappear() {
+        extra_identity_defect(|returned| returned[0].harness_id = None);
+    }
+
+    #[test]
+    fn returned_empty_duplicate_cannot_disappear() {
+        extra_identity_defect(|returned| {
+            let mut duplicate = returned[0].clone();
+            duplicate.blocks.clear();
+            returned.insert(1, duplicate);
+        });
+    }
+
+    #[test]
+    fn returned_native_ordinal_is_required() {
+        extra_identity_defect(|returned| returned[4].ordinal = None);
+    }
+
+    #[test]
+    fn returned_manifest_order_uses_actual_positions() {
+        extra_identity_defect(|returned| returned.swap(2, 3));
+    }
+
+    fn extra_identity_defect(change: impl FnOnce(&mut Vec<ReturnedMessageViewV1>)) {
+        let fixture = fixture();
+        let (_dir, _, store) = tests::new_store();
+        let (key, receipt, edge) = held(&store, &fixture);
+        let proof = super::final_audit_tests::frozen_proof(&receipt, &edge, 1);
+        let mut returned = observe(&array(&fixture, "specimen-main"));
+        let before = load_attempt_by_key(&store, &key).unwrap();
+        change(&mut returned);
+        assert_eq!(
+            super::accept_carry_pass(&store, &key, &proof, &returned, None),
+            Err(D5StoreError::SealMaterialMismatch)
+        );
+        assert_eq!(load_attempt_by_key(&store, &key).unwrap(), before);
+        assert!(load_accepted_carry(&store, &key).unwrap().is_none());
     }
 }
