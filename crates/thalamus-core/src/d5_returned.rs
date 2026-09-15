@@ -21,6 +21,7 @@ pub struct ReturnedMessageViewV1 {
 /// Canonical bytes of one observed block, in the returned message's block order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReturnedBlockV1 {
+    /// Actual zero-based block position, checked against slice order by the store.
     pub index: BlockIndex,
     pub kind: BlockKind,
     pub bytes: Vec<u8>,

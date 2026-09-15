@@ -3681,6 +3681,11 @@ fn validate_carry_pass(
         } else if message.synthetic == message.ordinal.is_some() {
             return Err(mismatch);
         }
+        for (position, block) in message.blocks.iter().enumerate() {
+            if block.index != u64::try_from(position).map_err(|_| mismatch.clone())? {
+                return Err(mismatch);
+            }
+        }
     }
     let mut blocks = Vec::new();
     for message in returned {
@@ -7077,6 +7082,44 @@ mod returned_identity_tests {
             proof.projection_digest.units.push(unit);
         }
         proof
+    }
+
+    #[test]
+    fn returned_unit_locator_cannot_use_a_false_block_index() {
+        let fixture = fixture();
+        let vector = fixture["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"].as_str().unwrap().starts_with("V06"))
+            .unwrap();
+        let (_dir, _descriptor, store) = tests::new_store();
+        let (key, receipt, edge) = held(&store, &fixture);
+        let proof = proof(&receipt, &edge, &fixture, vector);
+        let mut returned = observe(&array(&fixture, vector["array"].as_str().unwrap()));
+        accept_carry_pass(&store, &key, &proof, &returned, None).unwrap();
+        let before = load_accepted_carry(&store, &key).unwrap();
+        let locator = proof.projection_digest.units[0].locator.as_ref().unwrap();
+        let message = returned
+            .iter_mut()
+            .find(|m| m.harness_id.as_ref() == Some(&locator.mid))
+            .unwrap();
+        assert!(message.synthetic);
+        assert_eq!(message.blocks.len(), 1);
+        assert_eq!(message.blocks[0].index, 0);
+        message.blocks.insert(
+            0,
+            ReturnedBlockV1 {
+                index: 99,
+                kind: BlockKind::Text,
+                bytes: br#"{"type":"text","text":"different actual block zero"}"#.to_vec(),
+            },
+        );
+        assert!(
+            accept_carry_pass(&store, &key, &proof, &returned, None).is_err(),
+            "unit locator zero must not select block one merely because it is labeled zero"
+        );
+        assert_eq!(load_accepted_carry(&store, &key).unwrap(), before);
     }
 
     fn run_vector(id: &str) {
