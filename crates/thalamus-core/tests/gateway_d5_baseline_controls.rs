@@ -949,6 +949,19 @@ async fn gateway_d5_baseline_controls_match_checked_recipes() {
         summary["state_after"]["compaction_observation_pending_for_parent"] = json!(false);
         summary["policy_interpretation"] = json!("configured summary recognition without preservation capability refuses before provider effects");
     }
+    // This pre-dispatch refusal remains unsent, but the historical integrity and
+    // retry guarantees were not established by that failure. Keep its effect counts.
+    let scope_miss = expected["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "ordinary_wrapped_multi_message_request_missing_native_root")
+        .unwrap();
+    assert!(scope_miss["gateway_response"]["body"]["utf8"]
+        .as_str()
+        .unwrap()
+        .contains("Your conversation is intact"));
+    scope_miss["gateway_response"]["body"] = bytes_record(br#"{"error":{"message":"Context management is unavailable, so this turn was not sent. Retry later. (project scope missing or ambiguous)","type":"overloaded_error"},"type":"error"}"#);
     assert_recipe(&expected, &observed)
         .unwrap_or_else(|error| panic!("BASELINE ASSERTION FAILED: {error}"));
 }

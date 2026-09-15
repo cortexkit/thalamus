@@ -147,6 +147,16 @@ impl Harness {
         }
     }
 
+    async fn shutdown(mut self) {
+        let tasks = std::mem::take(&mut self.tasks);
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
     async fn send(&self, body: &[u8], agents: &[&str]) -> (StatusCode, hyper::HeaderMap, Bytes) {
         self.send_with_timeout(body, agents, std::time::Duration::from_secs(5))
             .await
@@ -388,6 +398,17 @@ mod carry_http {
         p::AttemptKey,
         p::CarryProjectionV1,
     ) {
+        seed_aliases(false)
+    }
+
+    fn seed_aliases(
+        observer: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<thalamus_core::MidStore>,
+        p::AttemptKey,
+        p::CarryProjectionV1,
+    ) {
         let (directory, db) = database();
         let key = p::AttemptKey {
             predecessor_key: p::SessionKey::new("http-predecessor").unwrap(),
@@ -482,6 +503,40 @@ mod carry_http {
             resolve_generation: 1,
         };
         store::bind_ticket_cas(&db, &key, &ticket).unwrap();
+        let observer_key = if observer {
+            let mut alias = store::load_attempt_by_key(&db, &key).unwrap().unwrap();
+            alias.key.attempt_id = p::AttemptId::new("http-observer").unwrap();
+            alias.ingress_ownership_id = "fixture-observer".to_owned();
+            alias.admission_ticket = None;
+            alias.created_at_ms = 2;
+            alias.updated_at_ms = 2;
+            store::record_ingress_ownership(
+                &db,
+                &store::IngressOwnership {
+                    scope: store::AttemptScope::from_key(&key),
+                    boot_id: "fixture-boot".to_owned(),
+                    watermark: 0,
+                    sequence_seen: 2,
+                    ownership_id: alias.ingress_ownership_id.clone(),
+                    fence_generation: 4,
+                    acquired_at_ms: 2,
+                },
+            )
+            .unwrap();
+            store::persist_attempt(
+                &db,
+                &alias,
+                store::AdmissionLimits {
+                    attempts: std::num::NonZeroU64::new(256).unwrap(),
+                    bytes: std::num::NonZeroU64::new(4_194_304).unwrap(),
+                },
+            )
+            .unwrap();
+            store::bind_ticket_cas(&db, &alias.key, &ticket).unwrap();
+            Some(alias.key)
+        } else {
+            None
+        };
         let known = |value: serde_json::Value| serde_json::json!({"kind":"known","value":value});
         let budget = serde_json::json!({
             "schema_version":1,"geometry_wire":{"usable_soft":167000,"usable_hard":200000,"absolute_wall":null,"derivation":"independent HTTP custody fixture","reserve_accounting":"once_carved"},"reserve_accounting":"once_carved",
@@ -493,7 +548,7 @@ mod carry_http {
             "soft_declared":known(serde_json::json!(167000)),"hard_declared":known(serde_json::json!(200000)),"soft_bounded":known(serde_json::json!(167000)),"fit_soft":known(serde_json::json!(167000)),"hard_required":known(serde_json::json!(20567)),"clamp_applied":known(serde_json::json!(false)),"soft_ok":known(serde_json::json!(true)),"hard_ok":known(serde_json::json!(true)),
             "encoded_bytes":known(serde_json::json!({"archive":1000,"carry_frame":1000,"gateway_limit":67108864,"mc_frame_page_limit":67108864,"configured_archive_limit":1048576})),"failed_caps":[],"unknown_inputs":[]
         });
-        let receipt: p::ReceiptV1 = serde_json::from_value(serde_json::json!({
+        let mut receipt: p::ReceiptV1 = serde_json::from_value(serde_json::json!({
             "schema_version":1,"receipt_id":RECEIPT,"attempt_id":"http-attempt","predecessor_key":"http-predecessor","successor_key":null,"lineage_id":"fixture-lineage","owner_key":"http-predecessor","agent":"parent","incarnation":1,
             "aliases":[{"attempt_id":"http-attempt","ticket":ticket}],"F":key.material_fingerprint,"recognition_token":TOKEN,"admission_ticket":ticket,
             "sealed_state":{"P_state_version":1,"projection_key":"fixture-projection","applied_state_hash":"33".repeat(32),"epoch_before":0,"epoch_after":1,"fence_generation":5,"resolve_generation":2},
@@ -502,6 +557,12 @@ mod carry_http {
             "manifest":{"schema_version":1,"normalization_version":1,"encoding_version":1,"messages":[{"ordinal":0,"native_mid":"ccm-0","native_position":0,"role":"user","blocks":[{"index":0,"kind":"text","predecessor_identity":{"mid":"ccm-0","index":0,"ordinal":0},"provenance":{"kind":"native","attempt_id":"http-attempt","predecessor_key":"http-predecessor","message_position":0},"source":{"len":15,"sha256":SOURCE},"served":{"len":15,"sha256":SERVED},"applied_unit":null,"tool_links":[]}]}]},
             "refs":{"archive_id":"88".repeat(32),"manifest_digest":MANIFEST,"applied_state_hash":"33".repeat(32)},"pending_drops":[],"post_seal_drops":[],"post_redeem":null,"state":"SEALED","refusal":null,"negative":null,"edge":null,"sealed_at":"2026-09-14T00:00:00.000Z","released_at":null,"cancelled_before_delivery":null
         })).unwrap();
+        if let Some(observer) = &observer_key {
+            receipt.aliases.push(p::ReceiptAlias {
+                attempt_id: observer.attempt_id.clone(),
+                ticket: ticket.clone(),
+            });
+        }
         store::record_prepare_result(
             &db,
             &key,
@@ -521,6 +582,9 @@ mod carry_http {
             .unwrap();
         store::complete_send_retry(&db, &key, &retry).unwrap();
         store::close_alias(&db, &key, &key.attempt_id).unwrap();
+        if let Some(observer) = &observer_key {
+            store::close_alias(&db, observer, &observer.attempt_id).unwrap();
+        }
         let edge = p::LineageEdge {
             edge_id: p::EdgeId::new("fixture-edge").unwrap(),
             predecessor_key: key.predecessor_key.clone(),
@@ -553,8 +617,158 @@ mod carry_http {
         (directory, db, key, proof)
     }
 
+    fn second_receipt(db: &thalamus_core::MidStore, original: &p::AttemptKey) -> p::AttemptKey {
+        let first = store::load_attempt_by_key(db, original).unwrap().unwrap();
+        let mut receipt = first.sealed_receipt.clone().unwrap();
+        let mut attempt = first;
+        attempt.key.predecessor_key = p::SessionKey::new("other-predecessor").unwrap();
+        attempt.key.attempt_id = p::AttemptId::new("other-attempt").unwrap();
+        attempt.ingress_ownership_id = "other-owner".to_owned();
+        attempt.allocation.allocation_id = "other-allocation".to_owned();
+        attempt.aliases.clear();
+        attempt.admission_ticket = None;
+        attempt.receipt_id = None;
+        attempt.sealed_receipt = None;
+        attempt.release_authorization = None;
+        attempt.outcome = store::LocalAttemptOutcome::Unknown;
+        attempt.attempt_outcome = None;
+        attempt.redeemed_edge = None;
+        attempt.outstanding_carry = None;
+        attempt.may_have_replied = false;
+        attempt.send_state = store::SendState::Open;
+        attempt.alias_open = true;
+        attempt.fence_generation = 4;
+        let scope = store::AttemptScope::from_key(&attempt.key);
+        store::record_restart_fence(
+            db,
+            &scope,
+            &p::ResolveResult::Resolved {
+                attempt_outcome: None,
+                p_fence: p::PFence::None,
+                fence_generation: 4,
+                resolve_generation: 1,
+            },
+        )
+        .unwrap();
+        store::register_ingress_boot(db, &scope, "fixture-boot").unwrap();
+        store::record_ingress_ownership(
+            db,
+            &store::IngressOwnership {
+                scope,
+                boot_id: "fixture-boot".to_owned(),
+                watermark: 0,
+                sequence_seen: 1,
+                ownership_id: "other-owner".to_owned(),
+                fence_generation: 4,
+                acquired_at_ms: 1,
+            },
+        )
+        .unwrap();
+        db.assign_and_persist_fps(
+            "other-predecessor",
+            &[thalamus_core::MessageFps {
+                content_fp: "kept".to_owned(),
+                identity_fp: Some("fixture-kept".to_owned()),
+            }],
+            1,
+        )
+        .unwrap();
+        store::persist_attempt(
+            db,
+            &attempt,
+            store::AdmissionLimits {
+                attempts: std::num::NonZeroU64::new(256).unwrap(),
+                bytes: std::num::NonZeroU64::new(4_194_304).unwrap(),
+            },
+        )
+        .unwrap();
+        let ticket = p::AdmissionTicket {
+            predecessor_key: attempt.key.predecessor_key.clone(),
+            agent: attempt.key.agent.clone(),
+            incarnation: 1,
+            resolve_generation: 1,
+        };
+        store::bind_ticket_cas(db, &attempt.key, &ticket).unwrap();
+        receipt.receipt_id = p::ReceiptId::new("0f5c2d7e-1234-4abc-8def-0123456789ac").unwrap();
+        receipt.attempt_id = attempt.key.attempt_id.clone();
+        receipt.predecessor_key = attempt.key.predecessor_key.clone();
+        receipt.owner_key = receipt.predecessor_key.clone();
+        receipt.admission_ticket = ticket.clone();
+        receipt.aliases = vec![p::ReceiptAlias {
+            attempt_id: attempt.key.attempt_id.clone(),
+            ticket: ticket.clone(),
+        }];
+        receipt.ingress.ownership_id = p::OwnershipId::new("other-owner").unwrap();
+        receipt.refs.as_mut().unwrap().archive_id = p::ArchiveId::new("99".repeat(32)).unwrap();
+        receipt.refs.as_mut().unwrap().manifest_digest =
+            p::Digest::new("02173f5f7603b1b7bd16fb9de6156b203e50637b36e36291004739f8ca46f068")
+                .unwrap();
+        receipt.manifest.as_mut().unwrap().messages[0].blocks[0].provenance =
+            p::ManifestProvenance::Native {
+                attempt_id: attempt.key.attempt_id.clone(),
+                predecessor_key: attempt.key.predecessor_key.clone(),
+                message_position: 0,
+            };
+        store::record_prepare_result(
+            db,
+            &attempt.key,
+            &p::PrepareResult {
+                attempt_outcome: p::AttemptOutcome::Sealed {
+                    receipt: Box::new(receipt.clone()),
+                },
+                p_fence: p::PFence::Sealed {
+                    receipt_id: receipt.receipt_id.clone(),
+                },
+                fence_generation: 5,
+            },
+        )
+        .unwrap();
+        let retry = p::RetryIdentity::new("other-reply").unwrap();
+        store::acquire_send_authority(
+            db,
+            &attempt.key,
+            &ticket,
+            &receipt,
+            &attempt.key.attempt_id,
+            &retry,
+        )
+        .unwrap();
+        store::complete_send_retry(db, &attempt.key, &retry).unwrap();
+        store::close_alias(db, &attempt.key, &attempt.key.attempt_id).unwrap();
+        let edge = p::LineageEdge {
+            edge_id: p::EdgeId::new("other-edge").unwrap(),
+            predecessor_key: attempt.key.predecessor_key.clone(),
+            successor_key: p::SessionKey::new("http-successor").unwrap(),
+            agent: attempt.key.agent.clone(),
+            material_fingerprint: attempt.key.material_fingerprint.clone(),
+            lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+            continuation_identity: p::RecognitionIdentity {
+                receipt_id: receipt.receipt_id.clone(),
+                recognition_token: receipt.recognition_token.clone(),
+            },
+            native_continuation_identity: p::BlockIdentity {
+                mid: p::Mid::new("ccm-1").unwrap(),
+                index: 0,
+                ordinal: 1,
+            },
+        };
+        store::record_redeem_result(
+            db,
+            &attempt.key,
+            &p::RedeemResult::Redeemed {
+                receipt_id: receipt.receipt_id,
+                edge: Box::new(edge),
+                existing: false,
+                fence_generation: 6,
+            },
+        )
+        .unwrap();
+        attempt.key
+    }
+
     #[derive(Clone, Copy)]
     enum Mode {
+        Incomplete,
         EmptyReduction,
         Normal,
         Valid,
@@ -648,6 +862,9 @@ mod carry_http {
                     proof.projection_digest.units = serde_json::from_str(r#"[{"unit":"reduction-empty","kind":{"kind":"reduction"},"coverage":{"start":0,"end":0},"locator":null,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}]"#).unwrap();
                     proof.coverage_proof = serde_json::from_str(r#"[{"kind":"discharged","by":{"kind":"reduction","units":["reduction-empty"]}}]"#).unwrap();
                 }
+                if matches!(self.mode, Mode::Incomplete) {
+                    proof.members.clear();
+                }
                 if matches!(self.mode, Mode::Mismatch) {
                     proof.manifest_digest = p::Digest::new("aa".repeat(32)).unwrap();
                 }
@@ -681,6 +898,30 @@ mod carry_http {
             result.row_version = Some(7);
             result.send_permit = Some(permit);
             result
+        }
+    }
+
+    struct SequenceProjection {
+        proof: p::CarryProjectionV1,
+        modes: Mutex<std::collections::VecDeque<Mode>>,
+        versions: thalamus_core::RowVersionTracker,
+    }
+    #[async_trait::async_trait]
+    impl Transform for SequenceProjection {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            let mode = self
+                .modes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("declared response sequence");
+            Projection {
+                proof: self.proof.clone(),
+                mode,
+                versions: self.versions.clone(),
+            }
+            .apply(input)
+            .await
         }
     }
 
@@ -1038,6 +1279,128 @@ mod carry_http {
     }
 
     #[tokio::test]
+    async fn d5_http_aliases_share_one_receipt_but_distinct_receipts_never_partially_publish() {
+        let (_alias_dir, alias_db, alias_key, alias_proof) = seed_aliases(true);
+        let body = input();
+        let peer = Arc::new(Peer {
+            mode: Mode::Valid,
+            expected_body: output(&body).0,
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&alias_db),
+            client: Some(peer),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline = TransformPipeline::new(Box::new(Projection {
+            proof: alias_proof,
+            mode: Mode::Valid,
+            versions: Default::default(),
+        }))
+        .with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        assert_eq!(harness.send(&body, &[]).await.0, StatusCode::CREATED);
+        let aliases = store::load_successor_carry_attempts(
+            &alias_db,
+            &p::SessionKey::new("http-successor").unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(aliases.len(), 2);
+        assert!(aliases
+            .iter()
+            .all(|alias| store::load_accepted_carry(&alias_db, &alias.key)
+                .unwrap()
+                .is_some()));
+        assert!(store::load_accepted_carry(&alias_db, &alias_key)
+            .unwrap()
+            .is_some());
+        drop(harness);
+
+        let (_directory, db, first, proof) = seed();
+        let second = second_receipt(&db, &first);
+        let peer = Arc::new(Peer {
+            mode: Mode::Valid,
+            expected_body: output(&body).0,
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let modes = [Mode::Valid, Mode::Missing, Mode::Incomplete, Mode::Valid]
+            .into_iter()
+            .collect();
+        let pipeline = TransformPipeline::new(Box::new(SequenceProjection {
+            proof: proof.clone(),
+            modes: Mutex::new(modes),
+            versions: Default::default(),
+        }))
+        .with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        for code in ["d5_carry_proof_mismatch", "d5_carry_proof_missing"] {
+            let response = harness.send(&body, &[]).await;
+            assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(std::str::from_utf8(&response.2).unwrap().contains(code));
+            for key in [&first, &second] {
+                assert!(store::load_accepted_carry(&db, key).unwrap().is_none());
+                assert!(
+                    !store::load_attempt_by_key(&db, key)
+                        .unwrap()
+                        .unwrap()
+                        .outstanding_carry
+                        .unwrap()
+                        .discharged
+                );
+            }
+            assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+        }
+        let receipt = store::load_attempt_by_key(&db, &second)
+            .unwrap()
+            .unwrap()
+            .sealed_receipt
+            .unwrap();
+        let mut discharged = proof;
+        discharged.receipt_id = receipt.receipt_id;
+        discharged.archive_id = receipt.refs.as_ref().unwrap().archive_id.clone();
+        discharged.manifest_digest = receipt.refs.unwrap().manifest_digest;
+        for member in &mut discharged.members {
+            member.validation = p::CarryMemberValidationV1::Projected {
+                unit: p::UnitKey::new("reduction-empty").unwrap(),
+                row_version: 7,
+                sha256: p::Digest::new(
+                    "b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46",
+                )
+                .unwrap(),
+            };
+        }
+        discharged.projection_digest.sha256 =
+            p::Digest::new("8bd266e82ca0344f38d4f454906b1350df3e53ef61e26f56a13d4cdefb2f569f")
+                .unwrap();
+        discharged.projection_digest.units = serde_json::from_str(r#"[{"unit":"reduction-empty","kind":{"kind":"reduction"},"coverage":{"start":0,"end":0},"locator":null,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}]"#).unwrap();
+        discharged.coverage_proof = serde_json::from_str(
+            r#"[{"kind":"discharged","by":{"kind":"reduction","units":["reduction-empty"]}}]"#,
+        )
+        .unwrap();
+        store::accept_carry_pass(&db, &second, &discharged, &[], None).unwrap();
+        let retained = store::load_accepted_carry(&db, &second).unwrap();
+        let incomplete = harness.send(&body, &[]).await;
+        assert_eq!(incomplete.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(std::str::from_utf8(&incomplete.2)
+            .unwrap()
+            .contains("d5_carry_proof_mismatch"));
+        assert!(store::load_accepted_carry(&db, &first).unwrap().is_none());
+        assert_eq!(store::load_accepted_carry(&db, &second).unwrap(), retained);
+        assert_eq!(harness.send(&body, &[]).await.0, StatusCode::CREATED);
+        assert!(store::load_accepted_carry(&db, &first).unwrap().is_some());
+        assert_eq!(store::load_accepted_carry(&db, &second).unwrap(), retained);
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn d5_current_empty_reduction_discharges_without_faking_a_fold() {
         let (_directory, db, key, proof) = seed();
         let body = input();
@@ -1347,11 +1710,17 @@ mod preparation_http {
 
     struct Peer {
         source_upload: Mutex<Option<SourceUploadControl>>,
-        db: Arc<thalamus_core::MidStore>,
+        db: Mutex<std::sync::Weak<thalamus_core::MidStore>>,
         template: p::ReceiptV1,
         receipt: Arc<Mutex<Option<p::ReceiptV1>>>,
         delay_prepare: std::sync::atomic::AtomicBool,
         stalled_stage: std::sync::atomic::AtomicU8,
+        pause_after_seal: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
         prepare_started: Mutex<Option<std::time::Instant>>,
         late_seal: Arc<tokio::sync::Notify>,
         calls: Mutex<Vec<String>>,
@@ -1364,6 +1733,15 @@ mod preparation_http {
         lose_redeem: std::sync::atomic::AtomicBool,
         expected_marker_text: Mutex<Option<String>>,
         expected_successor_body: Mutex<Option<Vec<u8>>>,
+    }
+    impl Peer {
+        fn database(&self) -> Arc<thalamus_core::MidStore> {
+            self.db
+                .lock()
+                .unwrap()
+                .upgrade()
+                .expect("gateway store must be open during a request")
+        }
     }
     #[async_trait::async_trait]
     impl p::D5LineageClient for Peer {
@@ -1502,7 +1880,7 @@ mod preparation_http {
             request: p::TicketRequest,
         ) -> Result<p::TicketResult, p::D5ClientError> {
             let records = store::load_owner_recovery_attempts(
-                &self.db,
+                &self.database(),
                 &request.predecessor_key,
                 &request.agent,
             )
@@ -1635,7 +2013,7 @@ mod preparation_http {
                 incarnation: request.incarnation,
             };
             assert_eq!(
-                store::load_attempt_by_key(&self.db, &key)
+                store::load_attempt_by_key(&self.database(), &key)
                     .unwrap()
                     .unwrap()
                     .admission_ticket
@@ -1752,6 +2130,11 @@ mod preparation_http {
                 });
                 return std::future::pending().await;
             }
+            let pause = self.pause_after_seal.lock().unwrap().take();
+            if let Some((sealed, resume)) = pause {
+                sealed.send(()).unwrap();
+                let _ = resume.await;
+            }
             if self.lose_prepare.swap(false, Ordering::SeqCst) {
                 return Err(p::D5ClientError::Timeout);
             }
@@ -1862,7 +2245,7 @@ mod preparation_http {
             request: p::ReleaseRequest,
         ) -> Result<p::ReleaseResult, p::D5ClientError> {
             let records = store::load_owner_recovery_attempts(
-                &self.db,
+                &self.database(),
                 &p::SessionKey::new(P).unwrap(),
                 &p::AgentId::new("parent").unwrap(),
             )
@@ -1897,7 +2280,7 @@ mod preparation_http {
             request: p::CancelRequest,
         ) -> Result<p::CancelResult, p::D5ClientError> {
             let records = store::load_owner_recovery_attempts(
-                &self.db,
+                &self.database(),
                 &p::SessionKey::new(P).unwrap(),
                 &p::AgentId::new("parent").unwrap(),
             )
@@ -1929,7 +2312,7 @@ mod preparation_http {
             );
             assert_eq!(request.digest, control.reference().digest);
             assert_eq!(
-                store::load_attempt_by_key(&self.db, &request.attempt)
+                store::load_attempt_by_key(&self.database(), &request.attempt)
                     .unwrap()
                     .unwrap()
                     .admission_ticket
@@ -2062,11 +2445,12 @@ mod preparation_http {
             .unwrap();
         let (directory, db) = super::carry_http::database();
         let peer = Arc::new(Peer {
-            db: Arc::clone(&db),
+            db: Mutex::new(Arc::downgrade(&db)),
             template,
             receipt: Arc::new(Mutex::new(None)),
             delay_prepare: std::sync::atomic::AtomicBool::new(false),
             stalled_stage: std::sync::atomic::AtomicU8::new(0),
+            pause_after_seal: Mutex::new(None),
             prepare_started: Mutex::new(None),
             late_seal: Arc::new(tokio::sync::Notify::new()),
             calls: Mutex::new(Vec::new()),
@@ -2095,6 +2479,57 @@ mod preparation_http {
         .with_d5(runtime);
         let harness = Harness::start_inner(true, false, Some(pipeline)).await;
         (directory, db, peer, harness)
+    }
+
+    async fn reopen_gateway(
+        harness: Harness,
+        db: Arc<thalamus_core::MidStore>,
+        peer: &Arc<Peer>,
+        directory: &tempfile::TempDir,
+    ) -> (Arc<thalamus_core::MidStore>, Harness) {
+        harness.shutdown().await;
+        let weak = Arc::downgrade(&db);
+        assert_eq!(
+            Arc::strong_count(&db),
+            1,
+            "all request/runtime owners must end before disk reopen"
+        );
+        drop(Arc::try_unwrap(db).ok().expect("exclusive store owner"));
+        assert!(
+            weak.upgrade().is_none(),
+            "the original MidStore must actually be destroyed"
+        );
+        let reopened = Arc::new(
+            thalamus_core::MidStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "thalamus".to_owned(),
+                storage_namespace: "thalamus".to_owned(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: directory
+                        .path()
+                        .join("carry.db")
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        *peer.db.lock().unwrap() = Arc::downgrade(&reopened);
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&reopened),
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline = TransformPipeline::new(Box::new(SourceProjection {
+            peer: Arc::clone(peer),
+            db: Arc::clone(&reopened),
+            versions: Default::default(),
+        }))
+        .with_d5(runtime);
+        let harness =
+            Harness::start_with_boot(true, false, Some(pipeline), "http-disk-reopened-boot").await;
+        (reopened, harness)
     }
 
     fn reply_text(bytes: &[u8]) -> String {
@@ -2130,7 +2565,7 @@ mod preparation_http {
     #[tokio::test]
     async fn d5_native_redemption_replays_lost_reply_and_normal_appends_do_not_redeem_again() {
         for lose_reply in [false, true] {
-            let (_directory, db, peer, mut harness) = setup_native(lose_reply).await;
+            let (directory, mut db, peer, mut harness) = setup_native(lose_reply).await;
             assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
             let summary_reply = harness.send(&summary(), &[]).await;
             assert_eq!(summary_reply.0, StatusCode::OK);
@@ -2152,21 +2587,7 @@ mod preparation_http {
                 )
                 .unwrap()
                 .is_empty());
-                let restarted = Arc::new(D5Runtime::new(D5Config {
-                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
-                    store: Arc::clone(&db),
-                    client: Some(peer.clone()),
-                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
-                }));
-                let pipeline = TransformPipeline::new(Box::new(SourceProjection {
-                    peer: Arc::clone(&peer),
-                    db: Arc::clone(&db),
-                    versions: Default::default(),
-                }))
-                .with_d5(restarted);
-                harness =
-                    Harness::start_with_boot(true, false, Some(pipeline), "http-restarted-boot")
-                        .await;
+                (db, harness) = reopen_gateway(harness, db, &peer, &directory).await;
                 response = harness
                     .send(&serde_json::to_vec(&native).unwrap(), &[])
                     .await;
@@ -2512,6 +2933,195 @@ mod preparation_http {
         assert!(!records[0].may_have_replied);
     }
 
+    async fn direct_summary(
+        runtime: &D5Runtime,
+        db: &Arc<thalamus_core::MidStore>,
+        peer: &Arc<Peer>,
+    ) -> (
+        thalamus_core::d5_admission::PreparedCompaction,
+        thalamus_core::RequestStamp,
+    ) {
+        let bytes = summary();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let identity =
+            thalamus_core::extract_identity([("x-claude-code-session-id", P)], &body).unwrap();
+        let projection = SourceProjection {
+            db: Arc::clone(db),
+            peer: Arc::clone(peer),
+            versions: Default::default(),
+        };
+        let material = projection
+            .capture_compaction(&bytes, &identity, runtime.jobs())
+            .await
+            .unwrap();
+        let allocator = thalamus_core::IngressAllocator::with_boot_id("http-control-boot");
+        allocator.allocate().unwrap();
+        let stamp = allocator.allocate().unwrap();
+        let envelope = store::load_latest_envelope(
+            db,
+            &store::EnvelopeScope {
+                predecessor_key: p::SessionKey::new(P).unwrap(),
+                agent: p::AgentId::new("parent").unwrap(),
+                lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+                incarnation: 1,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let prepared = runtime
+            .prepare_compaction(
+                material,
+                stamp.clone(),
+                envelope.model,
+                envelope.geometry,
+                thalamus_core::d5_admission::PreparationDeadline::start(),
+            )
+            .await
+            .unwrap();
+        (prepared, stamp)
+    }
+
+    fn request_runtime(db: &Arc<thalamus_core::MidStore>, peer: &Arc<Peer>) -> Arc<D5Runtime> {
+        Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(db),
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn d5_caller_drop_between_remote_seal_and_local_result_recovers_original_ticket() {
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let runtime = request_runtime(&db, &peer);
+        let (sealed_tx, sealed_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *peer.pause_after_seal.lock().unwrap() = Some((sealed_tx, resume_rx));
+        let worker = {
+            let runtime = Arc::clone(&runtime);
+            let db = Arc::clone(&db);
+            let peer = Arc::clone(&peer);
+            tokio::spawn(async move { direct_summary(&runtime, &db, &peer).await })
+        };
+        sealed_rx.await.unwrap();
+        worker.abort();
+        assert!(matches!(worker.await, Err(error) if error.is_cancelled()));
+        drop(resume_tx);
+        let before = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].outcome, store::LocalAttemptOutcome::Unknown);
+        assert!(!before[0].may_have_replied);
+        assert!(before[0].sealed_receipt.is_none());
+        let opened = runtime
+            .open_and_reconcile(p::ScopeRequest {
+                predecessor_key: p::SessionKey::new(P).unwrap(),
+                agent: p::AgentId::new("parent").unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(opened.attempts[0].key, before[0].key);
+        assert_eq!(
+            opened.attempts[0].admission_ticket,
+            before[0].admission_ticket
+        );
+        assert_eq!(
+            opened.attempts[0].outcome,
+            store::LocalAttemptOutcome::Sealed
+        );
+        assert!(!opened.attempts[0].may_have_replied);
+        assert_eq!(
+            peer.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.starts_with("prepare:"))
+                .count(),
+            1
+        );
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn d5_caller_drop_during_may_job_keeps_owner_and_forbids_release() {
+        use std::future::Future;
+        let (_directory, db, peer, harness) = setup_native(false).await;
+        assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let runtime = request_runtime(&db, &peer);
+        let (prepared, stamp) = direct_summary(&runtime, &db, &peer).await;
+        let key = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap()[0]
+            .key
+            .clone();
+        assert!(
+            !store::load_attempt_by_key(&db, &key)
+                .unwrap()
+                .unwrap()
+                .may_have_replied
+        );
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_job = {
+            let db = Arc::clone(&db);
+            tokio::task::spawn_blocking(move || {
+                db.shared_store()
+                    .with_conn_fenced(|_| {
+                        locked_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+            })
+        };
+        locked_rx.await.unwrap();
+        let mut caller = Box::pin(runtime.authorize_summary(prepared, &stamp));
+        std::future::poll_fn(|cx| {
+            assert!(caller.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(caller);
+        let before = peer.calls.lock().unwrap().clone();
+        let owner = p::ScopeRequest {
+            predecessor_key: p::SessionKey::new(P).unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+        };
+        let mut competing = Box::pin(runtime.open_and_reconcile(owner.clone()));
+        std::future::poll_fn(|cx| {
+            assert!(competing.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            *peer.calls.lock().unwrap(),
+            before,
+            "a submitted MAY job retains scope ownership after caller drop"
+        );
+        drop(competing);
+        release_tx.send(()).unwrap();
+        lock_job.await.unwrap();
+        let opened = runtime.open_and_reconcile(owner).await.unwrap();
+        assert!(opened.attempts[0].may_have_replied);
+        assert!(runtime.release_unreplied(opened).await.is_err());
+        assert!(peer.release_ids.lock().unwrap().is_empty());
+        assert!(
+            store::load_attempt_by_key(&db, &key)
+                .unwrap()
+                .unwrap()
+                .may_have_replied
+        );
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+    }
+
     async fn whole_preparation_deadline_case(stage: u8) {
         let (_directory, db, peer, harness) = setup_native(false).await;
         let mut body = if stage == 3 {
@@ -2704,13 +3314,14 @@ mod preparation_http {
                 .unwrap()
                 .sealed_receipt
                 .unwrap();
-            let (_directory, db) = super::carry_http::database();
+            let (directory, mut db) = super::carry_http::database();
             let peer = Arc::new(Peer {
-                db: Arc::clone(&db),
+                db: Mutex::new(Arc::downgrade(&db)),
                 template,
                 receipt: Arc::new(Mutex::new(None)),
                 delay_prepare: std::sync::atomic::AtomicBool::new(false),
                 stalled_stage: std::sync::atomic::AtomicU8::new(0),
+                pause_after_seal: Mutex::new(None),
                 prepare_started: Mutex::new(None),
                 late_seal: Arc::new(tokio::sync::Notify::new()),
                 calls: Mutex::new(Vec::new()),
@@ -2737,17 +3348,23 @@ mod preparation_http {
                 versions: Default::default(),
             }))
             .with_d5(runtime);
-            let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+            let mut harness = Harness::start_inner(true, false, Some(pipeline)).await;
             assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
             let unavailable = harness.send(&summary(), &[]).await;
             assert_unavailable(unavailable.0, &unavailable.1, &unavailable.2);
             let mut resumed = harness.send(&normal(), &[]).await;
+            let mut sent_before_reopen = 0;
             if lose_release {
                 assert_unavailable(resumed.0, &resumed.1, &resumed.2);
+                sent_before_reopen = harness.upstream_bodies.lock().unwrap().len();
+                (db, harness) = reopen_gateway(harness, db, &peer, &directory).await;
                 resumed = harness.send(&normal(), &[]).await;
             }
             assert_eq!(resumed.0, StatusCode::CREATED);
-            assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 2);
+            assert_eq!(
+                sent_before_reopen + harness.upstream_bodies.lock().unwrap().len(),
+                2
+            );
             let records = store::load_owner_recovery_attempts(
                 &db,
                 &p::SessionKey::new(P).unwrap(),
@@ -2791,11 +3408,12 @@ mod preparation_http {
                 .unwrap();
             let (_directory, db) = super::carry_http::database();
             let peer = Arc::new(Peer {
-                db: Arc::clone(&db),
+                db: Mutex::new(Arc::downgrade(&db)),
                 template,
                 receipt: Arc::new(Mutex::new(None)),
                 delay_prepare: std::sync::atomic::AtomicBool::new(false),
                 stalled_stage: std::sync::atomic::AtomicU8::new(0),
+                pause_after_seal: Mutex::new(None),
                 prepare_started: Mutex::new(None),
                 late_seal: Arc::new(tokio::sync::Notify::new()),
                 calls: Mutex::new(Vec::new()),

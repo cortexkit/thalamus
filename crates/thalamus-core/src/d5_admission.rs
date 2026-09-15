@@ -2389,10 +2389,21 @@ mod runtime_tests {
             std::task::Poll::Ready(())
         })
         .await;
-        assert!(matches!(
-            runtime.open_and_reconcile(owner()).await,
-            Err(RuntimeError::Admission(AdmissionError::Saturated))
-        ));
+        let mut excess = Box::pin(runtime.open_and_reconcile(owner()));
+        std::future::poll_fn(|cx| {
+            let std::task::Poll::Ready(result) = std::future::Future::poll(excess.as_mut(), cx)
+            else {
+                panic!(
+                    "excess ingress must refuse immediately, not queue behind a replacement owner"
+                );
+            };
+            assert!(matches!(
+                result,
+                Err(RuntimeError::Admission(AdmissionError::Saturated))
+            ));
+            std::task::Poll::Ready(())
+        })
+        .await;
         finish_tx.send(()).unwrap();
         assert!(next.await.is_ok());
     }
