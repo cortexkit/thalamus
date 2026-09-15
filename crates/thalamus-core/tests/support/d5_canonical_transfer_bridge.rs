@@ -1,7 +1,10 @@
 use super::*;
 use crate::d5_normalize::{normalize_provider_block, normalize_scalar_content, CanonicalBlock};
 use crate::d5_protocol::{
-    BlockKind, Digest, LineageEdge, ManifestV1, Mid, ReceiptV1, Role, WireBytes,
+    aggregate_projection_digest, unit_projection_digest, AggregateUnit, BlockIdentity, BlockKind,
+    CarryMemberV1, CarryMemberValidationV1, CarryProjectionV1, CoverageProofV1, Digest,
+    LineageEdge, ManifestV1, Mid, ProjectionDigestV1, ReceiptV1, Role, UnitKindV1, UnitRecordV1,
+    WireBytes,
 };
 use crate::d5_returned::{ReturnedBlockV1, ReturnedMessageViewV1};
 use rusqlite::Connection;
@@ -13,15 +16,23 @@ use std::process::Command;
 
 const OUTPUT_ENV: &str = "THALAMUS_D5_CANONICAL_TRANSFER_OUTPUT";
 const AUDIT_ENV: &str = "THALAMUS_D5_CANONICAL_TRANSFER_AUDIT";
+const CARRIER_OUTPUT_ENV: &str = "THALAMUS_D5_CANONICAL_CARRIER_OUTPUT";
+const CARRIER_AUDIT_ENV: &str = "THALAMUS_D5_CANONICAL_CARRIER_AUDIT";
 const INPUT_SHA256: &str = "3db608a76607eeac1046fe091578da07660f65285ae5445f4eff4975e09bdaa6";
+const CARRIER_INPUT_SHA256: &str =
+    "e67c792f2f9f7defce366356e95a8778e54c9120b8fba33dcc42ed75468ae435";
 const NORMALIZATION_FIXTURE_SHA256: &str =
     "f3403a17b855d2ade6d7aa1cbd0478c56ab4fd6c94576d8489154212dbd619e2";
 const MC_SOURCE_COMMIT: &str = "4f0808d347cb0841a17c0bd88571b0ce7e69cd89";
+const CARRIER_MC_SOURCE_COMMIT: &str = "4c95d4c9f0cfa9a57536dd3e24d49e04bf8f7c0d";
 const GENERATOR_SOURCE_PATH: &str =
     "crates/thalamus-core/tests/support/d5_canonical_transfer_bridge.rs";
 const D5_STORE_SOURCE_PATH: &str = "crates/thalamus-core/src/mid/d5_store.rs";
 const INPUT_BYTES: &[u8] = include_bytes!(
     "../../../../docs/contracts/d5-preservation/canonical-transfer-bridge/input-algebra.json"
+);
+const CARRIER_INPUT_BYTES: &[u8] = include_bytes!(
+    "../../../../docs/contracts/d5-preservation/canonical-carrier-bridge/input-algebra.json"
 );
 const NORMALIZATION_FIXTURE_BYTES: &[u8] = include_bytes!(
     "../../../../docs/contracts/d5-preservation/855193ccd/canonical-json-vectors-compact-v1.json"
@@ -73,6 +84,37 @@ struct GenerationStats {
     checked_domain_preimages: usize,
 }
 
+#[derive(Default)]
+struct CarrierGenerationStats {
+    canonical_unit_digests: usize,
+    checked_owner_preimages: usize,
+    constructed_block_inputs: usize,
+    constructed_returned_messages: usize,
+    explicit_padding_blocks: usize,
+    returned_view_validations: usize,
+    unit_evidence_carriers: usize,
+    unit_locator_controls: usize,
+}
+
+struct CanonicalCarrierCase {
+    id: String,
+    member: Value,
+    member_presence: Value,
+    owner_carrier: Value,
+    owner_digest_derivation: Value,
+    owner_expectation: Value,
+    owner_projection: Value,
+    owner_record: Value,
+    row_version: u64,
+    source: Value,
+    validation_should_accept: bool,
+}
+
+struct ConstructedBlock {
+    returned: ReturnedBlockV1,
+    record: Value,
+}
+
 #[test]
 fn d5_canonical_transfer_bridge_matches_checked_artifacts() {
     assert_eq!(sha256_hex(INPUT_BYTES), INPUT_SHA256);
@@ -121,6 +163,78 @@ fn d5_canonical_transfer_bridge_matches_checked_artifacts() {
     if let Some(value) = std::env::var_os(AUDIT_ENV) {
         assert_eq!(value, "1", "{AUDIT_ENV} must be exactly 1 when enabled");
         audit_historical_source_bytes(&manifest);
+    }
+}
+
+#[test]
+fn d5_canonical_carrier_bridge_matches_checked_artifacts() {
+    assert_eq!(sha256_hex(CARRIER_INPUT_BYTES), CARRIER_INPUT_SHA256);
+    assert_eq!(
+        sha256_hex(NORMALIZATION_FIXTURE_BYTES),
+        NORMALIZATION_FIXTURE_SHA256
+    );
+
+    cross_check_independent_normalization_fixture();
+    let input: Value =
+        serde_json::from_slice(CARRIER_INPUT_BYTES).expect("parse copied carrier algebra");
+    validate_owner_verdict_literals(&input);
+    validate_locator_expected_literals(&input);
+    let (carriers, stats) = build_canonical_carriers(&input);
+    let carrier_bytes = pretty_json(&carriers);
+
+    let output_provenance = std::env::var_os(CARRIER_OUTPUT_ENV).map(|output| {
+        if let Some(legacy_output) = std::env::var_os(OUTPUT_ENV) {
+            assert_ne!(
+                PathBuf::from(&legacy_output),
+                PathBuf::from(&output),
+                "the carrier and frozen-view generators require separate output directories"
+            );
+        }
+        let provenance = git_provenance();
+        assert!(
+            !provenance.1,
+            "carrier artifact generation requires a clean committed source tree"
+        );
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output)
+            .unwrap_or_else(|error| panic!("create {}: {error}", output.display()));
+        std::fs::write(output.join("canonical-carriers.json"), &carrier_bytes)
+            .unwrap_or_else(|error| panic!("write canonical carriers: {error}"));
+        provenance
+    });
+
+    let checked_carrier_path = carrier_artifact_dir().join("canonical-carriers.json");
+    match std::fs::read(&checked_carrier_path) {
+        Ok(checked_carriers) => assert_eq!(
+            checked_carriers, carrier_bytes,
+            "checked canonical carriers drifted"
+        ),
+        Err(error) => assert!(
+            output_provenance.is_some(),
+            "read {}: {error}",
+            checked_carrier_path.display()
+        ),
+    }
+
+    if let Some(provenance) = output_provenance {
+        let manifest = build_carrier_manifest(&carrier_bytes, &stats, provenance);
+        audit_carrier_historical_source_bytes(&manifest);
+        let output = PathBuf::from(
+            std::env::var_os(CARRIER_OUTPUT_ENV).expect("carrier output env disappeared"),
+        );
+        std::fs::write(output.join("manifest.json"), pretty_json(&manifest))
+            .unwrap_or_else(|error| panic!("write carrier manifest: {error}"));
+    }
+
+    if checked_carrier_path.exists() {
+        let manifest = validate_checked_carrier_manifest(&carrier_bytes, &stats);
+        if let Some(value) = std::env::var_os(CARRIER_AUDIT_ENV) {
+            assert_eq!(
+                value, "1",
+                "{CARRIER_AUDIT_ENV} must be exactly 1 when enabled"
+            );
+            audit_carrier_historical_source_bytes(&manifest);
+        }
     }
 }
 
@@ -1005,4 +1119,914 @@ fn hex(bytes: &[u8]) -> String {
         output.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+fn validate_locator_expected_literals(input: &Value) {
+    let expected = [
+        ("L01_present_reduction_own_location", "ACCEPT", None, None),
+        (
+            "L02_present_reduction_distinct_location",
+            "REFUSE",
+            Some(503),
+            Some("d5_carry_proof_mismatch"),
+        ),
+        (
+            "L03_absent_reduction_independent_location",
+            "ACCEPT",
+            None,
+            None,
+        ),
+        ("L04_compartment_synthetic_head", "ACCEPT", None, None),
+        (
+            "L05_compartment_manifest_location",
+            "REFUSE",
+            Some(503),
+            Some("d5_carry_proof_mismatch"),
+        ),
+        (
+            "L06_absent_reduction_same_source_reallocated",
+            "ACCEPT",
+            None,
+            None,
+        ),
+    ];
+    let controls = input["unit_locator_controls"]
+        .as_array()
+        .expect("owner locator controls array");
+    assert_eq!(controls.len(), expected.len());
+    for (control, (id, outcome, status, error_code)) in controls.iter().zip(expected) {
+        assert_eq!(control["id"], id);
+        assert_eq!(control["expected"]["outcome"], outcome);
+        assert_eq!(control["expected"]["http_status"].as_u64(), status);
+        assert_eq!(control["expected"]["error_code"].as_str(), error_code);
+    }
+}
+
+fn build_canonical_carriers(input: &Value) -> (Value, CarrierGenerationStats) {
+    let vectors = input["vectors"].as_array().expect("owner vectors array");
+    assert_eq!(vectors.len(), 10);
+    let mut stats = CarrierGenerationStats::default();
+    let mut generated = Vec::new();
+
+    for vector in vectors {
+        let vector_id = vector["id"].as_str().expect("vector id");
+        for side in ["held_m1", "successor_m2"] {
+            checked_block_derivation(vector, side, "source");
+            checked_block_derivation(vector, side, "served");
+            stats.checked_owner_preimages += 2;
+        }
+
+        for (position, evidence) in vector["unit_evidence"]
+            .as_array()
+            .expect("unit evidence array")
+            .iter()
+            .enumerate()
+        {
+            checked_unit_derivation(evidence);
+            stats.checked_owner_preimages += 2;
+            stats.unit_evidence_carriers += 1;
+            let side = evidence["member_side"]
+                .as_str()
+                .expect("unit evidence member side");
+            let owner_member = &vector[side];
+            let case = CanonicalCarrierCase {
+                id: format!("{vector_id}.unit_evidence[{position}]"),
+                member: json!({
+                    "identity": {
+                        "index": owner_member["block"]["index"],
+                        "mid": owner_member["message"]["native_mid"]
+                    },
+                    "ordinal": owner_member["message"]["ordinal"],
+                    "role": owner_member["message"]["role"]
+                }),
+                member_presence: vector["member_presence"].clone(),
+                owner_carrier: evidence["carrier"].clone(),
+                owner_digest_derivation: evidence["digest_derivation"].clone(),
+                owner_expectation: json!({
+                    "classification": "owner_authored_transfer_literal_not_exercised",
+                    "value": vector["expected"]
+                }),
+                owner_projection: evidence["projection"].clone(),
+                owner_record: evidence["record"].clone(),
+                row_version: evidence["row_version"].as_u64().expect("unit row version"),
+                source: json!({
+                    "classification": "owner_unit_evidence",
+                    "member_side": side,
+                    "unit_position": position,
+                    "validation_scope": evidence["validation_scope"],
+                    "vector_id": vector_id
+                }),
+                validation_should_accept: true,
+            };
+            generated.push(build_canonical_carrier(case, &mut stats));
+        }
+    }
+
+    let controls = input["unit_locator_controls"]
+        .as_array()
+        .expect("owner locator controls array");
+    assert_eq!(controls.len(), 6);
+    for control in controls {
+        checked_locator_derivation(control);
+        stats.checked_owner_preimages += 1;
+        stats.unit_locator_controls += 1;
+        let case = CanonicalCarrierCase {
+            id: control["id"].as_str().expect("control id").to_owned(),
+            member: control["member"].clone(),
+            member_presence: control["member_presence"].clone(),
+            owner_carrier: control["carrier"].clone(),
+            owner_digest_derivation: control["digest_derivation"].clone(),
+            owner_expectation: json!({
+                "classification": "owner_authored_locator_literal_compared_to_private_path",
+                "value": control["expected"]
+            }),
+            owner_projection: control["projection"].clone(),
+            owner_record: control["record"].clone(),
+            row_version: control["row_version"]
+                .as_u64()
+                .expect("control row version"),
+            source: json!({
+                "classification": "owner_unit_locator_control",
+                "control_id": control["id"]
+            }),
+            validation_should_accept: control["expected"]["outcome"] == "ACCEPT",
+        };
+        generated.push(build_canonical_carrier(case, &mut stats));
+    }
+
+    assert_eq!(stats.canonical_unit_digests, 11);
+    assert_eq!(stats.checked_owner_preimages, 56);
+    assert_eq!(stats.constructed_block_inputs, 15);
+    assert_eq!(stats.constructed_returned_messages, 12);
+    assert_eq!(stats.explicit_padding_blocks, 3);
+    assert_eq!(stats.returned_view_validations, 11);
+    assert_eq!(stats.unit_evidence_carriers, 5);
+    assert_eq!(stats.unit_locator_controls, 6);
+
+    (
+        json!({
+            "carrier_policy": {
+                "canonical_bytes": "derived by normalize_provider_block from an explicit constructed standard provider text block and cross-checked by normalize_scalar_content",
+                "compartment_synthetic_head": "the owner-authored constructed carrier is user-role, synthetic, and has no source ordinal",
+                "nonzero_block_indexes": "every lower block index is an explicit constructed text input normalized by the same real APIs and emitted beside the locator block",
+                "presence": "owner-authored CONSTRUCTED input copied literally; never inferred from manifest membership or serving-mid equality",
+                "source_relation": "owner-authored constructed metadata copied and checked literally; unequal serving mids do not imply unequal source ordinals"
+            },
+            "claims": {
+                "does_not_establish": [
+                    "owner transfer verdict correctness",
+                    "HTTP transport or error mapping",
+                    "MC stamping or estimation",
+                    "nested custody or custody transfer",
+                    "production adapter behavior or authorization"
+                ],
+                "establishes": [
+                    "byte-exact owner input handoff",
+                    "normalizer-produced canonical carrier arrays with real block-index lookup",
+                    "current-pass UnitRecordV1 digest validation over canonical bytes through mid::d5_store::validate_carry_pass",
+                    "owner source, served, and unit-projection digest/preimage consistency",
+                    "literal carrier role, ordinal, synthetic, source_relation, and explicit presence checks"
+                ]
+            },
+            "input": {
+                "byte_len": CARRIER_INPUT_BYTES.len(),
+                "copied_byte_exact": true,
+                "mc_source_commit": CARRIER_MC_SOURCE_COMMIT,
+                "path": "input-algebra.json",
+                "schema": input["schema"],
+                "sha256": CARRIER_INPUT_SHA256,
+                "verdict_authority": "owner-authored expected objects are copied unchanged; only locator-control outcomes are compared with this private-path carrier check"
+            },
+            "provenance_classes": {
+                "canonical_bytes": "DERIVED_BY_THALAMUS_REAL_NORMALIZER",
+                "carrier_and_presence_metadata": "OWNER_AUTHORED_CONSTRUCTED_INPUT",
+                "explicit_padding_and_member_witnesses": "THALAMUS_TEST_ONLY_CONSTRUCTED_INPUT",
+                "owner_expectations": "OWNER_AUTHORED_COPIED_LITERAL"
+            },
+            "schema": "thalamus.d5.canonical-carrier-bridge.v1",
+            "unit_carriers": generated
+        }),
+        stats,
+    )
+}
+
+fn checked_locator_derivation(control: &Value) -> Vec<u8> {
+    assert_eq!(
+        control["record"]["locator"], control["projection"]["locator"],
+        "{} owner control locator",
+        control["id"]
+    );
+    let bytes = decode_base64_value(&control["projection"]["bytes_base64"]);
+    let preimage = unit_projection_preimage(
+        "mc.d5.unit-projection.v1",
+        1,
+        control["record"]["unit"]
+            .as_str()
+            .expect("control unit key"),
+        control["row_version"]
+            .as_u64()
+            .expect("control row version"),
+        &bytes,
+    );
+    assert_eq!(control["digest_derivation"]["preimage_hex"], hex(&preimage));
+    assert_eq!(
+        control["digest_derivation"]["sha256"],
+        sha256_hex(&preimage)
+    );
+    assert_eq!(
+        control["record"]["sha256"],
+        control["digest_derivation"]["sha256"]
+    );
+    bytes
+}
+
+fn build_canonical_carrier(
+    case: CanonicalCarrierCase,
+    stats: &mut CarrierGenerationStats,
+) -> Value {
+    assert_eq!(case.member_presence["input_class"], "CONSTRUCTED");
+    assert!(matches!(
+        case.member_presence["state"].as_str(),
+        Some("present" | "absent")
+    ));
+    assert_declared_carrier_relation(&case);
+
+    let owner_bytes = decode_base64_value(&case.owner_projection["bytes_base64"]);
+    let locator = &case.owner_record["locator"];
+    assert_eq!(locator, &case.owner_projection["locator"]);
+    let locator_index = locator["index"].as_u64().expect("unit locator index");
+    let (carrier_view, carrier_record, canonical_bytes) = constructed_carrier_message(
+        &case.id,
+        &case.owner_carrier,
+        locator_index,
+        &owner_bytes,
+        stats,
+    );
+
+    let mut returned = Vec::new();
+    let mut returned_records = Vec::new();
+    let present = case.member_presence["state"] == "present";
+    if present && case.owner_carrier["mid"] != case.member["identity"]["mid"] {
+        let (member_view, member_record) =
+            constructed_present_member_message(&case, &owner_bytes, stats);
+        returned.push(member_view);
+        returned_records.push(member_record);
+    }
+    returned.push(carrier_view);
+    returned_records.push(carrier_record);
+    for (position, record) in returned_records.iter_mut().enumerate() {
+        record["enumerated_position"] = json!(position);
+    }
+    stats.constructed_returned_messages += returned.len();
+
+    let mut unit: UnitRecordV1 = serde_json::from_value(case.owner_record.clone())
+        .unwrap_or_else(|error| panic!("{} owner unit record: {error}", case.id));
+    let canonical_preimage = unit_projection_preimage(
+        "mc.d5.unit-projection.v1",
+        1,
+        unit.unit.as_str(),
+        case.row_version,
+        &canonical_bytes,
+    );
+    let canonical_digest =
+        unit_projection_digest(unit.unit.as_str(), case.row_version, &canonical_bytes);
+    assert_eq!(canonical_digest.as_str(), sha256_hex(&canonical_preimage));
+    unit.sha256 = canonical_digest.clone();
+    stats.canonical_unit_digests += 1;
+    let aggregate_digest = aggregate_projection_digest(
+        case.row_version,
+        &[AggregateUnit {
+            unit: unit.unit.as_str(),
+            kind: &unit.kind,
+            coverage: &unit.coverage,
+            bytes: &canonical_bytes,
+        }],
+    );
+
+    let result =
+        validate_canonical_unit_through_current_pass(&case, &unit, &canonical_bytes, &returned);
+    let (actual_result, first_rejection_boundary) = match result {
+        Ok(false) if case.validation_should_accept => ("accepted", Value::Null),
+        Ok(false) => panic!("{} unexpectedly passed its refusal control", case.id),
+        Ok(true) => panic!("{} unexpectedly discharged custody", case.id),
+        Err(D5StoreError::SealMaterialMismatch) if !case.validation_should_accept => {
+            let boundary = match case.id.as_str() {
+                "L02_present_reduction_distinct_location" => {
+                    "projected_member_validation.present_member_position_must_equal_unit_position"
+                }
+                "L05_compartment_manifest_location" => {
+                    "returned_identity.synthetic_carrier_cannot_claim_a_manifest_mid"
+                }
+                _ => panic!("{} has no declared refusal boundary", case.id),
+            };
+            ("refused_seal_material_mismatch", json!(boundary))
+        }
+        Err(error) => panic!("{} current-pass validation: {error}", case.id),
+    };
+    stats.returned_view_validations += 1;
+
+    json!({
+        "canonical_unit": {
+            "aggregate_projection_sha256": aggregate_digest,
+            "bytes_base64": base64(&canonical_bytes),
+            "byte_len": canonical_bytes.len(),
+            "digest_derivation": {
+                "encoding_version": 1,
+                "preimage_hex": hex(&canonical_preimage),
+                "sha256": canonical_digest,
+                "tag": "mc.d5.unit-projection.v1"
+            },
+            "record": unit,
+            "row_version": case.row_version,
+            "utf8": std::str::from_utf8(&canonical_bytes)
+                .expect("canonical unit bytes are UTF-8")
+        },
+        "constructed_returned_array": {
+            "captured_traffic": false,
+            "classification": "constructed_test_carrier",
+            "messages": returned_records
+        },
+        "id": case.id,
+        "owner_inputs": {
+            "carrier": case.owner_carrier,
+            "digest_derivation": case.owner_digest_derivation,
+            "expectation": case.owner_expectation,
+            "member": case.member,
+            "member_presence": case.member_presence,
+            "projection": case.owner_projection,
+            "record": case.owner_record
+        },
+        "source": case.source,
+        "validation": {
+            "actual_result": actual_result,
+            "canonical_unit_digest_checked_by_real_core_api": "unit_projection_digest",
+            "custody_transfer_exercised": false,
+            "first_rejection_boundary": first_rejection_boundary,
+            "http_transport_exercised": false,
+            "path": "mid::d5_store::validate_carry_pass",
+            "returned_view_type": "thalamus_core::d5_returned::ReturnedMessageViewV1"
+        }
+    })
+}
+
+fn assert_declared_carrier_relation(case: &CanonicalCarrierCase) {
+    let carrier = &case.owner_carrier;
+    let member = &case.member;
+    assert_eq!(carrier["input_class"], "CONSTRUCTED", "{}", case.id);
+    assert_eq!(
+        carrier["mid"], case.owner_record["locator"]["mid"],
+        "{} carrier names locator",
+        case.id
+    );
+    let carrier_ordinal = carrier["ordinal"].as_u64();
+    let member_ordinal = member["ordinal"].as_u64().expect("member ordinal");
+    let carrier_mid = carrier["mid"].as_str().expect("carrier mid");
+    let member_mid = member["identity"]["mid"].as_str().expect("member mid");
+    let carrier_role = carrier["role"].as_str().expect("carrier role");
+    let member_role = member["role"].as_str().expect("member role");
+    let synthetic = carrier["synthetic"].as_bool().expect("synthetic literal");
+
+    match carrier["source_relation"]
+        .as_str()
+        .expect("carrier source relation")
+    {
+        "same_message" => {
+            assert_eq!(carrier_mid, member_mid, "{}", case.id);
+            assert_eq!(carrier_role, member_role, "{}", case.id);
+            assert_eq!(carrier_ordinal, Some(member_ordinal), "{}", case.id);
+            assert!(!synthetic, "{}", case.id);
+        }
+        "same_source_reallocated" => {
+            assert_ne!(carrier_mid, member_mid, "{}", case.id);
+            assert_eq!(carrier_role, member_role, "{}", case.id);
+            assert_eq!(carrier_ordinal, Some(member_ordinal), "{}", case.id);
+            assert!(!synthetic, "{}", case.id);
+        }
+        "independent_source" => {
+            assert_ne!(carrier_mid, member_mid, "{}", case.id);
+            assert_ne!(carrier_ordinal, Some(member_ordinal), "{}", case.id);
+            assert!(!synthetic, "{}", case.id);
+            assert!(
+                carrier["carrier_note"]
+                    .as_str()
+                    .is_some_and(|note| !note.trim().is_empty()),
+                "{} independent source must be explained",
+                case.id
+            );
+        }
+        "synthetic_head" => {
+            assert_eq!(carrier_role, "user", "{}", case.id);
+            assert_eq!(carrier_ordinal, None, "{}", case.id);
+            assert!(synthetic, "{}", case.id);
+        }
+        relation => panic!("{} unknown source relation {relation}", case.id),
+    }
+}
+
+fn constructed_carrier_message(
+    case_id: &str,
+    carrier: &Value,
+    locator_index: u64,
+    owner_bytes: &[u8],
+    stats: &mut CarrierGenerationStats,
+) -> (ReturnedMessageViewV1, Value, Vec<u8>) {
+    let role = carrier["role"].as_str().expect("carrier role");
+    let mut blocks = Vec::new();
+    let mut records = Vec::new();
+    let mut canonical_bytes = None;
+    for index in 0..=locator_index {
+        let (purpose, payload_origin, input) = if index == locator_index {
+            (
+                "unit_projection_locator",
+                "owner_projection_bytes",
+                owner_bytes.to_vec(),
+            )
+        } else {
+            stats.explicit_padding_blocks += 1;
+            (
+                "dense_index_padding",
+                "thalamus_test_only_explicit_padding",
+                format!("{case_id}: explicit constructed padding block {index}\n").into_bytes(),
+            )
+        };
+        let normalized =
+            normalize_constructed_block(case_id, role, index, purpose, payload_origin, &input);
+        stats.constructed_block_inputs += 1;
+        if index == locator_index {
+            canonical_bytes = Some(normalized.returned.bytes.clone());
+        }
+        blocks.push(normalized.returned);
+        records.push(normalized.record);
+    }
+    let view = ReturnedMessageViewV1 {
+        harness_id: Some(
+            serde_json::from_value::<Mid>(carrier["mid"].clone()).expect("carrier mid value"),
+        ),
+        ordinal: serde_json::from_value(carrier["ordinal"].clone()).expect("carrier ordinal value"),
+        synthetic: carrier["synthetic"]
+            .as_bool()
+            .expect("carrier synthetic value"),
+        role: serde_json::from_value(carrier["role"].clone()).expect("carrier role value"),
+        blocks,
+    };
+    let record = json!({
+        "blocks": records,
+        "carrier_metadata": carrier,
+        "enumerated_position": null,
+        "view": returned_view_json(&view)
+    });
+    (
+        view,
+        record,
+        canonical_bytes.expect("locator block canonical bytes"),
+    )
+}
+
+fn constructed_present_member_message(
+    case: &CanonicalCarrierCase,
+    owner_bytes: &[u8],
+    stats: &mut CarrierGenerationStats,
+) -> (ReturnedMessageViewV1, Value) {
+    let member_index = case.member["identity"]["index"]
+        .as_u64()
+        .expect("member block index");
+    let role = case.member["role"].as_str().expect("member role");
+    let mut blocks = Vec::new();
+    let mut records = Vec::new();
+    for index in 0..=member_index {
+        let (purpose, payload_origin, input) = if index == member_index {
+            (
+                "present_member_coherence_witness",
+                "owner_projection_bytes_reused_as_explicit_constructed_input",
+                owner_bytes.to_vec(),
+            )
+        } else {
+            stats.explicit_padding_blocks += 1;
+            (
+                "dense_index_padding",
+                "thalamus_test_only_explicit_padding",
+                format!(
+                    "{}: explicit constructed present-member padding block {index}\n",
+                    case.id
+                )
+                .into_bytes(),
+            )
+        };
+        let normalized =
+            normalize_constructed_block(&case.id, role, index, purpose, payload_origin, &input);
+        stats.constructed_block_inputs += 1;
+        blocks.push(normalized.returned);
+        records.push(normalized.record);
+    }
+    let view = ReturnedMessageViewV1 {
+        harness_id: Some(
+            serde_json::from_value::<Mid>(case.member["identity"]["mid"].clone())
+                .expect("member mid value"),
+        ),
+        ordinal: Some(
+            case.member["ordinal"]
+                .as_u64()
+                .expect("member ordinal value"),
+        ),
+        synthetic: false,
+        role: serde_json::from_value(case.member["role"].clone()).expect("member role value"),
+        blocks,
+    };
+    let record = json!({
+        "blocks": records,
+        "carrier_metadata": {
+            "input_class": "CONSTRUCTED",
+            "mid": case.member["identity"]["mid"],
+            "ordinal": case.member["ordinal"],
+            "role": case.member["role"],
+            "source_relation": "present_member_coherence_witness",
+            "synthetic": false
+        },
+        "enumerated_position": null,
+        "view": returned_view_json(&view)
+    });
+    (view, record)
+}
+
+fn normalize_constructed_block(
+    case_id: &str,
+    role: &str,
+    index: u64,
+    purpose: &str,
+    payload_origin: &str,
+    input: &[u8],
+) -> ConstructedBlock {
+    let text = std::str::from_utf8(input)
+        .unwrap_or_else(|error| panic!("{case_id} block {index} input is not UTF-8: {error}"));
+    let encoded_text = serde_json::to_string(text).expect("encode constructed carrier text");
+    let provider_json = format!(r#"{{"type":"text","text":{encoded_text}}}"#);
+    let raw = RawValue::from_string(provider_json.clone()).expect("valid constructed text block");
+    let provider = normalize_provider_block(role, &raw)
+        .unwrap_or_else(|error| panic!("{case_id} block {index} normalize: {error}"));
+    let scalar = normalize_scalar_content(text);
+    assert_eq!(provider.kind, BlockKind::Text, "{case_id} block {index}");
+    assert_eq!(provider.kind, scalar.kind, "{case_id} block {index}");
+    assert_eq!(provider.bytes, scalar.bytes, "{case_id} block {index}");
+
+    ConstructedBlock {
+        returned: ReturnedBlockV1 {
+            index,
+            kind: provider.kind.clone(),
+            bytes: provider.bytes.clone(),
+        },
+        record: json!({
+            "index": index,
+            "input": {
+                "captured_traffic": false,
+                "classification": "CONSTRUCTED",
+                "payload_origin": payload_origin,
+                "provider_block_bytes_base64": base64(provider_json.as_bytes()),
+                "provider_block_utf8": provider_json,
+                "purpose": purpose,
+                "text_bytes_base64": base64(input),
+                "text_utf8": text
+            },
+            "normalization": {
+                "api": "normalize_provider_block",
+                "bytes_base64": base64(&provider.bytes),
+                "byte_len": provider.bytes.len(),
+                "cross_check_api": "normalize_scalar_content",
+                "kind": provider.kind,
+                "raw_untagged_sha256": sha256_hex(&provider.bytes),
+                "utf8": std::str::from_utf8(&provider.bytes)
+                    .expect("canonical carrier block is UTF-8")
+            }
+        }),
+    }
+}
+
+fn validate_canonical_unit_through_current_pass(
+    case: &CanonicalCarrierCase,
+    unit: &UnitRecordV1,
+    canonical_bytes: &[u8],
+    returned: &[ReturnedMessageViewV1],
+) -> Result<bool, D5StoreError> {
+    let (mut receipt, edge) = validation_receipt();
+    let predecessor_identity: BlockIdentity = serde_json::from_value(json!({
+        "index": case.member["identity"]["index"],
+        "mid": format!("constructed-source-{}", case.id),
+        "ordinal": case.member["ordinal"]
+    }))
+    .unwrap_or_else(|error| panic!("{} constructed predecessor identity: {error}", case.id));
+    let material_digest = domain_digest("mc.d5.block.served.v1", canonical_bytes);
+    let manifest: ManifestV1 = serde_json::from_value(json!({
+        "encoding_version": 1,
+        "messages": [{
+            "blocks": [{
+                "applied_unit": unit.unit,
+                "index": case.member["identity"]["index"],
+                "kind": "text",
+                "predecessor_identity": predecessor_identity,
+                "provenance": {
+                    "attempt_id": format!("constructed-carrier-{}", case.id),
+                    "kind": "native",
+                    "message_position": case.member["ordinal"],
+                    "predecessor_key": "canonical-carrier-bridge"
+                },
+                "served": {
+                    "len": canonical_bytes.len(),
+                    "sha256": material_digest
+                },
+                "source": {
+                    "len": canonical_bytes.len(),
+                    "sha256": domain_digest("mc.d5.block.source.v1", canonical_bytes)
+                },
+                "tool_links": []
+            }],
+            "native_mid": case.member["identity"]["mid"],
+            "native_position": case.member["ordinal"],
+            "ordinal": case.member["ordinal"],
+            "role": case.member["role"]
+        }],
+        "normalization_version": 1,
+        "schema_version": 1
+    }))
+    .unwrap_or_else(|error| panic!("{} construct validation manifest: {error}", case.id));
+    receipt.manifest = Some(manifest);
+    receipt
+        .refs
+        .as_mut()
+        .expect("validation refs")
+        .manifest_digest = manifest_digest(receipt.manifest.as_ref().expect("validation manifest"));
+    let refs = receipt.refs.as_ref().expect("validation refs");
+    let is_compartment = matches!(unit.kind, UnitKindV1::Compartment { .. });
+    let member_validation = if is_compartment {
+        CarryMemberValidationV1::Frozen {
+            served_sha256: material_digest,
+        }
+    } else {
+        CarryMemberValidationV1::Projected {
+            sha256: unit.sha256.clone(),
+            unit: unit.unit.clone(),
+            row_version: case.row_version,
+        }
+    };
+    let coverage_identity = is_compartment.then(|| predecessor_identity.clone());
+    let coverage_proof = if is_compartment {
+        vec![CoverageProofV1::RealCompartment {
+            covered: vec![predecessor_identity.clone()],
+            unit: unit.unit.clone(),
+        }]
+    } else {
+        vec![CoverageProofV1::ReceiptBacked {
+            covered: vec![predecessor_identity.clone()],
+        }]
+    };
+    let aggregate_digest = aggregate_projection_digest(
+        case.row_version,
+        &[AggregateUnit {
+            unit: unit.unit.as_str(),
+            kind: &unit.kind,
+            coverage: &unit.coverage,
+            bytes: canonical_bytes,
+        }],
+    );
+    let proof = CarryProjectionV1 {
+        schema_version: 1,
+        receipt_id: receipt.receipt_id.clone(),
+        archive_id: refs.archive_id.clone(),
+        manifest_digest: refs.manifest_digest.clone(),
+        row_version: case.row_version,
+        coverage_identity,
+        native_continuation_identity: edge.native_continuation_identity.clone(),
+        members: vec![CarryMemberV1 {
+            identity: predecessor_identity,
+            validation: member_validation,
+        }],
+        projection_digest: ProjectionDigestV1 {
+            sha256: aggregate_digest,
+            row_version: case.row_version,
+            units: vec![unit.clone()],
+        },
+        coverage_proof,
+    };
+    let connection = Connection::open_in_memory().expect("open carrier validation connection");
+    validate_carry_pass(
+        &connection,
+        &receipt,
+        &edge,
+        None,
+        &proof,
+        returned,
+        is_compartment.then_some(unit.coverage.end),
+    )
+}
+
+fn build_carrier_manifest(
+    carrier_bytes: &[u8],
+    stats: &CarrierGenerationStats,
+    provenance: (String, bool),
+) -> Value {
+    let readme =
+        std::fs::read(carrier_artifact_dir().join("README.md")).expect("read carrier README");
+    let historical_sources = [GENERATOR_SOURCE_PATH, D5_STORE_SOURCE_PATH].map(|path| {
+        let bytes = std::fs::read(repo_root().join(path))
+            .unwrap_or_else(|error| panic!("read historical source {path}: {error}"));
+        file_record(path, &bytes)
+    });
+    json!({
+        "artifacts": [
+            file_record("input-algebra.json", CARRIER_INPUT_BYTES),
+            file_record("canonical-carriers.json", carrier_bytes),
+            file_record("README.md", &readme)
+        ],
+        "historical_source_provenance": {
+            "classification": "historical_generation_provenance",
+            "default_check": "record schema only; no Git command or historical object access",
+            "explicit_audit_environment": CARRIER_AUDIT_ENV,
+            "files": historical_sources,
+            "source_byte_verification": "Generation and the explicit audit check these hashes against Git blobs at source_commit. The default conformance test does not claim to validate historical bytes.",
+            "source_commit": provenance.0,
+            "working_tree_modified_before_output": provenance.1
+        },
+        "independent_cross_check": {
+            "canonical_json_and_numeric_vectors": 31,
+            "decoded_boundary_vectors": 18,
+            "disagreements": [],
+            "path": "docs/contracts/d5-preservation/855193ccd/canonical-json-vectors-compact-v1.json",
+            "sha256": NORMALIZATION_FIXTURE_SHA256
+        },
+        "schema": "thalamus.d5.canonical-carrier-bridge-manifest.v1",
+        "source": {
+            "authorized_read_only_path": "/Users/sampleuser/.local/share/cortexkit/thalamus/verification/carrier-check-4c95d4/tests/fixtures/d5-specimen/d5-inherited-transfer-vectors-v1.json",
+            "copied_as": "input-algebra.json",
+            "copy_was_byte_exact": true,
+            "mc_commit": CARRIER_MC_SOURCE_COMMIT,
+            "sha256": CARRIER_INPUT_SHA256
+        },
+        "verification_scope": carrier_verification_scope(stats),
+        "verification_status": {
+            "custody_transfer_exercised": false,
+            "historical_source_audit_environment": CARRIER_AUDIT_ENV,
+            "historical_source_bytes_verified_by_default": false,
+            "http_transport_exercised": false,
+            "mc_runtime_dependency": false,
+            "no_production_behavior_api_or_schema_change": true,
+            "normal_test_requires_environment": false,
+            "normal_test_requires_git_history": false,
+            "output_requires_explicit_environment": CARRIER_OUTPUT_ENV,
+            "owner_transfer_predicate_exercised": false
+        }
+    })
+}
+
+fn carrier_verification_scope(stats: &CarrierGenerationStats) -> Value {
+    json!({
+        "canonical_unit_digests": stats.canonical_unit_digests,
+        "checked_owner_preimages": stats.checked_owner_preimages,
+        "constructed_block_inputs": stats.constructed_block_inputs,
+        "constructed_returned_messages": stats.constructed_returned_messages,
+        "explicit_padding_blocks": stats.explicit_padding_blocks,
+        "independent_normalization_vectors": {
+            "canonical_json_and_numeric": 31,
+            "decoded_boundary": 18
+        },
+        "owner_expected_literals": 16,
+        "returned_view_validations": stats.returned_view_validations,
+        "test": "d5_canonical_carrier_bridge_matches_checked_artifacts",
+        "unit_evidence_carriers": stats.unit_evidence_carriers,
+        "unit_locator_controls": stats.unit_locator_controls
+    })
+}
+
+fn validate_checked_carrier_manifest(
+    carrier_bytes: &[u8],
+    stats: &CarrierGenerationStats,
+) -> Value {
+    let path = carrier_artifact_dir().join("manifest.json");
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let manifest: Value = serde_json::from_slice(&bytes).expect("parse carrier bridge manifest");
+    assert_eq!(
+        manifest["schema"],
+        "thalamus.d5.canonical-carrier-bridge-manifest.v1"
+    );
+    assert_eq!(manifest["source"]["sha256"], CARRIER_INPUT_SHA256);
+    assert_eq!(manifest["source"]["mc_commit"], CARRIER_MC_SOURCE_COMMIT);
+    assert_eq!(manifest["source"]["copy_was_byte_exact"], true);
+    assert_eq!(
+        manifest["independent_cross_check"]["sha256"],
+        NORMALIZATION_FIXTURE_SHA256
+    );
+    assert_eq!(
+        manifest["independent_cross_check"]["disagreements"],
+        json!([])
+    );
+    validate_carrier_historical_source_record(&manifest);
+    assert_eq!(
+        manifest["verification_scope"],
+        carrier_verification_scope(stats)
+    );
+    assert_eq!(
+        manifest["verification_status"]["normal_test_requires_git_history"],
+        false
+    );
+    assert_eq!(
+        manifest["verification_status"]["historical_source_bytes_verified_by_default"],
+        false
+    );
+    assert_eq!(
+        manifest["verification_status"]["historical_source_audit_environment"],
+        CARRIER_AUDIT_ENV
+    );
+    assert_manifest_file(&manifest, "input-algebra.json", CARRIER_INPUT_BYTES);
+    assert_manifest_file(&manifest, "canonical-carriers.json", carrier_bytes);
+    let readme =
+        std::fs::read(carrier_artifact_dir().join("README.md")).expect("read carrier README");
+    assert_manifest_file(&manifest, "README.md", &readme);
+    manifest
+}
+
+fn validate_carrier_historical_source_record(manifest: &Value) {
+    let provenance = &manifest["historical_source_provenance"];
+    assert_eq!(
+        provenance["classification"],
+        "historical_generation_provenance"
+    );
+    assert_eq!(
+        provenance["default_check"],
+        "record schema only; no Git command or historical object access"
+    );
+    assert_eq!(provenance["explicit_audit_environment"], CARRIER_AUDIT_ENV);
+    assert_eq!(
+        provenance["source_byte_verification"],
+        "Generation and the explicit audit check these hashes against Git blobs at source_commit. The default conformance test does not claim to validate historical bytes."
+    );
+    assert_eq!(
+        provenance["working_tree_modified_before_output"], false,
+        "checked carrier artifacts must be generated from a clean committed source tree"
+    );
+    let source_commit = provenance["source_commit"]
+        .as_str()
+        .expect("carrier historical source commit");
+    assert!(
+        is_lower_hex(source_commit, 40),
+        "carrier historical source commit shape"
+    );
+    let files = provenance["files"]
+        .as_array()
+        .expect("carrier historical source files");
+    assert_eq!(files.len(), 2);
+    for expected_path in [GENERATOR_SOURCE_PATH, D5_STORE_SOURCE_PATH] {
+        let record = files
+            .iter()
+            .find(|record| record["path"] == expected_path)
+            .unwrap_or_else(|| panic!("carrier historical source record for {expected_path}"));
+        assert!(
+            record["byte_len"].as_u64().is_some_and(|length| length > 0),
+            "carrier historical {expected_path} byte length shape"
+        );
+        let sha256 = record["sha256"]
+            .as_str()
+            .unwrap_or_else(|| panic!("carrier historical {expected_path} hash string"));
+        assert!(
+            is_lower_hex(sha256, 64),
+            "carrier historical {expected_path} hash shape"
+        );
+    }
+}
+
+fn audit_carrier_historical_source_bytes(manifest: &Value) {
+    validate_carrier_historical_source_record(manifest);
+    let provenance = &manifest["historical_source_provenance"];
+    let source_commit = provenance["source_commit"]
+        .as_str()
+        .expect("carrier historical source commit");
+    let files = provenance["files"]
+        .as_array()
+        .expect("carrier historical source files");
+    for record in files {
+        let path = record["path"]
+            .as_str()
+            .expect("carrier historical source path");
+        let object = format!("{source_commit}:{path}");
+        let blob = Command::new("git")
+            .args(["show", object.as_str()])
+            .current_dir(repo_root())
+            .output()
+            .unwrap_or_else(|error| panic!("read carrier historical Git blob {object}: {error}"));
+        assert!(
+            blob.status.success(),
+            "carrier historical Git blob is unavailable: {object}"
+        );
+        assert_eq!(
+            record["byte_len"],
+            blob.stdout.len() as u64,
+            "carrier historical {path} byte length"
+        );
+        assert_eq!(
+            record["sha256"],
+            sha256_hex(&blob.stdout),
+            "carrier historical {path} hash"
+        );
+    }
+}
+
+fn carrier_artifact_dir() -> PathBuf {
+    repo_root().join("docs/contracts/d5-preservation/canonical-carrier-bridge")
 }
