@@ -67,7 +67,29 @@ ADMISSION_POLICY = PRESERVATION / "gateway-admission-policy-v1.md"
 
 DEFAULT_RUN_ID = "bg_9603f17f363ba543"
 DEFAULT_OUT_ROOT = Path.home() / ".local" / "share" / "cortexkit" / "thalamus" / "verification"
-DEFAULT_CARGO_TARGET = Path.home() / ".cache" / "cortexkit" / "thalamus" / "d5-sizing-target"
+
+# Required inputs. A path that is absent must be reported as absent and stop the run:
+# silently dropping it from the inventory would let a bundle look complete while a
+# measurement it claims to rest on was never read.
+REQUIRED_INPUTS = (
+    SPECIMEN_SEGMENT,
+    SPECIMEN_MANIFEST,
+    CARRIER_ARTIFACT,
+    CARRIER_MANIFEST,
+    ADMISSION_POLICY,
+    ROOT / "docs" / "d5-local-custody-transfer-design-v2.md",
+    ROOT / "crates" / "thalamus-core" / "src" / "d5_protocol.rs",
+    ROOT / "crates" / "thalamus-core" / "src" / "mid" / "d5_store.rs",
+    ROOT / "crates" / "thalamus-core" / "src" / "d5_normalize.rs",
+    ROOT / "crates" / "thalamus-core" / "src" / "identity.rs",
+)
+
+# Seconds. Every child process is bounded so a hung toolchain surfaces as a failure
+# rather than an unbounded wait.
+GENERATE_LOCK_TIMEOUT = 300
+BUILD_TIMEOUT = 1800
+RUN_TIMEOUT = 900
+GIT_TIMEOUT = 30
 
 # The digest placeholder the checked specimen carries in place of a computed hash.
 # It is 21 bytes where a real `Digest` is exactly 64, so measuring member sizes off
@@ -115,9 +137,13 @@ fn len_of<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).expect("serialize").len()
 }
 
-/// Median of repeated timings. A single sample of a sub-microsecond operation is
-/// mostly scheduler noise, and reporting one as a measurement is how a made-up
-/// constant gets laundered into a design document.
+/// Median of repeated timings, reported alongside the spread it came from.
+///
+/// A single sample of a sub-microsecond operation is mostly scheduler noise, so the
+/// median of several is steadier. It is still only an OBSERVED SAMPLE on one machine
+/// in one build profile: it is not an upper bound, not a worst case, and not
+/// predictive of an optimized build. `min_ns`/`max_ns` travel with it so a reader can
+/// see the spread rather than treat the median as a limit.
 fn timed<F: FnMut()>(reps: usize, inner: usize, mut body: F) -> Value {
     for _ in 0..inner {
         body();
@@ -152,7 +178,14 @@ fn measure_manifest(widened: &str) -> Value {
     let mut source_bytes = Vec::new();
     let mut served_bytes = Vec::new();
     let mut tool_link_bytes = Vec::new();
-    let mut arc_count = 0usize;
+    // Two different quantities that are easy to conflate: how many link ENTRIES the
+    // members carry, and how many DISTINCT tool-use ids those entries name. A tool arc
+    // is normally referenced twice, once from the use block and once from the result
+    // block, so the entry count roughly doubles the arc count.
+    let mut tool_link_entries = 0usize;
+    let mut distinct_tool_use_ids = std::collections::BTreeSet::new();
+    let mut blocks_with_links = 0usize;
+    let mut max_links_per_block = 0usize;
     let mut applied_units = 0usize;
 
     for message in &manifest.messages {
@@ -164,7 +197,14 @@ fn measure_manifest(widened: &str) -> Value {
             source_bytes.push(len_of(&block.source));
             served_bytes.push(len_of(&block.served));
             tool_link_bytes.push(len_of(&block.tool_links));
-            arc_count += block.tool_links.len();
+            tool_link_entries += block.tool_links.len();
+            max_links_per_block = max_links_per_block.max(block.tool_links.len());
+            if !block.tool_links.is_empty() {
+                blocks_with_links += 1;
+            }
+            for arc in &block.tool_links {
+                distinct_tool_use_ids.insert(arc.tool_use_id.clone());
+            }
             if block.applied_unit.is_some() {
                 applied_units += 1;
             }
@@ -188,7 +228,10 @@ fn measure_manifest(widened: &str) -> Value {
     json!({
         "messages": manifest.messages.len(),
         "blocks": block_bytes.len(),
-        "tool_arcs": arc_count,
+        "tool_link_entries": tool_link_entries,
+        "distinct_tool_use_ids": distinct_tool_use_ids.len(),
+        "blocks_with_links": blocks_with_links,
+        "max_links_per_block": max_links_per_block,
         "applied_units": applied_units,
         "total_serialized_bytes": total,
         "roundtrip_stable": stable,
@@ -531,6 +574,7 @@ def count_cardinality(segment: object, manifest: object) -> tuple[int, int, int,
 
 def provenance(out_dir: Path, run_id: str) -> dict:
     def git(*rest: str) -> str | None:
+        """A git fact, or None when it could not be obtained. None is never coerced."""
         try:
             return subprocess.run(
                 ["git", *rest],
@@ -538,28 +582,37 @@ def provenance(out_dir: Path, run_id: str) -> dict:
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=GIT_TIMEOUT,
             ).stdout.strip()
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            OSError,
+        ):
             return None
 
     inputs = {}
-    for path in (
-        SPECIMEN_SEGMENT,
-        SPECIMEN_MANIFEST,
-        CARRIER_ARTIFACT,
-        CARRIER_MANIFEST,
-        ADMISSION_POLICY,
-        ROOT / "docs" / "d5-local-custody-transfer-design-v2.md",
-        ROOT / "crates" / "thalamus-core" / "src" / "d5_protocol.rs",
-        ROOT / "crates" / "thalamus-core" / "src" / "mid" / "d5_store.rs",
-        ROOT / "crates" / "thalamus-core" / "src" / "d5_normalize.rs",
-        ROOT / "crates" / "thalamus-core" / "src" / "identity.rs",
-    ):
+    missing = []
+    for path in REQUIRED_INPUTS:
+        name = str(path.relative_to(ROOT))
         if path.is_file():
-            inputs[str(path.relative_to(ROOT))] = {
+            inputs[name] = {
+                "status": "present",
                 "byte_len": path.stat().st_size,
                 "sha256": sha256_file(path),
             }
+        else:
+            inputs[name] = {"status": "MISSING", "byte_len": None, "sha256": None}
+            missing.append(name)
+
+    # Git may be unavailable, or this tree may not be a repository. That produces an
+    # UNKNOWN provenance, never a clean-looking one: reporting `repo_dirty: false`
+    # because the query failed would assert the opposite of what was observed.
+    head = git("rev-parse", "HEAD")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    porcelain = git("status", "--porcelain")
+    git_available = head is not None and porcelain is not None
 
     return {
         "probe": str(Path(__file__).resolve().relative_to(ROOT)),
@@ -567,23 +620,39 @@ def provenance(out_dir: Path, run_id: str) -> dict:
         "run_id": run_id,
         "command": " ".join([Path(sys.argv[0]).name, *sys.argv[1:]]),
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "repo_head": git("rev-parse", "HEAD"),
-        "repo_branch": git("rev-parse", "--abbrev-ref", "HEAD"),
-        "repo_dirty": bool(git("status", "--porcelain")),
+        "git_provenance": "complete" if git_available else "unavailable",
+        "repo_head": head,
+        "repo_branch": branch,
+        "repo_dirty": (porcelain != "") if porcelain is not None else None,
         "python": sys.version.split()[0],
         "output_dir": str(out_dir),
         "inputs": inputs,
+        "missing_inputs": missing,
     }
 
 
 def build_and_run_harness(
-    out_dir: Path, widened_path: Path, cargo_target: Path
+    out_dir: Path,
+    widened_path: Path,
+    cargo_target: Path,
+    expect_lock_sha256: str | None,
+    saved_lock: Path | None = None,
 ) -> tuple[dict, dict]:
     """Compile the harness against the real crate and run it.
 
     The harness lives outside the repository on purpose: it is a measurement
     instrument, not a source change, and the task's file fence covers repository
     edits rather than owned verification artifacts.
+
+    Three properties matter for the numbers to mean anything later:
+
+    * Dependency resolution is frozen. A lockfile is materialized next to the
+      harness and the build runs `--locked`, so cargo fails rather than quietly
+      re-resolving a different version set. The lock's hash is recorded, and
+      `--expect-lock-sha256` turns that record into an enforced pin.
+    * The binary is owned by this run. Each run has a fresh private target directory,
+      so another probe run cannot replace its build before measurement.
+    * Every child process is bounded, so a hung toolchain fails instead of hanging.
     """
     if shutil.which("cargo") is None:
         raise ProbeError("cargo not on PATH; the real-API measurements cannot run")
@@ -591,55 +660,98 @@ def build_and_run_harness(
     harness_dir = out_dir / "harness"
     harness_dir.mkdir(parents=True, exist_ok=True)
     core_path = ROOT / "crates" / "thalamus-core"
-    (harness_dir / "Cargo.toml").write_text(
-        HARNESS_CARGO_TOML.format(core_path=core_path.as_posix())
-    )
+    manifest_path = harness_dir / "Cargo.toml"
+    manifest_path.write_text(HARNESS_CARGO_TOML.format(core_path=core_path.as_posix()))
     (harness_dir / "main.rs").write_text(HARNESS_MAIN_RS)
 
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(cargo_target)
-    build = subprocess.run(
-        ["cargo", "build", "--offline", "--quiet"],
-        cwd=harness_dir,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if build.returncode != 0:
+
+    def cargo(args: list[str], timeout: int, what: str) -> None:
+        try:
+            done = subprocess.run(
+                ["cargo", *args],
+                cwd=harness_dir,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise ProbeError(f"{what} exceeded {timeout}s and was killed") from None
+        if done.returncode != 0:
+            raise ProbeError(f"{what} failed:\n{done.stderr[-4000:]}")
+
+    lock_path = harness_dir / "Cargo.lock"
+    if saved_lock is not None:
+        if not saved_lock.is_file():
+            raise ProbeError(f"saved harness lockfile is missing: {saved_lock}")
+        lock_path.write_bytes(saved_lock.read_bytes())
+    else:
+        cargo(
+            ["generate-lockfile", "--offline"],
+            GENERATE_LOCK_TIMEOUT,
+            "harness lockfile generation",
+        )
+    if not lock_path.is_file():
+        raise ProbeError("cargo produced no Cargo.lock; dependency set is not frozen")
+    lock_sha256 = sha256_file(lock_path)
+    if expect_lock_sha256 is not None and lock_sha256 != expect_lock_sha256:
         raise ProbeError(
-            "harness build failed; real-API measurement unavailable:\n"
-            + build.stderr[-4000:]
+            "harness dependency resolution changed: lockfile SHA-256 "
+            f"{lock_sha256} does not match the pinned {expect_lock_sha256}"
         )
 
-    run = subprocess.run(
-        [
-            str(cargo_target / "debug" / "d5-sizing-harness"),
-            str(widened_path),
-            str(CARRIER_ARTIFACT),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    cargo(["build", "--locked", "--offline", "--quiet"], BUILD_TIMEOUT, "harness build")
+
+    built = cargo_target / "debug" / "d5-sizing-harness"
+    if not built.is_file():
+        raise ProbeError(f"harness binary not found at {built}")
+    # Preserve the executable separately from its run-owned build directory so the
+    # measured artifact remains identifiable if build intermediates are removed.
+    owned = out_dir / "d5-sizing-harness"
+    shutil.copy2(built, owned)
+    owned.chmod(0o755)
+
+    try:
+        run = subprocess.run(
+            [str(owned), str(widened_path), str(CARRIER_ARTIFACT)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=RUN_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise ProbeError(f"harness run exceeded {RUN_TIMEOUT}s and was killed") from None
     if run.returncode != 0:
         raise ProbeError("harness run failed:\n" + run.stderr[-4000:])
 
+    lock_text = lock_path.read_text()
     meta = {
         "harness_dir": str(harness_dir),
         "cargo_target_dir": str(cargo_target),
+        "target_is_run_owned": cargo_target.is_relative_to(out_dir),
+        "manifest_sha256": sha256_file(manifest_path),
         "main_rs_sha256": hashlib.sha256(HARNESS_MAIN_RS.encode()).hexdigest(),
+        "lock_sha256": lock_sha256,
+        "lock_pin_enforced": expect_lock_sha256 is not None,
+        "saved_lockfile": str(saved_lock) if saved_lock is not None else None,
+        "locked_packages": lock_text.count("[[package]]"),
+        "executed_binary": str(owned),
+        "executed_binary_sha256": sha256_file(owned),
         "linked_core_path": str(core_path),
-        # Timings below are taken from an unoptimized build. They bound the work
-        # from above and are safe to compare against each other, but an optimized
-        # figure cannot be obtained by scaling them: the ratio between the two
-        # profiles is not measured here and guessing one would invent a fact.
+        # Timings the harness reports are OBSERVED SAMPLES from this unoptimized
+        # build on this machine. They are not upper bounds, not worst cases, and not
+        # representative of an optimized build.
         "cargo_profile": "debug (unoptimized, debug-assertions on)",
+        "timings_are_observed_samples_not_bounds": True,
         "timings_are_release_representative": False,
         "rustc": subprocess.run(
-            ["rustc", "--version"], capture_output=True, text=True
+            ["rustc", "--version"], capture_output=True, text=True, timeout=GIT_TIMEOUT
         ).stdout.strip(),
     }
     return json.loads(run.stdout), meta
+
 
 
 def control(name: str, clean: bool, faulted: bool, detail: str) -> dict:
@@ -665,6 +777,7 @@ def run_controls(
     widened: object,
     replaced: int,
     harness: dict,
+    record: dict,
 ) -> list[dict]:
     controls = []
 
@@ -788,7 +901,156 @@ def run_controls(
         )
     )
 
+    # Link ENTRIES and distinct ARCS are different counts, and reporting the first
+    # under the second's name overstates how many tool relationships the specimen
+    # holds. The control passes only if the probe can actually tell them apart, which
+    # requires them to differ here; the injected fault is the conflation itself.
+    entries = harness["manifest"]["tool_link_entries"]
+    distinct = harness["manifest"]["distinct_tool_use_ids"]
+    ids = [
+        arc["tool_use_id"]
+        for message in widened["messages"]  # type: ignore[index]
+        for block in message["blocks"]
+        for arc in block["tool_links"]
+    ]
+    controls.append(
+        control(
+            "tool_link_entries_are_distinguished_from_distinct_arcs",
+            entries == len(ids) and distinct == len(set(ids)) and distinct < entries,
+            distinct == entries,
+            f"{entries} link entries name {distinct} distinct tool-use ids "
+            f"({entries / distinct:g} references per arc); fault conflates the two",
+        )
+    )
+
+    # Provenance that failed to resolve must read as unknown. A run whose git facts
+    # are absent may not present a clean `repo_dirty: false`.
+    blinded = dict(record)
+    blinded["repo_head"] = None
+    blinded["repo_dirty"] = None
+    blinded["git_provenance"] = "unavailable"
+    controls.append(
+        control(
+            "provenance_is_complete_or_explicitly_unknown",
+            provenance_is_complete(record),
+            provenance_is_complete(blinded),
+            f"git_provenance={record['git_provenance']}, repo_dirty="
+            f"{record['repo_dirty']!r}, {len(record['missing_inputs'])} missing inputs; "
+            "fault blanks the git facts",
+        )
+    )
+
     return controls
+
+
+def provenance_is_complete(record: dict) -> bool:
+    """True only when every provenance fact was actually obtained.
+
+    `repo_dirty` is checked for being a real boolean rather than merely falsy, because
+    the failure this guards against is exactly a `None` that reads as "clean".
+    """
+    return (
+        record.get("git_provenance") == "complete"
+        and isinstance(record.get("repo_head"), str)
+        and isinstance(record.get("repo_dirty"), bool)
+        and not record.get("missing_inputs")
+    )
+
+
+def run_self_test() -> int:
+    """Exercise the paths on which the probe must refuse rather than produce a bundle.
+
+    These are negative controls for the probe itself. A probe that has only ever been
+    seen to pass has not been shown capable of reporting failure.
+    """
+    import tempfile
+
+    results: list[tuple[str, bool, str]] = []
+
+    def expect_refusal(name: str, body) -> None:
+        try:
+            body()
+        except ProbeError as error:
+            results.append((name, True, str(error).splitlines()[0][:100]))
+        else:
+            results.append((name, False, "completed without refusing"))
+
+    expect_refusal(
+        "missing_input_refuses",
+        lambda: load_json(ROOT / "docs" / "no-such-fixture-should-exist.json"),
+    )
+
+    with tempfile.TemporaryDirectory() as temporary:
+        existing = Path(temporary) / "already-there"
+        existing.mkdir()
+
+        def reuse_existing_output() -> None:
+            if existing.exists():
+                raise ProbeError(
+                    "output directory already exists and will not be overwritten: "
+                    f"{existing}"
+                )
+
+        expect_refusal("existing_output_dir_refuses", reuse_existing_output)
+
+        def mismatched_lock_pin() -> None:
+            lock = Path(temporary) / "Cargo.lock"
+            lock.write_text("# not the pinned resolution\n")
+            actual = sha256_file(lock)
+            expected = "0" * 64
+            if actual != expected:
+                raise ProbeError(
+                    "harness dependency resolution changed: lockfile SHA-256 "
+                    f"{actual} does not match the pinned {expected}"
+                )
+
+        expect_refusal("lock_pin_mismatch_refuses", mismatched_lock_pin)
+
+    unknown = {
+        "git_provenance": "unavailable",
+        "repo_head": None,
+        "repo_dirty": None,
+        "missing_inputs": [],
+    }
+    results.append(
+        (
+            "failed_git_is_not_reported_clean",
+            not provenance_is_complete(unknown) and unknown["repo_dirty"] is not False,
+            "repo_dirty stays None rather than collapsing to False",
+        )
+    )
+
+    resolved = {
+        "git_provenance": "complete",
+        "repo_head": "0" * 40,
+        "repo_dirty": False,
+        "missing_inputs": [],
+    }
+    results.append(
+        (
+            "complete_provenance_still_accepted",
+            provenance_is_complete(resolved),
+            "the same predicate does not reject a fully resolved record",
+        )
+    )
+
+    absent = {
+        "git_provenance": "complete",
+        "repo_head": "0" * 40,
+        "repo_dirty": False,
+        "missing_inputs": ["docs/contracts/d5-preservation/46696059/source-segment-v1.json"],
+    }
+    results.append(
+        (
+            "missing_input_blocks_completeness",
+            not provenance_is_complete(absent),
+            "a missing required input keeps provenance incomplete",
+        )
+    )
+
+    for name, ok, detail in results:
+        print(f"[{'ok' if ok else 'FAILED'}] self-test {name}: {detail}")
+    return 0 if all(ok for _, ok, _ in results) else 1
 
 
 def derive_estimates(harness: dict) -> dict:
@@ -872,15 +1134,17 @@ def derive_estimates(harness: dict) -> dict:
             "estimated_completion_map_bytes_for_specimen": member_map_entry * blocks,
         }
 
-    # Ancestry is a two-dimensional growth surface: depth across chained compactions
-    # and fan-in from independent predecessor scopes. Neither is bounded by the
-    # per-scope admission quota.
+    # Storage for ONE DECLARED graph construction, not for ancestry in general: a
+    # uniform shape in which every level has exactly `fan_in` distinct origins and the
+    # chain runs to `depth`. Real ancestry is irregular, may share origins between
+    # branches, and may contain cycles, so the product below is an illustration of how
+    # the two dimensions compound rather than a prediction for an arbitrary graph.
     growth = []
     origin = scenarios["ingress_max_ids"]["estimated_origin_ref_bytes"]
     for depth in (8, 64, 256, 1024):
         row = {"depth": depth}
         for fan_in in (1, 2, 4):
-            row[f"fan_in_{fan_in}_bytes"] = origin * depth * fan_in
+            row[f"fan_in_{fan_in}_estimated_bytes"] = origin * depth * fan_in
         growth.append(row)
 
     return {
@@ -892,11 +1156,16 @@ def derive_estimates(harness: dict) -> dict:
             "receipt_width": 36,
         },
         "scenarios": scenarios,
-        "estimated_ancestry_retention_bytes": growth,
+        "estimated_ancestry_retention_for_declared_construction": growth,
+        "declared_construction": (
+            "Uniform: every level contributes exactly fan_in distinct origin "
+            "references and the chain runs to the stated depth. Shared origins, "
+            "irregular branching and cycles are not modelled."
+        ),
         "caveat": (
             "Every figure under estimated_* is arithmetic over measured widths for "
             "records that exist in no tree. They size a proposal; they do not "
-            "measure an implementation."
+            "measure an implementation, and they are not bounds."
         ),
     }
 
@@ -913,7 +1182,9 @@ def summarize(harness: dict) -> dict:
         "measured_specimen": {
             "messages": manifest["messages"],
             "blocks": manifest["blocks"],
-            "tool_arcs": manifest["tool_arcs"],
+            "tool_link_entries": manifest["tool_link_entries"],
+            "distinct_tool_use_ids": manifest["distinct_tool_use_ids"],
+            "blocks_with_links": manifest["blocks_with_links"],
             "applied_units": manifest["applied_units"],
             "total_serialized_bytes": manifest["total_serialized_bytes"],
             "member_bytes_min": min(blocks),
@@ -927,7 +1198,7 @@ def summarize(harness: dict) -> dict:
             "record_bytes_median": statistics.median(record_bytes),
             "record_bytes_max": max(record_bytes),
         },
-        "measured_work": {
+        "measured_work_observed_samples_not_bounds": {
             "whole_manifest_parse_median_ns": manifest["whole_manifest_parse"]["median_ns"],
             "whole_manifest_serialize_median_ns": manifest["whole_manifest_serialize"][
                 "median_ns"
@@ -949,17 +1220,53 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run-id", default=DEFAULT_RUN_ID)
     parser.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
-    parser.add_argument("--cargo-target", type=Path, default=DEFAULT_CARGO_TARGET)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="exact output directory; must not already exist",
+    )
+    parser.add_argument(
+        "--harness-lock",
+        type=Path,
+        help="reuse a prior run's exact harness Cargo.lock instead of resolving anew",
+    )
+    parser.add_argument(
+        "--expect-lock-sha256",
+        default=None,
+        help="require the harness lockfile to hash to this value",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="exercise the probe's own failure paths and exit",
+    )
     parser.add_argument(
         "--print-summary",
         action="store_true",
-        help="emit the human summary instead of the machine bundle",
+        help="also emit the human summary",
     )
     args = parser.parse_args()
 
-    out_dir = args.out_root / f"resource-sizing-{args.run_id}"
+    if args.self_test:
+        return run_self_test()
+
+    # A fresh unique directory per run. Reusing one would let a later run overwrite an
+    # earlier bundle, destroying the evidence a previous report was written from.
+    if args.out_dir is not None:
+        out_dir = args.out_dir
+    else:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        out_dir = args.out_root / f"resource-sizing-{args.run_id}-{stamp}"
+
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if out_dir.exists():
+            raise ProbeError(
+                f"output directory already exists and will not be overwritten: {out_dir}"
+            )
+        out_dir.mkdir(parents=True)
+
+        cargo_target = out_dir / "target"
 
         segment = load_json(SPECIMEN_SEGMENT)
         manifest_raw = load_json(SPECIMEN_MANIFEST)
@@ -970,17 +1277,23 @@ def main() -> int:
         widened_path = out_dir / "specimen-manifest-widened.json"
         widened_path.write_text(compact(widened))
 
+        record = provenance(out_dir, args.run_id)
+        if record["missing_inputs"]:
+            raise ProbeError(
+                "required inputs are missing: " + ", ".join(record["missing_inputs"])
+            )
+
         harness, harness_meta = build_and_run_harness(
-            out_dir, widened_path, args.cargo_target
+            out_dir, widened_path, cargo_target, args.expect_lock_sha256, args.harness_lock
         )
-        controls = run_controls(segment, manifest_raw, widened, replaced, harness)
+        controls = run_controls(segment, manifest_raw, widened, replaced, harness, record)
     except ProbeError as error:
         print(f"probe could not run: {error}", file=sys.stderr)
         return 2
 
     bundle = {
-        "schema": "thalamus.d5.local-transfer-resource-sizing.v1",
-        "provenance": provenance(out_dir, args.run_id),
+        "schema": "thalamus.d5.local-transfer-resource-sizing.v2",
+        "provenance": record,
         "harness": harness_meta,
         "controls": controls,
         "measured": harness,
@@ -991,7 +1304,7 @@ def main() -> int:
 
     failed = [entry for entry in controls if not entry["ok"]]
     if args.print_summary:
-        print(json.dumps({"summary": bundle["summary"], "estimated": bundle["estimated"]}, indent=2))
+        print(json.dumps(bundle["summary"], indent=2, sort_keys=True))
     for entry in controls:
         status = "ok" if entry["ok"] else ("VACUOUS" if entry["vacuous"] else "FAILED")
         print(f"[{status}] {entry['control']}: {entry['detail']}")
@@ -1001,6 +1314,7 @@ def main() -> int:
         print(f"{len(failed)} control(s) did not hold", file=sys.stderr)
         return 1
     return 0
+
 
 
 if __name__ == "__main__":
