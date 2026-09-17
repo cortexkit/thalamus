@@ -691,6 +691,7 @@ async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
+    let ordinary_deadline = crate::d5_admission::PreparationDeadline::start();
     let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
     let usage_exchange_id = usage_exchange_id(&state.capture, exchange_id, request_stamp.as_ref());
@@ -1215,7 +1216,10 @@ async fn forward(
                         });
                     }
 
-                    if let Some(runtime) = pipeline.d5_runtime() {
+                    if let Some(runtime) = pipeline
+                        .d5_runtime()
+                        .filter(|runtime| runtime.client().is_some())
+                    {
                         if let Some(failure) = plan.d5_failure {
                             return Ok(d5_refusal(failure));
                         }
@@ -1339,6 +1343,7 @@ async fn forward(
         d5_send_scope = Some(opened);
     }
     let mut normal_commit = None;
+    let mut no_client_check = None;
     if let Some(runtime) = pipeline.as_ref().and_then(|pipeline| pipeline.d5_runtime()) {
         if is_managed_conversation_turn || d5_send_scope.is_some() {
             let Some(key) = forward_plan
@@ -1405,17 +1410,7 @@ async fn forward(
                 };
                 normal_commit = Some((Arc::clone(runtime), prepared));
             } else {
-                let records = match runtime.owner_attempts(owner).await {
-                    Ok(records) => records,
-                    Err(_) => return Ok(d5_preservation_unavailable()),
-                };
-                if records.iter().any(|record| {
-                    record.sealed_receipt.is_some()
-                        || (record.outcome == crate::mid::d5_store::LocalAttemptOutcome::Unknown
-                            && record.admission_ticket.is_some())
-                }) {
-                    return Ok(d5_preservation_unavailable());
-                }
+                no_client_check = Some((Arc::clone(runtime), owner));
             }
         }
     }
@@ -1487,27 +1482,35 @@ async fn forward(
     // rewrite is not re-sent, so this always describes the bytes a later token estimate
     // is anchored on.
     let forwarded_bytes_len = forward_bytes.len() as u64;
-    let upstream_resp = match tokio::time::timeout(
-        timeout,
-        state.client.request(build_upstream(forward_bytes.clone())?),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            return Err(ForwardError::Upstream(format!(
-                "upstream request to {}: {e}",
-                state.upstream.host
-            )));
+    let upstream_request = build_upstream(forward_bytes.clone())?;
+    let no_client_permit = if let Some((runtime, owner)) = no_client_check {
+        match runtime
+            .final_no_client_check(owner, ordinary_deadline)
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(_) => return Ok(d5_preservation_unavailable()),
         }
-        Err(_) => {
-            return Err(ForwardError::Upstream(format!(
-                "upstream response headers timed out after {}s waiting on {}",
-                timeout.as_secs(),
-                state.upstream.host
-            )));
-        }
+    } else {
+        None
     };
+    let upstream_resp =
+        match tokio::time::timeout(timeout, state.client.request(upstream_request)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                return Err(ForwardError::Upstream(format!(
+                    "upstream request to {}: {e}",
+                    state.upstream.host
+                )));
+            }
+            Err(_) => {
+                return Err(ForwardError::Upstream(format!(
+                    "upstream response headers timed out after {}s waiting on {}",
+                    timeout.as_secs(),
+                    state.upstream.host
+                )));
+            }
+        };
 
     let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
@@ -1663,6 +1666,7 @@ async fn forward(
     );
 
     tee._d5_scope = d5_send_scope;
+    tee._no_client_permit = no_client_permit;
     let mut response = Response::builder().status(resp_parts.status);
     let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
     for (name, value) in resp_parts.headers.iter() {
@@ -2004,6 +2008,7 @@ type ReduceRecord = (Arc<dyn ReduceSink>, Arc<ReduceStats>, String, String);
 pub struct TeeBody<B = Incoming> {
     /// Retain exact D5 ingress ownership through response completion or cancellation.
     _d5_scope: Option<crate::d5_admission::OpenedScope>,
+    _no_client_permit: Option<Arc<crate::d5_admission::ScopePermit>>,
     upstream: B,
     /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
     /// for disk capture and complete response-tool interception, never for delivery.
@@ -2115,6 +2120,7 @@ impl<B> TeeBody<B> {
             .map(|_| EncodedUsageStream::new(Self::content_encoding_from(&resp_headers)));
         Self {
             _d5_scope: None,
+            _no_client_permit: None,
             upstream,
             accumulated: Vec::new(),
             body_len: 0,

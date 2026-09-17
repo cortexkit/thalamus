@@ -409,7 +409,19 @@ mod carry_http {
         p::AttemptKey,
         p::CarryProjectionV1,
     ) {
-        let (directory, db) = database();
+        seed_database(observer, database())
+    }
+
+    fn seed_database(
+        observer: bool,
+        database: (tempfile::TempDir, Arc<thalamus_core::MidStore>),
+    ) -> (
+        tempfile::TempDir,
+        Arc<thalamus_core::MidStore>,
+        p::AttemptKey,
+        p::CarryProjectionV1,
+    ) {
+        let (directory, db) = database;
         let key = p::AttemptKey {
             predecessor_key: p::SessionKey::new("http-predecessor").unwrap(),
             agent: p::AgentId::new("parent").unwrap(),
@@ -602,10 +614,12 @@ mod carry_http {
                 ordinal: 1,
             },
         };
+        save_fixture_request(&db, &key, &edge);
         store::record_redeem_result(
             &db,
             &key,
             &p::RedeemResult::Redeemed {
+                lineage_adopted_from: None,
                 receipt_id: receipt.receipt_id.clone(),
                 edge: Box::new(edge.clone()),
                 existing: false,
@@ -615,6 +629,33 @@ mod carry_http {
         .unwrap();
         let proof: p::CarryProjectionV1 = serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":RECEIPT,"archive_id":"88".repeat(32),"manifest_digest":MANIFEST,"row_version":7,"coverage_identity":null,"native_continuation_identity":edge.native_continuation_identity,"members":[{"identity":{"mid":"ccm-0","index":0,"ordinal":0},"validation":{"kind":"frozen","served_sha256":SERVED}}],"projection_digest":{"sha256":PROJECTION,"row_version":7,"units":[]},"coverage_proof":[{"kind":"receipt_backed","covered":[{"mid":"ccm-0","index":0,"ordinal":0}]}]})).unwrap();
         (directory, db, key, proof)
+    }
+
+    fn save_fixture_request(
+        db: &thalamus_core::MidStore,
+        key: &p::AttemptKey,
+        edge: &p::LineageEdge,
+    ) {
+        let body = serde_json::json!({"messages":[{"role":"user","content":format!("<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:{}:{}\n</summary>", edge.continuation_identity.receipt_id, edge.continuation_identity.recognition_token)}]});
+        let scan = thalamus_core::d5_recognition::scan_receipt_markers(
+            body["messages"].as_array().unwrap(),
+            &[thalamus_core::AssignedMid {
+                mid: edge.native_continuation_identity.mid.to_string(),
+                ordinal: edge.native_continuation_identity.ordinal,
+            }],
+        );
+        let request = p::RedeemRequest {
+            predecessor_key: key.predecessor_key.clone(),
+            agent: key.agent.clone(),
+            incarnation: key.incarnation,
+            observation: scan.into_observation(true, None),
+            candidate: Some(p::SuccessorCandidate {
+                successor_key: edge.successor_key.clone(),
+                continuation_identity: edge.continuation_identity.clone(),
+                native_continuation_identity: edge.native_continuation_identity.clone(),
+            }),
+        };
+        thalamus_core::d5_local_transfer::record_redeem_request(db, key, &request).unwrap();
     }
 
     fn second_receipt(db: &thalamus_core::MidStore, original: &p::AttemptKey) -> p::AttemptKey {
@@ -752,10 +793,12 @@ mod carry_http {
                 ordinal: 1,
             },
         };
+        save_fixture_request(db, &attempt.key, &edge);
         store::record_redeem_result(
             db,
             &attempt.key,
             &p::RedeemResult::Redeemed {
+                lineage_adopted_from: None,
                 receipt_id: receipt.receipt_id,
                 edge: Box::new(edge),
                 existing: false,
@@ -1126,6 +1169,105 @@ mod carry_http {
             vec![body.clone(), body]
         );
         assert_eq!(peer.checks.load(Ordering::SeqCst), 0);
+    }
+
+    struct NoClientBarrier {
+        db: Arc<thalamus_core::MidStore>,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        resume: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        projection: NormalProjection,
+    }
+    #[async_trait::async_trait]
+    impl Transform for NoClientBarrier {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            store::require_no_client_custody(
+                &self.db,
+                &p::SessionKey::new("http-successor").unwrap(),
+                &p::AgentId::new("parent").unwrap(),
+            )
+            .unwrap();
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let resume = self.resume.lock().unwrap().take().unwrap();
+            resume.await.unwrap();
+            self.projection.apply(input).await
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_no_client_final_recheck_observes_redemption_after_preliminary_none() {
+        let (directory, db) = database();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: None,
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline = TransformPipeline::new(Box::new(NoClientBarrier {
+            db: Arc::clone(&db),
+            entered: Mutex::new(Some(entered_tx)),
+            resume: Mutex::new(Some(resume_rx)),
+            projection: NormalProjection(Default::default()),
+        }))
+        .with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        let body = input();
+        let mut request = Box::pin(harness.send(&body, &[]));
+        tokio::select! { result = &mut request => panic!("request completed before scheduled publication: {}", result.0), result = entered_rx => result.unwrap() }
+        let (_directory, _, key, _) = seed_database(false, (directory, Arc::clone(&db)));
+        let before = store::load_attempt_by_key(&db, &key).unwrap();
+        resume_tx.send(()).unwrap();
+        let response = request.await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+        assert_eq!(store::load_attempt_by_key(&db, &key).unwrap(), before);
+        assert!(store::load_accepted_carry(&db, &key).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn d5_no_client_final_snapshot_refuses_incoming_or_corrupt_custody() {
+        for mode in ["empty", "incoming", "corrupt"] {
+            let (_directory, db) = if mode == "incoming" {
+                let (directory, db, key, _) = seed();
+                assert!(
+                    store::require_no_client_custody(&db, &key.predecessor_key, &key.agent)
+                        .is_err()
+                );
+                (directory, db)
+            } else {
+                database()
+            };
+            let runtime = Arc::new(D5Runtime::new(D5Config {
+                profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                store: Arc::clone(&db),
+                client: None,
+                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+            }));
+            let pipeline = TransformPipeline::new(Box::new(NormalProjection(Default::default())))
+                .with_d5(runtime);
+            let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+            if mode == "corrupt" {
+                db.shared_store()
+                    .with_conn_fenced(|conn| conn.execute_batch("DROP TABLE d5_attempts"))
+                    .unwrap();
+            }
+            let body = input();
+            let response = harness.send(&body, &[]).await;
+            if mode == "empty" {
+                assert_eq!(response.0, StatusCode::CREATED);
+                assert_eq!(harness.upstream_bodies.lock().unwrap().as_slice(), &[body]);
+            } else {
+                assert_unavailable(response.0, &response.1, &response.2);
+                assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2234,6 +2376,7 @@ mod preparation_http {
                 return Err(p::D5ClientError::Timeout);
             }
             Ok(p::RedeemResult::Redeemed {
+                lineage_adopted_from: None,
                 receipt_id: receipt.receipt_id,
                 edge: Box::new(edge),
                 existing,

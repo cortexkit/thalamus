@@ -788,6 +788,50 @@ pub fn load_owner_recovery_attempts(
         .collect()
 }
 
+/// Final read-only decision for the explicitly uninstalled-client baseline.
+/// Both directions are read under one lease: no preliminary empty lookup may
+/// conceal incoming custody or an original attempt retained across incarnations.
+/// This is not D5 send authority or evidence of physical non-delivery.
+pub fn require_no_client_custody(
+    store: &MidStore,
+    owner: &crate::d5_protocol::SessionKey,
+    agent: &crate::d5_protocol::AgentId,
+) -> Result<(), D5StoreError> {
+    with_domain_txn(store, |conn| {
+        let mut statement = conn.prepare("SELECT incarnation,attempt_id,material_json FROM d5_attempts WHERE predecessor_key=?1 AND agent=?2 ORDER BY incarnation,attempt_id")?;
+        let rows = statement
+            .query_map(params![owner, agent], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (incarnation, attempt_id, material_json) in rows {
+            let key = AttemptKey {
+                predecessor_key: owner.clone(),
+                agent: agent.clone(),
+                incarnation: i64_to_u64(incarnation)?,
+                attempt_id: AttemptId::new(attempt_id)
+                    .map_err(|error| D5StoreError::InvalidInput(error.to_string()))?,
+                material_fingerprint: serde_json::from_str(&material_json)?,
+            };
+            let record = load_attempt_on(conn, &key)?.ok_or(D5StoreError::Unknown)?;
+            if record.sealed_receipt.is_some()
+                || (record.outcome == LocalAttemptOutcome::Unknown
+                    && record.admission_ticket.is_some())
+            {
+                return Err(D5StoreError::Unknown);
+            }
+        }
+        match crate::d5_local_transfer::requirements_on(conn, owner, agent)? {
+            crate::d5_local_transfer::CustodyRequirements::None => Ok(()),
+            _ => Err(D5StoreError::Unknown),
+        }
+    })
+}
+
 /// Find every retained original attempt whose durable redeemed edge targets this
 /// successor and agent. This includes aliases and discharged records: callers
 /// must inspect the original obligation, not infer one from the result count.

@@ -952,11 +952,27 @@ impl D5Runtime {
             };
             let may_have_replied = record.may_have_replied;
             let mut winner_key = record.key.clone(); winner_key.attempt_id = receipt.attempt_id.clone();
-            let expected = candidate.clone();
-            let result = self.config.client.as_ref().ok_or(RuntimeError::Unavailable("redeem client absent"))?.redeem(p::RedeemRequest {
+            let actual = p::RedeemRequest {
                 predecessor_key: prior.owner.predecessor_key, agent: prior.owner.agent, incarnation: opened.scope.incarnation,
                 observation: scan.into_observation(may_have_replied, None), candidate,
-            }).await.map_err(RuntimeError::Client)?;
+            };
+            let lookup = winner_key.clone();
+            let saved = self.durable(Arc::clone(&opened._permit), move |db| crate::d5_local_transfer::load_redeem_request(db, &lookup)).await?;
+            let request = if let Some((winner, saved)) = saved {
+                if saved.candidate.as_ref().is_none_or(|candidate| candidate.successor_key != current) {
+                    return Err(RuntimeError::Unavailable("saved redemption targets a different native successor"));
+                }
+                winner_key = winner;
+                saved
+            } else {
+                if actual.candidate.is_some() {
+                    let key = winner_key.clone(); let request = actual.clone();
+                    self.durable(Arc::clone(&opened._permit), move |db| crate::d5_local_transfer::record_redeem_request(db, &key, &request)).await?;
+                }
+                actual
+            };
+            let expected = request.candidate.clone();
+            let result = self.config.client.as_ref().ok_or(RuntimeError::Unavailable("redeem client absent"))?.redeem(request).await.map_err(RuntimeError::Client)?;
             if let p::RedeemResult::Redeemed { receipt_id, edge, .. } = &result {
                 let candidate = expected.ok_or(RuntimeError::Unavailable("MC redeemed without a bound observed candidate"))?;
                 if *receipt_id != receipt.receipt_id || edge.successor_key != candidate.successor_key || edge.native_continuation_identity != candidate.native_continuation_identity || edge.continuation_identity != candidate.continuation_identity {
@@ -1495,20 +1511,10 @@ impl D5Runtime {
         })
     }
 
-    /// Open first, discover across incarnations, and reconcile original bound
-    /// tickets before publishing fresh scope facts to the request. No boot sweep
-    /// or age-based disposal of unvisited attempts occurs here.
-    pub async fn open_and_reconcile(
+    async fn acquire_owner(
         &self,
-        request: crate::d5_protocol::ScopeRequest,
-    ) -> Result<OpenedScope, RuntimeError> {
-        use crate::d5_protocol::{ResolveRequest, ResolveResult, ScopeResult};
-        use crate::mid::d5_store::{self as store, AttemptScope, LocalAttemptOutcome};
-        let client = self
-            .config
-            .client
-            .as_ref()
-            .ok_or(RuntimeError::Unavailable("lineage client is not installed"))?;
+        request: &crate::d5_protocol::ScopeRequest,
+    ) -> Result<Arc<ScopePermit>, RuntimeError> {
         let owner = (
             request.predecessor_key.to_string(),
             request.agent.to_string(),
@@ -1524,11 +1530,59 @@ impl D5Runtime {
                 ScopeAdmissionGate { inner: gate }
             } else {
                 let gate = ScopeAdmissionGate::default();
-                registry.insert(owner.clone(), Arc::downgrade(&gate.inner));
+                registry.insert(owner, Arc::downgrade(&gate.inner));
                 gate
             }
         };
-        let permit = Arc::new(gate.acquire().await.map_err(RuntimeError::Admission)?);
+        Ok(Arc::new(
+            gate.acquire().await.map_err(RuntimeError::Admission)?,
+        ))
+    }
+
+    /// Outside D5 only: an explicitly absent client cannot authorize preservation.
+    /// The final read shares one leased snapshot and submitted-job owner lifetime.
+    pub async fn final_no_client_check(
+        &self,
+        request: crate::d5_protocol::ScopeRequest,
+        deadline: PreparationDeadline,
+    ) -> Result<Arc<ScopePermit>, RuntimeError> {
+        if self.client().is_some() {
+            return Err(RuntimeError::Unavailable(
+                "installed client cannot use the no-client baseline",
+            ));
+        }
+        deadline
+            .wait(async {
+                let permit = self.acquire_owner(&request).await?;
+                self.durable(Arc::clone(&permit), move |db| {
+                    crate::mid::d5_store::require_no_client_custody(
+                        db,
+                        &request.predecessor_key,
+                        &request.agent,
+                    )
+                })
+                .await?;
+                Ok(permit)
+            })
+            .await
+            .map_err(RuntimeError::Client)?
+    }
+
+    /// Open first, discover across incarnations, and reconcile original bound
+    /// tickets before publishing fresh scope facts to the request. No boot sweep
+    /// or age-based disposal of unvisited attempts occurs here.
+    pub async fn open_and_reconcile(
+        &self,
+        request: crate::d5_protocol::ScopeRequest,
+    ) -> Result<OpenedScope, RuntimeError> {
+        use crate::d5_protocol::{ResolveRequest, ResolveResult, ScopeResult};
+        use crate::mid::d5_store::{self as store, AttemptScope, LocalAttemptOutcome};
+        let client = self
+            .config
+            .client
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable("lineage client is not installed"))?;
+        let permit = self.acquire_owner(&request).await?;
         let opened = client
             .scope_open(request.clone())
             .await
