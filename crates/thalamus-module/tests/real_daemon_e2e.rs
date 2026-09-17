@@ -118,6 +118,7 @@ fn build_ck_subc() -> PathBuf {
         .current_dir(&root)
         .args([
             "build",
+            "--locked",
             "--bin",
             "ck-subc",
             "--message-format=json-render-diagnostics",

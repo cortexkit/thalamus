@@ -31,8 +31,9 @@ impl D5Client {
     async fn exchange(&self, request: LineageRequest) -> Result<LineageResponse, D5ClientError> {
         let body = encode(&request)?;
         let options = CallOptions {
-            // The core owns the operation deadline and cancels this future when it
-            // expires. Do not introduce a shorter transport budget or restart it.
+            // D5Runtime's preparation deadline cancels the entire exchange,
+            // including route opening. SDK route-open retries precede application
+            // dispatch; request() never resends a lineage operation after error.
             timeout: Duration::from_secs(120),
             ..CallOptions::default()
         };
