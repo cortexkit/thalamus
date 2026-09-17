@@ -4123,9 +4123,9 @@ pub(crate) fn validate_carry_pass(
                         {
                             return Err(mismatch);
                         }
-                        let mut statement = conn.prepare("SELECT sealed_receipt_json,redeemed_edge_json FROM d5_allocations WHERE redeemed_edge_json IS NOT NULL")?;
+                        let mut statement = conn.prepare("SELECT sealed_receipt_json,redeemed_edge_json FROM d5_allocations WHERE receipt_id=?1 AND redeemed_edge_json IS NOT NULL")?;
                         let candidates = statement
-                            .query_map([], |row| {
+                            .query_map([transferee_receipt_id.as_str()], |row| {
                                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5435,6 +5435,16 @@ mod custody_transfer_tests {
         sealed.predecessor_key = admitted.key.predecessor_key.clone();
         sealed.owner_key = admitted.key.predecessor_key.clone();
         sealed.incarnation = admitted.key.incarnation;
+        let winner_ingress = load_ingress_ownership(store, &AttemptScope::from_key(&admitted.key))
+            .unwrap()
+            .unwrap();
+        sealed.ingress = crate::d5_protocol::IngressEvidence {
+            boot_id: crate::d5_protocol::BootId::new(winner_ingress.boot_id).unwrap(),
+            watermark: winner_ingress.watermark,
+            sequence_seen: winner_ingress.sequence_seen,
+            ownership_id: crate::d5_protocol::OwnershipId::new(winner_ingress.ownership_id)
+                .unwrap(),
+        };
         sealed.recognition_token = RecognitionToken::new(if setup.inherited.is_some() {
             "baisem2ekvthpcezvk5q"
         } else {

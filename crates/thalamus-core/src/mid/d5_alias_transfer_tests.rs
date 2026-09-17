@@ -60,5 +60,53 @@ fn either_winning_alias_has_one_saved_request_and_one_pending_obligation() {
             load_redeem_request(&reopened, &a.key).unwrap(),
             load_redeem_request(&reopened, &b.key).unwrap()
         );
+        let proof = super::final_audit_tests::frozen_proof(&receipt, &edge, 1);
+        let returned = super::final_audit_tests::returned_messages(&receipt)
+            .into_iter()
+            .map(|message| crate::d5_returned::ReturnedMessageViewV1 {
+                harness_id: Some(message.mid),
+                ordinal: Some(message.ordinal),
+                synthetic: false,
+                role: message.role,
+                blocks: message
+                    .blocks
+                    .into_iter()
+                    .map(|block| crate::d5_returned::ReturnedBlockV1 {
+                        index: block.index,
+                        kind: block.kind,
+                        bytes: block.bytes,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let bytes = bytes::Bytes::from(serde_json::to_vec(&returned).unwrap());
+        let pass = crate::d5_local_transfer::prevalidate_pass(
+            &reopened,
+            b.key.clone(),
+            proof,
+            returned,
+            None,
+            &bytes,
+            1_048_576,
+        )
+        .unwrap();
+        let boot =
+            super::local_authorization_tests::register(&reopened, edge.successor_key.as_str());
+        let (body, _, _) = super::local_authorization_tests::body(
+            &reopened,
+            &boot,
+            edge.successor_key.as_str(),
+            bytes,
+        );
+        let prepared = super::local_authorization_tests::prepare(
+            body,
+            4,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        assert!(matches!(
+            crate::d5_authorization::authorize_normal_send(&reopened, &boot, prepared, Some(pass))
+                .unwrap(),
+            crate::d5_authorization::AuthorizationResult::Authorized(_)
+        ));
     }
 }

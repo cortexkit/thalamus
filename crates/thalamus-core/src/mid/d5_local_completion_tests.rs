@@ -1302,3 +1302,81 @@ fn sealing_and_releasing_r2_do_not_transfer_r1_or_publish_an_edge() {
             .is_empty()
     );
 }
+
+#[test]
+fn seeded_cycle_cannot_authorize_again_at_the_redeemed_original_scope() {
+    use crate::d5_authorization::{
+        authorize_normal_send, register_owner_boot, LeaseBootRegistration,
+    };
+    let fixture = transfer_fixture(2);
+    complete_fixture(&fixture);
+    // R47 forbids this closing edge remotely. Retain the contradictory positive
+    // as imported-state coverage and prove it cannot reopen ordinary authority.
+    let closing = hold_receipt(
+        &fixture.store,
+        ReceiptSetup {
+            predecessor: "descendant",
+            successor: "p",
+            attempt_id: "closing-cycle",
+            receipt_id: "6f5c2d7e-1234-4abc-8def-0123456789ab",
+            inherited: Some((&fixture.target, 2)),
+        },
+    );
+    seed_recorded_projection(&fixture.store, &closing);
+    let proof = load_accepted_carry(&fixture.store, &closing.key)
+        .unwrap()
+        .unwrap()
+        .proof;
+    let returned = observed(&closing);
+    let bytes = bytes::Bytes::from(serde_json::to_vec(&returned).unwrap());
+    let pass = crate::d5_local_transfer::prevalidate_pass(
+        &fixture.store,
+        closing.key.clone(),
+        proof,
+        returned,
+        None,
+        &bytes,
+        1_048_576,
+    )
+    .unwrap();
+    let registration = LeaseBootRegistration::new(
+        &fixture.store,
+        super::local_authorization_tests::allocator(),
+    )
+    .unwrap();
+    let boot = register_owner_boot(
+        &fixture.store,
+        AttemptScope::from_key(&fixture.origin.key),
+        &registration,
+    )
+    .unwrap();
+    let (body, _, _) = super::local_authorization_tests::body_for_incarnation(
+        &fixture.store,
+        &boot,
+        "p",
+        bytes,
+        1,
+        6,
+    );
+    let prepared = super::local_authorization_tests::prepare(
+        body,
+        6,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    let before = super::local_transfer_tests::database(&fixture.store);
+    assert!(matches!(
+        authorize_normal_send(&fixture.store, &boot, prepared, Some(pass)),
+        Err(D5StoreError::NewerUnusable)
+    ));
+    assert_eq!(
+        super::local_transfer_tests::database(&fixture.store),
+        before
+    );
+    assert_eq!(
+        load_attempt_by_key(&fixture.store, &closing.key)
+            .unwrap()
+            .unwrap()
+            .redeemed_edge,
+        Some(closing.edge)
+    );
+}

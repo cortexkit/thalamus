@@ -147,6 +147,7 @@ pub fn validate_body(
     envelope_hash.update((tag.len() as u32).to_be_bytes());
     envelope_hash.update(tag.as_bytes());
     envelope_hash.update(1_u32.to_be_bytes());
+    envelope_hash.update((bytes.len() as u64).to_be_bytes());
     envelope_hash.update(bytes);
     let envelope_digest = Digest::from_hash(&envelope_hash.finalize());
     if estimate.schema_version != 1
@@ -190,7 +191,8 @@ pub fn validate_body(
         ReserveAccounting::OnceCarved => estimate.x,
         ReserveAccounting::NoneDeclared => hard,
     };
-    if hard > estimate.geometry_wire.usable_hard
+    if reserve.tokens > estimate.soft_bounded
+        || hard > estimate.geometry_wire.usable_hard
         || soft > estimate.soft_bounded
         || estimate.fit != CapacityFit::Fits
     {
@@ -229,6 +231,7 @@ pub struct OwnerBootBinding {
     scope: AttemptScope,
     owner_epoch: u64,
     envelope_epoch: u64,
+    ingress_causal_base: u64,
     process_id: &'static str,
 }
 
@@ -242,7 +245,7 @@ pub fn register_owner_boot(
         return Err(D5StoreError::Unknown);
     }
     let boot = registration.allocator.boot_id();
-    let (owner_epoch, envelope_epoch) = with_domain_txn(store, |conn| {
+    let (owner_epoch, envelope_epoch, ingress_causal_base) = with_domain_txn(store, |conn| {
         let old: Option<(String, String, u64)> = conn.query_row("SELECT active_boot_id,active_process_id,owner_boot_epoch FROM d5_ordinary_heads WHERE predecessor_key=?1 AND agent=?2", params![scope.predecessor_key, scope.agent], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
         let epoch = match old {
             Some((old, process, epoch))
@@ -263,7 +266,7 @@ pub fn register_owner_boot(
         };
         conn.execute("INSERT INTO d5_ordinary_heads(predecessor_key,agent,active_boot_id,owner_boot_epoch,retired_uncertainty,active_process_id) VALUES(?1,?2,?3,?4,1,?5) ON CONFLICT(predecessor_key,agent) DO UPDATE SET active_boot_id=excluded.active_boot_id,owner_boot_epoch=excluded.owner_boot_epoch,active_process_id=excluded.active_process_id", params![scope.predecessor_key,scope.agent,boot.as_ref(),epoch,registration.process_id])?;
         let envelope = register_ingress_boot_on(conn, &scope, &boot)?;
-        Ok((epoch, envelope.boot_epoch))
+        Ok((epoch, envelope.boot_epoch, envelope.durable_watermark))
     })?;
     Ok(OwnerBootBinding {
         store: store.shared_store(),
@@ -271,6 +274,7 @@ pub fn register_owner_boot(
         scope,
         owner_epoch,
         envelope_epoch,
+        ingress_causal_base,
         process_id: registration.process_id,
     })
 }
@@ -278,6 +282,11 @@ pub fn register_owner_boot(
 impl OwnerBootBinding {
     pub fn envelope_epoch(&self) -> u64 {
         self.envelope_epoch
+    }
+
+    /// Captured setup watermark for the existing per-request ingress ownership record.
+    pub fn ingress_causal_base(&self) -> u64 {
+        self.ingress_causal_base
     }
 }
 
@@ -313,11 +322,24 @@ pub fn authorization_attribution(
     agent: &AgentId,
 ) -> Result<AuthorizationAttribution, D5StoreError> {
     with_domain_txn(store, |conn| {
-        let json: Option<Option<String>> = conn.query_row("SELECT current_binding FROM d5_ordinary_heads WHERE predecessor_key=?1 AND agent=?2", params![predecessor,agent], |row| row.get(0)).optional()?;
-        Ok(match json.flatten() {
-            Some(json) => AuthorizationAttribution::Current(Box::new(serde_json::from_str(&json)?)),
-            None => AuthorizationAttribution::RetiredOrUnknown,
-        })
+        let row: Option<(Option<String>, Option<u64>, Option<u64>)> = conn.query_row(
+            "SELECT current_binding,last_epoch,last_sequence FROM d5_ordinary_heads WHERE predecessor_key=?1 AND agent=?2",
+            params![predecessor,agent], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+        match row {
+            Some((Some(json), Some(epoch), Some(sequence))) => {
+                let binding: ExactAuthorization = serde_json::from_str(&json)?;
+                if &binding.predecessor_key != predecessor
+                    || &binding.agent != agent
+                    || binding.owner_epoch != epoch
+                    || binding.request_sequence != sequence
+                {
+                    return Err(D5StoreError::Unknown);
+                }
+                Ok(AuthorizationAttribution::Current(Box::new(binding)))
+            }
+            None | Some((None, _, _)) => Ok(AuthorizationAttribution::RetiredOrUnknown),
+            _ => Err(D5StoreError::Unknown),
+        }
     })
 }
 
@@ -446,6 +468,10 @@ pub fn authorize_normal_send(
             _ => return Err(D5StoreError::Unknown),
         }
         require_fence(conn, &boot.scope, generation)?;
+        let owns_job: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM d5_ingress_ownership WHERE predecessor_key=?1 AND agent=?2 AND incarnation=?3 AND boot_id=?4 AND watermark=?5 AND sequence_seen=?6 AND ownership_id=?7 AND fence_generation=?8)", params![boot.scope.predecessor_key, boot.scope.agent, boot.scope.incarnation, record.gateway_boot_id, boot.ingress_causal_base, record.ingress_sequence, record.request_id, generation], |row| row.get(0))?;
+        if !owns_job {
+            return Err(D5StoreError::NewerUnusable);
+        }
         let fence_json: String = conn.query_row("SELECT fence_json FROM d5_fences WHERE predecessor_key=?1 AND agent=?2 AND incarnation=?3", params![boot.scope.predecessor_key, boot.scope.agent, boot.scope.incarnation], |row| row.get(0))?;
         if serde_json::from_str::<PFence>(&fence_json)? != PFence::None {
             return Err(D5StoreError::NewerUnusable);
@@ -456,18 +482,29 @@ pub fn authorize_normal_send(
             record,
             boot.envelope_epoch,
         )?;
-        match d5_local_transfer::requirements_on(conn, &record.predecessor_key, &record.agent)? {
+        let requirements =
+            d5_local_transfer::requirements_on(conn, &record.predecessor_key, &record.agent)
+                .map_err(|error| D5StoreError::PreservationUnavailable(error.to_string()))?;
+        match requirements {
             CustodyRequirements::None => {}
             CustodyRequirements::Unavailable { reason } => {
                 return Err(D5StoreError::PreservationUnavailable(reason))
             }
             CustodyRequirements::CurrentProof { target, .. } => {
                 let target_record = load_attempt_on(conn, &target)?.ok_or(D5StoreError::Unknown)?;
-                if target_record.lineage_id != record.lineage_id.as_str() {
-                    return Err(D5StoreError::SealMaterialMismatch);
+                if target_record
+                    .sealed_receipt
+                    .as_ref()
+                    .is_none_or(|receipt| receipt.lineage_id != record.lineage_id)
+                {
+                    return Err(D5StoreError::PreservationUnavailable(
+                        "current target lineage differs from the captured scope".to_owned(),
+                    ));
                 }
                 let pass = pass.as_ref().ok_or(D5StoreError::CarryProofMissing)?;
-                if pass.key != target || pass.body_digest != body.estimate.body_sha256 {
+                if allocation_for_key(conn, &pass.key)?.0 != allocation_for_key(conn, &target)?.0
+                    || pass.body_digest != body.estimate.body_sha256
+                {
                     return Err(D5StoreError::SealMaterialMismatch);
                 }
                 pass.check_bound(max_body_bytes)?;

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn allocator() -> Arc<IngressAllocator> {
+pub(super) fn allocator() -> Arc<IngressAllocator> {
     static ALLOCATOR: OnceLock<Arc<IngressAllocator>> = OnceLock::new();
     Arc::clone(ALLOCATOR.get_or_init(|| Arc::new(IngressAllocator::new())))
 }
@@ -42,12 +42,13 @@ fn register_incarnation(store: &MidStore, predecessor: &str, incarnation: u64) -
     register_owner_boot(store, scope, &registration).unwrap()
 }
 
-fn body_for_incarnation(
+pub(super) fn body_for_incarnation(
     store: &MidStore,
     boot: &OwnerBootBinding,
     predecessor: &str,
     bytes: Bytes,
     incarnation: u64,
+    generation: u64,
 ) -> (
     CheckedBody,
     crate::d5_protocol::EnvelopeRecordV1,
@@ -63,8 +64,10 @@ fn body_for_incarnation(
     record.system_bytes = crate::d5_protocol::KnownBytes::present(b"system".to_vec());
     record.tools_bytes = crate::d5_protocol::KnownBytes::present(b"tools".to_vec());
     record.predecessor_key = crate::d5_protocol::SessionKey::new(predecessor).unwrap();
+    let mut envelope_payload = (bytes.len() as u64).to_be_bytes().to_vec();
+    envelope_payload.extend_from_slice(&bytes);
     record.request_sha256 = Digest::from_hash(&Sha256::digest(
-        crate::d5_protocol::domain_preimage("mc.d5.envelope-request.v1", 1, &bytes),
+        crate::d5_protocol::domain_preimage("mc.d5.envelope-request.v1", 1, &envelope_payload),
     ));
     let estimate = CapacityEstimateV1 {
         schema_version: 1,
@@ -89,6 +92,23 @@ fn body_for_incarnation(
         soft_bounded: record.geometry.usable_soft.min(record.geometry.usable_hard),
         fit: CapacityFit::Fits,
     };
+    record_ingress_ownership(
+        store,
+        &IngressOwnership {
+            scope: AttemptScope {
+                predecessor_key: record.predecessor_key.to_string(),
+                agent: record.agent.to_string(),
+                incarnation: record.incarnation,
+            },
+            boot_id: record.gateway_boot_id.to_string(),
+            watermark: boot.ingress_causal_base(),
+            sequence_seen: record.ingress_sequence,
+            ownership_id: record.request_id.to_string(),
+            fence_generation: generation,
+            acquired_at_ms: i64::try_from(stamp.request_observed_at_ms).unwrap(),
+        },
+    )
+    .unwrap();
     envelope_mark_pending(store, &record, boot.envelope_epoch()).unwrap();
     (
         CheckedBody::new(bytes, estimate.clone(), record.clone()).unwrap(),
@@ -328,7 +348,7 @@ pub(super) fn body(
     crate::d5_protocol::EnvelopeRecordV1,
     CapacityEstimateV1,
 ) {
-    body_for_incarnation(store, boot, predecessor, bytes, 1)
+    body_for_incarnation(store, boot, predecessor, bytes, 1, 4)
 }
 
 #[test]
@@ -348,6 +368,7 @@ fn owner_floor_survives_incarnation_change_with_old_envelope_still_available() {
         "ordinary",
         Bytes::from_static(b"new"),
         2,
+        4,
     );
     assert!(matches!(
         authorize_normal_send(&store, &second_boot, prepare(second, 4, deadline()), None).unwrap(),
@@ -699,4 +720,121 @@ fn ordinary_turnover_retains_one_head_and_retired_gaps_remain_unknown() {
         authorization_attribution_at(&store, &owner, &agent, epoch, 0).unwrap(),
         AuthorizationAttribution::RetiredOrUnknown
     );
+}
+
+#[test]
+fn body_digest_domains_cannot_be_substituted_for_each_other() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let boot = register(&store, "ordinary");
+    let bytes = Bytes::from_static(b"domain-separated body");
+    let (original, record, estimate) = body(&store, &boot, "ordinary", bytes.clone());
+    assert_ne!(estimate.body_sha256, record.request_sha256);
+    let before = super::local_transfer_tests::database(&store);
+    let mut wrong_estimate = estimate.clone();
+    wrong_estimate.body_sha256 = record.request_sha256.clone();
+    assert!(CheckedBody::new(bytes.clone(), wrong_estimate, record.clone()).is_err());
+    let mut wrong_envelope = record;
+    wrong_envelope.request_sha256 = estimate.body_sha256.clone();
+    assert!(CheckedBody::new(bytes, estimate, wrong_envelope).is_err());
+    assert_eq!(super::local_transfer_tests::database(&store), before);
+    assert!(matches!(
+        authorize_normal_send(&store, &boot, prepare(original, 4, deadline()), None).unwrap(),
+        AuthorizationResult::Authorized(_)
+    ));
+}
+
+#[test]
+fn envelope_commitment_matches_reviewed_producer_ce1_byte_framing() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let boot = register(&store, "ordinary");
+    let bytes = Bytes::from_static(br#"{"model":"model","messages":[{"role":"user","content":"hello"}],"system":[],"tools":[]}"#);
+    let (_checked, mut record, mut estimate) = body(&store, &boot, "ordinary", bytes.clone());
+    // These literals were calculated independently from the pinned producer's
+    // U32 tag length, tag, U32 version, U64 body length, and raw body preimage.
+    estimate.body_sha256 =
+        Digest::new("0556317a7757a157931a23eb9439147cb56d4fa13acc35329f5b7905b2f10fba").unwrap();
+    record.request_sha256 =
+        Digest::new("c6a6d4d34fe441bfc1d01217e01aff50cfb80bd50552585df67bf13c0b02db02").unwrap();
+    assert_eq!(estimate.body_bytes, 87);
+    assert!(CheckedBody::new(bytes.clone(), estimate.clone(), record.clone()).is_ok());
+    record.request_sha256 =
+        Digest::new("9704c8fb335922087d059ecdd9672db57f455de6816f4b10e9e6bb0bc63af46f").unwrap();
+    assert!(CheckedBody::new(bytes, estimate, record).is_err());
+}
+
+#[test]
+fn once_carved_reserve_cannot_exceed_the_bounded_soft_geometry() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let boot = register(&store, "ordinary");
+    let bytes = Bytes::from_static(b"reserve boundary");
+    let (valid, record, mut estimate) = body(&store, &boot, "ordinary", bytes.clone());
+    let Known::Known { value } = &mut estimate.reserve else {
+        panic!("known fixture reserve")
+    };
+    value.tokens = 15;
+    assert_eq!(estimate.soft_bounded, 10);
+    assert!(estimate.x + 15 <= estimate.geometry_wire.usable_hard);
+    assert!(CheckedBody::new(bytes, estimate, record).is_err());
+    assert!(matches!(
+        authorize_normal_send(&store, &boot, prepare(valid, 4, deadline()), None).unwrap(),
+        AuthorizationResult::Authorized(_)
+    ));
+}
+
+#[test]
+fn newer_ingress_job_publication_blocks_old_body_before_envelope_replacement() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let boot = register(&store, "ordinary");
+    let (old, old_record, _) = body(&store, &boot, "ordinary", Bytes::from_static(b"old job"));
+    let next = allocator().allocate().unwrap();
+    record_ingress_ownership(
+        &store,
+        &IngressOwnership {
+            scope: AttemptScope {
+                predecessor_key: "ordinary".to_owned(),
+                agent: "agent".to_owned(),
+                incarnation: 1,
+            },
+            boot_id: next.boot_id.to_string(),
+            watermark: boot.ingress_causal_base(),
+            sequence_seen: next.request_sequence,
+            ownership_id: "later-queued-job".to_owned(),
+            fence_generation: 4,
+            acquired_at_ms: i64::try_from(next.request_observed_at_ms).unwrap(),
+        },
+    )
+    .unwrap();
+    let before = super::local_transfer_tests::database(&store);
+    assert!(matches!(
+        authorize_normal_send(&store, &boot, prepare(old, 4, deadline()), None),
+        Err(D5StoreError::NewerUnusable)
+    ));
+    assert_eq!(super::local_transfer_tests::database(&store), before);
+    assert!(load_latest_envelope(&store, &EnvelopeScope::from_record(&old_record)).is_err());
+    let (new, _, _) = body(&store, &boot, "ordinary", Bytes::from_static(b"new job"));
+    assert!(matches!(
+        authorize_normal_send(&store, &boot, prepare(new, 4, deadline()), None).unwrap(),
+        AuthorizationResult::Authorized(_)
+    ));
+}
+
+#[test]
+fn corrupt_current_attribution_cannot_be_read_as_exact_or_reissued() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let boot = register(&store, "ordinary");
+    let bytes = Bytes::from_static(b"attribution integrity");
+    let (checked, record, estimate) = body(&store, &boot, "ordinary", bytes.clone());
+    assert!(matches!(
+        authorize_normal_send(&store, &boot, prepare(checked, 4, deadline()), None).unwrap(),
+        AuthorizationResult::Authorized(_)
+    ));
+    with_domain_txn(&store, |conn| {
+        conn.execute("UPDATE d5_ordinary_heads SET current_binding=json_set(current_binding,'$.request_sequence',last_sequence+1)", [])?;
+        Ok(())
+    }).unwrap();
+    let before = super::local_transfer_tests::database(&store);
+    assert!(authorization_attribution(&store, &record.predecessor_key, &record.agent).is_err());
+    let retry = CheckedBody::new(bytes, estimate, record).unwrap();
+    assert!(authorize_normal_send(&store, &boot, prepare(retry, 4, deadline()), None).is_err());
+    assert_eq!(super::local_transfer_tests::database(&store), before);
 }

@@ -178,7 +178,8 @@ fn reference_on(conn: &Connection, allocation: &str) -> Result<Reference, D5Stor
         .outstanding_carry
         .as_ref()
         .ok_or(D5StoreError::Unknown)?;
-    if record.sealed_receipt.as_ref() != Some(&reference.receipt)
+    if record.lineage_id != reference.receipt.lineage_id.as_str()
+        || record.sealed_receipt.as_ref() != Some(&reference.receipt)
         || record.redeemed_edge.as_ref() != Some(&reference.edge)
         || reference.receipt.predecessor_key != reference.key.predecessor_key
         || reference.receipt.agent != reference.key.agent
