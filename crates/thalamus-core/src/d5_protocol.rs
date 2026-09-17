@@ -4,6 +4,7 @@
 //! preservation authority or flatten operation-local refusals.
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use std::{cmp::Ordering, fmt, ops::Deref};
@@ -2070,15 +2071,33 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 mod base64_bytes {
+    use bytes::Bytes;
     use serde::{de, Deserialize, Deserializer, Serializer};
+    use std::fmt::{self, Display};
 
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const INPUT_CHUNK_BYTES: usize = 768;
+    const OUTPUT_CHUNK_BYTES: usize = INPUT_CHUNK_BYTES / 3 * 4;
+
+    struct Encoded<'a>(&'a [u8]);
+
+    impl Display for Encoded<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut output = [0; OUTPUT_CHUNK_BYTES];
+            for input in self.0.chunks(INPUT_CHUNK_BYTES) {
+                let output_len = encode_chunk(input, &mut output);
+                let encoded = std::str::from_utf8(&output[..output_len]).map_err(|_| fmt::Error)?;
+                formatter.write_str(encoded)?;
+            }
+            Ok(())
+        }
+    }
 
     pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.serialize_str(&encode(bytes))
+        serializer.collect_str(&Encoded(bytes))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
@@ -2089,26 +2108,38 @@ mod base64_bytes {
         decode(&encoded).map_err(de::Error::custom)
     }
 
+    pub fn deserialize_bytes<'de, D>(deserializer: D) -> Result<Bytes, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize(deserializer).map(Bytes::from)
+    }
+
     fn encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
+        Encoded(bytes).to_string()
+    }
+
+    fn encode_chunk(input: &[u8], output: &mut [u8; OUTPUT_CHUNK_BYTES]) -> usize {
+        let mut output_len = 0;
+        for chunk in input.chunks(3) {
             let a = chunk[0];
             let b = chunk.get(1).copied().unwrap_or(0);
             let c = chunk.get(2).copied().unwrap_or(0);
-            out.push(ALPHABET[(a >> 2) as usize] as char);
-            out.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize] as char
+            output[output_len] = ALPHABET[(a >> 2) as usize];
+            output[output_len + 1] = ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize];
+            output[output_len + 2] = if chunk.len() > 1 {
+                ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize]
             } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                ALPHABET[(c & 63) as usize] as char
+                b'='
+            };
+            output[output_len + 3] = if chunk.len() > 2 {
+                ALPHABET[(c & 63) as usize]
             } else {
-                '='
-            });
+                b'='
+            };
+            output_len += 4;
         }
-        out
+        output_len
     }
 
     fn decode(encoded: &str) -> Result<Vec<u8>, &'static str> {
@@ -3399,8 +3430,11 @@ pub struct CapacityCheckRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapacityBody {
     Inline {
-        #[serde(with = "base64_bytes")]
-        bytes: Vec<u8>,
+        #[serde(
+            serialize_with = "base64_bytes::serialize",
+            deserialize_with = "base64_bytes::deserialize_bytes"
+        )]
+        bytes: Bytes,
     },
     Upload {
         #[serde(rename = "ref")]
