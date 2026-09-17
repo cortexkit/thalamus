@@ -33,10 +33,31 @@ fn local_complete_authorization_is_atomic_and_never_sets_origin_mc_discharge() {
         .unwrap()
         .unwrap();
     let origin_proof = load_accepted_carry(&fixture.store, &fixture.origin.key).unwrap();
-    let proof = load_accepted_carry(&fixture.store, &fixture.target.key)
+    let mut proof = load_accepted_carry(&fixture.store, &fixture.target.key)
         .unwrap()
         .unwrap()
         .proof;
+    // Change the proof's row version and unit digests before forcing a later SQL
+    // write to fail. The rollback assertion must detect a proof saved too early;
+    // writing the unchanged old proof would make that transaction bug invisible.
+    proof.row_version = 8;
+    proof.projection_digest.row_version = 8;
+    let unit = &mut proof.projection_digest.units[0];
+    unit.sha256 = crate::d5_protocol::unit_projection_digest("u1", 8, b"red");
+    proof.members[0].validation = CarryMemberValidationV1::Projected {
+        unit: unit.unit.clone(),
+        row_version: 8,
+        sha256: unit.sha256.clone(),
+    };
+    proof.projection_digest.sha256 = crate::d5_protocol::aggregate_projection_digest(
+        8,
+        &[crate::d5_protocol::AggregateUnit {
+            unit: "u1",
+            kind: &unit.kind,
+            coverage: &unit.coverage,
+            bytes: b"red",
+        }],
+    );
     let returned = observed(&fixture.target);
     let bytes = bytes::Bytes::from(serde_json::to_vec(&returned).unwrap());
     let (body, record, estimate) =
@@ -1218,4 +1239,66 @@ fn valid_descendant_proof_cannot_repair_unavailable_pending_ancestry() {
             ));
         }
     }
+}
+
+#[test]
+fn sealing_and_releasing_r2_do_not_transfer_r1_or_publish_an_edge() {
+    use crate::d5_local_transfer::{load_custody_requirements, CustodyRequirements};
+    let (_directory, _descriptor, store) = tests::new_store();
+    let origin = hold_receipt(
+        &store,
+        ReceiptSetup {
+            predecessor: "p",
+            successor: "successor",
+            attempt_id: "seal-origin",
+            receipt_id: "0f5c2d7e-1234-4abc-8def-0123456789ab",
+            inherited: None,
+        },
+    );
+    seed_recorded_projection(&store, &origin);
+    let original = snapshot(&store, &[&origin]);
+    let sealed = hold_receipt_mode(
+        &store,
+        ReceiptSetup {
+            predecessor: "successor",
+            successor: "descendant",
+            attempt_id: "sealed-only",
+            receipt_id: "1f5c2d7e-1234-4abc-8def-0123456789ab",
+            inherited: Some((&origin, 2)),
+        },
+        1,
+        |_| {},
+        false,
+    );
+    assert_eq!(snapshot(&store, &[&origin]), original);
+    assert!(load_attempt_by_key(&store, &sealed.key)
+        .unwrap()
+        .unwrap()
+        .redeemed_edge
+        .is_none());
+    assert_eq!(
+        load_custody_requirements(&store, &sealed.edge.successor_key, &sealed.key.agent).unwrap(),
+        CustodyRequirements::None
+    );
+    assert!(matches!(
+        load_custody_requirements(&store, &origin.edge.successor_key, &origin.key.agent).unwrap(),
+        CustodyRequirements::CurrentProof { .. }
+    ));
+    close_alias(&store, &sealed.key, &sealed.key.attempt_id).unwrap();
+    revoke_to_never_send(&store, &sealed.key, &sealed.sealed.receipt_id).unwrap();
+    tests::record_released(&store, &sealed.key, &sealed.sealed.receipt_id).unwrap();
+    assert_eq!(snapshot(&store, &[&origin]), original);
+    let proof = load_accepted_carry(&store, &origin.key)
+        .unwrap()
+        .unwrap()
+        .proof;
+    let mut returned = frozen_pass(&origin).1;
+    returned[0].blocks[0].bytes = b"red".to_vec();
+    accept_carry_pass(&store, &origin.key, &proof, &returned, None).unwrap();
+    assert_eq!(snapshot(&store, &[&origin]), original);
+    assert!(
+        load_successor_carry_attempts(&store, &sealed.edge.successor_key, &sealed.key.agent)
+            .unwrap()
+            .is_empty()
+    );
 }

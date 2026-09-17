@@ -5352,6 +5352,16 @@ mod custody_transfer_tests {
         incarnation: u64,
         amend: impl FnOnce(&mut crate::d5_protocol::ManifestV1),
     ) -> HeldReceipt {
+        hold_receipt_mode(store, setup, incarnation, amend, true)
+    }
+
+    fn hold_receipt_mode(
+        store: &MidStore,
+        setup: ReceiptSetup<'_>,
+        incarnation: u64,
+        amend: impl FnOnce(&mut crate::d5_protocol::ManifestV1),
+        redeem: bool,
+    ) -> HeldReceipt {
         let scope = AttemptScope {
             predecessor_key: setup.predecessor.to_owned(),
             agent: "agent".to_owned(),
@@ -5496,6 +5506,16 @@ mod custody_transfer_tests {
             },
         )
         .unwrap();
+        let mut edge = tests::edge(&admitted, &sealed);
+        edge.edge_id = EdgeId::new(format!("edge-{}", setup.attempt_id)).unwrap();
+        edge.successor_key = SessionKey::new(setup.successor).unwrap();
+        if !redeem {
+            return HeldReceipt {
+                key: admitted.key,
+                sealed,
+                edge,
+            };
+        }
         let retry = RetryIdentity::new(format!("send-{}", setup.attempt_id)).unwrap();
         acquire_send_authority(
             store,
@@ -5507,9 +5527,6 @@ mod custody_transfer_tests {
         )
         .unwrap();
         complete_send_retry(store, &admitted.key, &retry).unwrap();
-        let mut edge = tests::edge(&admitted, &sealed);
-        edge.edge_id = EdgeId::new(format!("edge-{}", setup.attempt_id)).unwrap();
-        edge.successor_key = SessionKey::new(setup.successor).unwrap();
         tests::save_redeem_request(store, &admitted.key, &edge).unwrap();
         record_redeem_result(
             store,

@@ -143,3 +143,60 @@ pub(super) fn with_next_lease_fence(mut database: Database) -> Database {
     *generation += 1;
     database
 }
+
+#[test]
+fn resolve_redeemed_outcome_cannot_supply_the_missing_authenticated_edge() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let (attempt, edge, result) = sealed(&store);
+    tests::save_redeem_request(&store, &attempt.key, &edge).unwrap();
+    let before = database(&store);
+    let resolved = crate::d5_protocol::ResolveResult::Resolved {
+        attempt_outcome: Some(AttemptOutcome::Redeemed {
+            receipt_id: edge.continuation_identity.receipt_id.clone(),
+            successor_key: edge.successor_key.clone(),
+        }),
+        p_fence: crate::d5_protocol::PFence::Redeemed {
+            successor_key: edge.successor_key.clone(),
+        },
+        fence_generation: 6,
+        resolve_generation: 2,
+    };
+    assert!(record_resolve_result(&store, &attempt.key, &resolved).is_err());
+    assert_eq!(database(&store), before);
+    assert!(
+        load_successor_carry_attempts(&store, &edge.successor_key, &edge.agent)
+            .unwrap()
+            .is_empty()
+    );
+    record_redeem_result(&store, &attempt.key, &result).unwrap();
+    assert!(matches!(
+        load_custody_requirements(&store, &edge.successor_key, &edge.agent).unwrap(),
+        CustodyRequirements::CurrentProof { pending: true, .. }
+    ));
+}
+
+#[test]
+fn journal_storage_failure_rolls_back_edge_and_fence_but_keeps_replay_input() {
+    let (_directory, _descriptor, store) = tests::new_store();
+    let (attempt, edge, result) = sealed(&store);
+    tests::save_redeem_request(&store, &attempt.key, &edge).unwrap();
+    let saved = load_redeem_request(&store, &attempt.key).unwrap();
+    with_domain_txn(&store, |conn| { conn.execute_batch("CREATE TEMP TRIGGER refuse_journal BEFORE UPDATE OF local_transfer_json ON d5_allocations BEGIN SELECT RAISE(ABORT,'journal storage unavailable'); END;")?; Ok(()) }).unwrap();
+    let before = database(&store);
+    assert!(matches!(
+        record_redeem_result(&store, &attempt.key, &result),
+        Err(D5StoreError::PersistenceFailed(_))
+    ));
+    assert_eq!(database(&store), before);
+    assert_eq!(load_redeem_request(&store, &attempt.key).unwrap(), saved);
+    with_domain_txn(&store, |conn| {
+        conn.execute_batch("DROP TRIGGER refuse_journal")?;
+        Ok(())
+    })
+    .unwrap();
+    record_redeem_result(&store, &attempt.key, &result).unwrap();
+    assert!(matches!(
+        load_custody_requirements(&store, &edge.successor_key, &edge.agent).unwrap(),
+        CustodyRequirements::CurrentProof { pending: true, .. }
+    ));
+}
