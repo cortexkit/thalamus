@@ -231,7 +231,7 @@ struct WireGeometry {
 #[derive(Debug, Clone, Deserialize)]
 struct TransformResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    d5_carry: Option<thalamus_core::d5_protocol::CarryProjectionV1>,
+    d5_carry: Option<Box<serde_json::value::RawValue>>,
     status: String,
     /// A pressure notice for the gateway to deliver, when the module wants one shown.
     #[serde(default)]
@@ -1649,23 +1649,34 @@ impl Transform for SubcTransform {
                         directive_id: d.directive_id.clone(),
                     });
 
-            let d5_carry = resp.d5_carry.clone();
             let mut d5_returned = None;
-            let outcome = plan_outcome_with_carry(
-                (carry_required, &mut d5_returned),
-                &input.body,
-                &conversation,
-                &assigned,
-                &fingerprint,
-                resp,
-                (input.extended_cache_ttl_offered, &self.ttl_stats),
-            );
+            let (d5_carry, d5_failure, outcome) = match decode_required_carry(&resp, carry_required)
+            {
+                Ok(proof) => (
+                    proof,
+                    None,
+                    plan_outcome_with_carry(
+                        (carry_required, &mut d5_returned),
+                        &input.body,
+                        &conversation,
+                        &assigned,
+                        &fingerprint,
+                        resp,
+                        (input.extended_cache_ttl_offered, &self.ttl_stats),
+                    ),
+                ),
+                Err(reason) => (
+                    None,
+                    Some(thalamus_core::d5_carry::D5Failure::CarryMismatch),
+                    TransformOutcome::RawOnlyFence(reason),
+                ),
+            };
             if remaining_budget(attempt_deadline).is_none() {
                 drop(send_permit);
                 return absolute_timeout("local response rendering");
             }
             TransformResult {
-                d5_failure: None,
+                d5_failure,
                 d5_carry,
                 d5_returned,
                 channel2_directive,
@@ -1683,6 +1694,25 @@ impl Transform for SubcTransform {
         self.finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
             .await
     }
+}
+
+/// A field carried on an ordinary response is not a custody verdict. Only an
+/// effective local obligation authorizes parsing it as a current projection.
+fn decode_required_carry(
+    response: &TransformResponse,
+    required: bool,
+) -> Result<Option<thalamus_core::d5_protocol::CarryProjectionV1>, String> {
+    if !required {
+        return Ok(None);
+    }
+    response
+        .d5_carry
+        .as_ref()
+        .map(|raw| {
+            serde_json::from_str(raw.get())
+                .map_err(|error| format!("invalid required carry projection: {error}"))
+        })
+        .transpose()
 }
 
 fn validate_surface_metadata(
@@ -2170,6 +2200,7 @@ mod tests {
     #[derive(Debug)]
     enum MockTransformMode {
         Healthy { row_version: u64 },
+        UnneededCarry,
         IntegrityFence,
         GarbageResponse,
         Unavailable,
@@ -2212,7 +2243,7 @@ mod tests {
                 .collect();
             let row_version = match mode {
                 MockTransformMode::Healthy { row_version } => row_version,
-                MockTransformMode::IntegrityFence => 1,
+                MockTransformMode::IntegrityFence | MockTransformMode::UnneededCarry => 1,
                 MockTransformMode::GarbageResponse | MockTransformMode::Unavailable => {
                     unreachable!()
                 }
@@ -2231,6 +2262,10 @@ mod tests {
             });
             if !matches!(mode, MockTransformMode::IntegrityFence) {
                 response["full_array_fingerprint"] = request["full_array_fingerprint"].clone();
+            }
+            if matches!(mode, MockTransformMode::UnneededCarry) {
+                response["d5_carry"] =
+                    serde_json::json!({"kind":"not-a-current-proof","unrelated":true});
             }
             Ok(serde_json::to_vec(&response).unwrap())
         }
@@ -2410,6 +2445,326 @@ mod tests {
         );
         assert!(matches!(outcome, TransformOutcome::Rewritten(_)));
         assert!(captured.is_none());
+    }
+
+    // Frozen single-block custody shared with the HTTP fixture. This establishes
+    // local admission/read behavior only; it does not certify real MC storage.
+    fn seed_module_carry(
+        mids: &thalamus_core::MidStore,
+        successor: &str,
+    ) -> thalamus_core::d5_protocol::AttemptKey {
+        use thalamus_core::d5_protocol as p;
+        use thalamus_core::mid::d5_store as s;
+        let key = p::AttemptKey {
+            predecessor_key: p::SessionKey::new("http-predecessor").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+            incarnation: 1,
+            attempt_id: p::AttemptId::new("http-attempt").unwrap(),
+            material_fingerprint: p::MaterialFingerprint {
+                digest: p::Digest::new(
+                    "2d608f23d3f3405b7d35267cb1ab4cf4fe90bc79e369f6e7235978fcd6cd2d66",
+                )
+                .unwrap(),
+                normalization_version: 1,
+                excluded_additions: vec![],
+            },
+        };
+        let scope = s::AttemptScope::from_key(&key);
+        s::record_restart_fence(
+            mids,
+            &scope,
+            &p::ResolveResult::Resolved {
+                attempt_outcome: None,
+                p_fence: p::PFence::None,
+                fence_generation: 4,
+                resolve_generation: 1,
+            },
+        )
+        .unwrap();
+        let boot = s::register_ingress_boot(mids, &scope, "fixture-boot").unwrap();
+        s::record_ingress_ownership(
+            mids,
+            &s::IngressOwnership {
+                scope,
+                boot_id: boot.boot_id,
+                watermark: boot.durable_watermark,
+                sequence_seen: 1,
+                ownership_id: "fixture-owner".to_owned(),
+                fence_generation: 4,
+                acquired_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let assigned = mids
+            .assign_and_persist_fps(
+                "http-predecessor",
+                &[thalamus_core::MessageFps {
+                    content_fp: "kept".to_owned(),
+                    identity_fp: Some("fixture-kept".to_owned()),
+                }],
+                1,
+            )
+            .unwrap();
+        assert_eq!(assigned[0].mid, "ccm-0");
+        s::persist_attempt(
+            mids,
+            &s::D5AttemptRecord {
+                key: key.clone(),
+                lineage_id: "fixture-lineage".to_owned(),
+                ingress_ownership_id: "fixture-owner".to_owned(),
+                allocation: s::PositionalAllocation {
+                    allocation_id: "module-fixture-allocation".to_owned(),
+                    messages: vec![s::PositionalIdentity {
+                        source_position: 0,
+                        mid: assigned[0].mid.clone(),
+                        ordinal: 0,
+                        source_digest: "fixture-kept".to_owned(),
+                    }],
+                    reservation_start: None,
+                },
+                admission_ticket: None,
+                receipt_id: None,
+                sealed_receipt: None,
+                release_authorization: None,
+                outcome: s::LocalAttemptOutcome::Unknown,
+                attempt_outcome: None,
+                redeemed_edge: None,
+                outstanding_carry: None,
+                aliases: vec![],
+                may_have_replied: false,
+                send_state: s::SendState::Open,
+                alias_open: true,
+                fence_generation: 4,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            s::AdmissionLimits {
+                attempts: std::num::NonZeroU64::new(256).unwrap(),
+                bytes: std::num::NonZeroU64::new(4194304).unwrap(),
+            },
+        )
+        .unwrap();
+        let ticket = p::AdmissionTicket {
+            predecessor_key: key.predecessor_key.clone(),
+            agent: key.agent.clone(),
+            incarnation: 1,
+            resolve_generation: 1,
+        };
+        s::bind_ticket_cas(mids, &key, &ticket).unwrap();
+        let known = |value: serde_json::Value| serde_json::json!({"kind":"known","value":value});
+        let budget = serde_json::json!({"schema_version":1,"geometry_wire":{"usable_soft":167000,"usable_hard":200000,"absolute_wall":null,"derivation":"independent HTTP custody fixture","reserve_accounting":"once_carved"},"reserve_accounting":"once_carved","output_reserve_mc":known(serde_json::json!({"model":"anthropic/claude-sonnet-4","tokens":20000,"source":"config","units":"tokens"})),"policy_reserve":known(serde_json::json!({"tokens_estimate":561,"reminder_tokens":100,"recognition_suffix_tokens":20,"recognition_suffix_bytes":64,"recognition_suffix_sha256":"7a677cf4b3833d9718f75e0a5703ef003216b33d675ad8d532ac4526a1ced678","estimator":{"name":"mc-tokenizer","version":"fixture"},"model":"anthropic/claude-sonnet-4","profile":"claude-code-anthropic","fixture_manifest_sha256":"66".repeat(32),"margin":{"numerator":3,"denominator":20},"supported_profiles":["claude-code-anthropic"],"dynamic_field_limits":[{"field":"transcript_path","limit":512}],"source":"fixtures"})),"estimator":known(serde_json::json!({"identity":"mc-tokenizer","version":"fixture","model":"anthropic/claude-sonnet-4","units":"tokens"})),"envelope_id":"fixture-envelope","request_sha256":"77".repeat(32),"budget_evidence":{"kind":"fresh"},"estimates":{"system":known(serde_json::json!(1)),"tools":known(serde_json::json!(1)),"m0":known(serde_json::json!(1)),"m1":known(serde_json::json!(1)),"carry":known(serde_json::json!(2)),"policy":known(serde_json::json!(561)),"total_input_X":known(serde_json::json!(567))},"soft_declared":known(serde_json::json!(167000)),"hard_declared":known(serde_json::json!(200000)),"soft_bounded":known(serde_json::json!(167000)),"fit_soft":known(serde_json::json!(167000)),"hard_required":known(serde_json::json!(20567)),"clamp_applied":known(serde_json::json!(false)),"soft_ok":known(serde_json::json!(true)),"hard_ok":known(serde_json::json!(true)),"encoded_bytes":known(serde_json::json!({"archive":1000,"carry_frame":1000,"gateway_limit":67108864,"mc_frame_page_limit":67108864,"configured_archive_limit":1048576})),"failed_caps":[],"unknown_inputs":[]});
+        let receipt:p::ReceiptV1=serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":"0f5c2d7e-1234-4abc-8def-0123456789ab","attempt_id":"http-attempt","predecessor_key":"http-predecessor","successor_key":null,"lineage_id":"fixture-lineage","owner_key":"http-predecessor","agent":"parent","incarnation":1,"aliases":[{"attempt_id":"http-attempt","ticket":ticket}],"F":key.material_fingerprint,"recognition_token":"aaisem2ekvthpcezvk5q","admission_ticket":ticket,"sealed_state":{"P_state_version":1,"projection_key":"fixture-projection","applied_state_hash":"33".repeat(32),"epoch_before":0,"epoch_after":1,"fence_generation":5,"resolve_generation":2},"ingress":{"boot_id":"fixture-boot","watermark":0,"sequence_seen":1,"ownership_id":"fixture-owner"},"frontiers":{"folded_frontier":null,"first_inherited_ordinal":0,"source_frontier":0,"lineage_anchor":1,"rebase_base":0,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-1","index":0,"ordinal":1}},"representation":"carry","budget":budget,"manifest":{"schema_version":1,"normalization_version":1,"encoding_version":1,"messages":[{"ordinal":0,"native_mid":"ccm-0","native_position":0,"role":"user","blocks":[{"index":0,"kind":"text","predecessor_identity":{"mid":"ccm-0","index":0,"ordinal":0},"provenance":{"kind":"native","attempt_id":"http-attempt","predecessor_key":"http-predecessor","message_position":0},"source":{"len":15,"sha256":"f43d087af8af5879cea91356d8faa2722d01d97c7c2a87e3360c5060d88841ba"},"served":{"len":15,"sha256":"b669cfeaebf735597688f9216162d72ac102cd69f76dc1aba4760791e77c3a69"},"applied_unit":null,"tool_links":[]}]}]},"refs":{"archive_id":"88".repeat(32),"manifest_digest":"f6df3bd17a6bdf4de665546931c48373654139d0de71db600df9e835af61f25e","applied_state_hash":"33".repeat(32)},"pending_drops":[],"post_seal_drops":[],"post_redeem":null,"state":"SEALED","refusal":null,"negative":null,"edge":null,"sealed_at":"2026-09-14T00:00:00.000Z","released_at":null,"cancelled_before_delivery":null})).unwrap();
+        s::record_prepare_result(
+            mids,
+            &key,
+            &p::PrepareResult {
+                attempt_outcome: p::AttemptOutcome::Sealed {
+                    receipt: Box::new(receipt.clone()),
+                },
+                p_fence: p::PFence::Sealed {
+                    receipt_id: receipt.receipt_id.clone(),
+                },
+                fence_generation: 5,
+            },
+        )
+        .unwrap();
+        let retry = p::RetryIdentity::new("module-fixture-retry").unwrap();
+        s::acquire_send_authority(mids, &key, &ticket, &receipt, &key.attempt_id, &retry).unwrap();
+        s::complete_send_retry(mids, &key, &retry).unwrap();
+        s::close_alias(mids, &key, &key.attempt_id).unwrap();
+        let continuation = p::BlockIdentity {
+            mid: p::Mid::new("ccm-1").unwrap(),
+            index: 0,
+            ordinal: 1,
+        };
+        let text="<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:0f5c2d7e-1234-4abc-8def-0123456789ab:aaisem2ekvthpcezvk5q\n</summary>";
+        let scan = thalamus_core::d5_recognition::scan_receipt_markers(
+            &[serde_json::json!({"role":"user","content":text})],
+            &[thalamus_core::AssignedMid {
+                mid: "ccm-1".to_owned(),
+                ordinal: 1,
+            }],
+        );
+        let recognition = p::RecognitionIdentity {
+            receipt_id: receipt.receipt_id.clone(),
+            recognition_token: receipt.recognition_token.clone(),
+        };
+        let request = p::RedeemRequest {
+            predecessor_key: key.predecessor_key.clone(),
+            agent: key.agent.clone(),
+            incarnation: 1,
+            observation: scan.into_observation(true, None),
+            candidate: Some(p::SuccessorCandidate {
+                successor_key: p::SessionKey::new(successor).unwrap(),
+                native_continuation_identity: continuation.clone(),
+                continuation_identity: recognition.clone(),
+            }),
+        };
+        thalamus_core::d5_local_transfer::record_redeem_request(mids, &key, &request).unwrap();
+        s::record_redeem_result(
+            mids,
+            &key,
+            &p::RedeemResult::Redeemed {
+                receipt_id: receipt.receipt_id,
+                edge: Box::new(p::LineageEdge {
+                    edge_id: p::EdgeId::new("module-fixture-edge").unwrap(),
+                    predecessor_key: key.predecessor_key.clone(),
+                    successor_key: p::SessionKey::new(successor).unwrap(),
+                    agent: key.agent.clone(),
+                    material_fingerprint: key.material_fingerprint.clone(),
+                    lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+                    continuation_identity: recognition,
+                    native_continuation_identity: continuation,
+                }),
+                existing: false,
+                fence_generation: 6,
+                lineage_adopted_from: None,
+            },
+        )
+        .unwrap();
+        key
+    }
+
+    #[tokio::test]
+    async fn d5_module_pending_obligation_requires_actual_current_projection() {
+        let (mut transform, _, _, _) = transform_and_store_for_apply_test(
+            "d5-current-proof",
+            MockTransformMode::Healthy { row_version: 1 },
+            Default::default(),
+            None,
+        );
+        let key = seed_module_carry(&transform.mids, "d5-module-required");
+        let discharged:thalamus_core::d5_protocol::CarryProjectionV1=serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":"0f5c2d7e-1234-4abc-8def-0123456789ab","archive_id":"88".repeat(32),"manifest_digest":"f6df3bd17a6bdf4de665546931c48373654139d0de71db600df9e835af61f25e","row_version":7,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-1","index":0,"ordinal":1},"members":[{"identity":{"mid":"ccm-0","index":0,"ordinal":0},"validation":{"kind":"projection_digest","unit":"reduction-empty","row_version":7,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}}],"projection_digest":{"sha256":"8bd266e82ca0344f38d4f454906b1350df3e53ef61e26f56a13d4cdefb2f569f","row_version":7,"units":[{"unit":"reduction-empty","kind":{"kind":"reduction"},"coverage":{"start":0,"end":0},"locator":null,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}]},"coverage_proof":[{"kind":"discharged","by":{"kind":"reduction","units":["reduction-empty"]}}]})).unwrap();
+        thalamus_core::mid::d5_store::accept_carry_pass(
+            &transform.mids,
+            &key,
+            &discharged,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            thalamus_core::mid::d5_store::load_attempt_by_key(&transform.mids, &key)
+                .unwrap()
+                .unwrap()
+                .outstanding_carry
+                .unwrap()
+                .discharged
+        );
+        let peer = Arc::new(MockTransformConsumer {
+            mode: Mutex::new(Some(MockTransformMode::Healthy { row_version: 1 })),
+            seen: Mutex::new(Vec::new()),
+        });
+        transform.consumer = peer.clone();
+        let runtime = Arc::new(thalamus_core::d5_admission::D5Runtime::new(
+            thalamus_core::d5_admission::D5Config {
+                profile: thalamus_core::d5_protocol::ProfileId::new(SERIALIZER_PROFILE).unwrap(),
+                store: Arc::clone(&transform.mids),
+                client: None,
+                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+            },
+        ));
+        assert!(matches!(
+            runtime
+                .custody_requirements(
+                    thalamus_core::d5_protocol::SessionKey::new("d5-module-required").unwrap(),
+                    thalamus_core::d5_protocol::AgentId::new("parent").unwrap()
+                )
+                .await
+                .unwrap(),
+            thalamus_core::d5_local_transfer::CustodyRequirements::CurrentProof {
+                pending: true,
+                ..
+            }
+        ));
+        let mut input = transform_input("d5-module-required", String::new());
+        input.instance_token = None;
+        input.d5_runtime = Some(runtime);
+        let result = transform.apply(&input).await;
+        assert_eq!(peer.seen.lock().unwrap().len(), 1);
+        assert!(
+            matches!(result.outcome,TransformOutcome::RawOnlyFence(ref reason) if reason.contains("required carry proof is absent"))
+        );
+        assert!(result.d5_returned.is_none());
+        assert!(result.d5_carry.is_none());
+        drop(result);
+        *peer.mode.lock().unwrap() = Some(MockTransformMode::UnneededCarry);
+        let malformed = transform.apply(&input).await;
+        assert_eq!(
+            malformed.d5_failure,
+            Some(thalamus_core::d5_carry::D5Failure::CarryMismatch)
+        );
+        assert!(malformed.d5_returned.is_none());
+        assert!(malformed.d5_carry.is_none());
+        assert_eq!(peer.seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            thalamus_core::mid::d5_store::load_accepted_carry(&transform.mids, &key)
+                .unwrap()
+                .unwrap()
+                .proof,
+            discharged
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_module_none_has_no_view_or_carry_verdict_but_unavailable_store_refuses() {
+        for corrupt in [false, true] {
+            let (mut transform, _, _, shared) = transform_and_store_for_apply_test(
+                "d5-module-requirements",
+                MockTransformMode::UnneededCarry,
+                Default::default(),
+                None,
+            );
+            let peer = Arc::new(MockTransformConsumer {
+                mode: Mutex::new(Some(MockTransformMode::UnneededCarry)),
+                seen: Mutex::new(Vec::new()),
+            });
+            transform.consumer = peer.clone();
+            let runtime = Arc::new(thalamus_core::d5_admission::D5Runtime::new(
+                thalamus_core::d5_admission::D5Config {
+                    profile: thalamus_core::d5_protocol::ProfileId::new(SERIALIZER_PROFILE)
+                        .unwrap(),
+                    store: Arc::clone(&transform.mids),
+                    client: None,
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                },
+            ));
+            let mut input = transform_input("d5-module-scope", String::new());
+            input.instance_token = None;
+            input.d5_runtime = Some(runtime);
+            if corrupt {
+                shared
+                    .with_conn_fenced(|conn| conn.execute_batch("DROP TABLE d5_allocations"))
+                    .unwrap();
+            }
+            let result = transform.apply(&input).await;
+            assert!(result.d5_returned.is_none());
+            assert!(result.d5_carry.is_none());
+            if corrupt {
+                assert_eq!(
+                    result.d5_failure,
+                    Some(thalamus_core::d5_carry::D5Failure::Unavailable)
+                );
+                assert!(peer.seen.lock().unwrap().is_empty());
+            } else {
+                assert!(matches!(result.outcome, TransformOutcome::Rewritten(_)));
+                assert!(result.d5_failure.is_none());
+                assert_eq!(peer.seen.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn d5_required_projection_decode_is_strict_while_none_is_not_a_verdict() {
+        let mut response = surface_response(None, Some(1));
+        response.d5_carry = Some(
+            serde_json::value::to_raw_value(&serde_json::json!({"kind":"not-a-current-proof"}))
+                .unwrap(),
+        );
+        assert!(decode_required_carry(&response, false).unwrap().is_none());
+        assert!(decode_required_carry(&response, true).is_err());
+        response.d5_carry = None;
+        assert!(decode_required_carry(&response, true).unwrap().is_none());
     }
 
     #[tokio::test]
