@@ -34,7 +34,6 @@ impl D5Client {
             // The core owns the operation deadline and cancels this future when it
             // expires. Do not introduce a shorter transport budget or restart it.
             timeout: Duration::from_secs(120),
-            route_retry_deadline: Duration::ZERO,
             ..CallOptions::default()
         };
         let route = self
@@ -54,9 +53,12 @@ impl D5Client {
 }
 
 fn client_error(error: CallError) -> D5ClientError {
-    // Retain the SDK's not-sent/outcome-unknown classification in the diagnostic;
-    // neither one is a signed refusal or authorization to renew an attempt.
-    D5ClientError::Transport(error.to_string())
+    // Preserve the SDK diagnostic, but do not use it as proof of non-dispatch:
+    // closing a consumer can report NotSent even after the peer received a call.
+    // Recovery must retain the original ticket and upload identity in either case.
+    D5ClientError::Transport(format!(
+        "no authenticated lineage result; outcome may be unknown: {error}"
+    ))
 }
 
 struct BoundedBuffer(Vec<u8>);
@@ -125,4 +127,36 @@ operations! {
     begin(BeginRequest) -> BeginResult, Begin, std::convert::identity;
     put(PutRequest) -> PutResult, Put, std::convert::identity;
     finish(FinishRequest) -> FinishResult, Finish, std::convert::identity;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_writer_accepts_exact_cap_and_rejects_one_more_byte() {
+        let mut buffer = BoundedBuffer(Vec::new());
+        buffer
+            .write_all(&vec![b' '; MAX_FRAME_BODY_LEN as usize])
+            .unwrap();
+        assert_eq!(buffer.0.len(), MAX_FRAME_BODY_LEN as usize);
+        assert!(buffer.write_all(b"x").is_err());
+        assert_eq!(buffer.0.len(), MAX_FRAME_BODY_LEN as usize);
+    }
+
+    #[test]
+    fn inline_wire_materialization_scales_without_a_sizing_pass() {
+        for raw_len in [1024usize, 1024 * 1024] {
+            let body = vec![0u8; raw_len].into();
+            let request = LineageRequest::CapacityCheck { request: CapacityCheckRequest {
+                predecessor_key: SessionKey::new("p").unwrap(), agent: AgentId::new("a").unwrap(), incarnation: 1,
+                body: CapacityBody::Inline { bytes: body }, model: ModelId::new("m").unwrap(),
+                geometry: serde_json::from_str(r#"{"usable_soft":10,"usable_hard":20,"absolute_wall":null,"derivation":"fixture","reserve_accounting":"once_carved"}"#).unwrap(),
+            }};
+            let wire = encode(&request).unwrap();
+            let base64_len = raw_len.div_ceil(3) * 4;
+            assert!(wire.len() >= base64_len && wire.len() < base64_len + 512);
+            eprintln!("materialized wire: raw={raw_len}, len={}, capacity={}; separate from synchronous allocation gate", wire.len(), wire.capacity());
+        }
+    }
 }

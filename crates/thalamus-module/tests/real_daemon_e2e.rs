@@ -20,6 +20,8 @@
 //! and binds loopback ports.
 
 mod common;
+#[path = "support/d5_lineage_client/ordinary_peer.rs"]
+mod ordinary_peer;
 
 use std::{
     convert::Infallible,
@@ -93,7 +95,8 @@ impl Drop for RealDaemon {
         }
         let _ = self.child.start_kill();
         let _ = self.child.try_wait();
-        let _ = std::fs::remove_dir_all(&self.rig);
+        // Retain the isolated captures and state for review after a failed assertion.
+        eprintln!("real-daemon evidence retained at {}", self.rig.display());
     }
 }
 
@@ -232,7 +235,9 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
     let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
     assert!(thalamus_module.exists());
 
-    let rig = unique_temp_dir("thalamus-real-daemon");
+    let rig = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".local/share/cortexkit/thalamus/verification/d5-client-bg_6757e857")
+        .join(unique_temp_dir("thalamus-real-daemon").file_name().unwrap());
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
@@ -252,6 +257,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
         "modules": {
             MODULE_ID: {
                 "program": thalamus_module,
+                "reserved": true,
                 "args": [],
                 "env": {
                     "AIPROXY_LISTEN": "127.0.0.1:0",
@@ -703,11 +709,51 @@ struct MockTransform {
     usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
     transform_seen: TransformCapture,
+    lineage_seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    lineage_fault: u8,
 }
 
 #[async_trait]
 impl ModuleHandler for MockTransform {
+    async fn on_bind(
+        &self,
+        req: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        if let subc_protocol::RouteTarget::InternalService {
+            module_id,
+            service_id,
+        } = &req.target
+        {
+            assert_eq!(module_id, MOCK_TRANSFORM_ID);
+            assert_eq!(service_id, "mc.lineage");
+            assert_eq!(
+                req.principal,
+                Some(subc_protocol::Principal::Reserved {
+                    module_id: MODULE_ID.into()
+                })
+            );
+            assert_eq!(req.identity.session, "mc.lineage");
+            assert_eq!(req.identity.harness, "claude-code");
+        }
+        subc_client_rs::BindDecision::accept()
+    }
     async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let lineage_request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if lineage_request.get("op").is_some() {
+            self.lineage_seen
+                .lock()
+                .unwrap()
+                .push(lineage_request.clone());
+            match self.lineage_fault {
+                2 => return HandlerOutcome::Response(b"{".to_vec()),
+                3 => return HandlerOutcome::Response(br#"{"ticket":{"result":{"kind":"ISSUED","ticket":{"resolve_generation":0,"P":"p","agent":"a","incarnation":1}}}}"#.to_vec()),
+                4 => return HandlerOutcome::Response(br#"{"scope.open":{"result":{"kind":"UNKNOWN"}}}"#.to_vec()),
+                _ => {}
+            }
+            if let Some(response) = ordinary_peer::response(&lineage_request) {
+                return HandlerOutcome::Response(serde_json::to_vec(&response).unwrap());
+            }
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             // `store_unavailable` is Magic Context's real outage-class code. It maps
             // to a loud unavailable outcome and current-raw fail-open.
@@ -905,18 +951,26 @@ fn mock_transform_manifest() -> ModuleManifest {
         module_version: "0.0.0".to_string(),
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
-        provides: vec![ProviderRole::ToolProvider {
-            tools: vec![Tool {
-                name: "transform".to_string(),
-                description: None,
-                execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
-                schema: serde_json::json!({ "type": "object" }),
-            }],
-            identity_scope: Vec::new(),
-            concurrency: subc_protocol::manifest::Concurrency::StatelessParallel,
-            emits_push: false,
-            sub_supervises: false,
-        }],
+        provides: vec![
+            ProviderRole::InternalService {
+                service_id: "mc.lineage".into(),
+                transport: subc_protocol::manifest::InternalTransport::Bulk,
+                agent_facing: false,
+                operations: vec![],
+            },
+            ProviderRole::ToolProvider {
+                tools: vec![Tool {
+                    name: "transform".to_string(),
+                    description: None,
+                    execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
+                    schema: serde_json::json!({ "type": "object" }),
+                }],
+                identity_scope: Vec::new(),
+                concurrency: subc_protocol::manifest::Concurrency::StatelessParallel,
+                emits_push: false,
+                sub_supervises: false,
+            },
+        ],
         consumes: Vec::new(),
         scheduled_tasks: Vec::new(),
         bindings: Bindings {
@@ -972,6 +1026,8 @@ fn spawn_mock_transform_full(
         usage_seen: Arc::clone(&usage_seen),
         reduce_seen: Arc::clone(&reduce_seen),
         transform_seen: Arc::clone(&transform_seen),
+        lineage_seen: Arc::new(Mutex::new(Vec::new())),
+        lineage_fault: 0,
     };
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
@@ -987,6 +1043,7 @@ fn spawn_mock_transform_full(
 fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        "tools": [],
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root}") }
         ],
@@ -1025,6 +1082,7 @@ fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
         .collect();
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        "tools": [],
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root}") }
         ],
@@ -1564,6 +1622,7 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
     }));
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        "tools": [],
         "system": [
             { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.94f; cc_entrypoint=sdk-cli; cc_is_subagent=true;" },
             { "type": "text", "text": "subagent instructions without a directory" }
@@ -1579,6 +1638,7 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
 fn cc_native_parent_request_body(project_root: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        "tools": [],
         "system": [
             { "type": "text", "text": "billing metadata" },
             { "type": "text", "text": "assistant instructions without a directory" }
@@ -1681,6 +1741,7 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     // request upserts the NEW key, and session.resolve follows to it.
     let cleared_body = serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        "tools": [],
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root_s}") }
         ],
@@ -1719,4 +1780,123 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     );
 
     let _ = std::fs::remove_dir_all(&project_root);
+}
+
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn installed_client_missing_or_invalid_lineage_refuses_without_provider_bytes() {
+    for fault in 1..=4 {
+        let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+        let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+        let transform_seen = Arc::new(Mutex::new(Vec::new()));
+        let lineage_seen = Arc::new(Mutex::new(Vec::new()));
+        let handler = MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            usage_seen: Arc::new(Mutex::new(Vec::new())),
+            reduce_seen: Arc::new(Mutex::new(Vec::new())),
+            transform_seen: transform_seen.clone(),
+            lineage_seen: lineage_seen.clone(),
+            lineage_fault: fault,
+        };
+        let mut manifest = mock_transform_manifest();
+        if fault == 1 {
+            manifest
+                .provides
+                .retain(|role| !matches!(role, ProviderRole::InternalService { .. }));
+        }
+        let connection = daemon.connection_file.clone();
+        let peer = tokio::spawn(async move {
+            serve_with(&connection, manifest, handler).await.unwrap();
+        });
+        let mut consumer = connect_consumer(&daemon.connection_file).await;
+        wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+        wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+        let route = route_open(&mut consumer, &daemon.rig, "negative-lineage", 1).await;
+        let bound = wait_installed(&mut consumer, route).await;
+        let body = cc_request_body(daemon.rig.to_str().unwrap(), "missing-lineage");
+        let response = drive_cc_request(&bound, "negative-lineage", &body).await;
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503"),
+            "fault {fault}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(String::from_utf8_lossy(&response).contains("d5_preservation_unavailable"));
+        assert_eq!(
+            transform_seen.lock().unwrap().len(),
+            1,
+            "ToolProvider still works"
+        );
+        assert!(
+            upstream_record.lock().unwrap().is_none(),
+            "failure must not become the no-client raw baseline"
+        );
+        assert_eq!(lineage_seen.lock().unwrap().len(), usize::from(fault != 1));
+        peer.abort();
+    }
+}
+
+async fn wait_installed(consumer: &mut TcpStream, route: common::Route) -> String {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for corr in 10.. {
+            let status = proxy_status(consumer, route, corr).await;
+            if status["transform_installed"] == true {
+                return status["bound_addr"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        unreachable!()
+    })
+    .await
+    .expect("configured pipeline must install")
+}
+
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn installed_client_capacity_covers_exact_provider_bytes() {
+    use sha2::{Digest, Sha256};
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let lineage_seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = MockTransform {
+        unavailable: Arc::new(AtomicBool::new(false)),
+        usage_seen: Arc::new(Mutex::new(Vec::new())),
+        reduce_seen: Arc::new(Mutex::new(Vec::new())),
+        transform_seen: Arc::new(Mutex::new(Vec::new())),
+        lineage_seen: lineage_seen.clone(),
+        lineage_fault: 0,
+    };
+    let connection = daemon.connection_file.clone();
+    let peer = tokio::spawn(async move {
+        serve_with(&connection, mock_transform_manifest(), handler)
+            .await
+            .unwrap();
+    });
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, &daemon.rig, "capacity-wire", 1).await;
+    let bound = wait_installed(&mut consumer, route).await;
+    let body = cc_request_body(daemon.rig.to_str().unwrap(), "capacity-wire");
+    let response = drive_cc_request(&bound, "capacity-wire", &body).await;
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+    let sent = upstream_record.lock().unwrap().clone().unwrap();
+    let seen = lineage_seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|r| r["op"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["scope.open", "resolve", "capacity.check"]
+    );
+    let checked_body = ordinary_peer::decode_body(&seen[2]);
+    assert_eq!(
+        checked_body, sent,
+        "capacity must cover final provider bytes, not input or pre-guidance bytes"
+    );
+    assert_ne!(checked_body, body);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sent)),
+        ordinary_peer::response(&seen[2]).unwrap()["capacity.check"]["result"]["estimate"]
+            ["body_sha256"]
+    );
+    peer.abort();
 }
