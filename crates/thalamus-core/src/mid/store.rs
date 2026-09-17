@@ -365,11 +365,14 @@ impl MidStore {
             ))));
         }
         crate::mid::d5_store::register_d5_migrations(&store)?;
-        Ok(Self {
+        let result = Self {
             store,
             resolve_publish_lock: Mutex::new(()),
             latency_stats: MidLatencyStats::default(),
-        })
+        };
+        crate::d5_local_transfer::backfill(&result)
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        Ok(result)
     }
 
     /// Clone the leased store handle so another repository can share the same writer.

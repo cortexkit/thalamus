@@ -3,8 +3,11 @@
 //! Usage:
 //!   cargo run -p thalamus-module --example subc-query -- \
 //!     <connection-file> <management|tool> <module-id> <request-json>
+//!   cargo run -p thalamus-module --example subc-query -- \
+//!     <connection-file> catalog
 //!
 //! Examples:
+//!   subc-query <conn> catalog
 //!   subc-query <conn> management thalamus '{"method":"proxy.status"}'
 //!   subc-query <conn> tool magic-context '{"kind":"status"}'
 
@@ -18,7 +21,12 @@ use tokio::{net::TcpStream, time::timeout};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE: &str =
-    "usage: subc-query <connection-file> <management|tool> <module-id> <request-json>";
+    "usage: subc-query <connection-file> <management|tool> <module-id> <request-json>\n       subc-query <connection-file> catalog";
+
+enum QueryAction {
+    Catalog,
+    Route { target: RouteTarget, request: Value },
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,16 +38,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let connection_path = args.next().map(PathBuf::from).ok_or(USAGE)?;
     let target_kind = required_utf8(&mut args)?;
-    let module_id = required_utf8(&mut args)?;
-    let request: Value = serde_json::from_str(&required_utf8(&mut args)?)?;
-    if args.next().is_some() {
-        return Err("unexpected extra argument".into());
-    }
 
-    let target = match target_kind.as_str() {
-        "management" => RouteTarget::ManagementSurface { module_id },
-        "tool" => RouteTarget::ToolProvider { module_id },
-        _ => return Err("target kind must be 'management' or 'tool'".into()),
+    let query_action = match target_kind.as_str() {
+        "catalog" => {
+            if args.next().is_some() {
+                return Err("unexpected extra argument for catalog query".into());
+            }
+            QueryAction::Catalog
+        }
+        "management" => {
+            let module_id = required_utf8(&mut args)?;
+            let request: Value = serde_json::from_str(&required_utf8(&mut args)?)?;
+            if args.next().is_some() {
+                return Err("unexpected extra argument".into());
+            }
+            QueryAction::Route {
+                target: RouteTarget::ManagementSurface { module_id },
+                request,
+            }
+        }
+        "tool" => {
+            let module_id = required_utf8(&mut args)?;
+            let request: Value = serde_json::from_str(&required_utf8(&mut args)?)?;
+            if args.next().is_some() {
+                return Err("unexpected extra argument".into());
+            }
+            QueryAction::Route {
+                target: RouteTarget::ToolProvider { module_id },
+                request,
+            }
+        }
+        _ => return Err("target kind must be 'management', 'tool', or 'catalog'".into()),
     };
 
     let connection = connection_file::read(&connection_path)?;
@@ -54,11 +83,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await??;
     authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
 
-    let project_root = std::env::current_dir()?;
-    let route = open_route(&mut stream, &project_root, target).await?;
-    let response = route_request(&mut stream, route, 2, request).await?;
-    let result = response.get("result").unwrap_or(&response);
-    println!("{}", serde_json::to_string_pretty(result)?);
+    match query_action {
+        QueryAction::Catalog => {
+            let request = json!({ "op": "catalog.list" });
+            let frame = control_request(&mut stream, 1, request).await?;
+            let response = response_json(frame)?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        QueryAction::Route { target, request } => {
+            let project_root = std::env::current_dir()?;
+            let route = open_route(&mut stream, &project_root, target).await?;
+            let response = route_request(&mut stream, route, 2, request).await?;
+            let result = response.get("result").unwrap_or(&response);
+            println!("{}", serde_json::to_string_pretty(result)?);
+        }
+    }
+
     Ok(())
 }
 
