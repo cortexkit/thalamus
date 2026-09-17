@@ -319,6 +319,8 @@ pub(crate) fn ensure_redeemed_on(conn: &Connection, allocation: &str) -> Result<
     save_on(conn, &journal)
 }
 
+const STATIC_CONFLICT_REASON: &str = "recorded static custody conflict";
+
 fn validate_roster_on(conn: &Connection, journal: &Journal) -> Result<(), D5StoreError> {
     require_redeem_request_on(conn, &journal.target.key, &journal.target.edge)?;
     for origin in &journal.origins {
@@ -334,18 +336,24 @@ fn validate_roster_on(conn: &Connection, journal: &Journal) -> Result<(), D5Stor
             return Err(D5StoreError::Unknown);
         }
     }
-    if journal.blocked.is_some()
-        || journal
-            .required_allocations
-            .iter()
-            .enumerate()
-            .any(|(index, allocation)| {
-                !journal
-                    .origins
-                    .iter()
-                    .any(|origin| &origin.allocation == allocation)
-                    || journal.required_allocations[..index].contains(allocation)
-            })
+    if journal.blocked.is_some() {
+        // A stored block reason may include private imported payloads. Return a
+        // fixed conflict description rather than echoing that text to callers.
+        return Err(D5StoreError::PreservationUnavailable(
+            STATIC_CONFLICT_REASON.to_owned(),
+        ));
+    }
+    if journal
+        .required_allocations
+        .iter()
+        .enumerate()
+        .any(|(index, allocation)| {
+            !journal
+                .origins
+                .iter()
+                .any(|origin| &origin.allocation == allocation)
+                || journal.required_allocations[..index].contains(allocation)
+        })
         || reference_on(conn, &journal.target.allocation)? != journal.target
         || incoming_on(
             conn,
@@ -589,10 +597,18 @@ pub(crate) fn requirements_on(
                 reason: "required transfer journal absent".to_owned(),
             });
         };
-        if validate_roster_on(conn, &journal).is_err() {
-            return Ok(CustodyRequirements::Unavailable {
-                reason: "transfer bindings or frozen roster unavailable".to_owned(),
-            });
+        match validate_roster_on(conn, &journal) {
+            Ok(()) => {}
+            Err(D5StoreError::PreservationUnavailable(_)) => {
+                return Ok(CustodyRequirements::Unavailable {
+                    reason: STATIC_CONFLICT_REASON.to_owned(),
+                });
+            }
+            Err(_) => {
+                return Ok(CustodyRequirements::Unavailable {
+                    reason: "transfer bindings or frozen roster unavailable".to_owned(),
+                });
+            }
         }
         if let Some(completion) = &journal.completion {
             validate_completion_on(conn, &journal, completion)?;

@@ -1380,3 +1380,102 @@ fn seeded_cycle_cannot_authorize_again_at_the_redeemed_original_scope() {
         Some(closing.edge)
     );
 }
+
+#[test]
+fn static_conflict_and_unavailable_evidence_have_distinct_sanitized_refusal_causes() {
+    use crate::d5_authorization::authorize_normal_send;
+    use crate::d5_local_transfer::{
+        load_custody_requirements, prevalidate_pass, CustodyRequirements,
+    };
+    let mut causes = Vec::new();
+    for defect in ["blocked", "missing", "corrupt"] {
+        let fixture = transfer_fixture(2);
+        let returned = observed(&fixture.target);
+        let bytes = bytes::Bytes::from(serde_json::to_vec(&returned).unwrap());
+        let proof = load_accepted_carry(&fixture.store, &fixture.target.key)
+            .unwrap()
+            .unwrap()
+            .proof;
+        let pass = prevalidate_pass(
+            &fixture.store,
+            fixture.target.key.clone(),
+            proof,
+            returned,
+            None,
+            &bytes,
+            1_048_576,
+        )
+        .unwrap();
+        let boot = super::local_authorization_tests::register(&fixture.store, "descendant");
+        let (body, _, _) =
+            super::local_authorization_tests::body(&fixture.store, &boot, "descendant", bytes);
+        let prepared = super::local_authorization_tests::prepare(
+            body,
+            4,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        with_domain_txn(&fixture.store, |conn| {
+            if defect == "blocked" {
+                let (allocation, _, _) = allocation_for_key(conn, &fixture.target.key)?;
+                let json: String = conn.query_row(
+                    "SELECT local_transfer_json FROM d5_allocations WHERE allocation_id=?1",
+                    [&allocation],
+                    |row| row.get(0),
+                )?;
+                let mut journal: serde_json::Value = serde_json::from_str(&json)?;
+                journal["blocked"] = serde_json::json!(
+                    "sensitive imported detail: ../../private/source token=do-not-return"
+                );
+                conn.execute(
+                    "UPDATE d5_allocations SET local_transfer_json=?2 WHERE allocation_id=?1",
+                    params![allocation, journal.to_string()],
+                )?;
+            } else {
+                let (allocation, _, _) = allocation_for_key(conn, &fixture.origin.key)?;
+                let receipt = (defect == "corrupt")
+                    .then_some("sensitive malformed receipt token=do-not-return");
+                conn.execute(
+                    "UPDATE d5_allocations SET sealed_receipt_json=?2 WHERE allocation_id=?1",
+                    params![allocation, receipt],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = super::local_transfer_tests::database(&fixture.store);
+        let expected = if defect == "blocked" {
+            "recorded static custody conflict"
+        } else {
+            "transfer bindings or frozen roster unavailable"
+        };
+        assert_eq!(
+            load_custody_requirements(
+                &fixture.store,
+                &fixture.target.edge.successor_key,
+                &fixture.target.key.agent
+            )
+            .unwrap(),
+            CustodyRequirements::Unavailable {
+                reason: expected.to_owned()
+            }
+        );
+        assert_eq!(
+            super::local_transfer_tests::database(&fixture.store),
+            before
+        );
+        let Err(D5StoreError::PreservationUnavailable(reason)) =
+            authorize_normal_send(&fixture.store, &boot, prepared, Some(pass))
+        else {
+            panic!("{defect} must refuse without authority even with a valid prepared proof")
+        };
+        assert_eq!(reason, expected);
+        assert!(!reason.contains("sensitive") && !reason.contains("do-not-return"));
+        assert_eq!(
+            super::local_transfer_tests::database(&fixture.store),
+            before
+        );
+        causes.push(reason);
+    }
+    assert_ne!(causes[0], causes[1]);
+    assert_eq!(causes[1], causes[2]);
+}
