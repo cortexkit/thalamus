@@ -915,6 +915,8 @@ mod carry_http {
 
     #[derive(Clone, Copy)]
     enum Mode {
+        BodyDrift,
+        WitnessDrift,
         Incomplete,
         EmptyReduction,
         Normal,
@@ -953,7 +955,7 @@ mod carry_http {
     #[async_trait::async_trait]
     impl Transform for Projection {
         async fn apply(&self, input: &TransformInput) -> TransformResult {
-            let (bytes, encoded) = if matches!(self.mode, Mode::EmptyReduction) {
+            let (mut bytes, encoded) = if matches!(self.mode, Mode::EmptyReduction) {
                 let value: serde_json::Value = serde_json::from_slice(&input.body).unwrap();
                 let messages = value["messages"]
                     .as_array()
@@ -975,7 +977,17 @@ mod carry_http {
                     synthetic: false,
                 })
                 .collect::<Vec<_>>();
-            let returned = capture_returned(&identities, &encoded).unwrap();
+            let mut returned = capture_returned(&identities, &encoded).unwrap();
+            if matches!(self.mode, Mode::BodyDrift) {
+                let mut actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                actual["messages"][0]["content"] =
+                    serde_json::json!("independently changed provider tail");
+                bytes = serde_json::to_vec(&actual).unwrap();
+            }
+            if matches!(self.mode, Mode::WitnessDrift) {
+                returned[0].blocks[0].bytes =
+                    br#"{"text":"independently changed witness"}"#.to_vec();
+            }
             let mut result = IdentityTransform.apply(input).await;
             let (_, permit) = self.versions.admit("http-successor", 7).await;
             result.outcome = thalamus_core::TransformOutcome::Rewritten(bytes);
@@ -1073,6 +1085,12 @@ mod carry_http {
     }
 
     struct Peer {
+        capacity_pause: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
         mode: Mode,
         expected_body: Vec<u8>,
         checks: AtomicUsize,
@@ -1111,6 +1129,11 @@ mod carry_http {
             request: p::CapacityCheckRequest,
         ) -> Result<p::CapacityResult, p::D5ClientError> {
             self.checks.fetch_add(1, Ordering::SeqCst);
+            let pause = self.capacity_pause.lock().unwrap().take();
+            if let Some((entered, resume)) = pause {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
             let p::CapacityBody::Inline { bytes } = request.body else {
                 panic!("small HTTP fixture must be inline")
             };
@@ -1215,6 +1238,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = br#"{ "model":"claude-sonnet-4", "system" : [{"type":"text","text":"Primary working directory: /tmp/project"}], "tools": [ ], "messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"ordinary"}] }"#.to_vec();
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::Normal,
             expected_body: body.clone(),
             checks: AtomicUsize::new(0),
@@ -1268,6 +1292,22 @@ mod carry_http {
                 record.geometry.reserve_accounting,
                 p::ReserveAccounting::NoneDeclared
             );
+            let thalamus_core::d5_authorization::AuthorizationAttribution::Current(head) =
+                thalamus_core::d5_authorization::authorization_attribution(
+                    &db,
+                    &scope.predecessor_key,
+                    &scope.agent,
+                )
+                .unwrap()
+            else {
+                panic!("actual normal send requires committed attribution");
+            };
+            assert_eq!(head.request_sequence, sequence);
+            assert_eq!(head.envelope_digest, record.request_sha256);
+            assert_eq!(
+                head.estimate.body_sha256.as_str(),
+                format!("{:x}", Sha256::digest(&body))
+            );
             ids.push(record.request_id);
         }
         assert_ne!(ids[0], ids[1]);
@@ -1275,7 +1315,7 @@ mod carry_http {
             *harness.upstream_bodies.lock().unwrap(),
             vec![body.clone(), body]
         );
-        assert_eq!(peer.checks.load(Ordering::SeqCst), 0);
+        assert_eq!(peer.checks.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1286,6 +1326,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = input();
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::Normal,
             expected_body: body.clone(),
             checks: AtomicUsize::new(0),
@@ -1391,6 +1432,65 @@ mod carry_http {
     }
 
     #[tokio::test]
+    async fn d5_final_authorization_rechecks_preliminary_none_after_capacity_wait() {
+        if isolate_scenario("default") {
+            return;
+        }
+        let (directory, db) = database();
+        let body = input();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(Some((entered_tx, resume_rx))),
+            mode: Mode::Normal,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline =
+            TransformPipeline::new(Box::new(NormalProjection(Default::default()))).with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        let mut request = Box::pin(harness.send(&body, &[]));
+        tokio::select! { result = &mut request => panic!("request completed before custody publication: {}", result.0), result = entered_rx => result.unwrap() }
+        let (_directory, _, key, _) = seed_database(false, (directory, Arc::clone(&db)));
+        let retained = store::load_attempt_by_key(&db, &key).unwrap();
+        resume_tx.send(()).unwrap();
+        let response = request.await;
+        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(std::str::from_utf8(&response.2)
+            .unwrap()
+            .contains("d5_carry_proof_missing"));
+        assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+        assert_eq!(store::load_attempt_by_key(&db, &key).unwrap(), retained);
+        assert!(store::load_accepted_carry(&db, &key).unwrap().is_none());
+        let scope = store::EnvelopeScope {
+            predecessor_key: p::SessionKey::new("http-successor").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+            lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+            incarnation: 1,
+        };
+        assert!(matches!(
+            store::load_latest_envelope(&db, &scope),
+            Err(store::D5StoreError::NewerUnusable)
+        ));
+        assert_eq!(peer.checks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            thalamus_core::d5_authorization::authorization_attribution(
+                &db,
+                &scope.predecessor_key,
+                &scope.agent
+            )
+            .unwrap(),
+            thalamus_core::d5_authorization::AuthorizationAttribution::RetiredOrUnknown
+        );
+    }
+
+    #[tokio::test]
     async fn d5_no_client_final_recheck_observes_redemption_after_preliminary_none() {
         if isolate_scenario("default") {
             return;
@@ -1476,6 +1576,7 @@ mod carry_http {
             let (_directory, db) = database();
             let body = br#"{"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":"earlier"},{"role":"user","content":"ordinary"}]}"#.to_vec();
             let peer = Arc::new(Peer {
+                capacity_pause: Mutex::new(None),
                 mode: Mode::Normal,
                 expected_body: body.clone(),
                 checks: AtomicUsize::new(0),
@@ -1551,6 +1652,7 @@ mod carry_http {
             let (_directory, db, key, proof) = seed();
             let body = input();
             let peer = Arc::new(Peer {
+                capacity_pause: Mutex::new(None),
                 mode,
                 expected_body: output(&body).0,
                 checks: AtomicUsize::new(0),
@@ -1603,6 +1705,7 @@ mod carry_http {
         let (_directory, db, _, proof) = seed();
         let body = request(false, true);
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: output(&body).0,
             checks: AtomicUsize::new(0),
@@ -1634,6 +1737,7 @@ mod carry_http {
         let (_alias_dir, alias_db, alias_key, alias_proof) = seed_aliases(true);
         let body = input();
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: output(&body).0,
             checks: AtomicUsize::new(0),
@@ -1672,6 +1776,7 @@ mod carry_http {
         let (_directory, db, first, proof) = seed();
         let second = second_receipt(&db, &first);
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: output(&body).0,
             checks: AtomicUsize::new(0),
@@ -1692,7 +1797,7 @@ mod carry_http {
         }))
         .with_d5(runtime);
         let harness = Harness::start_inner(true, false, Some(pipeline)).await;
-        for code in ["d5_carry_proof_mismatch", "d5_carry_proof_missing"] {
+        for code in ["d5_preservation_unavailable", "d5_preservation_unavailable"] {
             let response = harness.send(&body, &[]).await;
             assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
             assert!(std::str::from_utf8(&response.2).unwrap().contains(code));
@@ -1742,13 +1847,58 @@ mod carry_http {
         assert_eq!(incomplete.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(std::str::from_utf8(&incomplete.2)
             .unwrap()
-            .contains("d5_carry_proof_mismatch"));
+            .contains("d5_preservation_unavailable"));
         assert!(store::load_accepted_carry(&db, &first).unwrap().is_none());
         assert_eq!(store::load_accepted_carry(&db, &second).unwrap(), retained);
-        assert_eq!(harness.send(&body, &[]).await.0, StatusCode::CREATED);
-        assert!(store::load_accepted_carry(&db, &first).unwrap().is_some());
+        // MC discharge alone does not complete the newly introduced local journal.
+        // Two Pending targets remain unavailable even when one MC flag is discharged.
+        assert_eq!(
+            harness.send(&body, &[]).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(store::load_accepted_carry(&db, &first).unwrap().is_none());
         assert_eq!(store::load_accepted_carry(&db, &second).unwrap(), retained);
-        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 1);
+        assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d5_final_provider_messages_must_match_the_actual_returned_witness() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for mode in [Mode::BodyDrift, Mode::WitnessDrift] {
+            let (_directory, db, key, proof) = seed();
+            let body = input();
+            let peer = Arc::new(Peer {
+                capacity_pause: Mutex::new(None),
+                mode,
+                expected_body: output(&body).0,
+                checks: AtomicUsize::new(0),
+            });
+            let runtime = Arc::new(D5Runtime::new(D5Config {
+                profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                store: Arc::clone(&db),
+                client: Some(peer.clone()),
+                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+            }));
+            let pipeline = TransformPipeline::new(Box::new(Projection {
+                proof,
+                mode,
+                versions: Default::default(),
+            }))
+            .with_d5(runtime);
+            let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+            let before = store::load_attempt_by_key(&db, &key).unwrap();
+            let response = harness.send(&body, &[]).await;
+            assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(std::str::from_utf8(&response.2)
+                .unwrap()
+                .contains("d5_carry_proof_mismatch"));
+            assert_eq!(peer.checks.load(Ordering::SeqCst), 0);
+            assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+            assert_eq!(store::load_attempt_by_key(&db, &key).unwrap(), before);
+            assert!(store::load_accepted_carry(&db, &key).unwrap().is_none());
+        }
     }
 
     #[tokio::test]
@@ -1759,6 +1909,7 @@ mod carry_http {
         let (_directory, db, key, proof) = seed();
         let body = input();
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::EmptyReduction,
             expected_body: body.clone(),
             checks: AtomicUsize::new(0),
@@ -1806,6 +1957,7 @@ mod carry_http {
         let body = input();
         let expected = output(&body).0;
         let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: expected.clone(),
             checks: AtomicUsize::new(0),
@@ -2090,6 +2242,7 @@ mod preparation_http {
         lose_redeem: std::sync::atomic::AtomicBool,
         expected_marker_text: Mutex<Option<String>>,
         expected_successor_body: Mutex<Option<Vec<u8>>>,
+        expected_ordinary_body: Mutex<Vec<u8>>,
     }
     impl Peer {
         fn database(&self) -> Arc<thalamus_core::MidStore> {
@@ -2744,10 +2897,14 @@ mod preparation_http {
             let p::CapacityBody::Inline { bytes } = request.body else {
                 panic!("small successor is inline")
             };
-            assert_eq!(
-                Some(&bytes),
-                self.expected_successor_body.lock().unwrap().as_ref()
-            );
+            if let Some(expected) = self.expected_successor_body.lock().unwrap().as_ref() {
+                assert_eq!(&bytes, expected);
+            } else {
+                assert!(
+                    bytes == *self.expected_ordinary_body.lock().unwrap(),
+                    "ordinary capacity subject differs from the independently prepared fixture"
+                );
+            }
             Ok(p::CapacityResult::Checked {
                 estimate: p::CapacityEstimateV1 {
                     schema_version: 1,
@@ -2821,6 +2978,7 @@ mod preparation_http {
             lose_redeem: std::sync::atomic::AtomicBool::new(lose_redeem),
             expected_marker_text: Mutex::new(None),
             expected_successor_body: Mutex::new(None),
+            expected_ordinary_body: Mutex::new(normal()),
             source_upload: Mutex::new(None),
         });
         let runtime = Arc::new(D5Runtime::new(D5Config {
@@ -3307,6 +3465,7 @@ mod preparation_http {
         body["system"] =
             serde_json::json!("cc_is_subagent=true\nPrimary working directory: /tmp/project");
         let ordinary = serde_json::to_vec(&body).unwrap();
+        *peer.expected_ordinary_body.lock().unwrap() = ordinary.clone();
         assert_eq!(
             harness.send(&ordinary, &["abcdef0123456789"]).await.0,
             StatusCode::CREATED
@@ -3390,6 +3549,7 @@ mod preparation_http {
         let (_directory, db, peer, harness) = setup_native(false).await;
         let mut body = large_source_case(&peer);
         let normal_bytes = serde_json::to_vec(&body).unwrap();
+        *peer.expected_ordinary_body.lock().unwrap() = normal_bytes.clone();
         assert_eq!(
             harness.send(&normal_bytes, &[]).await.0,
             StatusCode::CREATED
@@ -3658,6 +3818,7 @@ mod preparation_http {
         } else {
             serde_json::from_slice(&normal()).unwrap()
         };
+        *peer.expected_ordinary_body.lock().unwrap() = serde_json::to_vec(&body).unwrap();
         assert_eq!(
             harness
                 .send(&serde_json::to_vec(&body).unwrap(), &[])
@@ -3884,6 +4045,7 @@ mod preparation_http {
                 lose_redeem: std::sync::atomic::AtomicBool::new(false),
                 expected_marker_text: Mutex::new(None),
                 expected_successor_body: Mutex::new(None),
+                expected_ordinary_body: Mutex::new(normal()),
                 source_upload: Mutex::new(None),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {
@@ -3979,6 +4141,7 @@ mod preparation_http {
                 lose_redeem: std::sync::atomic::AtomicBool::new(false),
                 expected_marker_text: Mutex::new(None),
                 expected_successor_body: Mutex::new(None),
+                expected_ordinary_body: Mutex::new(normal()),
                 source_upload: Mutex::new(None),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {

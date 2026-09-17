@@ -1264,19 +1264,22 @@ impl Transform for SubcTransform {
             } else {
                 false
             };
+            let required = match runtime
+                .custody_requirements(successor.clone(), agent.clone())
+                .await
+                .map_err(|error| format!("custody requirements lookup: {error:?}"))?
+            {
+                thalamus_core::d5_local_transfer::CustodyRequirements::None => false,
+                thalamus_core::d5_local_transfer::CustodyRequirements::CurrentProof { .. } => true,
+                thalamus_core::d5_local_transfer::CustodyRequirements::Unavailable { reason } => {
+                    return Err(reason)
+                }
+            };
             let records = runtime
                 .successor_attempts(successor, agent)
                 .await
                 .map_err(|error| format!("carry discovery: {error:?}"))?;
-            Ok((
-                records.iter().any(|record| {
-                    record
-                        .outstanding_carry
-                        .as_ref()
-                        .is_some_and(|carry| !carry.discharged)
-                }),
-                handled || !records.is_empty(),
-            ))
+            Ok((required, handled || !records.is_empty()))
         }
         .await;
         let (carry_required, d5_descent) = match preservation {

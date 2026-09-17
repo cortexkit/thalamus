@@ -470,9 +470,22 @@ impl BoundAttempt {
 
 /// Write-ahead normal envelope awaiting the final local send commitment.
 /// Dropping it leaves the pending marker intact, so older evidence stays unusable.
+pub struct FinalOrdinary {
+    pub envelope: PreparedNormalEnvelope,
+    pub checked: crate::d5_carry::CheckedOutbound,
+    pub request: hyper::Request<()>,
+    pub carry: Option<(
+        crate::d5_protocol::CarryProjectionV1,
+        crate::d5_carry::ReturnedCarryPass,
+    )>,
+    pub deadline: PreparationDeadline,
+    pub max_body_bytes: usize,
+}
+
 pub struct PreparedNormalEnvelope {
-    record: crate::d5_protocol::EnvelopeRecordV1,
-    boot_epoch: u64,
+    pub(crate) record: crate::d5_protocol::EnvelopeRecordV1,
+    boot: Arc<crate::d5_authorization::OwnerBootBinding>,
+    generation: u64,
     store: Arc<crate::MidStore>,
     permit: Arc<ScopePermit>,
 }
@@ -617,8 +630,8 @@ impl D5Runtime {
             .map_err(RuntimeError::Store)
     }
 
-    /// Capture the exact ordinary body and write pending then record. No caller
-    /// may dispatch it until commit_normal_send clears this exact pending record.
+    /// Capture the exact ordinary body and persist its pending ingress evidence.
+    /// Only final authorization may publish and clear this envelope with custody.
     pub async fn prepare_normal_send(
         &self,
         opened: &OpenedScope,
@@ -687,11 +700,10 @@ impl D5Runtime {
                 .map_err(|_| D5Failure::Unavailable)?;
                 store::envelope_mark_pending(&db, &record, boot.envelope_epoch())
                     .map_err(|_| D5Failure::Unavailable)?;
-                store::envelope_record(&db, &record, boot.envelope_epoch())
-                    .map_err(|_| D5Failure::Unavailable)?;
                 Ok(PreparedNormalEnvelope {
                     record,
-                    boot_epoch: boot.envelope_epoch(),
+                    boot,
+                    generation,
                     store: db,
                     permit,
                 })
@@ -700,25 +712,99 @@ impl D5Runtime {
             .map_err(|_| D5Failure::Unavailable)?
     }
 
-    pub async fn commit_normal_send(
+    pub async fn custody_requirements(
         &self,
-        prepared: PreparedNormalEnvelope,
-    ) -> Result<(), crate::d5_carry::D5Failure> {
-        use crate::d5_carry::D5Failure;
+        successor: crate::d5_protocol::SessionKey,
+        agent: crate::d5_protocol::AgentId,
+    ) -> Result<crate::d5_local_transfer::CustodyRequirements, RuntimeError> {
+        let store = Arc::clone(&self.config.store);
         self.config
             .durable_jobs
             .submit(move || {
-                let _permit = prepared.permit;
-                crate::mid::d5_store::envelope_clear(
-                    &prepared.store,
-                    &prepared.record,
-                    prepared.boot_epoch,
-                )
-                .map_err(|_| D5Failure::Unavailable)
+                crate::d5_local_transfer::load_custody_requirements(&store, &successor, &agent)
             })
-            .map_err(|_| D5Failure::Unavailable)?
+            .map_err(RuntimeError::Admission)?
             .await
-            .map_err(|_| D5Failure::Unavailable)?
+            .map_err(|error| RuntimeError::Job(error.to_string()))?
+            .map_err(RuntimeError::Store)
+    }
+
+    pub async fn authorize_ordinary(
+        &self,
+        input: FinalOrdinary,
+    ) -> Result<crate::d5_authorization::AuthorizedOrdinaryRequest, RuntimeError> {
+        use crate::d5_authorization::{self as authorization, AuthorizationResult};
+        use crate::d5_local_transfer::{self as transfer, CustodyRequirements};
+        let deadline = input.deadline;
+        deadline
+            .wait(async {
+                self.config
+                    .durable_jobs
+                    .submit(move || {
+                        let _ordinary_work = crate::d5_instrument::NormalCaptureSpan::enter();
+                        let FinalOrdinary {
+                            envelope,
+                            checked,
+                            request,
+                            carry,
+                            deadline,
+                            max_body_bytes,
+                        } = input;
+                        let _permit = envelope.permit;
+                        let requirement = transfer::load_custody_requirements(
+                            &envelope.store,
+                            &envelope.record.predecessor_key,
+                            &envelope.record.agent,
+                        )?;
+                        let pass = match requirement {
+                            CustodyRequirements::None => None,
+                            CustodyRequirements::Unavailable { reason } => {
+                                return Err(
+                                    crate::mid::d5_store::D5StoreError::PreservationUnavailable(
+                                        reason,
+                                    ),
+                                )
+                            }
+                            CustodyRequirements::CurrentProof { target, .. } => {
+                                let (proof, returned) = carry
+                                    .ok_or(crate::mid::d5_store::D5StoreError::CarryProofMissing)?;
+                                Some(transfer::prevalidate_pass(
+                                    &envelope.store,
+                                    target,
+                                    proof,
+                                    returned.messages,
+                                    returned.folded_frontier,
+                                    checked.bytes(),
+                                    max_body_bytes,
+                                )?)
+                            }
+                        };
+                        let body = checked.bind(envelope.record)?;
+                        let prepared = body.prepare(
+                            request,
+                            envelope.generation,
+                            deadline.0.into_std(),
+                            max_body_bytes,
+                        )?;
+                        match authorization::authorize_normal_send(
+                            &envelope.store,
+                            &envelope.boot,
+                            prepared,
+                            pass,
+                        )? {
+                            AuthorizationResult::Authorized(token) => Ok(*token),
+                            AuthorizationResult::AlreadyAuthorized => {
+                                Err(crate::mid::d5_store::D5StoreError::NewerUnusable)
+                            }
+                        }
+                    })
+                    .map_err(RuntimeError::Admission)?
+                    .await
+                    .map_err(|error| RuntimeError::Job(error.to_string()))?
+                    .map_err(RuntimeError::Store)
+            })
+            .await
+            .map_err(RuntimeError::Client)?
     }
 
     pub async fn successor_attempts(
@@ -736,62 +822,6 @@ impl D5Runtime {
             .await
             .map_err(|error| RuntimeError::Job(error.to_string()))?
             .map_err(RuntimeError::Store)
-    }
-
-    /// Publish only after native/provider shape and actual final-body capacity are
-    /// accepted. Aliases share one obligation; distinct receipts are not collapsed.
-    pub async fn publish_carry(
-        &self,
-        successor: crate::d5_protocol::SessionKey,
-        agent: crate::d5_protocol::AgentId,
-        proof: crate::d5_protocol::CarryProjectionV1,
-        returned: crate::d5_carry::ReturnedCarryPass,
-    ) -> Result<(), crate::d5_carry::D5Failure> {
-        use crate::d5_carry::D5Failure;
-        let store = Arc::clone(&self.config.store);
-        self.config
-            .durable_jobs
-            .submit(move || {
-                let records =
-                    crate::mid::d5_store::load_successor_carry_attempts(&store, &successor, &agent)
-                        .map_err(|_| D5Failure::Unavailable)?;
-                let mut obligations = std::collections::BTreeMap::new();
-                for record in records {
-                    if let Some(carry) = &record.outstanding_carry {
-                        if !carry.discharged {
-                            obligations
-                                .entry(carry.receipt_id.clone())
-                                .or_insert(record.key);
-                        }
-                    }
-                }
-                if obligations.is_empty() {
-                    return Ok(());
-                }
-                if obligations.len() != 1 {
-                    return Err(D5Failure::CarryMismatch);
-                }
-                let key = obligations
-                    .get(&proof.receipt_id)
-                    .ok_or(D5Failure::CarryMismatch)?;
-                crate::mid::d5_store::accept_carry_pass(
-                    &store,
-                    key,
-                    &proof,
-                    &returned.messages,
-                    returned.folded_frontier,
-                )
-                .map_err(|error| match error {
-                    crate::mid::d5_store::D5StoreError::SealMaterialMismatch => {
-                        D5Failure::CarryMismatch
-                    }
-                    _ => D5Failure::Unavailable,
-                })?;
-                Ok(())
-            })
-            .map_err(|_| D5Failure::Unavailable)?
-            .await
-            .map_err(|_| D5Failure::Unavailable)?
     }
 
     pub fn new(config: D5Config) -> Self {

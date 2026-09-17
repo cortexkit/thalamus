@@ -134,7 +134,12 @@ impl Transform for Healthy {
         result
     }
 }
-struct Peer;
+// Fit-only wire fixtures, not tokenizer measurements: expected bytes are fixed
+// before ingress, and token counts are not estimated from request length.
+struct Peer {
+    expected_body: Bytes,
+    expected_digest: p::Digest,
+}
 #[async_trait::async_trait]
 impl p::D5LineageClient for Peer {
     async fn scope_open(
@@ -204,15 +209,51 @@ impl p::D5LineageClient for Peer {
     }
     async fn capacity_check(
         &self,
-        _: p::CapacityCheckRequest,
+        request: p::CapacityCheckRequest,
     ) -> Result<p::CapacityResult, p::D5ClientError> {
-        panic!("ordinary traffic has no carried custody")
+        let p::CapacityBody::Inline { bytes } = request.body else {
+            panic!("all declared performance subjects must be inline")
+        };
+        assert!(self.expected_body.len() <= 1_048_576);
+        assert_eq!(bytes.as_slice(), self.expected_body.as_ref());
+        assert_eq!(request.model.as_str(), "anthropic/claude-sonnet-4");
+        let geometry = p::GeometryV1 { usable_soft: 167000, usable_hard: 200000, absolute_wall: None, derivation: "claude-code/200000 window; soft = 167000 (harness compaction buffer held back from the window)".to_owned(), reserve_accounting: p::ReserveAccounting::NoneDeclared };
+        assert_eq!(request.geometry, geometry);
+        assert_eq!(request.predecessor_key.as_str(), "d5-perf");
+        assert_eq!(request.agent.as_str(), "parent");
+        assert_eq!(request.incarnation, 1);
+        Ok(p::CapacityResult::Checked {
+            estimate: p::CapacityEstimateV1 {
+                schema_version: 1,
+                body_sha256: self.expected_digest.clone(),
+                body_bytes: self.expected_body.len() as u64,
+                model: p::ModelId::new("anthropic/claude-sonnet-4").unwrap(),
+                geometry_wire: geometry,
+                reserve_accounting: p::ReserveAccounting::NoneDeclared,
+                estimator: p::CapacityEstimatorIdentity {
+                    identity: "mc-tokenizer".to_owned(),
+                    version: "scripted-fit-only-not-measured".to_owned(),
+                },
+                x: 2,
+                reserve: p::Known::Known {
+                    value: p::ReserveRecord {
+                        model: p::ModelId::new("anthropic/claude-sonnet-4").unwrap(),
+                        tokens: 20000,
+                        source: p::ReserveSource::Config,
+                        units: p::TokenUnits::Tokens,
+                    },
+                },
+                soft_bounded: 167000,
+                fit: p::CapacityFit::Fits,
+            },
+        })
     }
 }
 
 pub struct Workload {
     pub runtime: Arc<thalamus_core::d5_admission::D5Runtime>,
     sent: std::sync::atomic::AtomicU64,
+    sequence_base: u64,
     body: Bytes,
     port: u16,
     db: Arc<thalamus_core::MidStore>,
@@ -276,16 +317,34 @@ impl Workload {
             })
             .unwrap(),
         );
+        static ALLOCATOR: std::sync::OnceLock<Arc<thalamus_core::IngressAllocator>> =
+            std::sync::OnceLock::new();
+        let allocator =
+            Arc::clone(ALLOCATOR.get_or_init(|| {
+                Arc::new(thalamus_core::IngressAllocator::with_boot_id("perf-boot"))
+            }));
+        let sequence_base = allocator.next_sequence().unwrap() - 1;
         let runtime = Arc::new(thalamus_core::d5_admission::D5Runtime::new(
             thalamus_core::d5_admission::D5Config {
                 profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
                 store: Arc::clone(&db),
-                client: Some(Arc::new(Peer)),
+                client: Some(Arc::new(Peer {
+                    expected_body: body.clone(),
+                    expected_digest: p::Digest::new(format!(
+                        "{:x}",
+                        <sha2::Sha256 as sha2::Digest>::digest(&body)
+                    ))
+                    .unwrap(),
+                })),
                 durable_jobs: thalamus_core::d5_admission::DurableJobGate::new(
                     std::num::NonZeroUsize::new(2).unwrap(),
                 ),
             },
         ));
+        runtime
+            .register_allocator(Arc::clone(&allocator))
+            .await
+            .unwrap();
         let slot = thalamus_core::empty_pipeline_slot();
         *slot.write().unwrap() = Some(Arc::new(
             thalamus_core::TransformPipeline::new(Box::new(Healthy(Default::default())))
@@ -319,7 +378,7 @@ impl Workload {
             guidance: thalamus_core::empty_guidance_slot(),
             reduce_sink: thalamus_core::empty_reduce_sink_slot(),
             reduce_stats: Default::default(),
-            ingress_allocator: Arc::new(thalamus_core::IngressAllocator::with_boot_id("perf-boot")),
+            ingress_allocator: allocator,
         };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -331,6 +390,7 @@ impl Workload {
         Self {
             runtime,
             sent: std::sync::atomic::AtomicU64::new(0),
+            sequence_base,
             body,
             port,
             db,
@@ -411,7 +471,7 @@ impl Workload {
             .expect("actual production feature must publish before sending");
         assert_eq!(
             envelope.ingress_sequence,
-            self.sent.load(std::sync::atomic::Ordering::SeqCst)
+            self.sequence_base + self.sent.load(std::sync::atomic::Ordering::SeqCst)
         );
         use sha2::{Digest as _, Sha256};
         let mut hash = Sha256::new();

@@ -742,9 +742,9 @@ async fn forward(
     // conversation with no safe scope is refused below; unrelated or explicit side requests
     // remain raw, while transform failures and fences are refused on the planned path.
     let mut forward_plan = None;
-    let mut d5_successor = None;
+
     let mut d5_send_scope = None;
-    let mut d5_carry_publication = None;
+    let mut d5_proof_required = false;
     let mut forward_bytes = body_bytes.clone();
     // `no_reduce` is the safe wire fallback for every raw, degraded, fenced, or
     // provider-retried path. `full` is request-local and can be selected only after a
@@ -1233,17 +1233,21 @@ async fn forward(
                         let Some(agent) = identity.agent.d5_agent() else {
                             return Ok(d5_preservation_unavailable());
                         };
-                        let records =
-                            match runtime.successor_attempts(key.clone(), agent.clone()).await {
-                                Ok(records) => records,
-                                Err(_) => return Ok(d5_preservation_unavailable()),
-                            };
-                        let outstanding = records.iter().any(|record| {
-                            record
-                                .outstanding_carry
-                                .as_ref()
-                                .is_some_and(|carry| !carry.discharged)
-                        });
+                        let outstanding = match runtime.custody_requirements(key, agent).await {
+                            Ok(crate::d5_local_transfer::CustodyRequirements::None) => false,
+                            Ok(crate::d5_local_transfer::CustodyRequirements::CurrentProof {
+                                ..
+                            }) => true,
+                            Ok(crate::d5_local_transfer::CustodyRequirements::Unavailable {
+                                reason,
+                            }) => {
+                                if let Ok(mut sink) = state.failure.lock() {
+                                    sink.fail(reason);
+                                }
+                                return Ok(d5_preservation_unavailable());
+                            }
+                            Err(_) => return Ok(d5_preservation_unavailable()),
+                        };
                         if outstanding && plan.d5_carry.is_none() {
                             return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
                         }
@@ -1256,9 +1260,7 @@ async fn forward(
                         {
                             return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
                         }
-                        if !records.is_empty() {
-                            d5_successor = Some((Arc::clone(runtime), key, agent, outstanding));
-                        }
+                        d5_proof_required = outstanding;
                     }
 
                     // A degrade means no folded array was produced for a turn that needs
@@ -1293,54 +1295,20 @@ async fn forward(
             .as_ref()
             .and_then(|plan| plan.channel2_directive.as_ref()),
     ));
-    if let Some((runtime, successor, agent, outstanding)) = d5_successor {
-        let scope_request = crate::d5_protocol::ScopeRequest {
-            predecessor_key: successor.clone(),
-            agent: agent.clone(),
-        };
-        let opened = match runtime.open_and_reconcile(scope_request.clone()).await {
-            Ok(opened) if opened.fence.p_fence == Some(crate::d5_protocol::PFence::None) => opened,
-            _ => return Ok(d5_preservation_unavailable()),
-        };
-        let Some(client) = runtime.client() else {
+    if d5_proof_required {
+        let Some(plan) = forward_plan.as_ref() else {
             return Ok(d5_preservation_unavailable());
         };
-        let model = messages_body
-            .as_ref()
-            .and_then(|body| body.get("model"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(crate::transform::anthropic_model_key)
-            .and_then(|key| crate::d5_protocol::ModelId::new(key).ok());
-        let Some(model) = model else {
-            return Ok(d5_preservation_unavailable());
+        let Some(returned) = plan.d5_returned.as_ref() else {
+            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
         };
-        let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
-        // geometry_for_request does not carve output reserve and declares no third wall.
-        let geometry = crate::d5_protocol::GeometryV1 {
-            usable_soft: measured.usable_soft,
-            usable_hard: measured.usable_hard,
-            absolute_wall: None,
-            derivation: measured.derivation,
-            reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
-        };
-        let checked = match crate::d5_carry::check_final_body(
-            client.as_ref(),
-            scope_request,
-            opened.scope.incarnation,
-            model,
-            geometry,
-            forward_bytes,
-        )
-        .await
-        {
-            Ok(checked) => checked,
-            Err(error) => return Ok(d5_refusal(error)),
-        };
-        if outstanding {
-            d5_carry_publication = Some((Arc::clone(&runtime), successor, agent));
+        if let Err(failure) = crate::d5_carry::validate_rendered_body(
+            returned,
+            &forward_bytes,
+            plan.channel2_directive.as_ref(),
+        ) {
+            return Ok(d5_refusal(failure));
         }
-        forward_bytes = checked.into_bytes();
-        d5_send_scope = Some(opened);
     }
     let mut normal_commit = None;
     let mut no_client_check = None;
@@ -1365,12 +1333,18 @@ async fn forward(
             };
             if runtime.client().is_some() {
                 if d5_send_scope.is_none() {
-                    let opened = match runtime.open_and_reconcile(owner).await {
-                        Ok(opened) => opened,
-                        Err(_) => return Ok(d5_preservation_unavailable()),
+                    let opened = match ordinary_deadline
+                        .wait(runtime.open_and_reconcile(owner.clone()))
+                        .await
+                    {
+                        Ok(Ok(opened)) => opened,
+                        _ => return Ok(d5_preservation_unavailable()),
                     };
-                    d5_send_scope = match runtime.release_unreplied(opened).await {
-                        Ok(opened)
+                    d5_send_scope = match ordinary_deadline
+                        .wait(runtime.release_unreplied(opened))
+                        .await
+                    {
+                        Ok(Ok(opened))
                             if opened.fence.p_fence == Some(crate::d5_protocol::PFence::None) =>
                         {
                             Some(opened)
@@ -1394,46 +1368,40 @@ async fn forward(
                 }) else {
                     return Ok(d5_preservation_unavailable());
                 };
-                let prepared = match runtime
-                    .prepare_normal_send(
+                let prepared = match ordinary_deadline
+                    .wait(runtime.prepare_normal_send(
                         d5_send_scope.as_ref().expect("opened above"),
                         stamp,
                         forward_bytes.clone(),
                         geometry,
                         primary_guidance.block.clone(),
                         session_id,
-                    )
+                    ))
                     .await
                 {
-                    Ok(prepared) => prepared,
-                    Err(error) => return Ok(d5_refusal(error)),
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(error)) => return Ok(d5_refusal(error)),
+                    Err(_) => return Ok(d5_preservation_unavailable()),
                 };
-                normal_commit = Some((Arc::clone(runtime), prepared));
+                let Some(client) = runtime.client() else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                let checked = match ordinary_deadline
+                    .wait(crate::d5_carry::check_final_body(
+                        client.as_ref(),
+                        &prepared.record,
+                        forward_bytes.clone(),
+                    ))
+                    .await
+                {
+                    Ok(Ok(checked)) => checked,
+                    Ok(Err(failure)) => return Ok(d5_refusal(failure)),
+                    Err(_) => return Ok(d5_preservation_unavailable()),
+                };
+                normal_commit = Some((Arc::clone(runtime), prepared, checked));
             } else {
                 no_client_check = Some((Arc::clone(runtime), owner));
             }
-        }
-    }
-    if let Some((runtime, successor, agent)) = d5_carry_publication {
-        let Some(plan) = forward_plan.as_mut() else {
-            return Ok(d5_preservation_unavailable());
-        };
-        let Some(proof) = plan.d5_carry.take() else {
-            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
-        };
-        let Some(returned) = plan.d5_returned.take() else {
-            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
-        };
-        if let Err(error) = runtime
-            .publish_carry(successor, agent, proof, returned)
-            .await
-        {
-            return Ok(d5_refusal(error));
-        }
-    }
-    if let Some((runtime, prepared)) = normal_commit {
-        if let Err(error) = runtime.commit_normal_send(prepared).await {
-            return Ok(d5_refusal(error));
         }
     }
     // Build the upstream request: forward body (raw or transformed), headers minus
@@ -1483,6 +1451,49 @@ async fn forward(
     // is anchored on.
     let forwarded_bytes_len = forward_bytes.len() as u64;
     let upstream_request = build_upstream(forward_bytes.clone())?;
+    let (upstream_request, authorized) = if let Some((runtime, envelope, checked)) = normal_commit {
+        let (metadata, _) = upstream_request.into_parts();
+        let carry = if d5_proof_required {
+            let Some(plan) = forward_plan.as_mut() else {
+                return Ok(d5_preservation_unavailable());
+            };
+            match (plan.d5_carry.take(), plan.d5_returned.take()) {
+                (Some(proof), Some(returned)) => Some((proof, returned)),
+                (None, _) => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing)),
+                _ => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch)),
+            }
+        } else {
+            None
+        };
+        let input = crate::d5_admission::FinalOrdinary {
+            envelope,
+            checked,
+            request: Request::from_parts(metadata, ()),
+            carry,
+            deadline: ordinary_deadline,
+            max_body_bytes: request_body_limit_bytes(),
+        };
+        match runtime.authorize_ordinary(input).await {
+            Ok(token) => (None, Some(token)),
+            Err(error) => {
+                let failure = match &error {
+                    crate::d5_admission::RuntimeError::Store(
+                        crate::mid::d5_store::D5StoreError::CarryProofMissing,
+                    ) => crate::d5_carry::D5Failure::CarryMissing,
+                    crate::d5_admission::RuntimeError::Store(
+                        crate::mid::d5_store::D5StoreError::SealMaterialMismatch,
+                    ) => crate::d5_carry::D5Failure::CarryMismatch,
+                    _ => crate::d5_carry::D5Failure::Unavailable,
+                };
+                if let Ok(mut sink) = state.failure.lock() {
+                    sink.fail(format!("ordinary authorization refused: {error:?}"));
+                }
+                return Ok(d5_refusal(failure));
+            }
+        }
+    } else {
+        (Some(upstream_request), None)
+    };
     let no_client_permit = if let Some((runtime, owner)) = no_client_check {
         match runtime
             .final_no_client_check(owner, ordinary_deadline)
@@ -1494,23 +1505,34 @@ async fn forward(
     } else {
         None
     };
-    let upstream_resp =
-        match tokio::time::timeout(timeout, state.client.request(upstream_request)).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
-                return Err(ForwardError::Upstream(format!(
-                    "upstream request to {}: {e}",
-                    state.upstream.host
-                )));
-            }
-            Err(_) => {
-                return Err(ForwardError::Upstream(format!(
-                    "upstream response headers timed out after {}s waiting on {}",
-                    timeout.as_secs(),
-                    state.upstream.host
-                )));
-            }
-        };
+    let upstream_resp = match tokio::time::timeout(timeout, async {
+        if let Some(token) = authorized {
+            token.send(&state.client).await
+        } else {
+            state
+                .client
+                .request(upstream_request.expect("non-D5 ordinary request"))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        }
+    })
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            return Err(ForwardError::Upstream(format!(
+                "upstream request to {}: {e}",
+                state.upstream.host
+            )));
+        }
+        Err(_) => {
+            return Err(ForwardError::Upstream(format!(
+                "upstream response headers timed out after {}s waiting on {}",
+                timeout.as_secs(),
+                state.upstream.host
+            )));
+        }
+    };
 
     let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();

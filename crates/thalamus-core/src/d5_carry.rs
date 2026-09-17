@@ -46,9 +46,9 @@ pub struct ReturnedIdentity {
 
 /// Construct only on a locally outstanding carry path. Encoded messages must be
 /// the actual returned array before gateway markers, not archive or ingress data.
-pub fn capture_returned(
+pub fn capture_returned<T: std::borrow::Borrow<RawValue>>(
     identities: &[ReturnedIdentity],
-    encoded: &[Box<RawValue>],
+    encoded: &[T],
 ) -> Result<Vec<ReturnedMessageViewV1>, D5Failure> {
     #[derive(serde::Deserialize)]
     struct Message<'a> {
@@ -73,7 +73,7 @@ pub fn capture_returned(
         .zip(encoded)
         .map(|(identity, raw)| {
             let message: Message<'_> =
-                serde_json::from_str(raw.get()).map_err(|_| D5Failure::CarryMismatch)?;
+                serde_json::from_str(raw.borrow().get()).map_err(|_| D5Failure::CarryMismatch)?;
             let blocks = if message.content.get().starts_with('"') {
                 let text: String = serde_json::from_str(message.content.get())
                     .map_err(|_| D5Failure::CarryMismatch)?;
@@ -120,6 +120,65 @@ pub struct ReturnedCarryPass {
     pub folded_frontier: Option<u64>,
 }
 
+/// Compare actual final provider messages with the validated pre-marker view.
+/// Cache directives disappear through the shared block normalizer; the only
+/// permitted extra message block is this request's exact pressure notice.
+pub fn validate_rendered_body(
+    returned: &ReturnedCarryPass,
+    body: &[u8],
+    notice: Option<&crate::Channel2Directive>,
+) -> Result<(), D5Failure> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        messages: Vec<&'a RawValue>,
+    }
+    let envelope: Envelope<'_> =
+        serde_json::from_slice(body).map_err(|_| D5Failure::CarryMismatch)?;
+    let identities = returned
+        .messages
+        .iter()
+        .map(|message| ReturnedIdentity {
+            harness_id: message.harness_id.as_ref().map(ToString::to_string),
+            ordinal: message.ordinal,
+            synthetic: message.synthetic,
+        })
+        .collect::<Vec<_>>();
+    let actual = capture_returned(&identities, &envelope.messages)?;
+    let notice_target = returned
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::User);
+    for (position, (expected, actual)) in returned.messages.iter().zip(&actual).enumerate() {
+        if actual.role != expected.role
+            || actual.blocks.len() < expected.blocks.len()
+            || actual.blocks[..expected.blocks.len()] != expected.blocks
+        {
+            return Err(D5Failure::CarryMismatch);
+        }
+        let extra = &actual.blocks[expected.blocks.len()..];
+        if extra.is_empty() {
+            continue;
+        }
+        let Some(notice) = notice.filter(|notice| !notice.text.is_empty()) else {
+            return Err(D5Failure::CarryMismatch);
+        };
+        let expected_notice = normalize_scalar_content(&format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            notice.text
+        ));
+        if notice_target != Some(position)
+            || extra.len() != 1
+            || extra[0].index != expected.blocks.len() as u64
+            || extra[0].kind != expected_notice.kind
+            || extra[0].bytes != expected_notice.bytes
+        {
+            return Err(D5Failure::CarryMismatch);
+        }
+    }
+    Ok(())
+}
+
 const INLINE_BYTES: usize = 1_048_576;
 const FRAME_BYTES: usize = 67_108_864;
 
@@ -134,8 +193,11 @@ impl CheckedOutbound {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-    pub fn into_bytes(self) -> bytes::Bytes {
-        self.bytes
+    pub fn bind(
+        self,
+        envelope: EnvelopeRecordV1,
+    ) -> Result<crate::d5_authorization::CheckedBody, crate::mid::d5_store::D5StoreError> {
+        crate::d5_authorization::CheckedBody::new(self.bytes, self.estimate, envelope)
     }
 }
 
@@ -187,19 +249,26 @@ pub(crate) fn frame_fits<T: Serialize>(op: &str, request: &T) -> Result<(), D5Fa
 /// come from authenticated scope.open and current admission, never a ticket fallback.
 pub async fn check_final_body(
     client: &dyn D5LineageClient,
-    scope: ScopeRequest,
-    incarnation: u64,
-    model: ModelId,
-    geometry: GeometryV1,
+    envelope: &EnvelopeRecordV1,
     bytes: bytes::Bytes,
 ) -> Result<CheckedOutbound, D5Failure> {
+    let scope = ScopeRequest {
+        predecessor_key: envelope.predecessor_key.clone(),
+        agent: envelope.agent.clone(),
+    };
+    let incarnation = envelope.incarnation;
+    let model = envelope.model.clone();
+    let geometry = envelope.geometry.clone();
     if bytes.len() > FRAME_BYTES {
         return Err(D5Failure::PostSealOverflow);
     }
     let body_digest = digest(&bytes);
     let body = if bytes.len() <= INLINE_BYTES {
         CapacityBody::Inline {
-            bytes: bytes.to_vec(),
+            bytes: {
+                let _ordinary_work = crate::d5_instrument::NormalCaptureSpan::enter();
+                bytes.to_vec()
+            },
         }
     } else {
         let mut begin = CapacityBeginRequest {
@@ -287,7 +356,10 @@ pub async fn check_final_body(
         model: model.clone(),
         geometry: geometry.clone(),
     };
-    frame_fits("capacity.check", &request)?;
+    {
+        let _ordinary_work = crate::d5_instrument::NormalCaptureSpan::enter();
+        frame_fits("capacity.check", &request)?;
+    }
     let estimate = match client
         .capacity_check(request)
         .await
@@ -308,7 +380,12 @@ pub async fn check_final_body(
     {
         return Err(D5Failure::Unavailable);
     }
-    validate_estimate_fit(&estimate)?;
+    if estimate.fit == CapacityFit::Fits {
+        crate::d5_authorization::validate_body(&bytes, &estimate, envelope)
+            .map_err(|_| D5Failure::Unavailable)?;
+    } else {
+        validate_estimate_fit(&estimate)?;
+    }
     Ok(CheckedOutbound { bytes, estimate })
 }
 
@@ -540,18 +617,40 @@ mod tests {
     }
 
     async fn check(peer: &Peer, bytes: Vec<u8>) -> Result<CheckedOutbound, D5Failure> {
-        check_final_body(
-            peer,
-            ScopeRequest {
-                predecessor_key: peer.request.predecessor_key.clone(),
-                agent: peer.request.agent.clone(),
+        let mut framed = Sha256::new();
+        framed.update(25_u32.to_be_bytes());
+        framed.update(b"mc.d5.envelope-request.v1");
+        framed.update(1_u32.to_be_bytes());
+        framed.update((bytes.len() as u64).to_be_bytes());
+        framed.update(&bytes);
+        let envelope = EnvelopeRecordV1 {
+            schema_version: 1,
+            envelope_id: EnvelopeId::new("capacity-unit-envelope").unwrap(),
+            request_id: RequestId::new("capacity-unit-request").unwrap(),
+            request_sha256: Digest::new(format!("{:x}", framed.finalize())).unwrap(),
+            captured_at: "2026-09-14T00:00:00.000Z".to_owned(),
+            model: peer.request.model.clone(),
+            system_bytes: KnownBytes::Unknown {
+                reason: "absent in capacity fixture".to_owned(),
             },
-            peer.request.incarnation,
-            peer.request.model.clone(),
-            peer.request.geometry.clone(),
-            bytes.into(),
-        )
-        .await
+            tools_bytes: KnownBytes::Unknown {
+                reason: "absent in capacity fixture".to_owned(),
+            },
+            geometry: peer.request.geometry.clone(),
+            profile: ProfileId::new("claude-code-anthropic").unwrap(),
+            guidance_surface: digest(b""),
+            tool_surface: digest(b""),
+            system_surface: digest(b""),
+            session_id: SessionId::new("capacity-unit-session").unwrap(),
+            agent: peer.request.agent.clone(),
+            lineage_id: LineageId::new("capacity-unit-lineage").unwrap(),
+            predecessor_key: peer.request.predecessor_key.clone(),
+            incarnation: peer.request.incarnation,
+            gateway_boot_id: BootId::new("capacity-unit-boot").unwrap(),
+            ingress_sequence: 1,
+            reserve_accounting: peer.request.geometry.reserve_accounting.clone(),
+        };
+        check_final_body(peer, &envelope, bytes.into()).await
     }
 
     #[test]
