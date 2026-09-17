@@ -2452,10 +2452,18 @@ mod carry_http {
         for mode in [Mode::BodyDrift, Mode::WitnessDrift] {
             let (_directory, db, key, proof) = seed();
             let body = input();
+            let mut priced: serde_json::Value = serde_json::from_slice(&output(&body).0).unwrap();
+            if matches!(mode, Mode::BodyDrift) {
+                priced["messages"][0]["content"] =
+                    serde_json::json!("independently changed provider tail");
+            }
+            // The peer reports a fitting budget for the changed request bytes.
+            // That does not prove the content matches Magic Context's returned
+            // messages; the gateway's content comparison must reject the changed tail.
             let peer = Arc::new(Peer {
                 capacity_pause: Mutex::new(None),
                 mode,
-                expected_body: output(&body).0,
+                expected_body: serde_json::to_vec(&priced).unwrap(),
                 checks: AtomicUsize::new(0),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {
