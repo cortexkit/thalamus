@@ -125,3 +125,12 @@ async fn d5_real_normal_feature_keeps_identical_envelope_segments_across_histori
     assert_eq!(segments[0], segments[1]);
     assert_eq!(segments[1], segments[2]);
 }
+
+#[tokio::test]
+async fn d5_perf_scripted_capacity_rejects_a_different_actual_subject() {
+    let _serial = d5_alloc_probe::SERIAL.lock().await;
+    let workload = d5_alloc_probe::Workload::new(3).await;
+    workload
+        .assert_scripted_capacity_rejects_changed_body()
+        .await;
+}

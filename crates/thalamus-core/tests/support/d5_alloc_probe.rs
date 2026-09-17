@@ -215,7 +215,10 @@ impl p::D5LineageClient for Peer {
             panic!("all declared performance subjects must be inline")
         };
         assert!(self.expected_body.len() <= 1_048_576);
-        assert_eq!(bytes.as_slice(), self.expected_body.as_ref());
+        assert!(
+            bytes.as_ref() == self.expected_body.as_ref(),
+            "capacity request differs from the frozen performance subject"
+        );
         assert_eq!(request.model.as_str(), "anthropic/claude-sonnet-4");
         let geometry = p::GeometryV1 { usable_soft: 167000, usable_hard: 200000, absolute_wall: None, derivation: "claude-code/200000 window; soft = 167000 (harness compaction buffer held back from the window)".to_owned(), reserve_accounting: p::ReserveAccounting::NoneDeclared };
         assert_eq!(request.geometry, geometry);
@@ -441,6 +444,19 @@ impl Workload {
             thalamus_core::d5_instrument::normal_capture_attempts(),
             before
         );
+    }
+
+    pub async fn assert_scripted_capacity_rejects_changed_body(&self) {
+        let client = Arc::clone(self.runtime.client().unwrap());
+        let mut changed = self.body.to_vec();
+        changed.push(b' ');
+        let request = p::CapacityCheckRequest { predecessor_key: p::SessionKey::new("d5-perf").unwrap(), agent: p::AgentId::new("parent").unwrap(), incarnation: 1, body: p::CapacityBody::Inline { bytes: Bytes::from(changed) }, model: p::ModelId::new("anthropic/claude-sonnet-4").unwrap(), geometry: p::GeometryV1 { usable_soft: 167000, usable_hard: 200000, absolute_wall: None, derivation: "claude-code/200000 window; soft = 167000 (harness compaction buffer held back from the window)".to_owned(), reserve_accounting: p::ReserveAccounting::NoneDeclared } };
+        let result = tokio::spawn(async move { client.capacity_check(request).await }).await;
+        assert!(
+            matches!(result, Err(error) if error.is_panic()),
+            "fixture peer must reject bytes other than its preconstructed subject"
+        );
+        assert_eq!(self.received.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     pub fn no_envelope_published(&self) -> bool {

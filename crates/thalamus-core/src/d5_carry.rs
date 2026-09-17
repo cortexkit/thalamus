@@ -267,7 +267,7 @@ pub async fn check_final_body(
         CapacityBody::Inline {
             bytes: {
                 let _ordinary_work = crate::d5_instrument::NormalCaptureSpan::enter();
-                bytes.to_vec()
+                bytes.clone()
             },
         }
     } else {
@@ -616,7 +616,11 @@ mod tests {
         }
     }
 
-    async fn check(peer: &Peer, bytes: Vec<u8>) -> Result<CheckedOutbound, D5Failure> {
+    async fn check(
+        peer: &Peer,
+        bytes: impl Into<bytes::Bytes>,
+    ) -> Result<CheckedOutbound, D5Failure> {
+        let bytes = bytes.into();
         let mut framed = Sha256::new();
         framed.update(25_u32.to_be_bytes());
         framed.update(b"mc.d5.envelope-request.v1");
@@ -650,7 +654,7 @@ mod tests {
             ingress_sequence: 1,
             reserve_accounting: peer.request.geometry.reserve_accounting.clone(),
         };
-        check_final_body(peer, &envelope, bytes.into()).await
+        check_final_body(peer, &envelope, bytes).await
     }
 
     #[test]
