@@ -40,15 +40,7 @@ use crate::ck_map::{
 };
 
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
-const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
-
-/// The provider of record for every model this gateway forwards to.
-///
-/// The compaction module keys per-model configuration on `provider/model`, matching the
-/// form the OpenCode leg sends, so the two legs resolve the same user configuration for
-/// the same model. The provider segment names who bills for the model rather than the
-/// harness that asked for it.
-const MODEL_KEY_PROVIDER: &str = "anthropic";
+pub(crate) const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
 
 /// Build the per-model configuration key from the model id in the request body.
 ///
@@ -57,11 +49,7 @@ const MODEL_KEY_PROVIDER: &str = "anthropic";
 /// `claude-sonnet-5-20260101` falls back to `claude-sonnet-5` on its own. Aliasing or
 /// trimming here would hide the real id from that walk and from anyone reading a capture.
 fn model_key(wire_model_id: &str) -> Option<String> {
-    let id = wire_model_id.trim();
-    if id.is_empty() {
-        return None;
-    }
-    Some(format!("{MODEL_KEY_PROVIDER}/{}", id.to_ascii_lowercase()))
+    thalamus_core::transform::anthropic_model_key(wire_model_id)
 }
 
 /// Compatibility pins for the `claude-code-anthropic` profile, plus one frozen legacy
@@ -242,6 +230,8 @@ struct WireGeometry {
 /// ignored via serde's unknown-field default).
 #[derive(Debug, Clone, Deserialize)]
 struct TransformResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    d5_carry: Option<Box<serde_json::value::RawValue>>,
     status: String,
     /// A pressure notice for the gateway to deliver, when the module wants one shown.
     #[serde(default)]
@@ -584,6 +574,7 @@ pub struct CommandIntegration {
 
 /// The transform backed by a subc consumer route to magic-context, plus the mid
 /// sidecar it assigns per-message identities with.
+#[derive(Clone)]
 pub struct SubcTransform {
     consumer: Arc<dyn TransformConsumer>,
     module_id: String,
@@ -835,6 +826,100 @@ impl SubcTransform {
         result
     }
 
+    async fn finish_result(
+        &self,
+        mut result: TransformResult,
+        bound: Option<&BoundCommand>,
+        runtime: Option<&Arc<thalamus_core::d5_admission::D5Runtime>>,
+    ) -> TransformResult {
+        let Some(runtime) = runtime else {
+            return self.publish_ready_epilogue(result, bound);
+        };
+        let Some(bound) = bound else {
+            return result;
+        };
+        let reservation = match runtime.jobs().try_reserve() {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                result.outcome = TransformOutcome::Unavailable(format!(
+                    "command publication admission: {error:?}"
+                ));
+                result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                return result;
+            }
+        };
+        let commands = Arc::clone(&self.commands);
+        let wake = Arc::clone(&self.command_wake);
+        let command_id = bound.command_id.clone();
+        match reservation
+            .submit(move || {
+                let now = now_ms();
+                match commands.publish_ready(&command_id, now) {
+                    Ok(true) => wake.wake(&command_id),
+                    Ok(false) => {}
+                    Err(error) => commands
+                        .stats()
+                        .record_error(format!("publish ready: {error:?}"), now),
+                }
+                result
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => TransformResult {
+                d5_failure: Some(thalamus_core::d5_carry::D5Failure::Unavailable),
+                d5_carry: None,
+                d5_returned: None,
+                outcome: TransformOutcome::Unavailable(format!("command publication job: {error}")),
+                conversation_key: None,
+                resolved_conversation_key: None,
+                surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                row_version: None,
+                send_permit: None,
+                lineage_request: None,
+                channel2_directive: None,
+            },
+        }
+    }
+
+    async fn descent_for_input(
+        &self,
+        input: &TransformInput,
+        prior: &Option<thalamus_core::mid::store::PriorLineage>,
+        key: &str,
+        epoch: u64,
+    ) -> Result<Option<WireDescent>, String> {
+        let sequence = input
+            .request_stamp
+            .as_ref()
+            .map(|stamp| stamp.request_sequence);
+        let Some(runtime) = &input.d5_runtime else {
+            return Ok(self.record_descent(
+                &input.session_id,
+                input.agent_id.as_deref(),
+                prior,
+                key,
+                epoch,
+                sequence,
+            ));
+        };
+        let reservation = runtime
+            .jobs()
+            .try_reserve()
+            .map_err(|error| format!("descent admission: {error:?}"))?;
+        let transform = self.clone();
+        let session = input.session_id.clone();
+        let agent = input.agent_id.clone();
+        let prior = prior.clone();
+        let key = key.to_owned();
+        reservation
+            .submit(move || {
+                transform.record_descent(&session, agent.as_deref(), &prior, &key, epoch, sequence)
+            })
+            .await
+            .map_err(|error| format!("descent job: {error}"))
+    }
+
     fn target(&self) -> RouteTarget {
         RouteTarget::ToolProvider {
             module_id: self.module_id.clone(),
@@ -898,6 +983,94 @@ impl Transform for SubcTransform {
             .ok()
     }
 
+    async fn capture_compaction(
+        &self,
+        body: &[u8],
+        identity: &thalamus_core::RequestIdentity,
+        jobs: &thalamus_core::d5_admission::DurableJobGate,
+    ) -> Result<thalamus_core::transform::D5SourceMaterial, String> {
+        let agent = identity
+            .agent
+            .d5_agent()
+            .ok_or("untrusted preservation agent")?;
+        if identity.project_root.is_none() {
+            return Err("preservation project scope is missing".to_owned());
+        }
+        let reservation = jobs
+            .try_reserve()
+            .map_err(|error| format!("preservation job admission: {error:?}"))?;
+        let captured = thalamus_core::d5_admission::capture_compaction_source(body)?;
+        let mids = Arc::clone(&self.mids);
+        let session_id = identity.session_id.clone();
+        let agent_id = identity.agent.agent_id().map(str::to_owned);
+        reservation
+            .submit(move || {
+                let decoded = anthropic_decode::decode(&captured.body)
+                    .map_err(|error| format!("decode preservation source: {error}"))?;
+                let mut conversation =
+                    take_wire_conversation(captured.messages.len(), decoded.messages)?;
+                for message in &mut conversation {
+                    strip_transport_cache_directives(message);
+                }
+                let fps = conversation
+                    .iter()
+                    .map(|message| thalamus_core::MessageFps {
+                        content_fp: content_fingerprint_ck(message),
+                        identity_fp: Some(identity_fingerprint_ck(message)),
+                    })
+                    .collect::<Vec<_>>();
+                let resolved = mids
+                    .resolve_and_assign_fps(&session_id, agent_id.as_deref(), &fps, now_ms())
+                    .map_err(|error| format!("resolve preservation source: {error:?}"))?;
+                if resolved.assigned.len() != captured.messages.len() {
+                    return Err("preservation source assignment cardinality mismatch".to_owned());
+                }
+                let sources = captured
+                    .messages
+                    .iter()
+                    .zip(&resolved.assigned)
+                    .enumerate()
+                    .map(|(position, (raw, assigned))| {
+                        thalamus_core::d5_normalize::SourceMessage::from_raw(
+                            position as u64,
+                            assigned.ordinal,
+                            raw,
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let messages = thalamus_core::d5_normalize::normalize_messages(&sources)
+                    .map_err(|error| error.to_string())?;
+                let positions = resolved
+                    .assigned
+                    .into_iter()
+                    .zip(fps)
+                    .enumerate()
+                    .map(|(position, (assigned, fp))| {
+                        Ok(thalamus_core::mid::d5_store::PositionalIdentity {
+                            source_position: position as u64,
+                            mid: assigned.mid,
+                            ordinal: assigned.ordinal,
+                            source_digest: fp
+                                .identity_fp
+                                .ok_or("preservation source identity missing")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(thalamus_core::transform::D5SourceMaterial {
+                    predecessor_key: thalamus_core::d5_protocol::SessionKey::new(
+                        resolved.conversation_key,
+                    )
+                    .map_err(|error| error.to_string())?,
+                    agent,
+                    messages,
+                    positions,
+                })
+            })
+            .await
+            .map_err(|error| format!("preservation source job failed: {error}"))?
+    }
+
     async fn apply(&self, input: &TransformInput) -> TransformResult {
         let agent_id = input.agent_id.as_deref();
 
@@ -908,14 +1081,20 @@ impl Transform for SubcTransform {
         // appendable.
         let guidance_hash16 = &input.guidance_hash16;
 
-        // A pre-lineage failure reports the current key when it can be read without
-        // mutating lineage. Exact effect scope remains absent until atomic resolution.
+        // D5 failures do not perform synchronous diagnostic SQL or invent a scope.
+        // Exact effect scope remains absent until the admitted resolver job completes.
         let degrade = |outcome: TransformOutcome| TransformResult {
+            d5_failure: None,
+            d5_carry: None,
+            d5_returned: None,
             channel2_directive: None,
-            conversation_key: self
-                .mids
-                .current_conversation_key(&input.session_id, agent_id)
-                .ok(),
+            conversation_key: if input.d5_runtime.is_some() {
+                None
+            } else {
+                self.mids
+                    .current_conversation_key(&input.session_id, agent_id)
+                    .ok()
+            },
             resolved_conversation_key: None,
             surface_state: thalamus_core::TransformSurfaceState::Inactive,
             row_version: None,
@@ -977,42 +1156,169 @@ impl Transform for SubcTransform {
                 identity_fp: Some(identity_fingerprint_ck(m)),
             })
             .collect();
-        let atomic_command = atomic_command_bind(input, now_ms());
-        let (resolved, bound_command) = match self.mids.resolve_and_assign_fps_with_command(
-            &input.session_id,
-            agent_id,
-            &fps,
-            now_ms(),
-            atomic_command.map(|candidate| (&*self.commands, candidate)),
-            input
-                .instance_map
-                .as_ref()
-                .zip(input.instance_token.as_deref()),
-        ) {
+        let observed_now = now_ms();
+        let atomic_command = atomic_command_bind(input, observed_now);
+        let resolved_result = if let Some(runtime) = &input.d5_runtime {
+            let reservation = match runtime.jobs().try_reserve() {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    return degrade(TransformOutcome::Unavailable(format!(
+                        "lineage admission: {error:?}"
+                    )))
+                }
+            };
+            let mids = Arc::clone(&self.mids);
+            let commands = Arc::clone(&self.commands);
+            let session = input.session_id.clone();
+            let agent = input.agent_id.clone();
+            let instance_map = input.instance_map.clone();
+            let instance_token = input.instance_token.clone();
+            let command = atomic_command.map(|command| {
+                (
+                    command.instance_token.to_owned(),
+                    command.request_boot_id.to_owned(),
+                    command.request_sequence,
+                    command.project_root.to_owned(),
+                    command.harness.to_owned(),
+                    command.now_ms,
+                )
+            });
+            reservation
+                .submit(move || {
+                    let command =
+                        command
+                            .as_ref()
+                            .map(|(token, boot, sequence, root, harness, now)| {
+                                thalamus_core::AtomicCommandBind {
+                                    instance_token: token,
+                                    request_boot_id: boot,
+                                    request_sequence: *sequence,
+                                    project_root: root,
+                                    harness,
+                                    now_ms: *now,
+                                }
+                            });
+                    mids.resolve_and_assign_fps_with_command(
+                        &session,
+                        agent.as_deref(),
+                        &fps,
+                        observed_now,
+                        command.map(|command| (&*commands, command)),
+                        instance_map.as_ref().zip(instance_token.as_deref()),
+                    )
+                })
+                .await
+                .map_err(|error| format!("lineage job: {error}"))
+                .and_then(|result| result.map_err(|error| format!("lineage: {error:?}")))
+        } else {
+            self.mids
+                .resolve_and_assign_fps_with_command(
+                    &input.session_id,
+                    agent_id,
+                    &fps,
+                    observed_now,
+                    atomic_command.map(|candidate| (&*self.commands, candidate)),
+                    input
+                        .instance_map
+                        .as_ref()
+                        .zip(input.instance_token.as_deref()),
+                )
+                .map_err(|error| format!("lineage: {error:?}"))
+        };
+        let (resolved, bound_command) = match resolved_result {
             Ok(result) => result,
-            Err(error) => {
-                return degrade(TransformOutcome::Unavailable(format!("lineage: {error:?}")))
-            }
+            Err(error) => return degrade(TransformOutcome::Unavailable(error)),
         };
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
+        let preservation = async {
+            let Some(runtime) = &input.d5_runtime else {
+                return Ok::<_, String>((false, false));
+            };
+            let successor = thalamus_core::d5_protocol::SessionKey::new(key.clone())
+                .map_err(|error| error.to_string())?;
+            let agent = match &input.agent_id {
+                Some(agent) => thalamus_core::AgentClass::Subagent(agent.clone()),
+                None => thalamus_core::AgentClass::Parent,
+            }
+            .d5_agent()
+            .ok_or("invalid preservation agent")?;
+            let discovery = runtime
+                .native_predecessor(successor.clone(), agent.clone(), input.agent_id.clone())
+                .await
+                .map_err(|error| format!("native discovery: {error:?}"))?;
+            let handled = if let Some(prior) = discovery {
+                let body: serde_json::Value = serde_json::from_slice(&input.body)
+                    .map_err(|error| format!("native observation: {error}"))?;
+                let messages = body
+                    .get("messages")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or("native observation has no messages")?;
+                let scan = thalamus_core::d5_recognition::scan_receipt_markers(messages, &assigned);
+                let continuation =
+                    thalamus_core::d5_admission::native_continuation_identity(messages, &assigned);
+                runtime
+                    .observe_native(prior, successor.clone(), scan, continuation)
+                    .await
+                    .map_err(|error| format!("native redemption: {error:?}"))?
+            } else {
+                false
+            };
+            let required = match runtime
+                .custody_requirements(successor.clone(), agent.clone())
+                .await
+                .map_err(|error| format!("custody requirements lookup: {error:?}"))?
+            {
+                thalamus_core::d5_local_transfer::CustodyRequirements::None => false,
+                thalamus_core::d5_local_transfer::CustodyRequirements::CurrentProof { .. } => true,
+                thalamus_core::d5_local_transfer::CustodyRequirements::Unavailable { reason } => {
+                    return Err(reason)
+                }
+            };
+            let records = runtime
+                .successor_attempts(successor, agent)
+                .await
+                .map_err(|error| format!("carry discovery: {error:?}"))?;
+            Ok((required, handled || !records.is_empty()))
+        }
+        .await;
+        let (carry_required, d5_descent) = match preservation {
+            Ok(result) => result,
+            Err(reason) => {
+                let mut result = degrade(TransformOutcome::RawOnlyFence(reason));
+                result.conversation_key = Some(key.clone());
+                result.resolved_conversation_key = Some(key);
+                result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                return self
+                    .finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
+                    .await;
+            }
+        };
 
         // A replacement is only worth carrying history across if a summary request
         // explained it; anything else is a rewind or a resumed session, where inheriting
         // would restore content someone deliberately removed. The observation is claimed
         // here rather than asked about, because the hop is about to be recorded durably
         // and the two must agree.
-        let descent = self.record_descent(
-            &input.session_id,
-            agent_id,
-            &resolved.prior,
-            &key,
-            resolved.epoch,
-            input
-                .request_stamp
-                .as_ref()
-                .map(|stamp| stamp.request_sequence),
-        );
+        let descent = if d5_descent {
+            None
+        } else {
+            match self
+                .descent_for_input(input, &resolved.prior, &key, resolved.epoch)
+                .await
+            {
+                Ok(descent) => descent,
+                Err(reason) => {
+                    let mut result = degrade(TransformOutcome::Unavailable(reason));
+                    result.conversation_key = Some(key.clone());
+                    result.resolved_conversation_key = Some(key);
+                    result.d5_failure = Some(thalamus_core::d5_carry::D5Failure::Unavailable);
+                    return self
+                        .finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
+                        .await;
+                }
+            }
+        };
 
         // Cohort membership starts at exact-lineage resolution and the guard survives
         // every awaited stage. If this future is cancelled or panics before reaching the
@@ -1087,6 +1393,10 @@ impl Transform for SubcTransform {
                 Ok(b) => b,
                 Err(e) => {
                     return TransformResult {
+                        d5_failure: carry_required
+                            .then_some(thalamus_core::d5_carry::D5Failure::Unavailable),
+                        d5_carry: None,
+                        d5_returned: None,
                         channel2_directive: None,
                         outcome: TransformOutcome::RawOnlyFence(format!(
                             "encode transform request envelope: {e}"
@@ -1117,6 +1427,10 @@ impl Transform for SubcTransform {
             let (budget, is_emergency) = self.attempt_budget(usage);
             let attempt_deadline = Instant::now() + budget;
             let absolute_timeout = |stage| TransformResult {
+                d5_failure: carry_required
+                    .then_some(thalamus_core::d5_carry::D5Failure::Unavailable),
+                d5_carry: None,
+                d5_returned: None,
                 channel2_directive: None,
                 outcome: absolute_deadline_outcome(
                     stage,
@@ -1150,6 +1464,10 @@ impl Transform for SubcTransform {
                     Ok(bytes) => bytes,
                     Err(outcome) => {
                         return TransformResult {
+                            d5_failure: carry_required
+                                .then_some(thalamus_core::d5_carry::D5Failure::Unavailable),
+                            d5_carry: None,
+                            d5_returned: None,
                             channel2_directive: None,
                             outcome,
                             conversation_key: Some(key.clone()),
@@ -1171,6 +1489,10 @@ impl Transform for SubcTransform {
                 Ok(r) => r,
                 Err(e) => {
                     return TransformResult {
+                        d5_failure: carry_required
+                            .then_some(thalamus_core::d5_carry::D5Failure::CarryMismatch),
+                        d5_carry: None,
+                        d5_returned: None,
                         channel2_directive: None,
                         outcome: TransformOutcome::RawOnlyFence(format!("decode response: {e}")),
                         conversation_key: Some(key.clone()),
@@ -1205,7 +1527,27 @@ impl Transform for SubcTransform {
                 if let Some(disposition) = resp.lineage_descent_disposition.as_deref() {
                     eprintln!("thalamus: lineage descent {consumed} finished as {disposition}");
                 }
-                if let Err(error) = edges.acknowledge(&input.session_id, consumed) {
+                let acknowledged = if let Some(runtime) = &input.d5_runtime {
+                    let edges = Arc::clone(edges);
+                    let session = input.session_id.clone();
+                    match runtime
+                        .jobs()
+                        .submit(move || edges.acknowledge(&session, consumed))
+                    {
+                        Ok(job) => job
+                            .await
+                            .map_err(|error| format!("ack job: {error}"))
+                            .and_then(|result| {
+                                result.map_err(|error| format!("ack store: {error:?}"))
+                            }),
+                        Err(error) => Err(format!("ack admission: {error:?}")),
+                    }
+                } else {
+                    edges
+                        .acknowledge(&input.session_id, consumed)
+                        .map_err(|error| format!("ack store: {error:?}"))
+                };
+                if let Err(error) = acknowledged {
                     // The run stays outstanding and composes again next pass. The far side
                     // recognises a repeat and answers without copying twice, so the cost is
                     // one redundant round trip rather than duplicated work.
@@ -1221,6 +1563,10 @@ impl Transform for SubcTransform {
                     Ok(metadata) => metadata,
                     Err(reason) => {
                         return TransformResult {
+                            d5_failure: carry_required
+                                .then_some(thalamus_core::d5_carry::D5Failure::CarryMismatch),
+                            d5_carry: None,
+                            d5_returned: None,
                             channel2_directive: None,
                             outcome: TransformOutcome::RawOnlyFence(reason),
                             conversation_key: Some(key.clone()),
@@ -1250,6 +1596,10 @@ impl Transform for SubcTransform {
                     Ok(admission) => admission,
                     Err(outcome) => {
                         return TransformResult {
+                            d5_failure: carry_required
+                                .then_some(thalamus_core::d5_carry::D5Failure::Unavailable),
+                            d5_carry: None,
+                            d5_returned: None,
                             channel2_directive: None,
                             outcome,
                             conversation_key: Some(key.clone()),
@@ -1263,6 +1613,10 @@ impl Transform for SubcTransform {
                 };
                 if let RowVersionObservation::Stale { max_seen } = observation {
                     return TransformResult {
+                        d5_failure: carry_required
+                            .then_some(thalamus_core::d5_carry::D5Failure::CarryMismatch),
+                        d5_carry: None,
+                        d5_returned: None,
                         channel2_directive: None,
                         outcome: TransformOutcome::RawOnlyFence(format!(
                             "stale transform row_version {version} below process max {max_seen}"
@@ -1295,20 +1649,36 @@ impl Transform for SubcTransform {
                         directive_id: d.directive_id.clone(),
                     });
 
-            let outcome = plan_outcome(
-                &input.body,
-                &conversation,
-                &assigned,
-                &fingerprint,
-                resp,
-                input.extended_cache_ttl_offered,
-                &self.ttl_stats,
-            );
+            let mut d5_returned = None;
+            let (d5_carry, d5_failure, outcome) = match decode_required_carry(&resp, carry_required)
+            {
+                Ok(proof) => (
+                    proof,
+                    None,
+                    plan_outcome_with_carry(
+                        (carry_required, &mut d5_returned),
+                        &input.body,
+                        &conversation,
+                        &assigned,
+                        &fingerprint,
+                        resp,
+                        (input.extended_cache_ttl_offered, &self.ttl_stats),
+                    ),
+                ),
+                Err(reason) => (
+                    None,
+                    Some(thalamus_core::d5_carry::D5Failure::CarryMismatch),
+                    TransformOutcome::RawOnlyFence(reason),
+                ),
+            };
             if remaining_budget(attempt_deadline).is_none() {
                 drop(send_permit);
                 return absolute_timeout("local response rendering");
             }
             TransformResult {
+                d5_failure,
+                d5_carry,
+                d5_returned,
                 channel2_directive,
                 outcome,
                 conversation_key: Some(key.clone()),
@@ -1321,8 +1691,28 @@ impl Transform for SubcTransform {
         }
         .await;
         result.lineage_request = lineage_request;
-        self.publish_ready_epilogue(result, bound_command.as_ref())
+        self.finish_result(result, bound_command.as_ref(), input.d5_runtime.as_ref())
+            .await
     }
+}
+
+/// A field carried on an ordinary response is not a custody verdict. Only an
+/// effective local obligation authorizes parsing it as a current projection.
+fn decode_required_carry(
+    response: &TransformResponse,
+    required: bool,
+) -> Result<Option<thalamus_core::d5_protocol::CarryProjectionV1>, String> {
+    if !required {
+        return Ok(None);
+    }
+    response
+        .d5_carry
+        .as_ref()
+        .map(|raw| {
+            serde_json::from_str(raw.get())
+                .map_err(|error| format!("invalid required carry projection: {error}"))
+        })
+        .transpose()
 }
 
 fn validate_surface_metadata(
@@ -1409,15 +1799,20 @@ fn splice_reencoded_marker_anchors(
 /// tail: it validates the response envelope, plans cache markers on the owned response
 /// array, encodes the whole array positionally, and replaces the original top-level
 /// `messages` value while preserving every other request byte.
-fn plan_outcome(
+fn plan_outcome_with_carry(
+    carry: (
+        bool,
+        &mut Option<thalamus_core::d5_carry::ReturnedCarryPass>,
+    ),
     body: &[u8],
     conversation: &[CkMessage],
     assigned: &[thalamus_core::AssignedMid],
     sent_fingerprint: &str,
     resp: TransformResponse,
-    extended_cache_ttl_offered: bool,
-    ttl_stats: &TtlStats,
+    marker_policy: (bool, &TtlStats),
 ) -> TransformOutcome {
+    let (carry_required, returned) = carry;
+    let (extended_cache_ttl_offered, ttl_stats) = marker_policy;
     if resp.status != "ok" {
         return TransformOutcome::RawOnlyFence(format!(
             "non-ok transform response status {}",
@@ -1450,70 +1845,113 @@ fn plan_outcome(
         .boundary_id
         .as_deref()
         .filter(|boundary_id| !boundary_id.is_empty());
-    match resp.coverage_ordinal {
-        None if boundary_id.is_some() => {
-            return TransformOutcome::RawOnlyFence(
-                "non-empty boundary_id present without coverage_ordinal".to_string(),
-            )
-        }
-        None => {}
-        Some(coverage) => {
-            // The far side states which numbering its ordinals are in whenever a
-            // conversation continues an earlier one's. Checked before looking the
-            // coverage ordinal up, because a disagreement about the numbering makes
-            // every later comparison meaningless while still producing a plausible
-            // result: the lookup simply fails, and reports a missing message rather
-            // than two sides counting differently.
-            if let Some(base) = resp.ordinal_continuation_base {
-                let first = assigned.first().map(|assigned| assigned.ordinal);
-                if first.is_some_and(|first| first != base.saturating_add(1)) {
-                    return TransformOutcome::RawOnlyFence(format!(
-                        "the response continues from ordinal {base} but this conversation \
-                         starts at {}; the two are counting in different spaces",
-                        first.unwrap_or_default()
-                    ));
-                }
+    if !carry_required {
+        match resp.coverage_ordinal {
+            None if boundary_id.is_some() => {
+                return TransformOutcome::RawOnlyFence(
+                    "non-empty boundary_id present without coverage_ordinal".to_string(),
+                )
             }
-            let Some(anchor) = assigned
-                .iter()
-                .find(|assigned| assigned.ordinal == coverage)
-            else {
-                return TransformOutcome::RawOnlyFence(format!(
-                    "coverage ordinal {coverage} is not present in the submitted assignment"
-                ));
-            };
-            let Some(boundary_id) = boundary_id else {
-                return TransformOutcome::RawOnlyFence(format!(
-                    "coverage ordinal {coverage} has no non-empty boundary_id"
-                ));
-            };
-            let Some(anchor_position) = assigned
-                .iter()
-                .position(|assigned| assigned.ordinal == coverage)
-            else {
-                return TransformOutcome::RawOnlyFence(format!(
-                    "coverage ordinal {coverage} has no positional assignment"
-                ));
-            };
-            let Some(expected_block_index) = conversation
-                .get(anchor_position)
-                .and_then(|message| message.content.len().checked_sub(1))
-            else {
-                return TransformOutcome::RawOnlyFence(format!(
-                    "coverage ordinal {coverage} names an empty, non-anchorable message"
-                ));
-            };
-            // MC assigns block ids from original content positions, then selects the
-            // last non-synthetic block. The CK type submitted by this leg has no
-            // block-synthetic field, so every ingress block is anchorable and the exact
-            // expected index is the final content position. If CK gains block-level
-            // synthetic metadata, this mirror must preserve original positions while
-            // filtering only for anchor selection.
-            let expected_boundary_id = format!("{}#{expected_block_index}", anchor.mid);
-            if boundary_id != expected_boundary_id {
-                return TransformOutcome::RawOnlyFence(format!(
+            None => {}
+            Some(coverage) => {
+                // The far side states which numbering its ordinals are in whenever a
+                // conversation continues an earlier one's. Checked before looking the
+                // coverage ordinal up, because a disagreement about the numbering makes
+                // every later comparison meaningless while still producing a plausible
+                // result: the lookup simply fails, and reports a missing message rather
+                // than two sides counting differently.
+                if let Some(base) = resp.ordinal_continuation_base {
+                    let first = assigned.first().map(|assigned| assigned.ordinal);
+                    if first.is_some_and(|first| first != base.saturating_add(1)) {
+                        return TransformOutcome::RawOnlyFence(format!(
+                            "the response continues from ordinal {base} but this conversation \
+                         starts at {}; the two are counting in different spaces",
+                            first.unwrap_or_default()
+                        ));
+                    }
+                }
+                let Some(anchor) = assigned
+                    .iter()
+                    .find(|assigned| assigned.ordinal == coverage)
+                else {
+                    return TransformOutcome::RawOnlyFence(format!(
+                        "coverage ordinal {coverage} is not present in the submitted assignment"
+                    ));
+                };
+                let Some(boundary_id) = boundary_id else {
+                    return TransformOutcome::RawOnlyFence(format!(
+                        "coverage ordinal {coverage} has no non-empty boundary_id"
+                    ));
+                };
+                let Some(anchor_position) = assigned
+                    .iter()
+                    .position(|assigned| assigned.ordinal == coverage)
+                else {
+                    return TransformOutcome::RawOnlyFence(format!(
+                        "coverage ordinal {coverage} has no positional assignment"
+                    ));
+                };
+                let Some(expected_block_index) = conversation
+                    .get(anchor_position)
+                    .and_then(|message| message.content.len().checked_sub(1))
+                else {
+                    return TransformOutcome::RawOnlyFence(format!(
+                        "coverage ordinal {coverage} names an empty, non-anchorable message"
+                    ));
+                };
+                // MC assigns block ids from original content positions, then selects the
+                // last non-synthetic block. The CK type submitted by this leg has no
+                // block-synthetic field, so every ingress block is anchorable and the exact
+                // expected index is the final content position. If CK gains block-level
+                // synthetic metadata, this mirror must preserve original positions while
+                // filtering only for anchor selection.
+                let expected_boundary_id = format!("{}#{expected_block_index}", anchor.mid);
+                if boundary_id != expected_boundary_id {
+                    return TransformOutcome::RawOnlyFence(format!(
                     "boundary_id mismatch: returned {boundary_id:?}, expected {expected_boundary_id:?}"
                 ));
+                }
+            }
+        }
+    } else {
+        if resp.d5_carry.is_none() {
+            return TransformOutcome::RawOnlyFence("required carry proof is absent".to_owned());
+        }
+        if let Some(base) = resp.ordinal_continuation_base {
+            if assigned
+                .first()
+                .is_some_and(|first| base.checked_add(1) != Some(first.ordinal))
+            {
+                return TransformOutcome::RawOnlyFence(
+                    "native continuation rebase mismatch".to_owned(),
+                );
+            }
+        }
+        let encoded = match broca_provider::families::anthropic_encode::encode_messages(&rendered) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                return TransformOutcome::RawOnlyFence(format!("encode pre-marker carry: {error}"))
+            }
+        };
+        let identities = rendered
+            .iter()
+            .map(|message| thalamus_core::d5_carry::ReturnedIdentity {
+                harness_id: message.meta.harness_id.clone(),
+                ordinal: message.meta.ordinal,
+                synthetic: message.meta.synthetic,
+            })
+            .collect::<Vec<_>>();
+        match thalamus_core::d5_carry::capture_returned(&identities, &encoded) {
+            Ok(messages) => {
+                *returned = Some(thalamus_core::d5_carry::ReturnedCarryPass {
+                    messages,
+                    folded_frontier: resp.coverage_ordinal,
+                })
+            }
+            Err(error) => {
+                return TransformOutcome::RawOnlyFence(format!(
+                    "capture pre-marker carry: {error:?}"
+                ))
             }
         }
     }
@@ -1627,6 +2065,27 @@ fn plan_outcome(
 /// provider extras (such as Anthropic scalar-content shape) and full blocks, while
 /// excluding request-varying `origin` and harness `meta`. Transport cache directives
 /// have already been stripped before this function runs.
+#[cfg(test)]
+fn plan_outcome(
+    body: &[u8],
+    conversation: &[CkMessage],
+    assigned: &[thalamus_core::AssignedMid],
+    sent_fingerprint: &str,
+    resp: TransformResponse,
+    extended_cache_ttl_offered: bool,
+    ttl_stats: &TtlStats,
+) -> TransformOutcome {
+    plan_outcome_with_carry(
+        (false, &mut None),
+        body,
+        conversation,
+        assigned,
+        sent_fingerprint,
+        resp,
+        (extended_cache_ttl_offered, ttl_stats),
+    )
+}
+
 fn array_fingerprint(conversation: &[CkMessage]) -> String {
     use serde::Serialize;
     use sha2::{Digest, Sha256};
@@ -1741,6 +2200,7 @@ mod tests {
     #[derive(Debug)]
     enum MockTransformMode {
         Healthy { row_version: u64 },
+        UnneededCarry,
         IntegrityFence,
         GarbageResponse,
         Unavailable,
@@ -1783,7 +2243,7 @@ mod tests {
                 .collect();
             let row_version = match mode {
                 MockTransformMode::Healthy { row_version } => row_version,
-                MockTransformMode::IntegrityFence => 1,
+                MockTransformMode::IntegrityFence | MockTransformMode::UnneededCarry => 1,
                 MockTransformMode::GarbageResponse | MockTransformMode::Unavailable => {
                     unreachable!()
                 }
@@ -1802,6 +2262,10 @@ mod tests {
             });
             if !matches!(mode, MockTransformMode::IntegrityFence) {
                 response["full_array_fingerprint"] = request["full_array_fingerprint"].clone();
+            }
+            if matches!(mode, MockTransformMode::UnneededCarry) {
+                response["d5_carry"] =
+                    serde_json::json!({"kind":"not-a-current-proof","unrelated":true});
             }
             Ok(serde_json::to_vec(&response).unwrap())
         }
@@ -1827,6 +2291,7 @@ mod tests {
 
     fn transform_input(session_id: &str, instance_token: String) -> TransformInput {
         TransformInput {
+            d5_runtime: None,
             mid_turn: false,
             body: body_with(2),
             wire_message_count: 2,
@@ -1915,8 +2380,462 @@ mod tests {
     }
 
     #[test]
+    fn d5_returned_view_captures_mc_stamps_before_provider_markers() {
+        let body = br#"{"model":"claude","messages":[{"role":"user","content":"request"}]}"#;
+        let mut prefix = text(Role::User, "prefix", true);
+        prefix.meta.harness_id = Some("mc_m0".to_owned());
+        prefix.meta.ordinal = None;
+        let mut member = text(Role::User, "kept", false);
+        member.meta.harness_id = Some("ccm-10".to_owned());
+        member.meta.ordinal = Some(0);
+        let mut response = surface_response(None, Some(7));
+        response.full_array_fingerprint = Some("fp".to_owned());
+        response.ck_messages = Some(vec![prefix, member]);
+        // This deliberately incomplete proof only exercises extraction. The core
+        // custody validator must still reject it before any provider success.
+        response.d5_carry = Some(serde_json::from_str(r#"{"schema_version":1,"receipt_id":"00000000-0000-4000-8000-000000000001","archive_id":"archive","manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","row_version":7,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-1940","index":0,"ordinal":1940},"members":[],"projection_digest":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","row_version":7,"units":[]},"coverage_proof":[]}"#).unwrap());
+        response.coverage_ordinal = Some(99);
+        let mut captured = None;
+        let outcome = plan_outcome_with_carry(
+            (true, &mut captured),
+            body,
+            &[],
+            &[],
+            "fp",
+            response,
+            (true, &TtlStats::default()),
+        );
+        let TransformOutcome::Rewritten(bytes) = outcome else {
+            panic!("returned rendering must remain reachable: {outcome:?}")
+        };
+        let captured = captured.unwrap();
+        assert_eq!(captured.folded_frontier, Some(99));
+        assert_eq!(
+            captured.messages[0].harness_id.as_ref().unwrap().as_str(),
+            "mc_m0"
+        );
+        assert!(captured.messages[0].synthetic);
+        assert_eq!(captured.messages[0].ordinal, None);
+        assert_eq!(
+            captured.messages[1].harness_id.as_ref().unwrap().as_str(),
+            "ccm-10"
+        );
+        assert_eq!(captured.messages[1].ordinal, Some(0));
+        assert_eq!(captured.messages[1].blocks[0].bytes, br#"{"text":"kept"}"#);
+        let forwarded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(forwarded["messages"][1]["content"][0]["cache_control"].is_object());
+        assert!(forwarded["messages"][1].get("meta").is_none());
+    }
+
+    #[test]
+    fn d5_ordinary_render_does_not_construct_a_returned_view() {
+        let body = br#"{"messages":[{"role":"user","content":"request"}]}"#;
+        let mut response = surface_response(None, None);
+        response.full_array_fingerprint = Some("fp".to_owned());
+        response.ck_messages = Some(vec![text(Role::User, "unstamped ordinary output", false)]);
+        let mut captured = None;
+        let outcome = plan_outcome_with_carry(
+            (false, &mut captured),
+            body,
+            &[],
+            &[],
+            "fp",
+            response,
+            (true, &TtlStats::default()),
+        );
+        assert!(matches!(outcome, TransformOutcome::Rewritten(_)));
+        assert!(captured.is_none());
+    }
+
+    // Frozen single-block custody shared with the HTTP fixture. This establishes
+    // local admission/read behavior only; it does not certify real MC storage.
+    fn seed_module_carry(
+        mids: &thalamus_core::MidStore,
+        successor: &str,
+    ) -> thalamus_core::d5_protocol::AttemptKey {
+        use thalamus_core::d5_protocol as p;
+        use thalamus_core::mid::d5_store as s;
+        let key = p::AttemptKey {
+            predecessor_key: p::SessionKey::new("http-predecessor").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+            incarnation: 1,
+            attempt_id: p::AttemptId::new("http-attempt").unwrap(),
+            material_fingerprint: p::MaterialFingerprint {
+                digest: p::Digest::new(
+                    "2d608f23d3f3405b7d35267cb1ab4cf4fe90bc79e369f6e7235978fcd6cd2d66",
+                )
+                .unwrap(),
+                normalization_version: 1,
+                excluded_additions: vec![],
+            },
+        };
+        let scope = s::AttemptScope::from_key(&key);
+        s::record_restart_fence(
+            mids,
+            &scope,
+            &p::ResolveResult::Resolved {
+                attempt_outcome: None,
+                p_fence: p::PFence::None,
+                fence_generation: 4,
+                resolve_generation: 1,
+            },
+        )
+        .unwrap();
+        let boot = s::register_ingress_boot(mids, &scope, "fixture-boot").unwrap();
+        s::record_ingress_ownership(
+            mids,
+            &s::IngressOwnership {
+                scope,
+                boot_id: boot.boot_id,
+                watermark: boot.durable_watermark,
+                sequence_seen: 1,
+                ownership_id: "fixture-owner".to_owned(),
+                fence_generation: 4,
+                acquired_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let assigned = mids
+            .assign_and_persist_fps(
+                "http-predecessor",
+                &[thalamus_core::MessageFps {
+                    content_fp: "kept".to_owned(),
+                    identity_fp: Some("fixture-kept".to_owned()),
+                }],
+                1,
+            )
+            .unwrap();
+        assert_eq!(assigned[0].mid, "ccm-0");
+        s::persist_attempt(
+            mids,
+            &s::D5AttemptRecord {
+                key: key.clone(),
+                lineage_id: "fixture-lineage".to_owned(),
+                ingress_ownership_id: "fixture-owner".to_owned(),
+                allocation: s::PositionalAllocation {
+                    allocation_id: "module-fixture-allocation".to_owned(),
+                    messages: vec![s::PositionalIdentity {
+                        source_position: 0,
+                        mid: assigned[0].mid.clone(),
+                        ordinal: 0,
+                        source_digest: "fixture-kept".to_owned(),
+                    }],
+                    reservation_start: None,
+                },
+                admission_ticket: None,
+                receipt_id: None,
+                sealed_receipt: None,
+                release_authorization: None,
+                outcome: s::LocalAttemptOutcome::Unknown,
+                attempt_outcome: None,
+                redeemed_edge: None,
+                outstanding_carry: None,
+                aliases: vec![],
+                may_have_replied: false,
+                send_state: s::SendState::Open,
+                alias_open: true,
+                fence_generation: 4,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            s::AdmissionLimits {
+                attempts: std::num::NonZeroU64::new(256).unwrap(),
+                bytes: std::num::NonZeroU64::new(4194304).unwrap(),
+            },
+        )
+        .unwrap();
+        let ticket = p::AdmissionTicket {
+            predecessor_key: key.predecessor_key.clone(),
+            agent: key.agent.clone(),
+            incarnation: 1,
+            resolve_generation: 1,
+        };
+        s::bind_ticket_cas(mids, &key, &ticket).unwrap();
+        let known = |value: serde_json::Value| serde_json::json!({"kind":"known","value":value});
+        let budget = serde_json::json!({"schema_version":1,"geometry_wire":{"usable_soft":167000,"usable_hard":200000,"absolute_wall":null,"derivation":"independent HTTP custody fixture","reserve_accounting":"once_carved"},"reserve_accounting":"once_carved","output_reserve_mc":known(serde_json::json!({"model":"anthropic/claude-sonnet-4","tokens":20000,"source":"config","units":"tokens"})),"policy_reserve":known(serde_json::json!({"tokens_estimate":561,"reminder_tokens":100,"recognition_suffix_tokens":20,"recognition_suffix_bytes":64,"recognition_suffix_sha256":"7a677cf4b3833d9718f75e0a5703ef003216b33d675ad8d532ac4526a1ced678","estimator":{"name":"mc-tokenizer","version":"fixture"},"model":"anthropic/claude-sonnet-4","profile":"claude-code-anthropic","fixture_manifest_sha256":"66".repeat(32),"margin":{"numerator":3,"denominator":20},"supported_profiles":["claude-code-anthropic"],"dynamic_field_limits":[{"field":"transcript_path","limit":512}],"source":"fixtures"})),"estimator":known(serde_json::json!({"identity":"mc-tokenizer","version":"fixture","model":"anthropic/claude-sonnet-4","units":"tokens"})),"envelope_id":"fixture-envelope","request_sha256":"77".repeat(32),"budget_evidence":{"kind":"fresh"},"estimates":{"system":known(serde_json::json!(1)),"tools":known(serde_json::json!(1)),"m0":known(serde_json::json!(1)),"m1":known(serde_json::json!(1)),"carry":known(serde_json::json!(2)),"policy":known(serde_json::json!(561)),"total_input_X":known(serde_json::json!(567))},"soft_declared":known(serde_json::json!(167000)),"hard_declared":known(serde_json::json!(200000)),"soft_bounded":known(serde_json::json!(167000)),"fit_soft":known(serde_json::json!(167000)),"hard_required":known(serde_json::json!(20567)),"clamp_applied":known(serde_json::json!(false)),"soft_ok":known(serde_json::json!(true)),"hard_ok":known(serde_json::json!(true)),"encoded_bytes":known(serde_json::json!({"archive":1000,"carry_frame":1000,"gateway_limit":67108864,"mc_frame_page_limit":67108864,"configured_archive_limit":1048576})),"failed_caps":[],"unknown_inputs":[]});
+        let receipt:p::ReceiptV1=serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":"0f5c2d7e-1234-4abc-8def-0123456789ab","attempt_id":"http-attempt","predecessor_key":"http-predecessor","successor_key":null,"lineage_id":"fixture-lineage","owner_key":"http-predecessor","agent":"parent","incarnation":1,"aliases":[{"attempt_id":"http-attempt","ticket":ticket}],"F":key.material_fingerprint,"recognition_token":"aaisem2ekvthpcezvk5q","admission_ticket":ticket,"sealed_state":{"P_state_version":1,"projection_key":"fixture-projection","applied_state_hash":"33".repeat(32),"epoch_before":0,"epoch_after":1,"fence_generation":5,"resolve_generation":2},"ingress":{"boot_id":"fixture-boot","watermark":0,"sequence_seen":1,"ownership_id":"fixture-owner"},"frontiers":{"folded_frontier":null,"first_inherited_ordinal":0,"source_frontier":0,"lineage_anchor":1,"rebase_base":0,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-1","index":0,"ordinal":1}},"representation":"carry","budget":budget,"manifest":{"schema_version":1,"normalization_version":1,"encoding_version":1,"messages":[{"ordinal":0,"native_mid":"ccm-0","native_position":0,"role":"user","blocks":[{"index":0,"kind":"text","predecessor_identity":{"mid":"ccm-0","index":0,"ordinal":0},"provenance":{"kind":"native","attempt_id":"http-attempt","predecessor_key":"http-predecessor","message_position":0},"source":{"len":15,"sha256":"f43d087af8af5879cea91356d8faa2722d01d97c7c2a87e3360c5060d88841ba"},"served":{"len":15,"sha256":"b669cfeaebf735597688f9216162d72ac102cd69f76dc1aba4760791e77c3a69"},"applied_unit":null,"tool_links":[]}]}]},"refs":{"archive_id":"88".repeat(32),"manifest_digest":"f6df3bd17a6bdf4de665546931c48373654139d0de71db600df9e835af61f25e","applied_state_hash":"33".repeat(32)},"pending_drops":[],"post_seal_drops":[],"post_redeem":null,"state":"SEALED","refusal":null,"negative":null,"edge":null,"sealed_at":"2026-09-14T00:00:00.000Z","released_at":null,"cancelled_before_delivery":null})).unwrap();
+        s::record_prepare_result(
+            mids,
+            &key,
+            &p::PrepareResult {
+                attempt_outcome: p::AttemptOutcome::Sealed {
+                    receipt: Box::new(receipt.clone()),
+                },
+                p_fence: p::PFence::Sealed {
+                    receipt_id: receipt.receipt_id.clone(),
+                },
+                fence_generation: 5,
+            },
+        )
+        .unwrap();
+        let retry = p::RetryIdentity::new("module-fixture-retry").unwrap();
+        s::acquire_send_authority(mids, &key, &ticket, &receipt, &key.attempt_id, &retry).unwrap();
+        s::complete_send_retry(mids, &key, &retry).unwrap();
+        s::close_alias(mids, &key, &key.attempt_id).unwrap();
+        let continuation = p::BlockIdentity {
+            mid: p::Mid::new("ccm-1").unwrap(),
+            index: 0,
+            ordinal: 1,
+        };
+        let text="<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:0f5c2d7e-1234-4abc-8def-0123456789ab:aaisem2ekvthpcezvk5q\n</summary>";
+        let scan = thalamus_core::d5_recognition::scan_receipt_markers(
+            &[serde_json::json!({"role":"user","content":text})],
+            &[thalamus_core::AssignedMid {
+                mid: "ccm-1".to_owned(),
+                ordinal: 1,
+            }],
+        );
+        let recognition = p::RecognitionIdentity {
+            receipt_id: receipt.receipt_id.clone(),
+            recognition_token: receipt.recognition_token.clone(),
+        };
+        let request = p::RedeemRequest {
+            predecessor_key: key.predecessor_key.clone(),
+            agent: key.agent.clone(),
+            incarnation: 1,
+            observation: scan.into_observation(true, None),
+            candidate: Some(p::SuccessorCandidate {
+                successor_key: p::SessionKey::new(successor).unwrap(),
+                native_continuation_identity: continuation.clone(),
+                continuation_identity: recognition.clone(),
+            }),
+        };
+        thalamus_core::d5_local_transfer::record_redeem_request(mids, &key, &request).unwrap();
+        s::record_redeem_result(
+            mids,
+            &key,
+            &p::RedeemResult::Redeemed {
+                receipt_id: receipt.receipt_id,
+                edge: Box::new(p::LineageEdge {
+                    edge_id: p::EdgeId::new("module-fixture-edge").unwrap(),
+                    predecessor_key: key.predecessor_key.clone(),
+                    successor_key: p::SessionKey::new(successor).unwrap(),
+                    agent: key.agent.clone(),
+                    material_fingerprint: key.material_fingerprint.clone(),
+                    lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+                    continuation_identity: recognition,
+                    native_continuation_identity: continuation,
+                }),
+                existing: false,
+                fence_generation: 6,
+                lineage_adopted_from: None,
+            },
+        )
+        .unwrap();
+        key
+    }
+
+    #[tokio::test]
+    async fn d5_module_pending_obligation_requires_actual_current_projection() {
+        let (mut transform, _, _, _) = transform_and_store_for_apply_test(
+            "d5-current-proof",
+            MockTransformMode::Healthy { row_version: 1 },
+            Default::default(),
+            None,
+        );
+        let key = seed_module_carry(&transform.mids, "d5-module-required");
+        let discharged:thalamus_core::d5_protocol::CarryProjectionV1=serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":"0f5c2d7e-1234-4abc-8def-0123456789ab","archive_id":"88".repeat(32),"manifest_digest":"f6df3bd17a6bdf4de665546931c48373654139d0de71db600df9e835af61f25e","row_version":7,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-1","index":0,"ordinal":1},"members":[{"identity":{"mid":"ccm-0","index":0,"ordinal":0},"validation":{"kind":"projection_digest","unit":"reduction-empty","row_version":7,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}}],"projection_digest":{"sha256":"8bd266e82ca0344f38d4f454906b1350df3e53ef61e26f56a13d4cdefb2f569f","row_version":7,"units":[{"unit":"reduction-empty","kind":{"kind":"reduction"},"coverage":{"start":0,"end":0},"locator":null,"sha256":"b77ac23a244e2bd2cf3efd37e3fb39a895e307006f6297b34b04a9b6e1501c46"}]},"coverage_proof":[{"kind":"discharged","by":{"kind":"reduction","units":["reduction-empty"]}}]})).unwrap();
+        thalamus_core::mid::d5_store::accept_carry_pass(
+            &transform.mids,
+            &key,
+            &discharged,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            thalamus_core::mid::d5_store::load_attempt_by_key(&transform.mids, &key)
+                .unwrap()
+                .unwrap()
+                .outstanding_carry
+                .unwrap()
+                .discharged
+        );
+        let peer = Arc::new(MockTransformConsumer {
+            mode: Mutex::new(Some(MockTransformMode::Healthy { row_version: 1 })),
+            seen: Mutex::new(Vec::new()),
+        });
+        transform.consumer = peer.clone();
+        let runtime = Arc::new(thalamus_core::d5_admission::D5Runtime::new(
+            thalamus_core::d5_admission::D5Config {
+                profile: thalamus_core::d5_protocol::ProfileId::new(SERIALIZER_PROFILE).unwrap(),
+                store: Arc::clone(&transform.mids),
+                client: None,
+                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+            },
+        ));
+        assert!(matches!(
+            runtime
+                .custody_requirements(
+                    thalamus_core::d5_protocol::SessionKey::new("d5-module-required").unwrap(),
+                    thalamus_core::d5_protocol::AgentId::new("parent").unwrap()
+                )
+                .await
+                .unwrap(),
+            thalamus_core::d5_local_transfer::CustodyRequirements::CurrentProof {
+                pending: true,
+                ..
+            }
+        ));
+        let mut input = transform_input("d5-module-required", String::new());
+        input.instance_token = None;
+        input.d5_runtime = Some(runtime);
+        let result = transform.apply(&input).await;
+        assert_eq!(peer.seen.lock().unwrap().len(), 1);
+        assert!(
+            matches!(result.outcome,TransformOutcome::RawOnlyFence(ref reason) if reason.contains("required carry proof is absent"))
+        );
+        assert!(result.d5_returned.is_none());
+        assert!(result.d5_carry.is_none());
+        drop(result);
+        *peer.mode.lock().unwrap() = Some(MockTransformMode::UnneededCarry);
+        let malformed = transform.apply(&input).await;
+        assert_eq!(
+            malformed.d5_failure,
+            Some(thalamus_core::d5_carry::D5Failure::CarryMismatch)
+        );
+        assert!(malformed.d5_returned.is_none());
+        assert!(malformed.d5_carry.is_none());
+        assert_eq!(peer.seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            thalamus_core::mid::d5_store::load_accepted_carry(&transform.mids, &key)
+                .unwrap()
+                .unwrap()
+                .proof,
+            discharged
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_module_none_has_no_view_or_carry_verdict_but_unavailable_store_refuses() {
+        for corrupt in [false, true] {
+            let (mut transform, _, _, shared) = transform_and_store_for_apply_test(
+                "d5-module-requirements",
+                MockTransformMode::UnneededCarry,
+                Default::default(),
+                None,
+            );
+            let peer = Arc::new(MockTransformConsumer {
+                mode: Mutex::new(Some(MockTransformMode::UnneededCarry)),
+                seen: Mutex::new(Vec::new()),
+            });
+            transform.consumer = peer.clone();
+            let runtime = Arc::new(thalamus_core::d5_admission::D5Runtime::new(
+                thalamus_core::d5_admission::D5Config {
+                    profile: thalamus_core::d5_protocol::ProfileId::new(SERIALIZER_PROFILE)
+                        .unwrap(),
+                    store: Arc::clone(&transform.mids),
+                    client: None,
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                },
+            ));
+            let mut input = transform_input("d5-module-scope", String::new());
+            input.instance_token = None;
+            input.d5_runtime = Some(runtime);
+            if corrupt {
+                shared
+                    .with_conn_fenced(|conn| conn.execute_batch("DROP TABLE d5_allocations"))
+                    .unwrap();
+            }
+            let result = transform.apply(&input).await;
+            assert!(result.d5_returned.is_none());
+            assert!(result.d5_carry.is_none());
+            if corrupt {
+                assert_eq!(
+                    result.d5_failure,
+                    Some(thalamus_core::d5_carry::D5Failure::Unavailable)
+                );
+                assert!(peer.seen.lock().unwrap().is_empty());
+            } else {
+                assert!(matches!(result.outcome, TransformOutcome::Rewritten(_)));
+                assert!(result.d5_failure.is_none());
+                assert_eq!(peer.seen.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn d5_required_projection_decode_is_strict_while_none_is_not_a_verdict() {
+        let mut response = surface_response(None, Some(1));
+        response.d5_carry = Some(
+            serde_json::value::to_raw_value(&serde_json::json!({"kind":"not-a-current-proof"}))
+                .unwrap(),
+        );
+        assert!(decode_required_carry(&response, false).unwrap().is_none());
+        assert!(decode_required_carry(&response, true).is_err());
+        response.d5_carry = None;
+        assert!(decode_required_carry(&response, true).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn d5_capture_uses_real_mid_history_without_transform_peer_calls() {
+        let (mut transform, _, _, _) = transform_and_store_for_apply_test(
+            "d5-capture",
+            MockTransformMode::Unavailable,
+            RowVersionTracker::default(),
+            None,
+        );
+        let peer = Arc::new(MockTransformConsumer {
+            mode: Mutex::new(Some(MockTransformMode::Unavailable)),
+            seen: Mutex::new(Vec::new()),
+        });
+        transform.consumer = peer.clone();
+        let identity = thalamus_core::RequestIdentity {
+            session_id: "d5-capture-session".to_owned(),
+            agent: thalamus_core::AgentClass::Parent,
+            project_root: Some("/tmp/project".to_owned()),
+        };
+        let jobs = thalamus_core::d5_admission::DurableJobGate::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        );
+        let occupied_a = jobs.try_reserve().unwrap();
+        let occupied_b = jobs.try_reserve().unwrap();
+        let error = transform
+            .capture_compaction(b"not JSON", &identity, &jobs)
+            .await
+            .err()
+            .expect("saturated capture must refuse");
+        assert!(
+            error.starts_with("preservation job admission:"),
+            "admission must precede source parsing: {error}"
+        );
+        drop(occupied_a);
+        drop(occupied_b);
+        let first = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"spinner"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}]}]}"#;
+        let second = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"replacement"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}]}]}"#;
+        let initial = transform
+            .capture_compaction(first, &identity, &jobs)
+            .await
+            .unwrap();
+        let changed = transform
+            .capture_compaction(second, &identity, &jobs)
+            .await
+            .unwrap();
+        let retry = transform
+            .capture_compaction(second, &identity, &jobs)
+            .await
+            .unwrap();
+        assert_eq!(initial.predecessor_key, changed.predecessor_key);
+        assert_eq!(changed.predecessor_key, retry.predecessor_key);
+        assert_eq!(changed.agent.as_str(), "parent");
+        assert_eq!(initial.positions[1].ordinal, 1);
+        assert_eq!(changed.positions[1].source_position, 1);
+        assert_eq!(changed.positions[1].ordinal, 2);
+        assert_eq!(changed.messages[1].ordinal, 2);
+        assert_eq!(
+            changed.messages[1].blocks[0].bytes,
+            br#"{"text":"replacement"}"#
+        );
+        assert_eq!(changed.positions, retry.positions);
+        assert_eq!(changed.messages, retry.messages);
+        assert!(peer.seen.lock().unwrap().is_empty());
+        assert!(peer.mode.lock().unwrap().is_some());
+    }
+
+    #[test]
     fn relative_project_root_cannot_create_a_command_bind() {
         let input = TransformInput {
+            d5_runtime: None,
             mid_turn: false,
             body: Vec::new(),
             wire_message_count: 0,
@@ -1942,6 +2861,7 @@ mod tests {
         assert!(atomic_command_bind(&input, 1).is_none());
 
         let absolute = TransformInput {
+            d5_runtime: None,
             mid_turn: false,
             project_root: Some("/absolute/project".into()),
             ..input
@@ -2407,6 +3327,7 @@ mod tests {
         row_version: Option<u64>,
     ) -> TransformResponse {
         TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: None,
@@ -3075,6 +3996,7 @@ mod tests {
         ] {
             let conversation = vec![text(Role::User, "raw", false)];
             let response = TransformResponse {
+                d5_carry: None,
                 channel2_directive: None,
                 status: "ok".to_string(),
                 full_array_fingerprint: Some("fp".to_string()),
@@ -3143,6 +4065,7 @@ mod tests {
     fn healthy_no_coverage_response_applies_full_array() {
         let conversation = vec![text(Role::User, "raw", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -3176,6 +4099,7 @@ mod tests {
     fn healthy_response_missing_fingerprint_echo_is_raw_only_fence() {
         let conversation = vec![text(Role::User, "a", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: None,
@@ -3209,6 +4133,7 @@ mod tests {
     fn healthy_response_must_echo_fingerprint_even_without_coverage() {
         let conversation = vec![text(Role::User, "a", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: None,
@@ -3241,6 +4166,7 @@ mod tests {
     fn need_full_sync_is_response_integrity_fence() {
         let conversation = vec![text(Role::User, "a", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "need_full_sync".into(),
             full_array_fingerprint: None,
@@ -3366,6 +4292,25 @@ mod tests {
     }
 
     #[test]
+    fn actual_mc_emergency_transform_budget_remains_1500_seconds() {
+        assert_eq!(
+            request_budget(Some(TransformUsage {
+                current_total_input_tokens: 190000,
+                context_limit_tokens: 200000
+            })),
+            (Duration::from_secs(1500), true)
+        );
+        assert_eq!(
+            request_budget(Some(TransformUsage {
+                current_total_input_tokens: 189999,
+                context_limit_tokens: 200000
+            })),
+            (Duration::from_secs(120), false)
+        );
+        assert_eq!(request_budget(None), (Duration::from_secs(120), false));
+    }
+
+    #[test]
     fn request_budget_tiers_on_emergency_fill() {
         let usage = |cur: u64, lim: u64| {
             Some(TransformUsage {
@@ -3451,6 +4396,7 @@ mod tests {
             text(Role::Assistant, "old1", false),
         ];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -3493,6 +4439,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -3544,6 +4491,7 @@ mod tests {
             text(Role::User, "m4", false),
         ];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -3584,6 +4532,7 @@ mod tests {
     fn a_response_counting_from_a_different_place_is_refused_by_name() {
         let conv = vec![text(Role::User, "m0", false), text(Role::User, "m1", false)];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -3634,6 +4583,7 @@ mod tests {
             text(Role::User, "m56", false),
         ];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -3681,6 +4631,7 @@ mod tests {
             text(Role::User, "m4", false),
         ];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -3724,6 +4675,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let matching = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -3738,6 +4690,7 @@ mod tests {
             cache_ttl: None,
         };
         let mismatched = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             boundary_id: Some("ccm-1#0".into()),
             ..matching.clone()
@@ -3777,6 +4730,7 @@ mod tests {
     fn boundary_id_without_coverage_ordinal_is_raw_only_fence() {
         let conversation = vec![text(Role::User, "m0", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -3815,15 +4769,16 @@ mod tests {
             None,
         );
         let input = TransformInput {
+            d5_runtime: None,
             mid_turn: false,
             body: br#"{
-            "model": "claude-sonnet-4-5",
-            "system": "- Primary working directory: /tmp/project",
-            "messages": [
-                {"role": "system", "content": "must survive"},
-                {"role": "user", "content": "hello"}
-            ]
-        }"#
+        "model": "claude-sonnet-4-5",
+        "system": "- Primary working directory: /tmp/project",
+        "messages": [
+            {"role": "system", "content": "must survive"},
+            {"role": "user", "content": "hello"}
+        ]
+                }"#
             .to_vec(),
             wire_message_count: 2,
             session_id: "session-wire-leading-system".into(),
@@ -3998,6 +4953,7 @@ mod tests {
             text(Role::User, "u1", false),      // verbatim tail
         ];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -4047,6 +5003,7 @@ mod tests {
             text(Role::User, "u1", false),
         ];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4085,6 +5042,7 @@ mod tests {
         let body = br#"{"messages":[{"role":"user","content":"u0"},{"role":"user","content":"u1"}],"system":"s"}"#;
         let conversation = vec![text(Role::User, "u0", false), text(Role::User, "u1", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4120,6 +5078,7 @@ mod tests {
         let body = br#"{"messages":[{"role":"system","content":"wire-lead"},{"role":"user","content":"u0"},{"role":"user","content":"u1"}],"system":"s"}"#;
         let conversation = vec![text(Role::User, "u0", false), text(Role::User, "u1", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4201,6 +5160,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4246,6 +5206,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4293,6 +5254,7 @@ mod tests {
             text(Role::User, "m2", false),
         ];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4341,6 +5303,7 @@ mod tests {
     fn ok_response_missing_ck_messages_is_raw_only_fence() {
         let conv = vec![text(Role::User, "m0", false)];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("fp".into()),
@@ -4364,6 +5327,7 @@ mod tests {
     fn mc_tail_mutation_is_applied_by_full_array_renderer() {
         let conversation = vec![text(Role::User, "m0", false), text(Role::User, "m2", false)];
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),
@@ -4400,6 +5364,7 @@ mod tests {
     fn fingerprint_echo_mismatch_is_raw_only_fence() {
         let conv = vec![text(Role::User, "a", false)];
         let resp = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".into(),
             full_array_fingerprint: Some("WRONG".into()),
@@ -4436,6 +5401,7 @@ mod tests {
             signature: None,
         };
         let response = TransformResponse {
+            d5_carry: None,
             channel2_directive: None,
             status: "ok".to_string(),
             full_array_fingerprint: Some("fp".to_string()),

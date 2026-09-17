@@ -1,36 +1,12 @@
-//! The reply to a harness request to summarise its own conversation.
+//! Provider-shaped streaming replies for durably authorized compaction.
 //!
-//! The harness asks for a summary when its local history approaches the limit it enforces
-//! on itself, then replaces that history with the answer. Left alone, the request would go
-//! to the provider and the answer would be a real summary — but the conversation's history
-//! is already managed here, and a second, independent summary would compete with it.
-//!
-//! So the request is answered locally with a short placeholder. The harness truncates its
-//! own history and carries the placeholder forward, which is what lifts its local ceiling;
-//! the durable history it will actually see continues to be assembled elsewhere and
-//! arrives, as always, in the messages forwarded on later turns.
-//!
-//! The reply reproduces the provider's own streaming shape rather than a minimal valid
-//! one, because the harness parses it with the same reader it uses for real replies.
+//! The harness replaces its local history with this text. The production encoder
+//! therefore requires store-issued send authority and includes its exact receipt
+//! marker. Encoding a reply does not establish MC custody; the caller must retain
+//! authority through the entire response-body lifetime.
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
-
-/// Opt-in for answering the summary request here instead of forwarding it.
-///
-/// A reply the harness cannot read leaves it unable to compact at all, so until that has
-/// been watched end to end against a real harness the capability is unreachable rather
-/// than merely undeployed: a build reaches production for reasons unrelated to this work,
-/// so "not deployed yet" is a promise about process where this is a property of the code.
-///
-/// Delete this gate once the behaviour is proven, rather than defaulting it on, so
-/// production has one path rather than two.
-const ANSWER_LOCALLY_ENV: &str = "AIPROXY_ANSWER_COMPACTION";
-
-/// Whether to answer a recognised summary request rather than forward it.
-pub fn answer_locally_enabled() -> bool {
-    std::env::var(ANSWER_LOCALLY_ENV).is_ok_and(|value| value == "1")
-}
 
 /// The text handed back as the summary.
 ///
@@ -45,8 +21,10 @@ pub fn answer_locally_enabled() -> bool {
 /// the first thing a rewrite of that path would drop. Answering in the form the request
 /// asked for keeps this on the path built for it. The tags are unwrapped before the text is
 /// shown, so they cost nothing in the conversation that follows.
-const PLACEHOLDER_SUMMARY: &str = "<summary>\nConversation history compacted and preserved \
-     by Magic Context. Full context continues to be served automatically.\n</summary>";
+const FIXED_INNER: &str = "Conversation history compacted and preserved by Magic Context. Full context continues to be served automatically.";
+
+#[cfg(test)]
+const PLACEHOLDER_SUMMARY: &str = "<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:0f5c2d7e-1234-4abc-8def-0123456789ab:aaisem2ekvthpcezvk5q\n</summary>";
 
 /// Identifies one synthesized reply, in the shape the harness expects for a message id.
 ///
@@ -97,8 +75,19 @@ pub fn response_headers() -> Vec<(String, String)> {
 /// asked, and the token counts describe this reply rather than the request that prompted
 /// it: the request was never sent anywhere, so reporting its size would overstate what the
 /// conversation has spent.
-pub fn synthesize(model: &str, message_id: &str) -> Vec<u8> {
-    let summary = PLACEHOLDER_SUMMARY;
+pub fn synthesize(
+    model: &str,
+    message_id: &str,
+    authority: &crate::mid::d5_store::SendAuthority,
+) -> Vec<u8> {
+    let summary = format!(
+        "<summary>\n{FIXED_INNER} mc-d5:{}:{}\n</summary>",
+        authority.receipt.receipt_id, authority.receipt.recognition_token
+    );
+    synthesize_text(model, message_id, &summary)
+}
+
+fn synthesize_text(model: &str, message_id: &str, summary: &str) -> Vec<u8> {
     let mut out = String::new();
 
     let start = json!({
@@ -229,12 +218,17 @@ mod tests {
 
     use super::*;
 
+    fn test_synthesize(model: &str, id: &str) -> Vec<u8> {
+        assert_eq!(PLACEHOLDER_SUMMARY.len(), 198);
+        synthesize_text(model, id, PLACEHOLDER_SUMMARY)
+    }
+
     /// The harness reads this with the same parser it uses for real replies, so the reply
     /// has to carry the frames that parser requires — in particular the terminal one,
     /// whose absence is what a truncated stream looks like.
     #[test]
     fn the_reply_carries_the_frames_a_reader_of_real_replies_requires() {
-        let body = synthesize("claude-sonnet-5", "msg_ck0000000000000000000000");
+        let body = test_synthesize("claude-sonnet-5", "msg_ck0000000000000000000000");
         let text = String::from_utf8(body).unwrap();
 
         for required in [
@@ -255,7 +249,7 @@ mod tests {
 
     #[test]
     fn every_frame_carries_parseable_data() {
-        let body = synthesize("claude-sonnet-5", "msg_ck0000000000000000000000");
+        let body = test_synthesize("claude-sonnet-5", "msg_ck0000000000000000000000");
         let text = String::from_utf8(body).unwrap();
 
         let mut seen = 0;
@@ -285,7 +279,7 @@ mod tests {
     fn an_independent_reader_of_this_format_accepts_the_reply() {
         use crate::reduce_intercept::parse_reduce_calls;
 
-        let body = synthesize("claude-sonnet-5", "msg_ck0000000000000000000000");
+        let body = test_synthesize("claude-sonnet-5", "msg_ck0000000000000000000000");
         let text = String::from_utf8(body).unwrap();
 
         // Control: the reader must reject a stream missing its terminal frame, or its
@@ -318,7 +312,7 @@ mod tests {
 
     #[test]
     fn the_summary_reaches_the_reader_as_text() {
-        let body = synthesize("m", "msg_ck1");
+        let body = test_synthesize("m", "msg_ck1");
         let text = String::from_utf8(body).unwrap();
         // Spelled out here rather than read from PLACEHOLDER_SUMMARY, because the reply is
         // assembled by splitting that text across streamed frames. Checking the assembled
@@ -330,7 +324,7 @@ mod tests {
 
     #[test]
     fn the_requested_model_is_echoed_back() {
-        let body = synthesize("claude-opus-9", "msg_ck1");
+        let body = test_synthesize("claude-opus-9", "msg_ck1");
         let text = String::from_utf8(body).unwrap();
         assert!(text.contains(r#""model":"claude-opus-9""#));
     }

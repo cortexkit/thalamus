@@ -528,6 +528,14 @@ pub fn default_connection_semaphore() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(max_concurrent_connections()))
 }
 
+/// A distinct job pool bound to the same validated connection-limit configuration.
+pub fn default_durable_job_gate() -> crate::d5_admission::DurableJobGate {
+    crate::d5_admission::DurableJobGate::new(
+        std::num::NonZeroUsize::new(max_concurrent_connections())
+            .expect("connection limit is positive"),
+    )
+}
+
 fn max_concurrent_connections() -> usize {
     std::env::var(MAX_CONCURRENT_CONNECTIONS_ENV)
         .ok()
@@ -683,6 +691,7 @@ async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
+    let mut ordinary_phase = None;
     let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
     let usage_exchange_id = usage_exchange_id(&state.capture, exchange_id, request_stamp.as_ref());
@@ -733,6 +742,9 @@ async fn forward(
     // conversation with no safe scope is refused below; unrelated or explicit side requests
     // remain raw, while transform failures and fences are refused on the planned path.
     let mut forward_plan = None;
+
+    let mut d5_send_scope = None;
+    let mut d5_proof_required = false;
     let mut forward_bytes = body_bytes.clone();
     // `no_reduce` is the safe wire fallback for every raw, degraded, fenced, or
     // provider-retried path. `full` is request-local and can be selected only after a
@@ -778,14 +790,42 @@ async fn forward(
             body_json,
         )
     });
+    // Opaque or malformed managed bodies cannot fall through merely because the
+    // ordinary JSON view could not classify a hidden compaction instruction.
+    if state.transform_required && is_messages_request && messages_body.is_none() {
+        return Ok(d5_preservation_unavailable());
+    }
+    // An invalid native agent cannot be associated with parent custody. This
+    // boundary precedes both the ordinary transform and local summary selection.
+    if state.transform_required
+        && request_identity
+            .as_ref()
+            .is_some_and(|identity| matches!(identity.agent, AgentClass::Untrusted))
+    {
+        return Ok(d5_preservation_unavailable());
+    }
     let is_summary_request = messages_body
         .as_ref()
         .is_some_and(crate::compaction::is_compaction_request);
-    // A wrapper token identifies traffic launched for context management. Requiring a
-    // valid session and at least two wire messages separates conversation turns from
-    // one-message title/liveness side requests without guessing from model names or text.
-    let is_managed_conversation_turn = exact_instance_token.is_some()
-        && request_identity.is_some()
+    // The native resolver does not produce a distinct subagent successor. Refuse
+    // before preservation work rather than emit a marker that cannot be redeemed.
+    if state.transform_required
+        && is_summary_request
+        && request_identity
+            .as_ref()
+            .is_some_and(|identity| matches!(identity.agent, AgentClass::Subagent(_)))
+    {
+        state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+        return Ok(d5_preservation_unavailable());
+    }
+    if state.transform_required && is_summary_request && pipeline.is_none() {
+        state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+        return Ok(d5_preservation_unavailable());
+    }
+    // Multi-message turns on a configured context route need a native scope even
+    // without wrapper correlation. Unscoped one-message side requests remain separate;
+    // a one-message request that actually enters the scoped transform is finalized below.
+    let is_managed_conversation_turn = (state.transform_required || pipeline.is_some())
         && messages_body.as_ref().is_some_and(|body_json| {
             body_json
                 .get("messages")
@@ -794,13 +834,12 @@ async fn forward(
         })
         && !is_summary_request;
 
-    // A managed turn with no unambiguous native system scope cannot be routed safely.
-    // Forwarding it raw would also skip lineage resolution and instance-map publication,
-    // making the wrapper's session.resolve fail even though the turn reached the gateway.
+    // A required multi-message turn without a native scope cannot be routed safely.
+    // Optional instance correlation cannot turn missing scope into a raw-send permission.
     if is_managed_conversation_turn
         && request_identity
             .as_ref()
-            .is_some_and(|identity| identity.project_root.is_none())
+            .is_none_or(|identity| identity.project_root.is_none())
     {
         if request_identity
             .as_ref()
@@ -808,10 +847,15 @@ async fn forward(
         {
             state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
         }
+        let reason = if request_identity.is_none() {
+            "session scope missing or invalid"
+        } else {
+            "project scope missing or ambiguous"
+        };
         if let Ok(mut sink) = state.failure.lock() {
-            sink.fail("refused a managed turn: project scope missing or ambiguous".to_string());
+            sink.fail(format!("refused a managed turn: {reason}"));
         }
-        return Ok(transform_unavailable("project scope missing or ambiguous"));
+        return Ok(transform_unavailable(reason));
     }
 
     // A gateway asked to manage context, with nothing installed to do it, refuses the
@@ -824,10 +868,9 @@ async fn forward(
     // failure is silent: the provider gets a conversation the agent has not been working
     // in, and the only trace is a health status nobody is reading.
     //
-    // Scoped to what context management would actually have handled. A summary request
-    // bypasses the transform by design and is forwarded byte-identically whether or not a
-    // pipeline exists; single-message side requests and untrusted agents are outside this
-    // pipeline guard, and anything outside the Messages API was never in scope.
+    // Summary requests and invalid agents have their preservation guards above.
+    // This remaining guard covers ordinary compactable turns without a pipeline;
+    // endpoints outside the Messages API never enter this path.
     if pipeline.is_none() && state.transform_required && messages_body.is_some() {
         let is_turn = !is_summary_request
             && request_identity
@@ -854,10 +897,6 @@ async fn forward(
                 .get("messages")
                 .and_then(serde_json::Value::as_array)
                 .map_or(usize::MAX, Vec::len);
-            let header_refs: Vec<(&str, &str)> = req_headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
             // The harness's request to summarise its own conversation arrives on this
             // endpoint and carries this conversation, but it is not a turn in it: nobody
             // said anything, and the reply is consumed by the harness rather than shown to
@@ -872,6 +911,128 @@ async fn forward(
             // the transform can run rather than compensated for afterwards.
             if is_summary_request {
                 state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+                if state.transform_required {
+                    let Some(runtime) = pipeline.d5_runtime() else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    if runtime.client().is_none() {
+                        return Ok(d5_preservation_unavailable());
+                    }
+                    let Some(identity) = request_identity.as_ref() else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let Some(stamp) = request_stamp.clone() else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let Some(wire_model) =
+                        body_json.get("model").and_then(serde_json::Value::as_str)
+                    else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let Some(model) = crate::transform::anthropic_model_key(wire_model)
+                        .and_then(|model| crate::d5_protocol::ModelId::new(model).ok())
+                    else {
+                        return Ok(d5_preservation_unavailable());
+                    };
+                    let deadline = crate::d5_admission::PreparationDeadline::start();
+                    return deadline
+                        .wait(async {
+                            let material = match pipeline
+                                .capture_compaction(&body_bytes, identity, runtime.jobs())
+                                .await
+                            {
+                                Ok(material) => material,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                            let discovery = match runtime
+                                .native_predecessor(
+                                    material.predecessor_key.clone(),
+                                    material.agent.clone(),
+                                    identity.agent.agent_id().map(str::to_owned),
+                                )
+                                .await
+                            {
+                                Ok(discovery) => discovery,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                            if let Some(prior) = discovery {
+                                let Some(native) =
+                                    crate::compaction::strip_compaction_addition(body_json)
+                                else {
+                                    return Ok(d5_preservation_unavailable());
+                                };
+                                let assigned = material
+                                    .positions
+                                    .iter()
+                                    .map(|position| crate::AssignedMid {
+                                        mid: position.mid.clone(),
+                                        ordinal: position.ordinal,
+                                    })
+                                    .collect::<Vec<_>>();
+                                let scan =
+                                    crate::d5_recognition::scan_receipt_markers(&native, &assigned);
+                                let continuation =
+                                    crate::d5_admission::native_continuation_identity(
+                                        &native, &assigned,
+                                    );
+                                if runtime
+                                    .observe_native(
+                                        prior,
+                                        material.predecessor_key.clone(),
+                                        scan,
+                                        continuation,
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(d5_preservation_unavailable());
+                                }
+                            }
+                            let measured =
+                                geometry_for_request(state.context_limit_tokens, &req_headers);
+                            let geometry = crate::d5_protocol::GeometryV1 {
+                                usable_soft: measured.usable_soft,
+                                usable_hard: measured.usable_hard,
+                                absolute_wall: None,
+                                derivation: measured.derivation,
+                                reserve_accounting:
+                                    crate::d5_protocol::ReserveAccounting::NoneDeclared,
+                            };
+                            let prepared = match runtime
+                                .prepare_compaction(
+                                    material,
+                                    stamp.clone(),
+                                    model,
+                                    geometry,
+                                    deadline,
+                                )
+                                .await
+                            {
+                                Ok(prepared) => prepared,
+                                Err(error) => {
+                                    if let Ok(mut failure) = state.failure.lock() {
+                                        failure.fail(format!(
+                                            "preservation preparation refused: {error:?}"
+                                        ));
+                                    }
+                                    return Ok(d5_preservation_unavailable());
+                                }
+                            };
+                            let permission = match runtime.authorize_summary(prepared, &stamp).await
+                            {
+                                Ok(permission) => permission,
+                                Err(_) => return Ok(d5_preservation_unavailable()),
+                            };
+                            Ok(answer_compaction_locally(
+                                state,
+                                wire_model,
+                                wire_message_count,
+                                permission,
+                            ))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Ok(d5_preservation_unavailable()));
+                }
                 // Noted against the conversation rather than the request, because what
                 // consumes it is the NEXT request: the one whose history the harness has
                 // rebuilt. Identity has not been resolved at this point and cannot be —
@@ -894,14 +1055,6 @@ async fn forward(
                 // conversation it will actually see keeps arriving in the messages
                 // forwarded on later turns. Off until a real harness has been watched
                 // accepting a locally built reply.
-                if crate::compaction_response::answer_locally_enabled() {
-                    return Ok(answer_compaction_locally(
-                        state,
-                        &header_refs,
-                        body_json,
-                        wire_message_count,
-                    ));
-                }
             } else if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
                 // A refused definition is correct but otherwise silent: the tool is
@@ -915,11 +1068,10 @@ async fn forward(
                     ReduceToolSurface::Authorized(name) => Some(name),
                     ReduceToolSurface::Absent | ReduceToolSurface::Unauthorized => None,
                 };
-                // Forward raw (no compaction) when the request is not a compaction
-                // candidate: a sub-request without a project_root (e.g. title-gen), or
-                // an `Untrusted` agent classification (a subagent-marked turn whose id
-                // we cannot trust — it must never key onto the parent lineage).
-                // Drift tripwire for a subagent outside the wrapper-managed refusal above:
+                // Unscoped side requests (for example, title generation) do not enter
+                // the conversation transform. Required multi-message scope failures
+                // and untrusted native agents have already been refused above.
+                // Drift tripwire for a subagent outside the required-turn refusal above:
                 // if its working directory could not be parsed, count the raw bypass so the
                 // miss remains observable (never a parent — see `subagent_parse_miss`).
                 if identity.project_root.is_none()
@@ -928,8 +1080,9 @@ async fn forward(
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
                 }
                 // Tool presence is immutable wire evidence. If this request exposes the
-                // canonical tool but cannot carry usable full guidance, it must bypass
-                // the transform rather than report a contradictory inactive state.
+                // canonical tool but cannot carry usable full guidance, it cannot
+                // transform consistently. A required context route must refuse rather
+                // than silently send that conversational request raw.
                 let can_append_guidance = crate::guidance::has_appendable_system(&body_bytes);
                 let guidance = state.guidance.read().ok().and_then(|slot| slot.clone());
                 if let Some(provider) = guidance {
@@ -962,6 +1115,15 @@ async fn forward(
                     &no_reduce_guidance
                 };
 
+                if state.transform_required
+                    && identity.project_root.is_some()
+                    && identity.agent.is_compactable()
+                    && !transform_surface_ready
+                {
+                    return Ok(transform_unavailable(
+                        "required transform guidance surface is unavailable",
+                    ));
+                }
                 if identity.project_root.is_some()
                     && identity.agent.is_compactable()
                     && transform_surface_ready
@@ -992,6 +1154,11 @@ async fn forward(
                             geometry_for_request(state.context_limit_tokens, &req_headers),
                         )
                         .await;
+                    // MC transformation retains its own low/emergency budgets. Only
+                    // now does the non-resetting ordinary preservation phase begin,
+                    // before any returned-proof query or final request assembly.
+                    let phase_deadline = crate::d5_admission::PreparationDeadline::start();
+                    ordinary_phase = Some(phase_deadline);
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
                     pipeline.stats().record_wall(wall_ms, plan.outcome_label);
 
@@ -1062,6 +1229,59 @@ async fn forward(
                         });
                     }
 
+                    if let Some(runtime) = pipeline
+                        .d5_runtime()
+                        .filter(|runtime| runtime.client().is_some())
+                    {
+                        if let Some(failure) = plan.d5_failure {
+                            return Ok(d5_refusal(failure));
+                        }
+                        let Some(key) = plan
+                            .resolved_scope_key
+                            .as_ref()
+                            .and_then(|key| crate::d5_protocol::SessionKey::new(key.clone()).ok())
+                        else {
+                            return Ok(d5_preservation_unavailable());
+                        };
+                        let Some(agent) = identity.agent.d5_agent() else {
+                            return Ok(d5_preservation_unavailable());
+                        };
+                        let required = match phase_deadline
+                            .wait(runtime.custody_requirements(key, agent))
+                            .await
+                        {
+                            Ok(Ok(required)) => required,
+                            _ => return Ok(d5_preservation_unavailable()),
+                        };
+                        let outstanding = match required {
+                            crate::d5_local_transfer::CustodyRequirements::None => false,
+                            crate::d5_local_transfer::CustodyRequirements::CurrentProof {
+                                ..
+                            } => true,
+                            crate::d5_local_transfer::CustodyRequirements::Unavailable {
+                                reason,
+                            } => {
+                                if let Ok(mut sink) = state.failure.lock() {
+                                    sink.fail(reason);
+                                }
+                                return Ok(d5_preservation_unavailable());
+                            }
+                        };
+                        if outstanding && plan.d5_carry.is_none() {
+                            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
+                        }
+                        if outstanding
+                            && (plan.degraded
+                                || plan.d5_returned.is_none()
+                                || plan.d5_carry.as_ref().is_some_and(|proof| {
+                                    plan.row_version != Some(proof.row_version)
+                                }))
+                        {
+                            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
+                        }
+                        d5_proof_required = outstanding;
+                    }
+
                     // A degrade means no folded array was produced for a turn that needs
                     // one. Forwarding the harness's own array here is what this refuses:
                     // it is a different conversation, not a larger one.
@@ -1094,6 +1314,120 @@ async fn forward(
             .as_ref()
             .and_then(|plan| plan.channel2_directive.as_ref()),
     ));
+    if d5_proof_required {
+        let Some(plan) = forward_plan.as_ref() else {
+            return Ok(d5_preservation_unavailable());
+        };
+        let Some(returned) = plan.d5_returned.as_ref() else {
+            return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch));
+        };
+        if let Err(failure) = crate::d5_carry::validate_rendered_body(
+            returned,
+            &forward_bytes,
+            plan.channel2_directive.as_ref(),
+        ) {
+            return Ok(d5_refusal(failure));
+        }
+    }
+    let mut normal_commit = None;
+    let mut no_client_check = None;
+    if let Some(runtime) = pipeline.as_ref().and_then(|pipeline| pipeline.d5_runtime()) {
+        // An actual ordinary transform plan, not an optional wrapper token or
+        // message-count heuristic, creates the obligation to finalize this send.
+        if forward_plan.is_some() {
+            let Some(ordinary_deadline) = ordinary_phase else {
+                return Ok(d5_preservation_unavailable());
+            };
+            let Some(key) = forward_plan
+                .as_ref()
+                .and_then(|plan| plan.resolved_scope_key.as_ref())
+                .and_then(|key| crate::d5_protocol::SessionKey::new(key.clone()).ok())
+            else {
+                return Ok(d5_preservation_unavailable());
+            };
+            let Some(agent) = request_identity
+                .as_ref()
+                .and_then(|identity| identity.agent.d5_agent())
+            else {
+                return Ok(d5_preservation_unavailable());
+            };
+            let owner = crate::d5_protocol::ScopeRequest {
+                predecessor_key: key,
+                agent,
+            };
+            if runtime.client().is_some() {
+                if d5_send_scope.is_none() {
+                    let opened = match ordinary_deadline
+                        .wait(runtime.open_and_reconcile(owner.clone()))
+                        .await
+                    {
+                        Ok(Ok(opened)) => opened,
+                        _ => return Ok(d5_preservation_unavailable()),
+                    };
+                    d5_send_scope = match ordinary_deadline
+                        .wait(runtime.release_unreplied(opened))
+                        .await
+                    {
+                        Ok(Ok(opened))
+                            if opened.fence.p_fence == Some(crate::d5_protocol::PFence::None) =>
+                        {
+                            Some(opened)
+                        }
+                        _ => return Ok(d5_preservation_unavailable()),
+                    };
+                }
+                let Some(stamp) = request_stamp.clone() else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                let measured = geometry_for_request(state.context_limit_tokens, &req_headers);
+                let geometry = crate::d5_protocol::GeometryV1 {
+                    usable_soft: measured.usable_soft,
+                    usable_hard: measured.usable_hard,
+                    absolute_wall: None,
+                    derivation: measured.derivation,
+                    reserve_accounting: crate::d5_protocol::ReserveAccounting::NoneDeclared,
+                };
+                let Some(session_id) = request_identity.as_ref().and_then(|identity| {
+                    crate::d5_protocol::SessionId::new(identity.session_id.clone()).ok()
+                }) else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                let prepared = match ordinary_deadline
+                    .wait(runtime.prepare_normal_send(
+                        d5_send_scope.as_ref().expect("opened above"),
+                        stamp,
+                        forward_bytes.clone(),
+                        geometry,
+                        primary_guidance.block.clone(),
+                        session_id,
+                    ))
+                    .await
+                {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(error)) => return Ok(d5_refusal(error)),
+                    Err(_) => return Ok(d5_preservation_unavailable()),
+                };
+                let Some(client) = runtime.client() else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                let checked = match ordinary_deadline
+                    .wait(crate::d5_carry::check_final_body(
+                        client.as_ref(),
+                        &prepared.record,
+                        forward_bytes.clone(),
+                    ))
+                    .await
+                {
+                    Ok(Ok(checked)) => checked,
+                    Ok(Err(failure)) => return Ok(d5_refusal(failure)),
+                    Err(_) => return Ok(d5_preservation_unavailable()),
+                };
+                normal_commit = Some((Arc::clone(runtime), prepared, checked, ordinary_deadline));
+            } else {
+                no_client_check = Some((Arc::clone(runtime), owner, ordinary_deadline));
+            }
+        }
+    }
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
     // the exact bytes we send (a transform changes the length).
@@ -1140,10 +1474,73 @@ async fn forward(
     // rewrite is not re-sent, so this always describes the bytes a later token estimate
     // is anchored on.
     let forwarded_bytes_len = forward_bytes.len() as u64;
-    let upstream_resp = match tokio::time::timeout(
-        timeout,
-        state.client.request(build_upstream(forward_bytes.clone())?),
-    )
+    let upstream_request = build_upstream(forward_bytes.clone())?;
+    let (upstream_request, authorized) =
+        if let Some((runtime, envelope, checked, ordinary_deadline)) = normal_commit {
+            let (metadata, _) = upstream_request.into_parts();
+            let carry = if d5_proof_required {
+                let Some(plan) = forward_plan.as_mut() else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                match (plan.d5_carry.take(), plan.d5_returned.take()) {
+                    (Some(proof), Some(returned)) => Some((proof, returned)),
+                    (None, _) => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing)),
+                    _ => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch)),
+                }
+            } else {
+                None
+            };
+            let input = crate::d5_admission::FinalOrdinary {
+                envelope,
+                checked,
+                request: Request::from_parts(metadata, ()),
+                carry,
+                deadline: ordinary_deadline,
+                max_body_bytes: request_body_limit_bytes(),
+            };
+            match runtime.authorize_ordinary(input).await {
+                Ok(token) => (None, Some(token)),
+                Err(error) => {
+                    let failure = match &error {
+                        crate::d5_admission::RuntimeError::Store(
+                            crate::mid::d5_store::D5StoreError::CarryProofMissing,
+                        ) => crate::d5_carry::D5Failure::CarryMissing,
+                        crate::d5_admission::RuntimeError::Store(
+                            crate::mid::d5_store::D5StoreError::SealMaterialMismatch,
+                        ) => crate::d5_carry::D5Failure::CarryMismatch,
+                        _ => crate::d5_carry::D5Failure::Unavailable,
+                    };
+                    if let Ok(mut sink) = state.failure.lock() {
+                        sink.fail(format!("ordinary authorization refused: {error:?}"));
+                    }
+                    return Ok(d5_refusal(failure));
+                }
+            }
+        } else {
+            (Some(upstream_request), None)
+        };
+    let no_client_permit = if let Some((runtime, owner, ordinary_deadline)) = no_client_check {
+        match runtime
+            .final_no_client_check(owner, ordinary_deadline)
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(_) => return Ok(d5_preservation_unavailable()),
+        }
+    } else {
+        None
+    };
+    let upstream_resp = match tokio::time::timeout(timeout, async {
+        if let Some(token) = authorized {
+            token.send(&state.client).await
+        } else {
+            state
+                .client
+                .request(upstream_request.expect("non-D5 ordinary request"))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        }
+    })
     .await
     {
         Ok(Ok(resp)) => resp,
@@ -1194,7 +1591,7 @@ async fn forward(
                 "upstream rejected rewritten body with {status}; refused the turn"
             ));
         }
-        return Ok(transform_unavailable("rewritten body rejected upstream"));
+        return Ok(provider_rejected_rewrite(status));
     }
 
     // Counted rather than acted on: a 429 is the provider's answer to give the harness,
@@ -1293,7 +1690,7 @@ async fn forward(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("request-id"))
         .map(|(_, value)| value.clone());
-    let tee = TeeBody::new(
+    let mut tee = TeeBody::new(
         resp_body,
         state.capture.clone(),
         exchange_id,
@@ -1315,6 +1712,8 @@ async fn forward(
         },
     );
 
+    tee._d5_scope = d5_send_scope;
+    tee._no_client_permit = no_client_permit;
     let mut response = Response::builder().status(resp_parts.status);
     let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
     for (name, value) in resp_parts.headers.iter() {
@@ -1497,56 +1896,31 @@ fn header_pairs_for_capture(headers: &hyper::HeaderMap) -> Vec<(String, String)>
         .collect()
 }
 
-/// Answer the harness's request to summarise its own conversation.
-///
-/// The reply is identified by the conversation it belongs to and by which request within
-/// that conversation it answered. The conversation is read WITHOUT resolving it: resolving
-/// mints identities and can move the conversation onto a new lineage, which is exactly
-/// what a request that is not a turn must not do.
-///
-/// Naming the lineage rather than the bare session is load-bearing downstream. A reply
-/// minted before the conversation forks must fail to match afterwards, so that anything
-/// correlating the reply back to stored state cannot resolve it onto the superseded
-/// lineage's rows.
+/// Render only an already authorized receipt-bound reply. The response body owns
+/// its permission, so returning headers cannot end the request's send lifetime.
 fn answer_compaction_locally(
     state: &ProxyState,
-    headers: &[(&str, &str)],
-    body: &serde_json::Value,
+    model: &str,
     wire_message_count: usize,
+    permission: crate::d5_admission::SummaryPermission,
 ) -> Response<ProxyBody> {
-    let key = extract_identity(headers.to_vec(), body)
-        .and_then(|identity| {
-            let agent_id = identity.agent.agent_id().map(str::to_string);
-            state
-                .pipeline
-                .read()
-                .ok()
-                .and_then(|slot| slot.clone())
-                .and_then(|pipeline| {
-                    pipeline.conversation_key(&identity.session_id, agent_id.as_deref())
-                })
-                .or(Some(identity.session_id))
-        })
-        .unwrap_or_default();
-
-    let prompt = crate::compaction::compaction_prompt_bytes(body).unwrap_or_default();
-    let message_id =
-        crate::compaction_response::synthetic_message_id(&key, &prompt, wire_message_count);
-    let model = body
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("claude-sonnet-5");
-
+    let message_id = crate::compaction_response::synthetic_message_id(
+        permission.authority.receipt.predecessor_key.as_str(),
+        permission.authority.retry_id.as_str().as_bytes(),
+        wire_message_count,
+    );
+    let bytes = crate::compaction_response::synthesize(model, &message_id, &permission.authority);
     state.compaction_answered.fetch_add(1, Ordering::Relaxed);
     let mut builder = Response::builder().status(StatusCode::OK);
     for (name, value) in crate::compaction_response::response_headers() {
         builder = builder.header(name, value);
     }
     builder
-        .body(ProxyBody::Fixed(Full::new(Bytes::from(
-            crate::compaction_response::synthesize(model, &message_id),
-        ))))
-        .expect("a response built from constant headers is always valid")
+        .body(ProxyBody::Summary(Box::new(SummaryBody {
+            body: Full::new(Bytes::from(bytes)),
+            _permission: permission,
+        })))
+        .expect("constant summary headers are valid")
 }
 
 fn gateway_timeout(reason: &str) -> Response<ProxyBody> {
@@ -1575,16 +1949,22 @@ fn bad_gateway(reason: &str) -> Response<ProxyBody> {
 /// that silently substitutes a different conversation for the one the agent has been
 /// working in, so the turn is refused instead.
 ///
-/// The status and body shape are chosen from measured harness behaviour rather than
-/// convention. 503 is retried with backoff, so a transform that returns within the retry
-/// window costs the user nothing at all; and this body shape is rendered verbatim in the
-/// interactive UI beside the retry countdown, which is what lets the reason reach a human
-/// rather than surfacing as a bare failure.
+/// The measured client renders this overload response and may retry with backoff.
+/// That delay has a cost; neither a retry nor conversation integrity is guaranteed.
+/// This constructor is reserved for failures before provider dispatch.
 fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
     let message = format!(
         "Context management is unavailable, so this turn was not sent. \
-         Your conversation is intact and retrying usually clears it. ({detail})"
+         Retry later. ({detail})"
     );
+    overloaded_response(message)
+}
+
+fn provider_rejected_rewrite(status: u16) -> Response<ProxyBody> {
+    overloaded_response(format!("The provider received this turn and rejected the transformed request (HTTP {status}). The original request was not resent."))
+}
+
+fn overloaded_response(message: String) -> Response<ProxyBody> {
     let body = serde_json::json!({
         "type": "error",
         "error": { "type": "overloaded_error", "message": message },
@@ -1597,11 +1977,38 @@ fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
         .expect("static service-unavailable response is always valid")
 }
 
+fn d5_preservation_unavailable() -> Response<ProxyBody> {
+    d5_refusal(crate::d5_carry::D5Failure::Unavailable)
+}
+
+fn d5_refusal(failure: crate::d5_carry::D5Failure) -> Response<ProxyBody> {
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "overloaded_error",
+            "code": failure.code(),
+            "message": failure.message(),
+        },
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static preservation refusal is valid")
+}
+
 /// The response body type the proxy returns: either a streaming tee of the
 /// upstream body, or a fixed error body.
 pub enum ProxyBody {
     Tee(Box<TeeBody<Incoming>>),
+    Summary(Box<SummaryBody>),
     Fixed(Full<Bytes>),
+}
+
+pub struct SummaryBody {
+    body: Full<Bytes>,
+    _permission: crate::d5_admission::SummaryPermission,
 }
 
 impl Body for ProxyBody {
@@ -1612,10 +2019,13 @@ impl Body for ProxyBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        // Safety-free projection: both variants are Unpin (Incoming and Full are
-        // Unpin), so we can match on the mutable reference directly.
+        // All variants are Unpin; the owned summary permission follows the body's
+        // lifetime rather than the handler's return or its first successful poll.
         match self.get_mut() {
             ProxyBody::Tee(tee) => Pin::new(tee.as_mut()).poll_frame(cx),
+            ProxyBody::Summary(summary) => Pin::new(&mut summary.body)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
             ProxyBody::Fixed(full) => Pin::new(full)
                 .poll_frame(cx)
                 .map_err(|never| match never {}),
@@ -1643,6 +2053,9 @@ const USAGE_DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
 type ReduceRecord = (Arc<dyn ReduceSink>, Arc<ReduceStats>, String, String);
 
 pub struct TeeBody<B = Incoming> {
+    /// Retain exact D5 ingress ownership through response completion or cancellation.
+    _d5_scope: Option<crate::d5_admission::OpenedScope>,
+    _no_client_permit: Option<Arc<crate::d5_admission::ScopePermit>>,
     upstream: B,
     /// The bounded side copy (front of the body up to `TEE_ACCUMULATE_CAP`), used
     /// for disk capture and complete response-tool interception, never for delivery.
@@ -1753,6 +2166,8 @@ impl<B> TeeBody<B> {
             .as_ref()
             .map(|_| EncodedUsageStream::new(Self::content_encoding_from(&resp_headers)));
         Self {
+            _d5_scope: None,
+            _no_client_permit: None,
             upstream,
             accumulated: Vec::new(),
             body_len: 0,
@@ -2283,7 +2698,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_reduce_tool_bypasses_transform_until_full_guidance_is_usable() {
+    fn advertised_reduce_tool_is_not_transform_ready_without_full_guidance() {
         let absent = GuidanceMaterial::none();
         let full = GuidanceMaterial {
             hash16: "0123456789abcdef".to_string(),
@@ -2670,6 +3085,9 @@ mod tests {
                     )
                 });
                 crate::TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: crate::TransformOutcome::Passthrough,
                     conversation_key: Some("sess-timeout".into()),
@@ -2841,6 +3259,9 @@ mod tests {
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
                     .into_bytes();
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-count".to_string()),
@@ -3013,6 +3434,9 @@ mod tests {
                 let (_, send_permit) = self.0.admit("sess-invalid", 1).await;
                 let invalid = br#"{"model":"m","messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]}"#.to_vec();
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(invalid),
                     conversation_key: Some("sess-invalid".to_string()),
@@ -3151,43 +3575,22 @@ mod tests {
         let _ = upstream_task.await;
     }
 
-    /// With it on, the provider never sees the request and the harness gets a real reply.
-    ///
-    /// Both halves matter and neither implies the other: answering while ALSO forwarding
-    /// would bill a request nobody reads and let the provider's own summary compete with
-    /// the reply; forwarding a malformed answer would leave the harness unable to compact.
+    /// The former environment switch cannot authorize an unpreserved local reply.
+    /// Unconfigured forwarding stays intact; configured custody is tested through
+    /// the real preservation client and durable store in the HTTP target.
     #[tokio::test]
-    async fn an_answered_summary_request_never_reaches_the_provider() {
-        // Serialised because the capability is read from the environment, which is
-        // process-wide.
+    async fn unconfigured_summary_environment_cannot_mint_local_authority() {
         let _capability = AnswerCapability::enabled();
-
         let (received, upstream_task, port) = recording_upstream().await;
         let mut state = compaction_test_state(port);
         install_passthrough_transform(&mut state);
         let answered = Arc::clone(&state.compaction_answered);
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
-
         let response = send_compaction_request(proxy_port).await;
-
-        assert!(
-            received.lock().unwrap().is_none(),
-            "the request reached the provider as well as being answered here"
-        );
-        assert_eq!(
-            answered.load(Ordering::Relaxed),
-            1,
-            "the answer must be counted, or an operator cannot tell it from inaction"
-        );
-        assert!(
-            response.contains("message_stop"),
-            "the harness received no terminal frame and would treat the reply as truncated"
-        );
-        assert!(
-            response.contains("text_delta"),
-            "the harness received no summary text to replace its history with"
-        );
-
+        assert!(received.lock().unwrap().is_some());
+        assert_eq!(answered.load(Ordering::Relaxed), 0);
+        assert!(response.contains("data: {}"));
+        assert!(!response.contains("mc-d5:"));
         proxy_task.abort();
         upstream_task.abort();
         let _ = proxy_task.await;
@@ -3321,6 +3724,9 @@ mod tests {
         impl Transform for Declines {
             async fn apply(&self, _input: &TransformInput) -> TransformResult {
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Passthrough,
                     conversation_key: Some("sess-relay".to_string()),
@@ -3344,6 +3750,9 @@ mod tests {
         impl Transform for Passthrough {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compaction".to_string()),
@@ -3717,34 +4126,11 @@ mod tests {
         let _ = fs::remove_dir_all(failure_dir);
     }
 
-    /// A request asking for a summary of the conversation must not be treated as a turn.
-    ///
-    /// It arrives on the same endpoint carrying the same conversation, so only its content
-    /// distinguishes it. Letting it reach the transform would change the last message's
-    /// identity and reissue its stable id, and would build the summary from our projection
-    /// of the conversation rather than the harness's own history. Neither leaves a trace,
-    /// so this asserts the absence directly: the transform is never invoked, and the
-    /// request reaches the provider exactly as it arrived.
-    ///
-    /// Reaching the provider is only the expected outcome while answering locally is off,
-    /// and that capability is read from the environment, which the whole process shares.
-    /// Holding it off for the duration is therefore part of the fixture rather than a
-    /// precaution: without it a neighbouring test can switch the capability on midway, the
-    /// request is answered here instead of forwarded, and the resulting failure describes a
-    /// bypass that did not break.
-    /// A gateway configured to manage context, with nothing installed to do it, refuses
-    /// the turn rather than forwarding the harness's own array.
-    ///
-    /// The assertion that carries this is on the UPSTREAM, not the status code. A 503 with
-    /// the request forwarded anyway is the exact defect worth catching, and it is what
-    /// every earlier version of this path did: the refusal machinery lives inside the
-    /// pipeline, so with no pipeline the request fell straight past it to the provider.
-    ///
-    /// The summary request in the same state is the discriminating control. It must still
-    /// go through, because it bypasses the transform by design and is byte-identical
-    /// either way -- refusing it would break a request context management never handled.
+    /// Configured context management cannot delegate destructive compaction to the
+    /// provider when preservation is unavailable. Both refusal paths must precede
+    /// provider dispatch, not merely report an error after forwarding the input.
     #[tokio::test]
-    async fn a_configured_gateway_with_nothing_installed_refuses_turns_but_not_summaries() {
+    async fn a_configured_gateway_with_nothing_installed_refuses_turns_and_summaries() {
         use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3828,19 +4214,19 @@ mod tests {
              forwarding is the defect this test exists for"
         );
 
-        // The control: a summary request in the identical state still goes through.
+        // Summary recognition still runs without an installed pipeline.
         let summary = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
         let summary_response = send(proxy_port, summary).await;
 
         assert!(
-            summary_response.starts_with("HTTP/1.1 200"),
-            "a summary request bypasses the transform and must not be refused: {}",
+            summary_response.starts_with("HTTP/1.1 503"),
+            "configured compaction requires preservation before success: {}",
             summary_response.lines().next().unwrap_or("")
         );
         assert_eq!(
             seen.lock().unwrap().len(),
-            1,
-            "exactly the summary request should have reached the provider"
+            0,
+            "neither unavailable request may reach the provider"
         );
 
         proxy_task.abort();
@@ -4115,6 +4501,9 @@ mod tests {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compact".to_string()),
@@ -4232,6 +4621,15 @@ mod tests {
     /// different guidance variant in the system prompt.
     #[tokio::test]
     async fn rewritten_upstream_400_refuses_rather_than_resending_the_harness_array() {
+        assert_rewritten_rejection(400).await;
+    }
+
+    #[tokio::test]
+    async fn rewritten_upstream_422_refuses_rather_than_resending_the_harness_array() {
+        assert_rewritten_rejection(422).await;
+    }
+
+    async fn assert_rewritten_rejection(rejected_status: u16) {
         use crate::{
             pipeline::TransformPipeline,
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
@@ -4278,7 +4676,11 @@ mod tests {
                                 .unwrap()
                                 .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
                             let (status, content_type, response_body) = if n == 0 {
-                                (400, "text/plain", Bytes::from_static(b"rejected"))
+                                (
+                                    rejected_status,
+                                    "text/plain",
+                                    Bytes::from_static(b"rejected"),
+                                )
                             } else {
                                 (
                                     200,
@@ -4349,6 +4751,9 @@ data: {"type":"message_stop"}
                     .replace(r#""content":"hi""#, r#""content":"rewritten""#)
                     .into_bytes();
                 TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
@@ -4368,7 +4773,7 @@ data: {"type":"message_stop"}
         let slot = empty_pipeline_slot();
         *slot.write().unwrap() = Some(pipeline.clone());
 
-        let capture_dir = temp_capture_dir("retry-proxy");
+        let capture_dir = temp_capture_dir(&format!("retry-proxy-{rejected_status}"));
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","description":"reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}],"messages":[{"role":"user","content":"hi"}]}"#;
         let no_reduce_block = br#"{"type":"text","text":"no reduce"}"#;
         let expected_raw_retry = append_guidance_to_body(raw_body, Some(no_reduce_block));
@@ -4439,6 +4844,11 @@ data: {"type":"message_stop"}
             head.starts_with("HTTP/1.1 503"),
             "a turn whose array the provider rejected must be refused, not served: {head}"
         );
+        assert!(head.contains("The provider received this turn"));
+        assert!(head.contains(&format!("HTTP {rejected_status}")));
+        assert!(head.contains("The original request was not resent"));
+        assert!(!head.contains("this turn was not sent"));
+        assert!(!head.contains("conversation is intact"));
         let bodies = calls.1.lock().unwrap().clone();
         assert_eq!(
             bodies.len(),
@@ -4481,7 +4891,10 @@ data: {"type":"message_stop"}
             1,
             "a rejected rewrite must still be counted as one"
         );
-        assert_eq!(pipeline.stats().last_raw_retry_status(), Some(400));
+        assert_eq!(
+            pipeline.stats().last_raw_retry_status(),
+            Some(rejected_status)
+        );
         assert_eq!(
             pipeline.stats().refusals(),
             1,
@@ -4524,7 +4937,7 @@ data: {"type":"message_stop"}
         let refusal = fs::read_to_string(capture_dir.join("000-fwd-refusal.json"))
             .expect("no refusal record was written beside the kept body");
         assert!(
-            refusal.contains("\"upstream_status\":400"),
+            refusal.contains(&format!("\"upstream_status\":{rejected_status}")),
             "the refusal record does not name the status: {refusal}"
         );
         let _ = fs::remove_dir_all(capture_dir);
@@ -4719,6 +5132,9 @@ data: {"type":"message_stop"}
                 input: &crate::transform::TransformInput,
             ) -> crate::transform::TransformResult {
                 crate::transform::TransformResult {
+                    d5_failure: None,
+                    d5_carry: None,
+                    d5_returned: None,
                     channel2_directive: None,
                     outcome: crate::transform::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-drift".to_string()),

@@ -51,11 +51,9 @@ pub enum AgentClass {
     Parent,
     /// A subagent conversation turn, keyed by its (validated hex) agent id.
     Subagent(String),
-    /// A subagent-MARKED turn whose agent id is missing or malformed — the request
-    /// claims to be a subagent (`cc_is_subagent`) but we cannot trust its key. It
-    /// must NEVER key onto the parent, so compaction is DISABLED for it (forward
-    /// raw). This fail-safe holds the never-misattribute invariant even if a future
-    /// CC changes the header contract.
+    /// Native agent signals are missing, malformed, duplicated or contradictory.
+    /// This class must never key onto the parent. Configured preservation must
+    /// refuse it; unrelated unconfigured forwarding does not assign it a lineage.
     Untrusted,
 }
 
@@ -68,9 +66,20 @@ impl AgentClass {
         }
     }
 
-    /// Whether this class permits compaction. `Untrusted` fails safe to raw.
+    /// Whether this class permits compaction. Untrusted identities have no safe scope.
     pub fn is_compactable(&self) -> bool {
         !matches!(self, AgentClass::Untrusted)
+    }
+
+    /// Map a positively classified native agent into the preservation protocol.
+    /// `parent` cannot collide with a validated hexadecimal subagent identity.
+    pub fn d5_agent(&self) -> Option<crate::d5_protocol::AgentId> {
+        let value = match self {
+            Self::Parent => "parent",
+            Self::Subagent(id) if is_valid_agent_id(id) => id,
+            Self::Subagent(_) | Self::Untrusted => return None,
+        };
+        crate::d5_protocol::AgentId::new(value).ok()
     }
 }
 
@@ -129,33 +138,22 @@ fn is_valid_session_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Extract the subagent id from request headers, validated as lowercase hex.
-///
-/// A subagent id becomes part of the compaction store key, so it is validated
-/// exactly like the session-id (bounded, safe charset) — and specifically as HEX,
-/// which is what CC sends (verified: 17-char lowercase hex on CC 2.1.187). The hex
-/// constraint also guarantees the id cannot contain the key delimiter (`U+241F`),
-/// closing delimiter-injection into the composite key. A present-but-malformed id
-/// returns `None`, which the caller treats as an anomaly (a `cc_is_subagent` request
-/// whose id we cannot trust): it must NOT mint onto the parent's key, so the caller
-/// fails that request's compaction safe rather than mis-attributing it.
-fn agent_id_from_headers<'a, I>(headers: I) -> Option<String>
+/// Distinguish absence from malformed or ambiguous subagent headers. Only genuine
+/// absence may classify as parent; accepted hexadecimal IDs retain their bytes.
+fn agent_id_from_headers<'a, I>(headers: I) -> Result<Option<String>, ()>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
+    let mut agent = None;
     for (name, value) in headers {
         if name.eq_ignore_ascii_case(AGENT_ID_HEADER) {
-            let trimmed = value.trim();
-            if is_valid_agent_id(trimmed) {
-                return Some(trimmed.to_string());
+            if agent.is_some() || !is_valid_agent_id(value) {
+                return Err(());
             }
-            // Present but malformed → return None; the header was there (this IS a
-            // subagent turn) but its id is untrustworthy. The caller must not key it
-            // onto the parent.
-            return None;
+            agent = Some(value.to_owned());
         }
     }
-    None
+    Ok(agent)
 }
 
 /// An agent-id is a non-empty, length-bounded run of ASCII hex. Validation is
@@ -323,14 +321,13 @@ fn is_subagent_marked(body: &serde_json::Value) -> bool {
 ///   - id present but marker absent, or any other disagreement → `Untrusted` (the
 ///     invariant `agent_id ⟺ cc_is_subagent` is broken; fail safe, do not guess).
 ///
-/// Only `Parent` and `Subagent` are compactable; `Untrusted` forwards raw.
+/// Only `Parent` and `Subagent` provide a compactable scope.
 fn classify_agent(agent_id: Option<String>, subagent_marked: bool) -> AgentClass {
     match (agent_id, subagent_marked) {
         (None, false) => AgentClass::Parent,
         (Some(id), true) => AgentClass::Subagent(id),
-        // Marked subagent with no trustworthy id, OR an id without the marker, OR a
-        // malformed id (agent_id_from_headers already returned None for that) with
-        // the marker — every disagreement is untrusted.
+        // A missing id on a marked subagent or an id without the body marker
+        // disagrees with the native scope evidence.
         _ => AgentClass::Untrusted,
     }
 }
@@ -348,8 +345,10 @@ where
 {
     let header_pairs: Vec<(&str, &str)> = headers.into_iter().collect();
     let session_id = session_id_from_headers(header_pairs.iter().copied())?;
-    let agent_id = agent_id_from_headers(header_pairs.iter().copied());
-    let agent = classify_agent(agent_id, is_subagent_marked(body));
+    let agent = match agent_id_from_headers(header_pairs.iter().copied()) {
+        Ok(agent_id) => classify_agent(agent_id, is_subagent_marked(body)),
+        Err(()) => AgentClass::Untrusted,
+    };
     let project_root = project_root_from_system(body);
     Some(RequestIdentity {
         session_id,
@@ -516,6 +515,49 @@ mod tests {
             { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.94f; cc_entrypoint=sdk-cli; cc_is_subagent=true;" },
             { "type": "text", "text": "- Primary working directory: /w/p" }
         ]})
+    }
+
+    #[test]
+    fn d5_agent_mapping_preserves_validated_identity_without_fallbacks() {
+        assert_eq!(AgentClass::Parent.d5_agent().unwrap().as_str(), "parent");
+        for hex in ["abc123", "ABCdef123"] {
+            assert_eq!(
+                AgentClass::Subagent(hex.to_owned())
+                    .d5_agent()
+                    .unwrap()
+                    .as_str(),
+                hex
+            );
+        }
+        for invalid in ["", "parent", "agent-main", " abc123", "abc123 "] {
+            assert!(AgentClass::Subagent(invalid.to_owned())
+                .d5_agent()
+                .is_none());
+        }
+        assert!(AgentClass::Untrusted.d5_agent().is_none());
+    }
+
+    #[test]
+    fn d5_malformed_or_duplicate_agent_header_never_becomes_parent() {
+        for invalid in ["", "parent", "agent-main", "not-hex", " abc123 "] {
+            let identity = extract_identity(
+                [(SESSION_ID_HEADER, "session"), (AGENT_ID_HEADER, invalid)],
+                &parent_body(),
+            )
+            .unwrap();
+            assert_eq!(identity.agent, AgentClass::Untrusted);
+            assert!(identity.agent.d5_agent().is_none());
+        }
+        let identity = extract_identity(
+            [
+                (SESSION_ID_HEADER, "session"),
+                (AGENT_ID_HEADER, "abc123"),
+                (AGENT_ID_HEADER, "abc123"),
+            ],
+            &subagent_body(),
+        )
+        .unwrap();
+        assert_eq!(identity.agent, AgentClass::Untrusted);
     }
 
     #[test]

@@ -275,7 +275,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             agent_id: Some("not-hex!"),
             content_form: "scalar string",
             policy_interpretation:
-                "current raw provider bypass conflicts with managed-turn fail-closed policy; observation only",
+                "configured invalid-agent traffic refuses before transform and provider effects",
             ordinary_provider_shape_control: true,
         },
         CaseSpec {
@@ -303,7 +303,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             agent_id: None,
             content_form: "scalar string",
             policy_interpretation:
-                "classifier acceptance bypasses the transform and forwards the summary request",
+                "configured summary recognition without preservation capability refuses before provider effects",
             ordinary_provider_shape_control: false,
         },
         CaseSpec {
@@ -318,7 +318,7 @@ fn case_specs(instruction: &str, trailer: &str) -> Result<Vec<CaseSpec>, Baselin
             agent_id: None,
             content_form: "array containing exactly one text block",
             policy_interpretation:
-                "classifier acceptance bypasses the transform and forwards the summary request",
+                "configured summary recognition without preservation capability refuses before provider effects",
             ordinary_provider_shape_control: false,
         },
     ])
@@ -895,8 +895,73 @@ async fn gateway_d5_baseline_controls_match_checked_recipes() {
     let observed = observe_all()
         .await
         .unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"));
-    let expected =
+    let mut expected =
         read_checked_recipe().unwrap_or_else(|error| panic!("BASELINE HARNESS ERROR: {error}"));
+    // The checked recipe preserves the historical invalid-agent bypass as evidence.
+    // Explicitly superseded invalid-agent and unavailable-summary outcomes use the
+    // independent refusal literal instead of provider success, with zero effects.
+    let literal_fixture: Value = serde_json::from_str(include_str!(
+        "../../../e2e/fixtures/d5-preservation-refusal-envelopes.json"
+    ))
+    .unwrap();
+    let literal = literal_fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["code"] == "d5_preservation_unavailable")
+        .unwrap();
+    let invalid = expected["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "ordinary_wrapped_subagent_with_invalid_agent_id")
+        .unwrap();
+    assert_eq!(
+        invalid["invocations"]["provider"], 1,
+        "historical recipe must still record the original bypass"
+    );
+    invalid["gateway_response"] = json!({
+        "status": 503,
+        "selected_headers": { "content-type": "application/json" },
+        "body": bytes_record(literal["body_utf8"].as_str().unwrap().as_bytes()),
+    });
+    invalid["invocations"] = json!({ "transform": 0, "provider": 0 });
+    invalid["instrumented_input_hashes"] = json!({ "transform": [], "provider": [] });
+    invalid["policy_interpretation"] =
+        json!("configured invalid-agent traffic refuses before transform and provider effects");
+    for id in [
+        "full_valid_instruction_in_scalar_content",
+        "full_valid_instruction_in_sole_text_block",
+    ] {
+        let summary = expected["cases"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|case| case["id"] == id)
+            .unwrap();
+        assert_eq!(
+            summary["invocations"]["provider"], 1,
+            "historical recipe must retain provider-summary behavior"
+        );
+        summary["gateway_response"] = json!({ "status": 503, "selected_headers": {"content-type":"application/json"}, "body": bytes_record(literal["body_utf8"].as_str().unwrap().as_bytes()) });
+        summary["invocations"] = json!({"transform":0,"provider":0});
+        summary["instrumented_input_hashes"] = json!({"transform":[],"provider":[]});
+        summary["state_after"]["compaction_observation_pending_for_parent"] = json!(false);
+        summary["policy_interpretation"] = json!("configured summary recognition without preservation capability refuses before provider effects");
+    }
+    // This pre-dispatch refusal remains unsent, but the historical integrity and
+    // retry guarantees were not established by that failure. Keep its effect counts.
+    let scope_miss = expected["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "ordinary_wrapped_multi_message_request_missing_native_root")
+        .unwrap();
+    assert!(scope_miss["gateway_response"]["body"]["utf8"]
+        .as_str()
+        .unwrap()
+        .contains("Your conversation is intact"));
+    scope_miss["gateway_response"]["body"] = bytes_record(br#"{"error":{"message":"Context management is unavailable, so this turn was not sent. Retry later. (project scope missing or ambiguous)","type":"overloaded_error"},"type":"error"}"#);
     assert_recipe(&expected, &observed)
         .unwrap_or_else(|error| panic!("BASELINE ASSERTION FAILED: {error}"));
 }
