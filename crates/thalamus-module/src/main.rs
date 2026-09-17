@@ -1066,6 +1066,17 @@ where
         .await
         {
             Ok((pipeline, deadline_stats, ttl_stats, guidance, reduce_sink, attach)) => {
+                if let Some(runtime) = pipeline.d5_runtime() {
+                    runtime
+                        .register_allocator(Arc::clone(&status.ingress_allocator))
+                        .await
+                        .map_err(|error| {
+                            record_and_wrap(
+                                failure,
+                                format!("trusted preservation boot registration: {error:?}"),
+                            )
+                        })?;
+                }
                 status.set_attach_epoch_check(attach.clone());
                 if let AttachCheck::ValueSkew(diffs) = &attach {
                     eprintln!(

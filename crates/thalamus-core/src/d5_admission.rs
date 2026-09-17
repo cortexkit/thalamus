@@ -539,6 +539,7 @@ impl Drop for SummaryPermission {
 
 pub struct D5Runtime {
     config: D5Config,
+    registration: std::sync::OnceLock<Arc<crate::d5_authorization::LeaseBootRegistration>>,
     #[cfg(test)]
     binding_cut: Option<Arc<BindingCut>>,
     scopes: Arc<ScopeAdmissionRegistry>,
@@ -547,6 +548,7 @@ pub struct D5Runtime {
 /// Authenticated opened facts and the reconciled durable owner state. Holding this
 /// value keeps the owner serialized through the caller's subsequent admission work.
 pub struct OpenedScope {
+    boot: Option<Arc<crate::d5_authorization::OwnerBootBinding>>,
     pub scope: crate::mid::d5_store::AttemptScope,
     pub lineage_id: crate::d5_protocol::LineageId,
     pub resolve_generation: u64,
@@ -566,6 +568,25 @@ impl std::fmt::Debug for D5Runtime {
 }
 
 impl D5Runtime {
+    /// Module setup registers the allocator also used by the proxy's ingress path.
+    /// A boot identifier carried by a request cannot select or replace that object.
+    pub async fn register_allocator(
+        &self,
+        allocator: Arc<crate::IngressAllocator>,
+    ) -> Result<(), RuntimeError> {
+        let store = Arc::clone(&self.config.store);
+        let registration = self
+            .config
+            .durable_jobs
+            .submit(move || crate::d5_authorization::LeaseBootRegistration::new(&store, allocator))
+            .map_err(RuntimeError::Admission)?
+            .await
+            .map_err(|error| RuntimeError::Job(error.to_string()))?
+            .map_err(RuntimeError::Store)?;
+        let _ = self.registration.set(Arc::new(registration));
+        Ok(())
+    }
+
     pub fn client(&self) -> Option<&Arc<dyn crate::d5_protocol::D5LineageClient>> {
         self.config.client.as_ref()
     }
@@ -621,6 +642,7 @@ impl D5Runtime {
         let permit = Arc::clone(&opened._permit);
         let scope = opened.scope.clone();
         let generation = opened.fence.generation;
+        let boot = opened.boot.clone().ok_or(D5Failure::Unavailable)?;
         let context = crate::d5_instrument::EnvelopeContext {
             session_id,
             predecessor_key: crate::d5_protocol::SessionKey::new(scope.predecessor_key.clone())
@@ -649,15 +671,13 @@ impl D5Runtime {
                 {
                     return Err(D5Failure::Unavailable);
                 }
-                let registration =
-                    store::register_ingress_boot(&db, &scope, record.gateway_boot_id.as_str())
-                        .map_err(|_| D5Failure::Unavailable)?;
+
                 store::record_ingress_ownership(
                     &db,
                     &store::IngressOwnership {
                         scope,
                         boot_id: record.gateway_boot_id.to_string(),
-                        watermark: registration.durable_watermark,
+                        watermark: boot.ingress_causal_base(),
                         sequence_seen: record.ingress_sequence,
                         ownership_id: record.request_id.to_string(),
                         fence_generation: generation,
@@ -665,13 +685,13 @@ impl D5Runtime {
                     },
                 )
                 .map_err(|_| D5Failure::Unavailable)?;
-                store::envelope_mark_pending(&db, &record, registration.boot_epoch)
+                store::envelope_mark_pending(&db, &record, boot.envelope_epoch())
                     .map_err(|_| D5Failure::Unavailable)?;
-                store::envelope_record(&db, &record, registration.boot_epoch)
+                store::envelope_record(&db, &record, boot.envelope_epoch())
                     .map_err(|_| D5Failure::Unavailable)?;
                 Ok(PreparedNormalEnvelope {
                     record,
-                    boot_epoch: registration.boot_epoch,
+                    boot_epoch: boot.envelope_epoch(),
                     store: db,
                     permit,
                 })
@@ -777,6 +797,7 @@ impl D5Runtime {
     pub fn new(config: D5Config) -> Self {
         Self {
             config,
+            registration: std::sync::OnceLock::new(),
             #[cfg(test)]
             binding_cut: None,
             scopes: Arc::new(ScopeAdmissionRegistry::default()),
@@ -1155,13 +1176,16 @@ impl D5Runtime {
         let scope = opened.scope.clone();
         let stamp_for_job = stamp.clone();
         let generation = opened.fence.generation;
+        let boot = opened
+            .boot
+            .clone()
+            .ok_or(RuntimeError::Unavailable("trusted owner boot is absent"))?;
         let ownership = self
             .durable(Arc::clone(&opened._permit), move |db| {
-                let boot = store::register_ingress_boot(db, &scope, &stamp_for_job.boot_id)?;
                 let ownership = store::IngressOwnership {
                     scope,
                     boot_id: stamp_for_job.boot_id.to_string(),
-                    watermark: boot.durable_watermark,
+                    watermark: boot.ingress_causal_base(),
                     sequence_seen: stamp_for_job.request_sequence,
                     ownership_id: format!(
                         "prepare:{}:{:016x}",
@@ -1752,7 +1776,20 @@ impl D5Runtime {
                 Ok((fence, attempts))
             })
             .await?;
+        let boot = if let Some(registration) = self.registration.get().cloned() {
+            let owner_scope = scope.clone();
+            Some(
+                self.durable(Arc::clone(&permit), move |db| {
+                    crate::d5_authorization::register_owner_boot(db, owner_scope, &registration)
+                        .map(Arc::new)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(OpenedScope {
+            boot,
             scope,
             lineage_id,
             resolve_generation: observed_generation,

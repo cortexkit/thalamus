@@ -1171,6 +1171,87 @@ mod carry_http {
         assert_eq!(peer.checks.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn d5_trusted_setup_rejects_request_boot_labels_and_second_allocator() {
+        let (_directory, db) = database();
+        let body = input();
+        let peer = Arc::new(Peer {
+            mode: Mode::Normal,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        });
+        let allocator = Arc::new(thalamus_core::IngressAllocator::with_boot_id(
+            "trusted-http-boot",
+        ));
+        runtime
+            .register_allocator(Arc::clone(&allocator))
+            .await
+            .unwrap();
+        runtime
+            .register_allocator(Arc::clone(&allocator))
+            .await
+            .unwrap();
+        assert!(runtime
+            .register_allocator(Arc::new(thalamus_core::IngressAllocator::with_boot_id(
+                "trusted-http-boot"
+            )))
+            .await
+            .is_err());
+        let opened = runtime
+            .open_and_reconcile(p::ScopeRequest {
+                predecessor_key: p::SessionKey::new("http-successor").unwrap(),
+                agent: p::AgentId::new("parent").unwrap(),
+            })
+            .await
+            .unwrap();
+        let geometry = p::GeometryV1 {
+            usable_soft: 167000,
+            usable_hard: 200000,
+            absolute_wall: None,
+            derivation: "trusted setup test".to_owned(),
+            reserve_accounting: p::ReserveAccounting::NoneDeclared,
+        };
+        let stamp = allocator.allocate().unwrap();
+        runtime
+            .prepare_normal_send(
+                &opened,
+                stamp,
+                Bytes::from(body.clone()),
+                geometry.clone(),
+                None,
+                p::SessionId::new("trusted-session").unwrap(),
+            )
+            .await
+            .unwrap();
+        let scope = store::EnvelopeScope {
+            predecessor_key: p::SessionKey::new("http-successor").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+            lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
+            incarnation: 1,
+        };
+        let retained = store::load_latest_envelope(&db, &scope);
+        let mut forged = allocator.allocate().unwrap();
+        forged.boot_id = Arc::from("request-invented-boot");
+        assert!(runtime
+            .prepare_normal_send(
+                &opened,
+                forged,
+                Bytes::from(body),
+                geometry,
+                None,
+                p::SessionId::new("trusted-session").unwrap()
+            )
+            .await
+            .is_err());
+        assert_eq!(store::load_latest_envelope(&db, &scope), retained);
+    }
+
     struct NoClientBarrier {
         db: Arc<thalamus_core::MidStore>,
         entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
