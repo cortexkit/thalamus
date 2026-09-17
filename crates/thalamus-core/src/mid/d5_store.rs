@@ -2863,6 +2863,7 @@ mod tests {
                 edge: Box::new(edge.clone()),
                 existing: false,
                 fence_generation: 6,
+                lineage_adopted_from: None,
             },
         )
     }
@@ -5399,6 +5400,7 @@ mod custody_transfer_tests {
                 edge: Box::new(edge.clone()),
                 existing: false,
                 fence_generation: 6,
+                lineage_adopted_from: None,
             },
         )
         .unwrap();
@@ -6943,6 +6945,7 @@ mod release_allocation_tests {
                 edge: Box::new(edge.clone()),
                 existing: false,
                 fence_generation: 8,
+                lineage_adopted_from: None,
             },
         )
         .unwrap();

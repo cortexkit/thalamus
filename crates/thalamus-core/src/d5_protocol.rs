@@ -1694,6 +1694,12 @@ pub enum RedeemResult {
         edge: Box<LineageEdge>,
         existing: bool,
         fence_generation: FenceGeneration,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present_option"
+        )]
+        lineage_adopted_from: Option<LineageId>,
     },
     #[serde(rename = "UNRECOGNIZED")]
     Unrecognized {
