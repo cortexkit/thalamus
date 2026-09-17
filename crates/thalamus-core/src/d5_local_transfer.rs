@@ -811,6 +811,10 @@ fn validate_request(
         .as_ref()
         .ok_or(D5StoreError::SealMaterialMismatch)?;
     let observation = &request.observation;
+    // candidate.native_continuation_identity names the continuation anchor;
+    // observation.scanned_identity names the block containing the receipt marker.
+    // They need not match. No message bytes reach this function, so callers must
+    // supply the scanner's actual observation rather than reconstruct its fields.
     if request.predecessor_key != key.predecessor_key
         || request.agent != key.agent
         || request.incarnation != key.incarnation
@@ -820,7 +824,12 @@ fn validate_request(
         || receipt.frontiers.as_ref().is_none_or(|frontiers| {
             frontiers.native_continuation_identity != candidate.native_continuation_identity
         })
-        || observation.scanned_identity.as_ref() != Some(&candidate.native_continuation_identity)
+        || observation
+            .scanned_identity
+            .as_ref()
+            .is_none_or(|identity| {
+                observation.scan_source == ScanSource::DirectScalar && identity.index != 0
+            })
         || observation.scanned_bytes_sha256.is_none()
         || observation.scanned_role != Some(Role::User)
         || observation.scanned_kind != Some(BlockKind::Text)

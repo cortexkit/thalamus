@@ -200,3 +200,182 @@ fn journal_storage_failure_rolls_back_edge_and_fence_but_keeps_replay_input() {
         CustodyRequirements::CurrentProof { pending: true, .. }
     ));
 }
+
+fn scanned_request(
+    attempt: &D5AttemptRecord,
+    edge: &LineageEdge,
+    earlier_anchor: bool,
+    scalar: bool,
+) -> crate::d5_protocol::RedeemRequest {
+    use crate::d5_protocol::{RedeemRequest, SuccessorCandidate};
+    let marker = format!(
+        "<summary>\nretained summary mc-d5:{}:{}\n</summary>",
+        edge.continuation_identity.receipt_id, edge.continuation_identity.recognition_token
+    );
+    let anchor = &edge.native_continuation_identity;
+    assert_eq!(anchor.index, 0);
+    let mut messages = Vec::new();
+    let mut assigned = Vec::new();
+    if earlier_anchor {
+        messages.push(serde_json::json!({"role":"assistant", "content":"earlier native anchor"}));
+        assigned.push(crate::mid::AssignedMid {
+            mid: anchor.mid.to_string(),
+            ordinal: anchor.ordinal,
+        });
+    }
+    let content = if scalar {
+        serde_json::json!(marker)
+    } else {
+        serde_json::json!([
+            {"type":"text", "text":"preface"},
+            {"type":"text", "text":marker}
+        ])
+    };
+    messages.push(serde_json::json!({"role":"user", "content":content}));
+    assigned.push(crate::mid::AssignedMid {
+        mid: if earlier_anchor {
+            "marker-message".to_owned()
+        } else {
+            anchor.mid.to_string()
+        },
+        ordinal: anchor.ordinal + u64::from(earlier_anchor),
+    });
+    let scan = crate::d5_recognition::scan_receipt_markers(&messages, &assigned);
+    assert_eq!(
+        scan.outcome,
+        crate::d5_recognition::ReceiptScanOutcome::SingleMarker
+    );
+    assert_eq!(
+        scan.scanned_identity.as_ref().unwrap().index,
+        u64::from(!scalar)
+    );
+    if earlier_anchor {
+        assert_ne!(scan.scanned_identity.as_ref().unwrap().mid, anchor.mid);
+        assert_ne!(
+            scan.scanned_identity.as_ref().unwrap().ordinal,
+            anchor.ordinal
+        );
+    }
+    RedeemRequest {
+        predecessor_key: attempt.key.predecessor_key.clone(),
+        agent: attempt.key.agent.clone(),
+        incarnation: attempt.key.incarnation,
+        observation: scan.into_observation(true, None),
+        candidate: Some(SuccessorCandidate {
+            successor_key: edge.successor_key.clone(),
+            native_continuation_identity: anchor.clone(),
+            continuation_identity: edge.continuation_identity.clone(),
+        }),
+    }
+}
+
+#[test]
+fn real_scanner_coordinates_survive_saved_request_reopen_and_replay() {
+    use crate::d5_local_transfer::record_redeem_request;
+    for (earlier_anchor, scalar) in [(false, false), (true, false), (true, true)] {
+        let (_directory, descriptor, store) = tests::new_store();
+        let (attempt, edge, result) = sealed(&store);
+        let request = scanned_request(&attempt, &edge, earlier_anchor, scalar);
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let before = database(&store);
+        assert_eq!(
+            record_redeem_result(&store, &attempt.key, &result).unwrap_err(),
+            D5StoreError::Unknown
+        );
+        assert_eq!(database(&store), before);
+        record_redeem_request(&store, &attempt.key, &request).unwrap();
+        let saved = database(&store);
+        record_redeem_request(&store, &attempt.key, &request).unwrap();
+        assert_eq!(database(&store), saved);
+        drop(store);
+        let reopened = MidStore::open(&descriptor).unwrap();
+        let loaded = load_redeem_request(&reopened, &attempt.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.0, attempt.key);
+        assert_eq!(serde_json::to_vec(&loaded.1).unwrap(), bytes);
+        assert_eq!(database(&reopened), with_next_lease_fence(saved));
+        record_redeem_result(&reopened, &attempt.key, &result).unwrap();
+        let published = database(&reopened);
+        record_redeem_request(&reopened, &attempt.key, &request).unwrap();
+        record_redeem_result(&reopened, &attempt.key, &result).unwrap();
+        assert_eq!(database(&reopened), published);
+        drop(reopened);
+        let reopened = MidStore::open(&descriptor).unwrap();
+        assert_eq!(
+            serde_json::to_vec(
+                &load_redeem_request(&reopened, &attempt.key)
+                    .unwrap()
+                    .unwrap()
+                    .1
+            )
+            .unwrap(),
+            bytes
+        );
+        record_redeem_result(&reopened, &attempt.key, &result).unwrap();
+        assert_eq!(database(&reopened), with_next_lease_fence(published));
+        assert!(matches!(
+            load_custody_requirements(&reopened, &edge.successor_key, &edge.agent).unwrap(),
+            CustodyRequirements::CurrentProof { pending: true, .. }
+        ));
+    }
+}
+
+#[test]
+fn independent_scan_metadata_and_sealed_anchor_refusals_are_write_free() {
+    use crate::d5_local_transfer::record_redeem_request;
+    use crate::d5_protocol::{BlockKind, ObservedMarker, RecognitionToken, Role, ScanSource};
+    let (_directory, _descriptor, store) = tests::new_store();
+    let (attempt, edge, _) = sealed(&store);
+    let request = scanned_request(&attempt, &edge, true, false);
+    let before = database(&store);
+    for case in 0..10 {
+        let mut bad = request.clone();
+        match case {
+            0 => bad.observation.scanned_identity = None,
+            1 => bad.observation.scanned_bytes_sha256 = None,
+            2 => bad.observation.scanned_role = Some(Role::Assistant),
+            3 => bad.observation.native_user_index = Some(1),
+            4 => {
+                let ObservedMarker::Valid { identity } = &mut bad.observation.observed_markers[0]
+                else {
+                    unreachable!()
+                };
+                identity.recognition_token = RecognitionToken::new("baisem2ekvthpcezvk5q").unwrap();
+            }
+            5 => {
+                bad.candidate
+                    .as_mut()
+                    .unwrap()
+                    .native_continuation_identity
+                    .index += 1
+            }
+            6 => bad.observation.scan_source = ScanSource::DirectScalar,
+            7 => bad.observation.scanned_kind = Some(BlockKind::Image),
+            8 => bad.observation.observed_markers.clear(),
+            9 => bad
+                .observation
+                .observed_markers
+                .push(bad.observation.observed_markers[0].clone()),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            record_redeem_request(&store, &attempt.key, &bad).unwrap_err(),
+            D5StoreError::SealMaterialMismatch,
+            "case {case}"
+        );
+        assert_eq!(database(&store), before, "case {case}");
+    }
+    record_redeem_request(&store, &attempt.key, &request).unwrap();
+    let before = database(&store);
+    let replacement = scanned_request(&attempt, &edge, true, true);
+    assert!(record_redeem_request(&store, &attempt.key, &replacement).is_err());
+    assert_eq!(database(&store), before);
+    assert_eq!(
+        load_redeem_request(&store, &attempt.key)
+            .unwrap()
+            .unwrap()
+            .1,
+        request
+    );
+}
