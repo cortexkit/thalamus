@@ -1431,6 +1431,295 @@ mod carry_http {
         }
     }
 
+    async fn final_input(
+        runtime: &D5Runtime,
+        opened: &thalamus_core::d5_admission::OpenedScope,
+        peer: &Peer,
+        stamp: thalamus_core::RequestStamp,
+        body: &[u8],
+        uri: &str,
+    ) -> thalamus_core::d5_admission::FinalOrdinary {
+        let deadline = thalamus_core::d5_admission::PreparationDeadline::start();
+        let geometry = p::GeometryV1 {
+            usable_soft: 167000,
+            usable_hard: 200000,
+            absolute_wall: None,
+            derivation: "independent final-authorization caller fixture".to_owned(),
+            reserve_accounting: p::ReserveAccounting::NoneDeclared,
+        };
+        let envelope = runtime
+            .prepare_normal_send(
+                opened,
+                stamp,
+                Bytes::copy_from_slice(body),
+                geometry,
+                None,
+                p::SessionId::new("fixture-session").unwrap(),
+            )
+            .await
+            .unwrap();
+        let checked = thalamus_core::d5_carry::check_final_body(
+            peer,
+            envelope.record(),
+            Bytes::copy_from_slice(body),
+        )
+        .await
+        .unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("content-length", body.len())
+            .body(())
+            .unwrap();
+        thalamus_core::d5_admission::FinalOrdinary {
+            envelope,
+            checked,
+            request,
+            carry: None,
+            deadline,
+            max_body_bytes: 67_108_864,
+        }
+    }
+
+    #[test]
+    fn d5_cancelled_queued_final_authorization_retains_owner_until_commit() {
+        if isolate_scenario("default") {
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                use std::future::Future;
+                let (_directory, db) = database();
+                let body = input();
+                let peer = Arc::new(Peer {
+                    capacity_pause: Mutex::new(None),
+                    mode: Mode::Normal,
+                    expected_body: body.clone(),
+                    checks: AtomicUsize::new(0),
+                });
+                let runtime = D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client: Some(peer.clone()),
+                    durable_jobs: thalamus_core::d5_admission::DurableJobGate::new(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    ),
+                });
+                let allocator = process_allocator();
+                runtime
+                    .register_allocator(Arc::clone(&allocator))
+                    .await
+                    .unwrap();
+                let owner = p::ScopeRequest {
+                    predecessor_key: p::SessionKey::new("http-successor").unwrap(),
+                    agent: p::AgentId::new("parent").unwrap(),
+                };
+                let opened = runtime.open_and_reconcile(owner.clone()).await.unwrap();
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let uri = format!(
+                    "http://127.0.0.1:{}/v1/messages",
+                    listener.local_addr().unwrap().port()
+                );
+                let final_request = final_input(
+                    &runtime,
+                    &opened,
+                    &peer,
+                    allocator.allocate().unwrap(),
+                    &body,
+                    &uri,
+                )
+                .await;
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+                let blocker = runtime
+                    .jobs()
+                    .submit(move || {
+                        started_tx.send(()).unwrap();
+                        finish_rx.recv().unwrap();
+                    })
+                    .unwrap();
+                started_rx.await.unwrap();
+                let mut caller = Box::pin(runtime.authorize_ordinary(final_request));
+                std::future::poll_fn(|cx| {
+                    assert!(caller.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(caller);
+                drop(opened);
+                assert!(
+                    runtime.jobs().try_reserve().is_err(),
+                    "the submitted job owns its distinct admission token"
+                );
+                let mut waiting = Box::pin(runtime.open_and_reconcile(owner.clone()));
+                std::future::poll_fn(|cx| {
+                    assert!(waiting.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let mut excess = Box::pin(runtime.open_and_reconcile(owner.clone()));
+                std::future::poll_fn(|cx| {
+                    assert!(matches!(
+                        excess.as_mut().poll(cx),
+                        std::task::Poll::Ready(Err(
+                            thalamus_core::d5_admission::RuntimeError::Admission(
+                                thalamus_core::d5_admission::AdmissionError::Saturated
+                            )
+                        ))
+                    ));
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(excess);
+                finish_tx.send(()).unwrap();
+                blocker.await.unwrap();
+                let _resumed = waiting.await.unwrap();
+                assert!(
+                    matches!(
+                        thalamus_core::d5_authorization::authorization_attribution(
+                            &db,
+                            &owner.predecessor_key,
+                            &owner.agent
+                        )
+                        .unwrap(),
+                        thalamus_core::d5_authorization::AuthorizationAttribution::Current(_)
+                    ),
+                    "cancelled wait does not erase a completed authorization"
+                );
+                let mut accept = Box::pin(listener.accept());
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        accept.as_mut().poll(cx).is_pending(),
+                        "detached authorization must not itself send"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            });
+    }
+
+    #[tokio::test]
+    async fn d5_final_token_loss_retains_uncertainty_and_cannot_recreate_send_authority() {
+        if isolate_scenario("default") {
+            return;
+        }
+        let (_directory, db) = database();
+        let body = input();
+        let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
+            mode: Mode::Normal,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        });
+        let allocator = process_allocator();
+        runtime
+            .register_allocator(Arc::clone(&allocator))
+            .await
+            .unwrap();
+        let owner = p::ScopeRequest {
+            predecessor_key: p::SessionKey::new("http-successor").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+        };
+        let opened = runtime.open_and_reconcile(owner.clone()).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let uri = format!("http://127.0.0.1:{port}/v1/messages");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::clone(&seen);
+        let expected = body.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service =
+                hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let captured = Arc::clone(&captured);
+                    let expected = expected.clone();
+                    async move {
+                        let actual = request.into_body().collect().await.unwrap().to_bytes();
+                        assert_eq!(actual.as_ref(), expected.as_slice());
+                        captured.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(201)
+                                .header("connection", "close")
+                                .body(Full::new(Bytes::from_static(b"authorized once")))
+                                .unwrap(),
+                        )
+                    }
+                });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        let stamp = allocator.allocate().unwrap();
+        let first = final_input(&runtime, &opened, &peer, stamp.clone(), &body, &uri).await;
+        let token = runtime.authorize_ordinary(first).await.unwrap();
+        let before = thalamus_core::d5_authorization::authorization_attribution(
+            &db,
+            &owner.predecessor_key,
+            &owner.agent,
+        )
+        .unwrap();
+        assert!(matches!(
+            before,
+            thalamus_core::d5_authorization::AuthorizationAttribution::Current(_)
+        ));
+        drop(token);
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        let retry = final_input(&runtime, &opened, &peer, stamp, &body, &uri).await;
+        assert!(
+            runtime.authorize_ordinary(retry).await.is_err(),
+            "equal-q durable attribution must not recreate the lost token"
+        );
+        assert_eq!(
+            thalamus_core::d5_authorization::authorization_attribution(
+                &db,
+                &owner.predecessor_key,
+                &owner.agent
+            )
+            .unwrap(),
+            before
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        let next = final_input(
+            &runtime,
+            &opened,
+            &peer,
+            allocator.allocate().unwrap(),
+            &body,
+            &uri,
+        )
+        .await;
+        let live = runtime.authorize_ordinary(next).await.unwrap();
+        let upstream = Upstream::http_loopback(port);
+        let client = thalamus_core::build_upstream_client(&upstream);
+        let response = live.send(&client).await.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"authorized once"
+        );
+        server.await.unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn d5_final_authorization_rechecks_preliminary_none_after_capacity_wait() {
         if isolate_scenario("default") {

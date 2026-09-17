@@ -509,6 +509,13 @@ impl Default for ScopeAdmissionRegistry {
     }
 }
 
+impl PreparedNormalEnvelope {
+    /// Immutable captured evidence; inspecting it grants no send permission.
+    pub fn record(&self) -> &crate::d5_protocol::EnvelopeRecordV1 {
+        &self.record
+    }
+}
+
 pub struct NativePredecessor {
     owner: crate::d5_protocol::ScopeRequest,
     requires_receipt: bool,
