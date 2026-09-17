@@ -691,7 +691,7 @@ async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
-    let ordinary_deadline = crate::d5_admission::PreparationDeadline::start();
+    let mut ordinary_phase = None;
     let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
     let usage_exchange_id = usage_exchange_id(&state.capture, exchange_id, request_stamp.as_ref());
@@ -1154,6 +1154,11 @@ async fn forward(
                             geometry_for_request(state.context_limit_tokens, &req_headers),
                         )
                         .await;
+                    // MC transformation retains its own low/emergency budgets. Only
+                    // now does the non-resetting ordinary preservation phase begin,
+                    // before any returned-proof query or final request assembly.
+                    let phase_deadline = crate::d5_admission::PreparationDeadline::start();
+                    ordinary_phase = Some(phase_deadline);
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
                     pipeline.stats().record_wall(wall_ms, plan.outcome_label);
 
@@ -1241,20 +1246,26 @@ async fn forward(
                         let Some(agent) = identity.agent.d5_agent() else {
                             return Ok(d5_preservation_unavailable());
                         };
-                        let outstanding = match runtime.custody_requirements(key, agent).await {
-                            Ok(crate::d5_local_transfer::CustodyRequirements::None) => false,
-                            Ok(crate::d5_local_transfer::CustodyRequirements::CurrentProof {
+                        let required = match phase_deadline
+                            .wait(runtime.custody_requirements(key, agent))
+                            .await
+                        {
+                            Ok(Ok(required)) => required,
+                            _ => return Ok(d5_preservation_unavailable()),
+                        };
+                        let outstanding = match required {
+                            crate::d5_local_transfer::CustodyRequirements::None => false,
+                            crate::d5_local_transfer::CustodyRequirements::CurrentProof {
                                 ..
-                            }) => true,
-                            Ok(crate::d5_local_transfer::CustodyRequirements::Unavailable {
+                            } => true,
+                            crate::d5_local_transfer::CustodyRequirements::Unavailable {
                                 reason,
-                            }) => {
+                            } => {
                                 if let Ok(mut sink) = state.failure.lock() {
                                     sink.fail(reason);
                                 }
                                 return Ok(d5_preservation_unavailable());
                             }
-                            Err(_) => return Ok(d5_preservation_unavailable()),
                         };
                         if outstanding && plan.d5_carry.is_none() {
                             return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing));
@@ -1324,6 +1335,9 @@ async fn forward(
         // An actual ordinary transform plan, not an optional wrapper token or
         // message-count heuristic, creates the obligation to finalize this send.
         if forward_plan.is_some() {
+            let Some(ordinary_deadline) = ordinary_phase else {
+                return Ok(d5_preservation_unavailable());
+            };
             let Some(key) = forward_plan
                 .as_ref()
                 .and_then(|plan| plan.resolved_scope_key.as_ref())
@@ -1408,9 +1422,9 @@ async fn forward(
                     Ok(Err(failure)) => return Ok(d5_refusal(failure)),
                     Err(_) => return Ok(d5_preservation_unavailable()),
                 };
-                normal_commit = Some((Arc::clone(runtime), prepared, checked));
+                normal_commit = Some((Arc::clone(runtime), prepared, checked, ordinary_deadline));
             } else {
-                no_client_check = Some((Arc::clone(runtime), owner));
+                no_client_check = Some((Arc::clone(runtime), owner, ordinary_deadline));
             }
         }
     }
@@ -1461,50 +1475,51 @@ async fn forward(
     // is anchored on.
     let forwarded_bytes_len = forward_bytes.len() as u64;
     let upstream_request = build_upstream(forward_bytes.clone())?;
-    let (upstream_request, authorized) = if let Some((runtime, envelope, checked)) = normal_commit {
-        let (metadata, _) = upstream_request.into_parts();
-        let carry = if d5_proof_required {
-            let Some(plan) = forward_plan.as_mut() else {
-                return Ok(d5_preservation_unavailable());
+    let (upstream_request, authorized) =
+        if let Some((runtime, envelope, checked, ordinary_deadline)) = normal_commit {
+            let (metadata, _) = upstream_request.into_parts();
+            let carry = if d5_proof_required {
+                let Some(plan) = forward_plan.as_mut() else {
+                    return Ok(d5_preservation_unavailable());
+                };
+                match (plan.d5_carry.take(), plan.d5_returned.take()) {
+                    (Some(proof), Some(returned)) => Some((proof, returned)),
+                    (None, _) => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing)),
+                    _ => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch)),
+                }
+            } else {
+                None
             };
-            match (plan.d5_carry.take(), plan.d5_returned.take()) {
-                (Some(proof), Some(returned)) => Some((proof, returned)),
-                (None, _) => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMissing)),
-                _ => return Ok(d5_refusal(crate::d5_carry::D5Failure::CarryMismatch)),
+            let input = crate::d5_admission::FinalOrdinary {
+                envelope,
+                checked,
+                request: Request::from_parts(metadata, ()),
+                carry,
+                deadline: ordinary_deadline,
+                max_body_bytes: request_body_limit_bytes(),
+            };
+            match runtime.authorize_ordinary(input).await {
+                Ok(token) => (None, Some(token)),
+                Err(error) => {
+                    let failure = match &error {
+                        crate::d5_admission::RuntimeError::Store(
+                            crate::mid::d5_store::D5StoreError::CarryProofMissing,
+                        ) => crate::d5_carry::D5Failure::CarryMissing,
+                        crate::d5_admission::RuntimeError::Store(
+                            crate::mid::d5_store::D5StoreError::SealMaterialMismatch,
+                        ) => crate::d5_carry::D5Failure::CarryMismatch,
+                        _ => crate::d5_carry::D5Failure::Unavailable,
+                    };
+                    if let Ok(mut sink) = state.failure.lock() {
+                        sink.fail(format!("ordinary authorization refused: {error:?}"));
+                    }
+                    return Ok(d5_refusal(failure));
+                }
             }
         } else {
-            None
+            (Some(upstream_request), None)
         };
-        let input = crate::d5_admission::FinalOrdinary {
-            envelope,
-            checked,
-            request: Request::from_parts(metadata, ()),
-            carry,
-            deadline: ordinary_deadline,
-            max_body_bytes: request_body_limit_bytes(),
-        };
-        match runtime.authorize_ordinary(input).await {
-            Ok(token) => (None, Some(token)),
-            Err(error) => {
-                let failure = match &error {
-                    crate::d5_admission::RuntimeError::Store(
-                        crate::mid::d5_store::D5StoreError::CarryProofMissing,
-                    ) => crate::d5_carry::D5Failure::CarryMissing,
-                    crate::d5_admission::RuntimeError::Store(
-                        crate::mid::d5_store::D5StoreError::SealMaterialMismatch,
-                    ) => crate::d5_carry::D5Failure::CarryMismatch,
-                    _ => crate::d5_carry::D5Failure::Unavailable,
-                };
-                if let Ok(mut sink) = state.failure.lock() {
-                    sink.fail(format!("ordinary authorization refused: {error:?}"));
-                }
-                return Ok(d5_refusal(failure));
-            }
-        }
-    } else {
-        (Some(upstream_request), None)
-    };
-    let no_client_permit = if let Some((runtime, owner)) = no_client_check {
+    let no_client_permit = if let Some((runtime, owner, ordinary_deadline)) = no_client_check {
         match runtime
             .final_no_client_check(owner, ordinary_deadline)
             .await

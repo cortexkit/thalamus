@@ -1151,6 +1151,7 @@ mod carry_http {
                 }
                 let body = serde_json::to_vec(&value).unwrap();
                 let peer = Arc::new(Peer {
+                    timing: None,
                     capacity_pause: Mutex::new(None),
                     mode: Mode::Normal,
                     expected_body: body.clone(),
@@ -1222,6 +1223,7 @@ mod carry_http {
                 let (_directory, db, key, proof) = seed();
                 let body = input();
                 let peer = Arc::new(Peer {
+                    timing: None,
                     capacity_pause: Mutex::new(None),
                     mode,
                     expected_body: output(&body).0,
@@ -1316,6 +1318,7 @@ mod carry_http {
                     .as_ref()
                     .map(|key| store::load_attempt_by_key(&db, key).unwrap());
                 let peer = Arc::new(Peer {
+                    timing: None,
                     capacity_pause: Mutex::new(None),
                     mode: Mode::Unavailable,
                     expected_body: body.clone(),
@@ -1369,6 +1372,167 @@ mod carry_http {
                     usize::from(custody == "failed-client")
                 );
             }
+        }
+    }
+
+    struct EmergencyDelayedProjection {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        completed: Arc<std::sync::atomic::AtomicBool>,
+        normal: NormalProjection,
+    }
+    #[async_trait::async_trait]
+    impl Transform for EmergencyDelayedProjection {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            // Script successful MC work within the unchanged emergency allowance.
+            // A module unit test separately checks the real95% tier selector.
+            let usage = thalamus_core::TransformUsage {
+                current_total_input_tokens: 190000,
+                context_limit_tokens: 200000,
+            };
+            assert!(usage.current_total_input_tokens * 100 >= usage.context_limit_tokens * 95);
+            self.entered.store(true, Ordering::SeqCst);
+            tokio::time::timeout(std::time::Duration::from_secs(1500), async {
+                tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+                let result = self.normal.apply(input).await;
+                self.completed.store(true, Ordering::SeqCst);
+                result
+            })
+            .await
+            .expect("scripted successful emergency transform stays within its existing budget")
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_ordinary_phase_starts_after_mc_and_does_not_reset_between_operations() {
+        if std::env::var("D5_HTTP_TEST").is_err() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let children = ["slow-transform", "slow-no-client", "phase-exhaustion"]
+                .into_iter()
+                .map(|phase| {
+                    std::thread::Builder::new()
+                        .name(name.clone())
+                        .spawn(move || assert!(isolate_scenario(phase)))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let mut failed = false;
+            for child in children {
+                failed |= child.join().is_err();
+            }
+            assert!(!failed, "ordinary phase child control failed");
+            return;
+        }
+        let phase = std::env::var("D5_HTTP_SCENARIO").unwrap();
+        assert!(matches!(
+            phase.as_str(),
+            "slow-transform" | "slow-no-client" | "phase-exhaustion"
+        ));
+        record_case_entry(&phase);
+        let (_directory, db) = database();
+        let body = input();
+        let timing = Arc::new(if phase == "phase-exhaustion" {
+            OrdinaryTiming {
+                scope_delay: std::time::Duration::from_secs(70),
+                capacity_delay: std::time::Duration::from_secs(70),
+                ..Default::default()
+            }
+        } else {
+            OrdinaryTiming::default()
+        });
+        let peer = Arc::new(Peer {
+            timing: Some(Arc::clone(&timing)),
+            capacity_pause: Mutex::new(None),
+            mode: Mode::Normal,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: if phase == "slow-no-client" {
+                None
+            } else {
+                Some(peer.clone())
+            },
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transform: Box<dyn Transform> = if phase.starts_with("slow-") {
+            Box::new(EmergencyDelayedProjection {
+                entered: Arc::clone(&entered),
+                completed: Arc::clone(&completed),
+                normal: NormalProjection(Default::default()),
+            })
+        } else {
+            Box::new(NormalProjection(Default::default()))
+        };
+        let harness = Harness::start_inner(
+            true,
+            false,
+            Some(TransformPipeline::new(transform).with_d5(runtime)),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let headers = if phase.starts_with("slow-") {
+            vec![]
+        } else {
+            vec!["ambiguous-one", "ambiguous-two"]
+        };
+        let response = harness
+            .send_options(&body, &[], &headers, std::time::Duration::from_secs(150))
+            .await;
+        eprintln!("ordinary phase={phase}, elapsed={:?}, transform_completed={}, scope_completed={}, capacity_started={}, capacity_completed={}",started.elapsed(),completed.load(Ordering::SeqCst),timing.scope_completed.load(Ordering::SeqCst),timing.capacity_started.load(Ordering::SeqCst),timing.capacity_completed.load(Ordering::SeqCst));
+        if phase.starts_with("slow-") {
+            assert!(entered.load(Ordering::SeqCst) && completed.load(Ordering::SeqCst));
+            assert!(started.elapsed() >= std::time::Duration::from_secs(121));
+        }
+        if phase != "slow-no-client" {
+            assert!(timing.scope_completed.load(Ordering::SeqCst));
+            assert!(timing.capacity_started.load(Ordering::SeqCst));
+            assert_eq!(peer.checks.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(peer.checks.load(Ordering::SeqCst), 0);
+        }
+        let attribution = thalamus_core::d5_authorization::authorization_attribution(
+            &db,
+            &p::SessionKey::new("http-successor").unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        if phase.starts_with("slow-") {
+            assert!(entered.load(Ordering::SeqCst) && completed.load(Ordering::SeqCst));
+            assert!(started.elapsed() >= std::time::Duration::from_secs(121));
+            assert_eq!(
+                response.0,
+                StatusCode::CREATED,
+                "successful emergency transform must not inherit an expired pre-transform deadline"
+            );
+            if phase == "slow-no-client" {
+                assert_eq!(
+                    attribution,
+                    thalamus_core::d5_authorization::AuthorizationAttribution::RetiredOrUnknown
+                );
+            } else {
+                assert!(timing.capacity_completed.load(Ordering::SeqCst));
+                assert!(matches!(
+                    attribution,
+                    thalamus_core::d5_authorization::AuthorizationAttribution::Current(_)
+                ));
+            }
+            assert_eq!(harness.upstream_bodies.lock().unwrap().as_slice(), &[body]);
+        } else {
+            assert_unavailable(response.0, &response.1, &response.2);
+            assert!(started.elapsed() >= std::time::Duration::from_secs(120));
+            assert!(
+                !timing.capacity_completed.load(Ordering::SeqCst),
+                "70s scope plus70s capacity must not receive two fresh preservation budgets"
+            );
+            assert_eq!(
+                attribution,
+                thalamus_core::d5_authorization::AuthorizationAttribution::RetiredOrUnknown
+            );
+            assert!(harness.upstream_bodies.lock().unwrap().is_empty());
         }
     }
 
@@ -1449,6 +1613,7 @@ mod carry_http {
             let (_directory, db) = database();
             let body=br#"{"model":"claude-sonnet-4","system":"title or liveness side request","tools":[],"messages":[{"role":"user","content":"title"}]}"#.to_vec();
             let peer = Arc::new(Peer {
+                timing: None,
                 capacity_pause: Mutex::new(None),
                 mode: Mode::Normal,
                 expected_body: body.clone(),
@@ -1644,6 +1809,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = input();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Unavailable,
             expected_body: body.clone(),
@@ -1705,7 +1871,17 @@ mod carry_http {
         }
     }
 
+    #[derive(Default)]
+    struct OrdinaryTiming {
+        scope_delay: std::time::Duration,
+        capacity_delay: std::time::Duration,
+        scope_completed: std::sync::atomic::AtomicBool,
+        capacity_started: std::sync::atomic::AtomicBool,
+        capacity_completed: std::sync::atomic::AtomicBool,
+    }
+
     struct Peer {
+        timing: Option<Arc<OrdinaryTiming>>,
         capacity_pause: Mutex<
             Option<(
                 tokio::sync::oneshot::Sender<()>,
@@ -1724,6 +1900,10 @@ mod carry_http {
         ) -> Result<p::ScopeResult, p::D5ClientError> {
             assert_eq!(request.predecessor_key.as_str(), "http-successor");
             assert_eq!(request.agent.as_str(), "parent");
+            if let Some(timing) = &self.timing {
+                tokio::time::sleep(timing.scope_delay).await;
+                timing.scope_completed.store(true, Ordering::SeqCst);
+            }
             Ok(p::ScopeResult::Opened {
                 incarnation: 1,
                 lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
@@ -1750,6 +1930,11 @@ mod carry_http {
             request: p::CapacityCheckRequest,
         ) -> Result<p::CapacityResult, p::D5ClientError> {
             self.checks.fetch_add(1, Ordering::SeqCst);
+            if let Some(timing) = &self.timing {
+                timing.capacity_started.store(true, Ordering::SeqCst);
+                tokio::time::sleep(timing.capacity_delay).await;
+                timing.capacity_completed.store(true, Ordering::SeqCst);
+            }
             let pause = self.capacity_pause.lock().unwrap().take();
             if let Some((entered, resume)) = pause {
                 entered.send(()).unwrap();
@@ -1859,6 +2044,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = br#"{ "model":"claude-sonnet-4", "system" : [{"type":"text","text":"Primary working directory: /tmp/project"}], "tools": [ ], "messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"ordinary"}] }"#.to_vec();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Normal,
             expected_body: body.clone(),
@@ -1947,6 +2133,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = input();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Normal,
             expected_body: body.clone(),
@@ -2112,6 +2299,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = input();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Normal,
             expected_body: body.clone(),
@@ -2197,6 +2385,7 @@ mod carry_http {
                 let (_directory, db) = database();
                 let body = input();
                 let peer = Arc::new(Peer {
+                    timing: None,
                     capacity_pause: Mutex::new(None),
                     mode: Mode::Normal,
                     expected_body: body.clone(),
@@ -2311,6 +2500,7 @@ mod carry_http {
         let (_directory, db) = database();
         let body = input();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Normal,
             expected_body: body.clone(),
@@ -2435,6 +2625,7 @@ mod carry_http {
                     if installed {
                         (
                             Some(Arc::new(Peer {
+                                timing: None,
                                 capacity_pause: Mutex::new(Some((entered_tx, resume_rx))),
                                 mode: Mode::Normal,
                                 expected_body: body.clone(),
@@ -2502,6 +2693,7 @@ mod carry_http {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(Some((entered_tx, resume_rx))),
             mode: Mode::Normal,
             expected_body: body.clone(),
@@ -2637,6 +2829,7 @@ mod carry_http {
             let (_directory, db) = database();
             let body = br#"{"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":"earlier"},{"role":"user","content":"ordinary"}]}"#.to_vec();
             let peer = Arc::new(Peer {
+                timing: None,
                 capacity_pause: Mutex::new(None),
                 mode: Mode::Normal,
                 expected_body: body.clone(),
@@ -2713,6 +2906,7 @@ mod carry_http {
             let (_directory, db, key, proof) = seed();
             let body = input();
             let peer = Arc::new(Peer {
+                timing: None,
                 capacity_pause: Mutex::new(None),
                 mode,
                 expected_body: output(&body).0,
@@ -2766,6 +2960,7 @@ mod carry_http {
         let (_directory, db, _, proof) = seed();
         let body = request(false, true);
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: output(&body).0,
@@ -2798,6 +2993,7 @@ mod carry_http {
         let (_alias_dir, alias_db, alias_key, alias_proof) = seed_aliases(true);
         let body = input();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: output(&body).0,
@@ -2837,6 +3033,7 @@ mod carry_http {
         let (_directory, db, first, proof) = seed();
         let second = second_receipt(&db, &first);
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: output(&body).0,
@@ -2939,6 +3136,7 @@ mod carry_http {
             // That does not prove the content matches Magic Context's returned
             // messages; the gateway's content comparison must reject the changed tail.
             let peer = Arc::new(Peer {
+                timing: None,
                 capacity_pause: Mutex::new(None),
                 mode,
                 expected_body: serde_json::to_vec(&priced).unwrap(),
@@ -2978,6 +3176,7 @@ mod carry_http {
         let (_directory, db, key, proof) = seed();
         let body = input();
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::EmptyReduction,
             expected_body: body.clone(),
@@ -3058,6 +3257,7 @@ mod carry_http {
         let body = input();
         let expected = output(&body).0;
         let peer = Arc::new(Peer {
+            timing: None,
             capacity_pause: Mutex::new(None),
             mode: Mode::Valid,
             expected_body: expected.clone(),

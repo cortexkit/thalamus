@@ -1,8 +1,8 @@
-//! Isolated ordinary-HTTP workload and allocation attribution for the envelope
-//! producer's synchronous admitted job. Backtraces identify direct serde calls
-//! inside that span, including calls outside the capture helper. Async prefixes,
-//! other threads without the span, peak memory and commit-normal-send are not
-//! measured. No estimate or fixture here certifies MC custody.
+//! Isolated ordinary-HTTP workload measuring the synchronous admitted capture job,
+//! inline shared-byte setup, capacity counting and complete final authorization.
+//! Backtraces detect direct serde calls within these spans, not only helper calls.
+//! Async setup, unmarked threads, transport sending/materialized wire buffers and
+//! peak/RSS are excluded. No fixture here certifies MC custody or real token costs.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};

@@ -4292,6 +4292,25 @@ mod tests {
     }
 
     #[test]
+    fn actual_mc_emergency_transform_budget_remains_1500_seconds() {
+        assert_eq!(
+            request_budget(Some(TransformUsage {
+                current_total_input_tokens: 190000,
+                context_limit_tokens: 200000
+            })),
+            (Duration::from_secs(1500), true)
+        );
+        assert_eq!(
+            request_budget(Some(TransformUsage {
+                current_total_input_tokens: 189999,
+                context_limit_tokens: 200000
+            })),
+            (Duration::from_secs(120), false)
+        );
+        assert_eq!(request_budget(None), (Duration::from_secs(120), false));
+    }
+
+    #[test]
     fn request_budget_tiers_on_emergency_fill() {
         let usage = |cur: u64, lim: u64| {
             Some(TransformUsage {
