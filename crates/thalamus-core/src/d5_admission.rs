@@ -980,9 +980,6 @@ impl D5Runtime {
             let lookup = winner_key.clone();
             let saved = self.durable(Arc::clone(&opened._permit), move |db| crate::d5_local_transfer::load_redeem_request(db, &lookup)).await?;
             let request = if let Some((winner, saved)) = saved {
-                if saved.candidate.as_ref().is_none_or(|candidate| candidate.successor_key != current) {
-                    return Err(RuntimeError::Unavailable("saved redemption targets a different native successor"));
-                }
                 winner_key = winner;
                 saved
             } else {
@@ -1000,6 +997,9 @@ impl D5Runtime {
                     return Err(RuntimeError::Unavailable("MC edge contradicts the observed candidate"));
                 }
                 self.durable(Arc::clone(&opened._permit), move |db| crate::mid::d5_store::record_redeem_result(db, &winner_key, &result)).await?;
+                if candidate.successor_key != current {
+                    return Err(RuntimeError::Unavailable("recovered original redemption does not authorize a later native cut"));
+                }
                 return Ok(true);
             }
             if !may_have_replied && had_no_markers && !prior.requires_receipt {

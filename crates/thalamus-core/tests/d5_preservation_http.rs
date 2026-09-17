@@ -26,6 +26,83 @@ impl Transform for ObservedTransform {
     }
 }
 
+/// Test cases execute in isolated processes so each owns one real ingress allocator.
+/// Reattachments inside a case share this object; changing a label is not a restart.
+fn process_allocator() -> Arc<thalamus_core::IngressAllocator> {
+    static ALLOCATOR: std::sync::OnceLock<Arc<thalamus_core::IngressAllocator>> =
+        std::sync::OnceLock::new();
+    Arc::clone(ALLOCATOR.get_or_init(|| {
+        Arc::new(
+            if std::env::var("D5_RESTART_PHASE").as_deref() == Ok("reader") {
+                thalamus_core::IngressAllocator::new()
+            } else {
+                thalamus_core::IngressAllocator::with_boot_id("http-control-boot")
+            },
+        )
+    }))
+}
+
+fn isolate_scenario(scenario: &str) -> bool {
+    let thread = std::thread::current();
+    let name = thread.name().expect("named libtest case");
+    if let Ok(selected) = std::env::var("D5_HTTP_TEST") {
+        assert_eq!(
+            selected, name,
+            "child must execute the requested exact test"
+        );
+        let selected = std::env::var("D5_HTTP_SCENARIO").unwrap();
+        if selected == scenario {
+            record_case_entry(scenario);
+        }
+        return selected != scenario;
+    }
+    run_isolated_child(name, scenario, &[]);
+    true
+}
+
+fn record_case_entry(scenario: &str) {
+    let path = std::env::var_os("D5_HTTP_ENTERED").expect("parent supplies the entry witness path");
+    std::fs::write(path, scenario).unwrap();
+}
+
+fn run_isolated_child(name: &str, scenario: &str, environment: &[(&str, &str)]) {
+    use std::os::unix::process::CommandExt;
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let group = format!("-{}", self.0.id());
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-KILL", "--", &group])
+                    .status();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let witness = tempfile::tempdir().unwrap();
+    let entered = witness.path().join("entered");
+    let mut child = Child(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("D5_HTTP_TEST", name)
+            .env("D5_HTTP_SCENARIO", scenario)
+            .envs(environment.iter().copied())
+            .env("D5_HTTP_ENTERED", &entered)
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let status = child.0.wait().unwrap();
+    assert!(
+        status.success(),
+        "child test {name}/{scenario} failed: {status}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(entered).expect("selected child scenario must actually execute"),
+        scenario
+    );
+}
+
 struct Harness {
     port: u16,
     upstream_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -52,14 +129,13 @@ impl Harness {
         pipeline: bool,
         override_pipeline: Option<TransformPipeline>,
     ) -> Self {
-        Self::start_with_boot(configured, pipeline, override_pipeline, "http-control-boot").await
+        Self::start_reattached(configured, pipeline, override_pipeline).await
     }
 
-    async fn start_with_boot(
+    async fn start_reattached(
         configured: bool,
         pipeline: bool,
         override_pipeline: Option<TransformPipeline>,
-        boot_id: &str,
     ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_port = listener.local_addr().unwrap().port();
@@ -97,7 +173,14 @@ impl Harness {
         let directory = tempfile::tempdir().unwrap();
         let transform_calls = Arc::new(AtomicUsize::new(0));
         let pipeline_slot = thalamus_core::empty_pipeline_slot();
+        let allocator = process_allocator();
         if let Some(custom) = override_pipeline {
+            if let Some(runtime) = custom.d5_runtime() {
+                runtime
+                    .register_allocator(Arc::clone(&allocator))
+                    .await
+                    .unwrap();
+            }
             *pipeline_slot.write().unwrap() = Some(Arc::new(custom));
         } else if pipeline {
             *pipeline_slot.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(
@@ -131,7 +214,7 @@ impl Harness {
             guidance: thalamus_core::empty_guidance_slot(),
             reduce_sink: thalamus_core::empty_reduce_sink_slot(),
             reduce_stats: Default::default(),
-            ingress_allocator: Arc::new(thalamus_core::IngressAllocator::with_boot_id(boot_id)),
+            ingress_allocator: allocator,
         };
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -254,6 +337,9 @@ fn assert_unavailable(status: StatusCode, headers: &hyper::HeaderMap, bytes: &[u
 
 #[tokio::test]
 async fn d5_managed_invalid_identity_ordinary_turn_refuses() {
+    if isolate_scenario("default") {
+        return;
+    }
     let harness = Harness::start(true, true).await;
     for (marked, agents) in [
         (false, vec!["not-hex"]),
@@ -270,6 +356,9 @@ async fn d5_managed_invalid_identity_ordinary_turn_refuses() {
 
 #[tokio::test]
 async fn d5_managed_invalid_identity_never_bypasses() {
+    if isolate_scenario("default") {
+        return;
+    }
     for pipeline in [false, true] {
         let harness = Harness::start(true, pipeline).await;
         let body = request(true, true);
@@ -282,6 +371,9 @@ async fn d5_managed_invalid_identity_never_bypasses() {
 
 #[tokio::test]
 async fn d5_unconfigured_invalid_identity_remains_byte_honest() {
+    if isolate_scenario("default") {
+        return;
+    }
     let harness = Harness::start(false, false).await;
     let body = request(false, false);
     let (status, headers, bytes) = harness.send(&body, &["not-hex"]).await;
@@ -293,6 +385,9 @@ async fn d5_unconfigured_invalid_identity_remains_byte_honest() {
 
 #[tokio::test]
 async fn d5_configured_valid_parent_and_subagent_ordinary_forward_unchanged() {
+    if isolate_scenario("default") {
+        return;
+    }
     for (marked, agents) in [(false, vec![]), (true, vec!["ABCdef123"])] {
         let harness = Harness::start(true, true).await;
         let body = request(marked, false);
@@ -307,6 +402,9 @@ async fn d5_configured_valid_parent_and_subagent_ordinary_forward_unchanged() {
 
 #[tokio::test]
 async fn d5_unclassifiable_managed_body_cannot_hide_a_summary_instruction() {
+    if isolate_scenario("default") {
+        return;
+    }
     let harness = Harness::start(true, true).await;
     let body = br#"{"model":"claude","system":"Primary working directory: /tmp","messages":[{"role":"user","content":[{"type":"future","n":1e999}]},{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. summarize REMINDER: Do NOT call any tools."}]}"#;
     let (status, headers, bytes) = harness.send(body, &[]).await;
@@ -317,6 +415,9 @@ async fn d5_unclassifiable_managed_body_cannot_hide_a_summary_instruction() {
 
 #[tokio::test]
 async fn d5_configured_no_pipeline_compaction_refuses_without_provider_bytes() {
+    if isolate_scenario("default") {
+        return;
+    }
     let harness = Harness::start(true, false).await;
     let body = request(false, true);
     let (status, headers, bytes) = harness.send(&body, &[]).await;
@@ -327,6 +428,9 @@ async fn d5_configured_no_pipeline_compaction_refuses_without_provider_bytes() {
 
 #[tokio::test]
 async fn d5_unconfigured_no_pipeline_compaction_env_states_forward_unchanged() {
+    if isolate_scenario("default") {
+        return;
+    }
     struct RestoreEnvironment(Option<std::ffi::OsString>);
     impl Drop for RestoreEnvironment {
         fn drop(&mut self) {
@@ -1105,6 +1209,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_normal_committed_envelope_is_exact_and_forwarded_retries_advance_it() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db) = database();
         let body = br#"{ "model":"claude-sonnet-4", "system" : [{"type":"text","text":"Primary working directory: /tmp/project"}], "tools": [ ], "messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"ordinary"}] }"#.to_vec();
         let peer = Arc::new(Peer {
@@ -1173,6 +1280,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_trusted_setup_rejects_request_boot_labels_and_second_allocator() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db) = database();
         let body = input();
         let peer = Arc::new(Peer {
@@ -1282,6 +1392,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_no_client_final_recheck_observes_redemption_after_preliminary_none() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (directory, db) = database();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
@@ -1314,6 +1427,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_no_client_final_snapshot_refuses_incoming_or_corrupt_custody() {
+        if isolate_scenario("default") {
+            return;
+        }
         for mode in ["empty", "incoming", "corrupt"] {
             let (_directory, db) = if mode == "incoming" {
                 let (directory, db, key, _) = seed();
@@ -1354,6 +1470,9 @@ mod carry_http {
     #[tokio::test]
     async fn d5_normal_envelope_persistence_cuts_send_zero_provider_bytes() {
         for cut in ["pending", "record", "clear"] {
+            if isolate_scenario(cut) {
+                continue;
+            }
             let (_directory, db) = database();
             let body = br#"{"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":"earlier"},{"role":"user","content":"ordinary"}]}"#.to_vec();
             let peer = Arc::new(Peer {
@@ -1372,11 +1491,11 @@ mod carry_http {
             let harness = Harness::start_inner(true, false, Some(pipeline)).await;
             assert_eq!(harness.send(&body, &[]).await.0, StatusCode::CREATED);
             let sql = match cut {
-                "pending" => "CREATE TRIGGER normal_cut BEFORE INSERT ON d5_envelope_pending BEGIN SELECT RAISE(ABORT,'pending cut'); END;",
-                "record" => "CREATE TRIGGER normal_cut BEFORE UPDATE OF state ON d5_envelope_slots WHEN NEW.state='available' BEGIN SELECT RAISE(ABORT,'record cut'); END;",
-                "clear" => "CREATE TRIGGER normal_cut BEFORE DELETE ON d5_envelope_pending BEGIN SELECT RAISE(ABORT,'clear cut'); END;",
-                _ => unreachable!(),
-            };
+            "pending" => "CREATE TRIGGER normal_cut BEFORE INSERT ON d5_envelope_pending BEGIN SELECT RAISE(ABORT,'pending cut'); END;",
+            "record" => "CREATE TRIGGER normal_cut BEFORE UPDATE OF state ON d5_envelope_slots WHEN NEW.state='available' BEGIN SELECT RAISE(ABORT,'record cut'); END;",
+            "clear" => "CREATE TRIGGER normal_cut BEFORE DELETE ON d5_envelope_pending BEGIN SELECT RAISE(ABORT,'clear cut'); END;",
+            _ => unreachable!(),
+        };
             db.shared_store()
                 .with_conn_fenced(|transaction| transaction.execute_batch(sql))
                 .unwrap();
@@ -1415,6 +1534,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_refusal_call_sites_use_exact_codes() {
+        if isolate_scenario("default") {
+            return;
+        }
         let literals: serde_json::Value = serde_json::from_str(include_str!(
             "../../../e2e/fixtures/d5-preservation-refusal-envelopes.json"
         ))
@@ -1475,6 +1597,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_configured_summary_cannot_reach_legacy_unpreserved_reply() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, _, proof) = seed();
         let body = request(false, true);
         let peer = Arc::new(Peer {
@@ -1503,6 +1628,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_http_aliases_share_one_receipt_but_distinct_receipts_never_partially_publish() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_alias_dir, alias_db, alias_key, alias_proof) = seed_aliases(true);
         let body = input();
         let peer = Arc::new(Peer {
@@ -1625,6 +1753,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_current_empty_reduction_discharges_without_faking_a_fold() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, key, proof) = seed();
         let body = input();
         let peer = Arc::new(Peer {
@@ -1668,6 +1799,9 @@ mod carry_http {
 
     #[tokio::test]
     async fn d5_successor_http_accepts_verified_actual_carry_and_publishes_pass() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, key, proof) = seed();
         let body = input();
         let expected = output(&body).0;
@@ -2751,8 +2885,7 @@ mod preparation_http {
             versions: Default::default(),
         }))
         .with_d5(runtime);
-        let harness =
-            Harness::start_with_boot(true, false, Some(pipeline), "http-disk-reopened-boot").await;
+        let harness = Harness::start_reattached(true, false, Some(pipeline)).await;
         (reopened, harness)
     }
 
@@ -2787,8 +2920,137 @@ mod preparation_http {
     }
 
     #[tokio::test]
+    async fn d5_summary_survives_real_process_restart_and_preserves_tail_on_append() {
+        let phase = std::env::var("D5_RESTART_PHASE").ok();
+        if phase.is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            let root = directory.path().to_str().unwrap();
+            run_isolated_child(
+                &name,
+                "restart",
+                &[("D5_RESTART_PHASE", "writer"), ("D5_RESTART_ROOT", root)],
+            );
+            run_isolated_child(
+                &name,
+                "restart",
+                &[("D5_RESTART_PHASE", "reader"), ("D5_RESTART_ROOT", root)],
+            );
+            let writer: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(directory.path().join("writer.json")).unwrap(),
+            )
+            .unwrap();
+            let reader: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(directory.path().join("reader.json")).unwrap(),
+            )
+            .unwrap();
+            assert_ne!(writer["pid"], reader["pid"]);
+            assert_ne!(writer["boot"], reader["boot"]);
+            assert_eq!(reader["receipt"], writer["receipt"]);
+            assert_eq!(reader["ticket"], writer["ticket"]);
+            assert_eq!(reader["source_allocation"], writer["source_allocation"]);
+            assert_eq!(reader["provider_sends"], 2);
+            assert_eq!(reader["redeems"], 1);
+            return;
+        }
+        record_case_entry("restart");
+        let root = std::path::PathBuf::from(std::env::var_os("D5_RESTART_ROOT").unwrap());
+        if phase.as_deref() == Some("writer") {
+            let (directory, db, peer, harness) = setup_native(false).await;
+            assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+            let summary = harness.send(&summary(), &[]).await;
+            assert_eq!(summary.0, StatusCode::OK);
+            let text = reply_text(&summary.2);
+            assert_eq!(text.len(), 198);
+            let record = store::load_owner_recovery_attempts(
+                &db,
+                &p::SessionKey::new(P).unwrap(),
+                &p::AgentId::new("parent").unwrap(),
+            )
+            .unwrap()
+            .remove(0);
+            assert!(record.may_have_replied);
+            std::fs::write(root.join("writer.json"), serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"boot":process_allocator().boot_id().as_ref(),"summary":text,"receipt":peer.receipt.lock().unwrap().as_ref().unwrap(),"ticket":record.admission_ticket,"source_allocation":record.allocation})).unwrap()).unwrap();
+            harness.shutdown().await;
+            assert_eq!(Arc::strong_count(&db), 1);
+            drop(Arc::try_unwrap(db).ok().unwrap());
+            std::fs::copy(directory.path().join("carry.db"), root.join("carry.db")).unwrap();
+            return;
+        }
+        assert_eq!(phase.as_deref(), Some("reader"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("writer.json")).unwrap()).unwrap();
+        let (_empty_directory, empty, peer, empty_harness) = setup_native(false).await;
+        empty_harness.shutdown().await;
+        assert_eq!(Arc::strong_count(&empty), 1);
+        drop(Arc::try_unwrap(empty).ok().unwrap());
+        let db = Arc::new(
+            thalamus_core::MidStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "thalamus".to_owned(),
+                storage_namespace: "thalamus".to_owned(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: root.join("carry.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        *peer.db.lock().unwrap() = Arc::downgrade(&db);
+        *peer.receipt.lock().unwrap() =
+            Some(serde_json::from_value(saved["receipt"].clone()).unwrap());
+        let marker = format!(
+            "Native wrapper containing {}",
+            saved["summary"].as_str().unwrap()
+        );
+        *peer.expected_marker_text.lock().unwrap() = Some(marker.clone());
+        let runtime = request_runtime(&db, &peer).await;
+        let pipeline = TransformPipeline::new(Box::new(SourceProjection {
+            db: Arc::clone(&db),
+            peer: Arc::clone(&peer),
+            versions: Default::default(),
+        }))
+        .with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        let mut native = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":[{"type":"text","text":"native preface"},{"type":"text","text":marker}]},{"role":"user","content":"continue"}]});
+        for append in [false, true] {
+            if append {
+                native["messages"].as_array_mut().unwrap().extend([
+                    serde_json::json!({"role":"assistant","content":"done"}),
+                    serde_json::json!({"role":"user","content":"next"}),
+                ]);
+            }
+            let expected = expected_successor(&native);
+            *peer.expected_successor_body.lock().unwrap() = Some(expected.clone());
+            let response = harness
+                .send(&serde_json::to_vec(&native).unwrap(), &[])
+                .await;
+            assert_eq!(response.0, StatusCode::CREATED);
+            assert_eq!(
+                harness.upstream_bodies.lock().unwrap().last().unwrap(),
+                &expected
+            );
+            let body: serde_json::Value = serde_json::from_slice(&expected).unwrap();
+            assert_eq!(body["messages"][0]["content"], "kept");
+            assert_eq!(body["messages"][1]["content"], "reply");
+        }
+        let record = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap()
+        .remove(0);
+        assert!(record.may_have_replied);
+        assert!(peer.release_ids.lock().unwrap().is_empty());
+        std::fs::write(root.join("reader.json"), serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"boot":process_allocator().boot_id().as_ref(),"receipt":record.sealed_receipt,"ticket":record.admission_ticket,"source_allocation":record.allocation,"provider_sends":harness.upstream_bodies.lock().unwrap().len(),"redeems":peer.redeems.lock().unwrap().len()})).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
     async fn d5_native_redemption_replays_lost_reply_and_normal_appends_do_not_redeem_again() {
         for lose_reply in [false, true] {
+            if isolate_scenario(if lose_reply { "lost" } else { "direct" }) {
+                continue;
+            }
             let (directory, mut db, peer, mut harness) = setup_native(lose_reply).await;
             assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
             let summary_reply = harness.send(&summary(), &[]).await;
@@ -2877,6 +3139,9 @@ mod preparation_http {
     #[tokio::test]
     async fn d5_native_negative_observations_survive_retry_without_opening_successor_scope() {
         for shape in ["no-marker", "no-block", "no-user"] {
+            if isolate_scenario(shape) {
+                continue;
+            }
             let (_directory, db, peer, harness) = setup_native(false).await;
             assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
             assert_eq!(harness.send(&summary(), &[]).await.0, StatusCode::OK);
@@ -2952,6 +3217,9 @@ mod preparation_http {
 
     #[tokio::test]
     async fn d5_chained_native_cuts_retain_original_owner_without_minting_a_replacement_edge() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, peer, harness) = setup_native(true).await;
         assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
         let summary_reply = harness.send(&summary(), &[]).await;
@@ -2991,16 +3259,35 @@ mod preparation_http {
         let requests = peer.redeems.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].predecessor_key.as_str(), P);
-        assert!(requests[1].candidate.is_none());
+        // A lost positive reply is recovered with its saved scanner input, not
+        // replaced by the later cut's negative scan or a newly guessed target.
+        assert_eq!(requests[1], requests[0]);
         assert_eq!(
             requests[1]
-                .observation
-                .scanned_identity
+                .candidate
                 .as_ref()
                 .unwrap()
-                .ordinal,
-            db.pins(&current).unwrap()[0].ordinal
+                .successor_key
+                .as_str(),
+            first_key
         );
+        assert_ne!(
+            requests[1]
+                .candidate
+                .as_ref()
+                .unwrap()
+                .successor_key
+                .as_str(),
+            current
+        );
+        let retained = store::load_successor_carry_attempts(
+            &db,
+            &p::SessionKey::new(first_key).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].redeemed_edge.as_ref(), Some(&original_edge));
         assert!(!peer
             .calls
             .lock()
@@ -3012,6 +3299,9 @@ mod preparation_http {
 
     #[tokio::test]
     async fn d5_subagent_summary_refuses_before_store_or_client_effects_but_ordinary_succeeds() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, peer, harness) = setup_native(false).await;
         let mut body: serde_json::Value = serde_json::from_slice(&normal()).unwrap();
         body["system"] =
@@ -3094,6 +3384,9 @@ mod preparation_http {
 
     #[tokio::test]
     async fn d5_large_source_http_upload_binds_original_ticket_and_exact_bytes() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, peer, harness) = setup_native(false).await;
         let mut body = large_source_case(&peer);
         let normal_bytes = serde_json::to_vec(&body).unwrap();
@@ -3178,9 +3471,7 @@ mod preparation_http {
             .capture_compaction(&bytes, &identity, runtime.jobs())
             .await
             .unwrap();
-        let allocator = thalamus_core::IngressAllocator::with_boot_id("http-control-boot");
-        allocator.allocate().unwrap();
-        let stamp = allocator.allocate().unwrap();
+        let stamp = process_allocator().allocate().unwrap();
         let envelope = store::load_latest_envelope(
             db,
             &store::EnvelopeScope {
@@ -3205,20 +3496,31 @@ mod preparation_http {
         (prepared, stamp)
     }
 
-    fn request_runtime(db: &Arc<thalamus_core::MidStore>, peer: &Arc<Peer>) -> Arc<D5Runtime> {
-        Arc::new(D5Runtime::new(D5Config {
+    async fn request_runtime(
+        db: &Arc<thalamus_core::MidStore>,
+        peer: &Arc<Peer>,
+    ) -> Arc<D5Runtime> {
+        let runtime = Arc::new(D5Runtime::new(D5Config {
             profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
             store: Arc::clone(db),
             client: Some(peer.clone()),
             durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
-        }))
+        }));
+        runtime
+            .register_allocator(process_allocator())
+            .await
+            .unwrap();
+        runtime
     }
 
     #[tokio::test]
     async fn d5_caller_drop_between_remote_seal_and_local_result_recovers_original_ticket() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, peer, harness) = setup_native(false).await;
         assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
-        let runtime = request_runtime(&db, &peer);
+        let runtime = request_runtime(&db, &peer).await;
         let (sealed_tx, sealed_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         *peer.pause_after_seal.lock().unwrap() = Some((sealed_tx, resume_rx));
@@ -3273,10 +3575,13 @@ mod preparation_http {
 
     #[tokio::test]
     async fn d5_caller_drop_during_may_job_keeps_owner_and_forbids_release() {
+        if isolate_scenario("default") {
+            return;
+        }
         use std::future::Future;
         let (_directory, db, peer, harness) = setup_native(false).await;
         assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
-        let runtime = request_runtime(&db, &peer);
+        let runtime = request_runtime(&db, &peer).await;
         let (prepared, stamp) = direct_summary(&runtime, &db, &peer).await;
         let key = store::load_owner_recovery_attempts(
             &db,
@@ -3442,17 +3747,32 @@ mod preparation_http {
 
     #[tokio::test]
     async fn d5_one_deadline_bounds_capture_recovery_ticket_put_and_cumulative_waits() {
-        tokio::join!(
-            whole_preparation_deadline_case(1),
-            whole_preparation_deadline_case(2),
-            whole_preparation_deadline_case(3),
-            whole_preparation_deadline_case(4),
-            whole_preparation_deadline_case(5)
-        );
+        if std::env::var("D5_HTTP_TEST").is_ok() {
+            let stage: u8 = std::env::var("D5_HTTP_SCENARIO").unwrap().parse().unwrap();
+            assert!((1..=5).contains(&stage));
+            record_case_entry(&stage.to_string());
+            whole_preparation_deadline_case(stage).await;
+        } else {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let children = (1..=5)
+                .map(|stage| {
+                    std::thread::Builder::new()
+                        .name(name.clone())
+                        .spawn(move || assert!(isolate_scenario(&stage.to_string())))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            for child in children {
+                child.join().unwrap();
+            }
+        }
     }
 
     #[tokio::test]
     async fn d5_prepare_deadline_keeps_late_seal_recoverable() {
+        if isolate_scenario("default") {
+            return;
+        }
         let (_directory, db, peer, harness) = setup_native(false).await;
         peer.delay_prepare.store(true, Ordering::SeqCst);
         assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
@@ -3493,6 +3813,9 @@ mod preparation_http {
 
     #[tokio::test]
     async fn d5_partial_summary_disconnect_keeps_may_and_never_releases() {
+        if isolate_scenario("default") {
+            return;
+        }
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let (_directory, db, peer, harness) = setup_native(false).await;
         assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
@@ -3532,6 +3855,9 @@ mod preparation_http {
     #[tokio::test]
     async fn d5_cancelled_unreplied_seal_releases_with_stable_retry_and_none_fence() {
         for lose_release in [false, true] {
+            if isolate_scenario(if lose_release { "lost" } else { "direct" }) {
+                continue;
+            }
             let (_template_dir, template_db, template_key, _) = super::carry_http::seed();
             let template = store::load_attempt_by_key(&template_db, &template_key)
                 .unwrap()
@@ -3624,6 +3950,9 @@ mod preparation_http {
     #[tokio::test]
     async fn d5_fresh_and_recovered_summary_http_require_durable_authority() {
         for lose_first in [false, true] {
+            if isolate_scenario(if lose_first { "lost" } else { "direct" }) {
+                continue;
+            }
             let (_template_dir, template_db, template_key, _) = super::carry_http::seed();
             let template = store::load_attempt_by_key(&template_db, &template_key)
                 .unwrap()
