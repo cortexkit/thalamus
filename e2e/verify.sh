@@ -49,6 +49,7 @@ chmod +x "$MOUNT"/*.sh
 # reported by anything that follows: the harness refuses to start, its terminal goes on
 # accepting input, and the driver reads its own typing back as replies.
 for required in drive.py fake_anthropic.py run.sh mcp.json mcp.jsonc subc.jsonc \
+                stack_ready.py \
                 assert_compartments.py assert_long_session.py \
                 assert_refusal_is_retried.py assert_local_compaction_reply.py \
                 assert_post_descent_survives.py; do
@@ -79,22 +80,19 @@ docker run -d --name "$NAME" \
 # FAKE_CONTROL is set here rather than by a later test, because the provider reads it once
 # at startup. A test that exports it afterwards arms nothing and looks armed.
 in_container bash -c 'FAKE_CONTROL=/state/fake/control.json nohup /e2e/run.sh > /state/run.log 2>&1 &'
-for _ in $(seq 1 60); do
-  # grep -c exits non-zero when it counts nothing, so a `|| echo 0` fallback appends a
-  # SECOND line and the comparison below is handed "0\n0" — which errors rather than
-  # compares. That fails toward proceeding: the error makes the readiness `if` false, so a
-  # dead stack skips the refusal and every later assertion runs against nothing.
-  registered=$(in_container bash -c 'grep -c "module registered" /state/run.log 2>/dev/null')
-  registered=$(printf '%s' "${registered:-}" | tr -dc '0-9')
-  [ -n "$registered" ] && [ "$registered" -ge 4 ] && break
-  sleep 2
-done
-if [ -z "$registered" ] || [ "$registered" -lt 4 ]; then
-  echo "REFUSED: the stack did not come up (${registered:-0} of 4 modules registered)"
-  in_container bash -c 'tail -20 /state/run.log' | sed 's/^/    /'
+
+# Readiness verifies live module registration in the running subconscious catalog rather
+# than counting log events. A log count is vulnerable to daemon log-destination changes
+# (such as subc logging under XDG_DATA_HOME) and to repeated reconnects of a single
+# module meeting a raw count threshold.
+if ! in_container python3 /e2e/stack_ready.py \
+    --connection-file /run/ck/subc-connection.json \
+    --config /state/config/cortexkit/subc.jsonc \
+    --subc-query-bin /usr/local/bin/subc-query \
+    --timeout 120; then
+  echo "REFUSED: the stack did not come up"
   exit 2
 fi
-echo "stack up: $registered modules registered"
 
 stage "a conversation grows, compacts, and the summary request is passed through untouched" \
   in_container bash -c 'cd /state/work && python3 /e2e/drive.py --turns 14 --corpus /corpus >/dev/null 2>&1; python3 /e2e/assert_compaction.py'
