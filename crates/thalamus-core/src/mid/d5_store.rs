@@ -155,11 +155,18 @@ const D5_MIGRATIONS: &[Migration] = &[Migration {
                 PRIMARY KEY(predecessor_key,agent,incarnation)
             );
         ",
-}];
+}, Migration { version: 2, statements: "
+ALTER TABLE d5_allocations ADD COLUMN redeem_request_json TEXT;
+ALTER TABLE d5_allocations ADD COLUMN local_transfer_json TEXT;
+CREATE INDEX d5_outgoing_owner ON d5_allocations(agent,predecessor_key);
+CREATE TABLE d5_ordinary_heads (predecessor_key TEXT NOT NULL, agent TEXT NOT NULL, active_boot_id TEXT NOT NULL, active_process_id TEXT NOT NULL, owner_boot_epoch INTEGER NOT NULL CHECK(owner_boot_epoch>=0), last_epoch INTEGER, last_sequence INTEGER, current_binding TEXT, retired_uncertainty INTEGER NOT NULL, PRIMARY KEY(predecessor_key,agent));
+" }];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum D5StoreError {
     SealMaterialMismatch,
+    CarryProofMissing,
+    PreservationUnavailable(String),
     SendRevoked,
     AliasOpen,
     RetryInFlight,
@@ -176,6 +183,10 @@ impl fmt::Display for D5StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SealMaterialMismatch => formatter.write_str("seal_material_mismatch"),
+            Self::CarryProofMissing => formatter.write_str("current carry proof is missing"),
+            Self::PreservationUnavailable(reason) => {
+                write!(formatter, "preservation unavailable: {reason}")
+            }
             Self::SendRevoked => formatter.write_str("send authority was revoked"),
             Self::AliasOpen => formatter.write_str("an attempt alias is still open"),
             Self::RetryInFlight => formatter.write_str("a send retry is still in flight"),
@@ -435,7 +446,7 @@ fn with_d5_txn<T>(
     store.with_leased_transaction(operation).map_err(Into::into)
 }
 
-fn with_domain_txn<T>(
+pub(crate) fn with_domain_txn<T>(
     store: &MidStore,
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, D5StoreError>,
 ) -> Result<T, D5StoreError> {
@@ -878,7 +889,7 @@ pub fn load_attempt_by_key(
     with_domain_txn(store, |conn| load_attempt_on(conn, key))
 }
 
-fn load_attempt_on(
+pub(crate) fn load_attempt_on(
     conn: &Connection,
     key: &AttemptKey,
 ) -> Result<Option<D5AttemptRecord>, D5StoreError> {
@@ -1107,7 +1118,7 @@ pub fn bind_ticket_cas(
     })
 }
 
-fn allocation_for_key(
+pub(crate) fn allocation_for_key(
     connection: &Connection,
     key: &AttemptKey,
 ) -> Result<(String, String, String), D5StoreError> {
@@ -1250,7 +1261,7 @@ fn immutable_receipt_matches(old: &ReceiptV1, new: &ReceiptV1) -> bool {
     comparable == *old && old.aliases.iter().all(|alias| new.aliases.contains(alias))
 }
 
-fn validate_sealed_custody(
+pub(crate) fn validate_sealed_custody(
     conn: &Connection,
     key: &AttemptKey,
     allocation_id: &str,
@@ -1661,6 +1672,11 @@ pub fn record_redeem_result(
     }
     with_attempt_txn(store, key, |conn| {
         let (allocation_id, _, lineage_id) = allocation_for_key(conn, key)?;
+        let (prior_edge, saved_request): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT redeemed_edge_json,redeem_request_json FROM d5_allocations WHERE allocation_id=?1", [&allocation_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if prior_edge.is_none() || saved_request.is_some() {
+            crate::d5_local_transfer::require_redeem_request_on(conn, key, edge)?;
+        }
         persist_fence(
             conn,
             &AttemptScope::from_key(key),
@@ -1690,9 +1706,11 @@ pub fn record_redeem_result(
                 params![allocation_id],
                 |row| row.get(0),
             )?;
-            let expected = serde_json::to_string(edge)?;
-            return if stored_edge.as_deref() == Some(expected.as_str()) {
-                Ok(())
+            let stored_edge: Option<LineageEdge> = stored_edge
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?;
+            return if stored_edge.as_ref() == Some(edge) {
+                crate::d5_local_transfer::ensure_redeemed_on(conn, &allocation_id)
             } else {
                 Err(D5StoreError::SealMaterialMismatch)
             };
@@ -1741,7 +1759,7 @@ pub fn record_redeem_result(
             "UPDATE d5_attempts SET outcome='redeemed',receipt_id=?2,attempt_outcome_json=?3 WHERE allocation_id=?1 AND outcome='sealed'",
             params![allocation_id, receipt.receipt_id.to_string(),serde_json::to_string(&outcome)?],
         )?;
-        Ok(())
+        crate::d5_local_transfer::ensure_redeemed_on(conn, &allocation_id)
     })
 }
 
@@ -1761,65 +1779,93 @@ pub fn accept_carry_pass(
     folded_frontier: Option<u64>,
 ) -> Result<D5AttemptRecord, D5StoreError> {
     with_attempt_txn(store, key, |conn| {
-        let current = load_attempt_on(conn, key)?.ok_or(D5StoreError::SealMaterialMismatch)?;
-        if current.outstanding_carry.is_none() {
-            return Ok(());
-        }
-        let (allocation_id, _, _) = allocation_for_key(conn, key)?;
-        let (custody, edge, outstanding, accepted): (String, String, String, Option<String>) = conn.query_row(
+        accept_carry_pass_on(conn, key, proof, returned, folded_frontier)
+    })
+}
+
+pub(crate) fn accept_carry_pass_on(
+    conn: &Connection,
+    key: &AttemptKey,
+    proof: &crate::d5_protocol::CarryProjectionV1,
+    returned: &[crate::d5_returned::ReturnedMessageViewV1],
+    folded_frontier: Option<u64>,
+) -> Result<(), D5StoreError> {
+    let current = load_attempt_on(conn, key)?.ok_or(D5StoreError::SealMaterialMismatch)?;
+    if current.outstanding_carry.is_none() {
+        return Ok(());
+    }
+    let (allocation_id, _, _) = allocation_for_key(conn, key)?;
+    let (custody, edge, outstanding, accepted): (String, String, String, Option<String>) = conn.query_row(
             "SELECT sealed_receipt_json,redeemed_edge_json,outstanding_json,accepted_carry_json FROM d5_allocations WHERE allocation_id=?1 AND attempt_outcome_json IS NOT NULL",
             params![allocation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
-        let receipt: ReceiptV1 = serde_json::from_str(&custody)?;
-        let edge: LineageEdge = serde_json::from_str(&edge)?;
-        let mut outstanding: OutstandingCarry = serde_json::from_str(&outstanding)?;
-        let previous: Option<AcceptedCarryState> = accepted
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?;
-        let discharged = validate_carry_pass(
-            conn,
-            &receipt,
-            &edge,
-            previous.as_ref(),
-            proof,
-            returned,
-            folded_frontier,
-        )?;
-        if outstanding.discharged && !discharged {
-            return Err(D5StoreError::SealMaterialMismatch);
-        }
-        let mut units = previous
-            .as_ref()
-            .map(|old| old.units.clone())
-            .unwrap_or_default();
-        for unit in &proof.projection_digest.units {
-            units.retain(|old| old.record.unit != unit.unit);
-            units.push(AcceptedUnit {
-                row_version: proof.row_version,
-                record: unit.clone(),
-            });
-        }
-        let accepted = AcceptedCarryState {
-            proof: proof.clone(),
-            units,
-            folded_frontier,
-        };
-        if previous
-            .as_ref()
-            .is_some_and(|old| old.proof.row_version == proof.row_version && old != &accepted)
-        {
-            return Err(D5StoreError::SealMaterialMismatch);
-        }
-        conn.execute(
-            "UPDATE d5_allocations SET accepted_carry_json=?2 WHERE allocation_id=?1",
-            params![allocation_id, serde_json::to_string(&accepted)?],
-        )?;
-        outstanding.discharged = discharged;
-        conn.execute(
-            "UPDATE d5_allocations SET outstanding_json=?2 WHERE allocation_id=?1",
-            params![allocation_id, serde_json::to_string(&outstanding)?],
-        )?;
-        Ok(())
-    })
+    let receipt: ReceiptV1 = serde_json::from_str(&custody)?;
+    let edge: LineageEdge = serde_json::from_str(&edge)?;
+    let mut outstanding: OutstandingCarry = serde_json::from_str(&outstanding)?;
+    let previous: Option<AcceptedCarryState> = accepted
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?;
+    if (outstanding.discharged && previous.is_none())
+        || previous.as_ref().is_some_and(|old| {
+            matches!(
+                old.proof.coverage_proof.as_slice(),
+                [crate::d5_protocol::CoverageProofV1::Discharged { .. }]
+            ) != outstanding.discharged
+        })
+    {
+        return Err(D5StoreError::Unknown);
+    }
+    crate::d5_local_transfer::require_completion_version_on(
+        conn,
+        &allocation_id,
+        &receipt,
+        &edge,
+        proof,
+        folded_frontier,
+    )?;
+    let discharged = validate_carry_pass(
+        conn,
+        &receipt,
+        &edge,
+        previous.as_ref(),
+        proof,
+        returned,
+        folded_frontier,
+    )?;
+    if outstanding.discharged && !discharged {
+        return Err(D5StoreError::SealMaterialMismatch);
+    }
+    let mut units = previous
+        .as_ref()
+        .map(|old| old.units.clone())
+        .unwrap_or_default();
+    for unit in &proof.projection_digest.units {
+        units.retain(|old| old.record.unit != unit.unit);
+        units.push(AcceptedUnit {
+            row_version: proof.row_version,
+            record: unit.clone(),
+        });
+    }
+    let accepted = AcceptedCarryState {
+        proof: proof.clone(),
+        units,
+        folded_frontier,
+    };
+    if previous
+        .as_ref()
+        .is_some_and(|old| old.proof.row_version == proof.row_version && old != &accepted)
+    {
+        return Err(D5StoreError::SealMaterialMismatch);
+    }
+    conn.execute(
+        "UPDATE d5_allocations SET accepted_carry_json=?2 WHERE allocation_id=?1",
+        params![allocation_id, serde_json::to_string(&accepted)?],
+    )?;
+    outstanding.discharged = discharged;
+    conn.execute(
+        "UPDATE d5_allocations SET outstanding_json=?2 WHERE allocation_id=?1",
+        params![allocation_id, serde_json::to_string(&outstanding)?],
+    )?;
+    Ok(())
 }
 
 pub fn register_ingress_boot(
@@ -1827,44 +1873,50 @@ pub fn register_ingress_boot(
     scope: &AttemptScope,
     boot_id: &str,
 ) -> Result<IngressBootRegistration, D5StoreError> {
+    with_domain_txn(store, |conn| register_ingress_boot_on(conn, scope, boot_id))
+}
+
+pub(crate) fn register_ingress_boot_on(
+    conn: &Connection,
+    scope: &AttemptScope,
+    boot_id: &str,
+) -> Result<IngressBootRegistration, D5StoreError> {
     if boot_id.is_empty() {
         return Err(D5StoreError::InvalidInput("boot id is empty".to_owned()));
     }
-    with_domain_txn(store, |conn| {
-        let current: Option<(String, i64, i64, i64)> = conn
-            .query_row(
-                "SELECT boot_id,boot_epoch,durable_watermark,causal_base FROM d5_ingress_boots
+    let current: Option<(String, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT boot_id,boot_epoch,durable_watermark,causal_base FROM d5_ingress_boots
              WHERE predecessor_key=?1 AND agent=?2 AND incarnation=?3",
-                params![
-                    scope.predecessor_key,
-                    scope.agent,
-                    u64_to_i64(scope.incarnation)?
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        let (epoch, watermark) = match current {
-            Some((current, epoch, _, watermark)) if current == boot_id => {
-                (i64_to_u64(epoch)?, i64_to_u64(watermark)?)
-            }
-            Some((_, epoch, watermark, _)) => (
-                i64_to_u64(epoch)?
-                    .checked_add(1)
-                    .ok_or_else(|| D5StoreError::InvalidInput("boot epoch exhausted".to_owned()))?,
-                i64_to_u64(watermark)?,
-            ),
-            None => (0, 0),
-        };
-        conn.execute(
+            params![
+                scope.predecessor_key,
+                scope.agent,
+                u64_to_i64(scope.incarnation)?
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let (epoch, watermark) = match current {
+        Some((current, epoch, _, watermark)) if current == boot_id => {
+            (i64_to_u64(epoch)?, i64_to_u64(watermark)?)
+        }
+        Some((_, epoch, watermark, _)) => (
+            i64_to_u64(epoch)?
+                .checked_add(1)
+                .ok_or_else(|| D5StoreError::InvalidInput("boot epoch exhausted".to_owned()))?,
+            i64_to_u64(watermark)?,
+        ),
+        None => (0, 0),
+    };
+    conn.execute(
             "INSERT INTO d5_ingress_boots(predecessor_key,agent,incarnation,boot_id,boot_epoch,durable_watermark,causal_base)
              VALUES(?1,?2,?3,?4,?5,?6,?6)
              ON CONFLICT(predecessor_key,agent,incarnation) DO UPDATE SET boot_id=excluded.boot_id,boot_epoch=excluded.boot_epoch,causal_base=excluded.causal_base",
             params![scope.predecessor_key,scope.agent,u64_to_i64(scope.incarnation)?,boot_id,u64_to_i64(epoch)?,u64_to_i64(watermark)?])?;
-        Ok(IngressBootRegistration {
-            boot_id: boot_id.to_owned(),
-            boot_epoch: epoch,
-            durable_watermark: watermark,
-        })
+    Ok(IngressBootRegistration {
+        boot_id: boot_id.to_owned(),
+        boot_epoch: epoch,
+        durable_watermark: watermark,
     })
 }
 
@@ -1978,7 +2030,7 @@ pub fn record_ingress_ownership(
     })
 }
 
-fn require_fence(
+pub(crate) fn require_fence(
     conn: &Connection,
     scope: &AttemptScope,
     generation: u64,
@@ -2204,6 +2256,14 @@ pub fn envelope_record(
     record: &EnvelopeRecord,
     boot_epoch: u64,
 ) -> Result<(), D5StoreError> {
+    with_domain_txn(store, |conn| envelope_record_on(conn, record, boot_epoch))
+}
+
+pub(crate) fn envelope_record_on(
+    conn: &Connection,
+    record: &EnvelopeRecord,
+    boot_epoch: u64,
+) -> Result<(), D5StoreError> {
     if record.schema_version != 1 {
         return Err(D5StoreError::InvalidInput(
             "only schema-1 managed normal committed sends are envelope evidence".to_owned(),
@@ -2211,9 +2271,8 @@ pub fn envelope_record(
     }
     let scope = EnvelopeScope::from_record(record);
     let record_json = serde_json::to_string(record)?;
-    with_domain_txn(store, |conn| {
-        validate_envelope_epoch(conn, &scope, record, boot_epoch)?;
-        let pending: Option<PendingEnvelopeRow> = conn
+    validate_envelope_epoch(conn, &scope, record, boot_epoch)?;
+    let pending: Option<PendingEnvelopeRow> = conn
             .query_row(
                 "SELECT boot_id,ingress_sequence,request_id,request_sha256,record_json,boot_epoch FROM d5_envelope_pending
              WHERE predecessor_key=?1 AND agent=?2 AND lineage_id=?3 AND incarnation=?4",
@@ -2221,49 +2280,52 @@ pub fn envelope_record(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .optional()?;
-        let expected_sequence = u64_to_i64(record.ingress_sequence)?;
-        let matches_pending = matches!(pending,
+    let expected_sequence = u64_to_i64(record.ingress_sequence)?;
+    let matches_pending = matches!(pending,
             Some((ref boot,sequence,ref request_id,ref sha,ref full,epoch))
                 if boot == record.gateway_boot_id.as_str()
                 && sequence == expected_sequence
                 && request_id.as_deref() == Some(record.request_id.as_str())
                 && sha.as_deref() == Some(record.request_sha256.as_str()) && full == &record_json && epoch == u64_to_i64(boot_epoch)?);
-        if !matches_pending {
-            let committed: Option<String> = conn.query_row(
+    if !matches_pending {
+        let committed: Option<String> = conn
+            .query_row(
                 "SELECT record_json FROM d5_envelope_slots WHERE predecessor_key=?1 AND agent=?2
                  AND lineage_id=?3 AND incarnation=?4 AND state='available'",
-                envelope_scope_key(&scope)?,|row|row.get(0)).optional()?;
-            return if committed.as_deref() == Some(record_json.as_str()) {
-                Ok(())
-            } else {
-                Err(D5StoreError::CausalConflict)
-            };
-        }
-        let changed = conn.execute(
-            "UPDATE d5_envelope_slots SET state='available',record_json=?7,unusable_reason=NULL
-             WHERE predecessor_key=?1 AND agent=?2 AND lineage_id=?3 AND incarnation=?4
-               AND boot_id=?5 AND ingress_sequence=?6 AND request_id=?8 AND request_sha256=?9",
-            params![
-                scope.predecessor_key,
-                scope.agent,
-                scope.lineage_id,
-                u64_to_i64(scope.incarnation)?,
-                record.gateway_boot_id,
-                u64_to_i64(record.ingress_sequence)?,
-                record_json,
-                record.request_id,
-                record.request_sha256.as_str()
-            ],
-        )?;
-        if changed == 1 {
+                envelope_scope_key(&scope)?,
+                |row| row.get(0),
+            )
+            .optional()?;
+        return if committed.as_deref() == Some(record_json.as_str()) {
             Ok(())
         } else {
-            Err(D5StoreError::NewerUnusable)
-        }
-    })
+            Err(D5StoreError::CausalConflict)
+        };
+    }
+    let changed = conn.execute(
+        "UPDATE d5_envelope_slots SET state='available',record_json=?7,unusable_reason=NULL
+             WHERE predecessor_key=?1 AND agent=?2 AND lineage_id=?3 AND incarnation=?4
+               AND boot_id=?5 AND ingress_sequence=?6 AND request_id=?8 AND request_sha256=?9",
+        params![
+            scope.predecessor_key,
+            scope.agent,
+            scope.lineage_id,
+            u64_to_i64(scope.incarnation)?,
+            record.gateway_boot_id,
+            u64_to_i64(record.ingress_sequence)?,
+            record_json,
+            record.request_id,
+            record.request_sha256.as_str()
+        ],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(D5StoreError::NewerUnusable)
+    }
 }
 
-fn validate_envelope_epoch(
+pub(crate) fn validate_envelope_epoch(
     conn: &Connection,
     scope: &EnvelopeScope,
     record: &EnvelopeRecord,
@@ -2282,42 +2344,48 @@ pub fn envelope_clear(
     record: &EnvelopeRecord,
     boot_epoch: u64,
 ) -> Result<(), D5StoreError> {
+    with_domain_txn(store, |conn| envelope_clear_on(conn, record, boot_epoch))
+}
+
+pub(crate) fn envelope_clear_on(
+    conn: &Connection,
+    record: &EnvelopeRecord,
+    boot_epoch: u64,
+) -> Result<(), D5StoreError> {
     let scope = EnvelopeScope::from_record(record);
-    with_domain_txn(store, |conn| {
-        validate_envelope_epoch(conn, &scope, record, boot_epoch)?;
-        let available: Option<String> = conn
-            .query_row(
-                "SELECT record_json FROM d5_envelope_slots WHERE predecessor_key=?1 AND agent=?2
+    validate_envelope_epoch(conn, &scope, record, boot_epoch)?;
+    let available: Option<String> = conn
+        .query_row(
+            "SELECT record_json FROM d5_envelope_slots WHERE predecessor_key=?1 AND agent=?2
              AND lineage_id=?3 AND incarnation=?4 AND state='available'",
-                envelope_scope_key(&scope)?,
-                |row| row.get(0),
-            )
-            .optional()?;
-        let record_json = serde_json::to_string(record)?;
-        if available.as_deref() != Some(record_json.as_str()) {
-            return Err(D5StoreError::CausalConflict);
-        }
-        let changed = conn.execute(
-            "DELETE FROM d5_envelope_pending WHERE predecessor_key=?1 AND agent=?2
+            envelope_scope_key(&scope)?,
+            |row| row.get(0),
+        )
+        .optional()?;
+    let record_json = serde_json::to_string(record)?;
+    if available.as_deref() != Some(record_json.as_str()) {
+        return Err(D5StoreError::CausalConflict);
+    }
+    let changed = conn.execute(
+        "DELETE FROM d5_envelope_pending WHERE predecessor_key=?1 AND agent=?2
              AND lineage_id=?3 AND incarnation=?4 AND boot_id=?5 AND ingress_sequence=?6
              AND request_id=?7 AND request_sha256=?8",
-            params![
-                scope.predecessor_key,
-                scope.agent,
-                scope.lineage_id,
-                u64_to_i64(scope.incarnation)?,
-                record.gateway_boot_id,
-                u64_to_i64(record.ingress_sequence)?,
-                record.request_id,
-                record.request_sha256.as_str()
-            ],
-        )?;
-        if changed == 1 || available.is_some() {
-            Ok(())
-        } else {
-            Err(D5StoreError::NewerUnusable)
-        }
-    })
+        params![
+            scope.predecessor_key,
+            scope.agent,
+            scope.lineage_id,
+            u64_to_i64(scope.incarnation)?,
+            record.gateway_boot_id,
+            u64_to_i64(record.ingress_sequence)?,
+            record.request_id,
+            record.request_sha256.as_str()
+        ],
+    )?;
+    if changed == 1 || available.is_some() {
+        Ok(())
+    } else {
+        Err(D5StoreError::NewerUnusable)
+    }
 }
 
 pub fn load_latest_envelope(
@@ -2850,11 +2918,49 @@ mod tests {
             },
         )
     }
+    pub(super) fn save_redeem_request(
+        store: &MidStore,
+        key: &AttemptKey,
+        edge: &LineageEdge,
+    ) -> Result<(), D5StoreError> {
+        let text = format!(
+            "tail\n mc-d5:{}:{}",
+            edge.continuation_identity.receipt_id, edge.continuation_identity.recognition_token
+        );
+        let mut content = vec![
+            serde_json::json!({"type":"image"});
+            edge.native_continuation_identity.index as usize
+        ];
+        content.push(serde_json::json!({"type":"text","text":text}));
+        let scan = crate::d5_recognition::scan_receipt_markers(
+            &[serde_json::json!({"role":"user", "content":content})],
+            &[crate::mid::AssignedMid {
+                mid: edge.native_continuation_identity.mid.to_string(),
+                ordinal: edge.native_continuation_identity.ordinal,
+            }],
+        );
+        crate::d5_local_transfer::record_redeem_request(
+            store,
+            key,
+            &crate::d5_protocol::RedeemRequest {
+                predecessor_key: key.predecessor_key.clone(),
+                agent: key.agent.clone(),
+                incarnation: key.incarnation,
+                observation: scan.into_observation(true, None),
+                candidate: Some(crate::d5_protocol::SuccessorCandidate {
+                    successor_key: edge.successor_key.clone(),
+                    native_continuation_identity: edge.native_continuation_identity.clone(),
+                    continuation_identity: edge.continuation_identity.clone(),
+                }),
+            },
+        )
+    }
     pub(super) fn record_redeemed_edge(
         store: &MidStore,
         key: &AttemptKey,
         edge: &LineageEdge,
     ) -> Result<D5AttemptRecord, D5StoreError> {
+        save_redeem_request(store, key, edge)?;
         super::record_redeem_result(
             store,
             key,
@@ -3723,7 +3829,7 @@ pub fn load_accepted_carry(
     })
 }
 
-fn served_digest(bytes: &[u8]) -> Digest {
+pub(crate) fn served_digest(bytes: &[u8]) -> Digest {
     let mut payload = Vec::new();
     crate::d5_protocol::push_bytes(&mut payload, bytes);
     Digest::from_hash(&Sha256::digest(crate::d5_protocol::domain_preimage(
@@ -3733,7 +3839,7 @@ fn served_digest(bytes: &[u8]) -> Digest {
     )))
 }
 
-fn validate_carry_pass(
+pub(crate) fn validate_carry_pass(
     conn: &Connection,
     receipt: &ReceiptV1,
     edge: &LineageEdge,
@@ -3813,7 +3919,23 @@ fn validate_carry_pass(
             Some(locator) => blocks[locate(&locator.mid, locator.index).ok_or(mismatch.clone())?].2,
             None => &[],
         };
-        if matches!(unit.kind, Kind::Compartment { .. }) && bytes.is_empty() {
+        if matches!(unit.kind, Kind::Compartment { .. })
+            && (bytes.is_empty()
+                || unit.locator.as_ref().is_none_or(|locator| {
+                    returned
+                        .iter()
+                        .find(|message| message.harness_id.as_ref() == Some(&locator.mid))
+                        .is_none_or(|message| {
+                            message.role != crate::d5_protocol::Role::User
+                                || !message.synthetic
+                                || message.ordinal.is_some()
+                                || manifest
+                                    .messages
+                                    .iter()
+                                    .any(|entry| entry.native_mid == locator.mid)
+                        })
+                }))
+        {
             return Err(mismatch);
         }
         if crate::d5_protocol::unit_projection_digest(unit.unit.as_str(), proof.row_version, bytes)
@@ -3872,7 +3994,14 @@ fn validate_carry_pass(
         match &proof.members[index].validation {
             Member::Frozen { served_sha256 } => {
                 let pos = position.ok_or(mismatch.clone())?;
-                if *served_sha256 != block.served.sha256
+                let observed_kind = returned
+                    .iter()
+                    .find(|entry| entry.harness_id.as_ref() == Some(&message.native_mid))
+                    .and_then(|entry| entry.blocks.iter().find(|entry| entry.index == block.index))
+                    .map(|entry| &entry.kind);
+                if observed_kind != Some(&block.kind)
+                    || block.served.len != blocks[pos].2.len() as u64
+                    || *served_sha256 != block.served.sha256
                     || served_digest(blocks[pos].2) != *served_sha256
                 {
                     return Err(mismatch.clone());
@@ -4013,29 +4142,9 @@ fn validate_carry_pass(
                             {
                                 return Err(mismatch);
                             }
-                            let inherited = next
-                                .manifest
-                                .as_ref()
-                                .ok_or(mismatch.clone())?
-                                .messages
-                                .iter()
-                                .flat_map(|message| &message.blocks)
-                                .filter_map(|block| match &block.provenance {
-                                    crate::d5_protocol::ManifestProvenance::InheritedFrom {
-                                        receipt_id,
-                                        origin_identity,
-                                    } if receipt_id == &receipt.receipt_id => Some(origin_identity),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>();
-                            if inherited
-                                != obligation
-                                    .iter()
-                                    .map(|(_, block)| &block.predecessor_identity)
-                                    .collect::<Vec<_>>()
-                            {
-                                return Err(mismatch);
-                            }
+                            crate::d5_local_transfer::validate_mc_transfer_on(
+                                conn, receipt, &next, returned,
+                            )?;
                             held = true;
                         }
                         if !held {
@@ -4121,7 +4230,7 @@ fn validate_manifest_run(
     Ok(())
 }
 
-fn manifest_digest(manifest: &crate::d5_protocol::ManifestV1) -> Digest {
+pub(crate) fn manifest_digest(manifest: &crate::d5_protocol::ManifestV1) -> Digest {
     use crate::d5_protocol::{
         push_option, push_text, push_u32, push_u64, BlockKind, ManifestProvenance, Role,
     };
@@ -4715,35 +4824,39 @@ mod closure_tests {
                 units: vec![unit.unit.clone()],
             },
         }];
-        let returned = vec![NativeMessage {
-            position: 0,
-            ordinal: 2,
-            mid: Mid::new("fold-mid").unwrap(),
-            role: Role::Assistant,
-            blocks: vec![NativeBlock {
+        let returned = vec![crate::d5_returned::ReturnedMessageViewV1 {
+            ordinal: None,
+            synthetic: true,
+            harness_id: Some(Mid::new("fold-mid").unwrap()),
+            role: Role::User,
+            blocks: vec![crate::d5_returned::ReturnedBlockV1 {
                 index: 0,
                 kind: BlockKind::Text,
                 bytes: b"fold".to_vec(),
-                provenance: ProvenanceTag::Native,
-                tool_links: vec![],
             }],
         }];
 
         let mut tampered = returned.clone();
         tampered[0].blocks[0].bytes = b"tampered".to_vec();
-        assert!(accept_carry_pass(&store, &attempt.key, &proof, &tampered, Some(1)).is_err());
+        assert!(
+            super::accept_carry_pass(&store, &attempt.key, &proof, &tampered, Some(1)).is_err()
+        );
         assert!(load_accepted_carry(&store, &attempt.key).unwrap().is_none());
-        let accepted = accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1)).unwrap();
+        let accepted =
+            super::accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1)).unwrap();
         assert!(accepted.outstanding_carry.unwrap().discharged);
         let previous = load_accepted_carry(&store, &attempt.key).unwrap();
         let mut absent = proof.clone();
         absent.projection_digest.units.clear();
         absent.projection_digest.sha256 = aggregate_projection_digest(2, &[]);
-        assert!(accept_carry_pass(&store, &attempt.key, &absent, &[], Some(1)).is_err());
+        assert!(super::accept_carry_pass(&store, &attempt.key, &absent, &[], Some(1)).is_err());
         let mut regression = proof.clone();
         regression.row_version = 1;
         regression.projection_digest.row_version = 1;
-        assert!(accept_carry_pass(&store, &attempt.key, &regression, &returned, Some(1)).is_err());
+        assert!(
+            super::accept_carry_pass(&store, &attempt.key, &regression, &returned, Some(1))
+                .is_err()
+        );
         assert_eq!(load_accepted_carry(&store, &attempt.key).unwrap(), previous);
     }
 
@@ -4794,21 +4907,21 @@ mod closure_tests {
                 .collect(),
             unit: unit.unit.clone(),
         }];
-        let returned = vec![NativeMessage {
-            position: 0,
-            ordinal: 2,
-            mid: Mid::new("fold-mid").unwrap(),
-            role: Role::Assistant,
-            blocks: vec![NativeBlock {
+        let returned = vec![crate::d5_returned::ReturnedMessageViewV1 {
+            ordinal: None,
+            synthetic: true,
+            harness_id: Some(Mid::new("fold-mid").unwrap()),
+            role: Role::User,
+            blocks: vec![crate::d5_returned::ReturnedBlockV1 {
                 index: 0,
                 kind: BlockKind::Text,
                 bytes: b"fold".to_vec(),
-                provenance: ProvenanceTag::Native,
-                tool_links: vec![],
             }],
         }];
 
-        assert!(accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1)).is_err());
+        assert!(
+            super::accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1)).is_err()
+        );
         assert!(load_accepted_carry(&store, &attempt.key).unwrap().is_none());
         proof.coverage_identity = Some(BlockIdentity {
             mid: Mid::new("fold-mid").unwrap(),
@@ -4816,13 +4929,13 @@ mod closure_tests {
             ordinal: 2,
         });
         assert!(
-            !accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1))
+            !super::accept_carry_pass(&store, &attempt.key, &proof, &returned, Some(1))
                 .unwrap()
                 .outstanding_carry
                 .unwrap()
                 .discharged
         );
-        assert!(accept_carry_pass(&store, &attempt.key, &proof, &[], Some(1)).is_err());
+        assert!(super::accept_carry_pass(&store, &attempt.key, &proof, &[], Some(1)).is_err());
     }
 
     #[test]
@@ -5068,7 +5181,7 @@ mod closure_tests {
         let (_dir, _descriptor, store) = new_store();
         let assigned = issue(&store, 2);
         let shared = store.shared_store();
-        shared.migrate(D5_NAMESPACE,&[Migration{version:1,statements:""},Migration{version:2,statements:"CREATE TABLE future_d5_evidence(value TEXT); INSERT INTO future_d5_evidence VALUES('retained');"}]).unwrap();
+        shared.migrate(D5_NAMESPACE,&[Migration{version:1,statements:""},Migration{version:2,statements:""},Migration{version:3,statements:"CREATE TABLE future_d5_evidence(value TEXT); INSERT INTO future_d5_evidence VALUES('retained');"}]).unwrap();
         assert!(register_d5_migrations(&shared).is_err());
         assert_eq!(issue(&store, 2), assigned);
         let retained: String = with_d5_txn(&store, |conn| {
@@ -5336,11 +5449,16 @@ mod custody_transfer_tests {
                     if index < count {
                         block.provenance = ManifestProvenance::InheritedFrom {
                             receipt_id: origin.sealed.receipt_id.clone(),
-                            origin_identity: origin.sealed.manifest.as_ref().unwrap().messages
-                                [index]
-                                .blocks[0]
-                                .predecessor_identity
-                                .clone(),
+                            origin_identity: BlockIdentity {
+                                mid: origin.sealed.manifest.as_ref().unwrap().messages[index]
+                                    .native_mid
+                                    .clone(),
+                                index: origin.sealed.manifest.as_ref().unwrap().messages[index]
+                                    .blocks[0]
+                                    .index,
+                                ordinal: origin.sealed.manifest.as_ref().unwrap().messages[index]
+                                    .ordinal,
+                            },
                         };
                         // The first original member was already reduced before the
                         // successor sealed: transfer its red projection, not its tail.
@@ -5392,6 +5510,7 @@ mod custody_transfer_tests {
         let mut edge = tests::edge(&admitted, &sealed);
         edge.edge_id = EdgeId::new(format!("edge-{}", setup.attempt_id)).unwrap();
         edge.successor_key = SessionKey::new(setup.successor).unwrap();
+        tests::save_redeem_request(store, &admitted.key, &edge).unwrap();
         record_redeem_result(
             store,
             &admitted.key,
@@ -5411,7 +5530,7 @@ mod custody_transfer_tests {
         }
     }
 
-    // This deliberately small independent CE1 encoder covers the two text-message
+    // This deliberately small independent CE1 encoder covers the text and paired-tool
     // archives used below. It builds real hash-bound fixture refs, rather than
     // reusing a synthetic archive identity for different inherited manifests.
     pub(super) fn bind_fixture_archive(receipt: &mut ReceiptV1) {
@@ -5459,14 +5578,28 @@ mod custody_transfer_tests {
             if let Some(position) = message.native_position {
                 number(&mut encoded, position);
             }
-            assert_eq!(message.role, Role::User);
-            encoded.extend_from_slice(&0_u32.to_be_bytes());
+            let role_tag: u32 = match &message.role {
+                Role::User => 0,
+                Role::Assistant => 1,
+                Role::System => 2,
+                Role::Tool => 3,
+                Role::Other { .. } => 4,
+            };
+            encoded.extend_from_slice(&role_tag.to_be_bytes());
+            if let Role::Other { wire_role } = &message.role {
+                text(&mut encoded, wire_role);
+            }
             assert_eq!(message.blocks.len(), 1);
             number(&mut encoded, 1);
             let block = &message.blocks[0];
             number(&mut encoded, block.index);
-            assert_eq!(block.kind, BlockKind::Text);
-            encoded.extend_from_slice(&0_u32.to_be_bytes());
+            let kind_tag: u32 = match &block.kind {
+                BlockKind::Text => 0,
+                BlockKind::ToolUse => 3,
+                BlockKind::ToolResult => 4,
+                _ => panic!("fixture kind needs an explicit CE1 tag"),
+            };
+            encoded.extend_from_slice(&kind_tag.to_be_bytes());
             identity(&mut encoded, &block.predecessor_identity);
             match &block.provenance {
                 ManifestProvenance::Native {
@@ -5497,10 +5630,27 @@ mod custody_transfer_tests {
                 text(&mut encoded, unit.as_str());
                 applied_units.push(json!({"unit":unit,"row_version":7,"bytes":"red"}));
             }
-            assert!(block.tool_links.is_empty());
-            number(&mut encoded, 0);
+            number(&mut encoded, block.tool_links.len() as u64);
+            for arc in &block.tool_links {
+                text(&mut encoded, &arc.tool_use_id);
+                for endpoint in [&arc.use_identity, &arc.result_identity] {
+                    encoded.push(u8::from(endpoint.is_some()));
+                    if let Some(endpoint) = endpoint {
+                        identity(&mut encoded, endpoint);
+                    }
+                }
+            }
+            let content = if block.kind == BlockKind::Text {
+                json!(if block.applied_unit.is_some() {
+                    "red"
+                } else {
+                    "tail\n"
+                })
+            } else {
+                json!([fixture_tool_block(&block.kind)])
+            };
             let bytes = crate::canonical::canonical_json_bytes(
-                &json!({"role":"user","content":if block.applied_unit.is_some() { "red" } else { "tail\n" }}),
+                &json!({"role":message.role,"content":content}),
             );
             number(&mut projected, bytes.len() as u64);
             projected.extend_from_slice(&bytes);
@@ -5561,11 +5711,7 @@ mod custody_transfer_tests {
                     .map(|block| NativeBlock {
                         index: block.index,
                         kind: block.kind.clone(),
-                        bytes: if block.applied_unit.is_some() {
-                            b"red".to_vec()
-                        } else {
-                            b"tail\n".to_vec()
-                        },
+                        bytes: fixture_block_bytes(block),
                         provenance: match &block.provenance {
                             ManifestProvenance::Native { .. } => ProvenanceTag::Native,
                             ManifestProvenance::InheritedFrom {
@@ -5672,8 +5818,7 @@ mod custody_transfer_tests {
             },
             amend,
         );
-        let (proof, returned) = frozen_pass(&target);
-        accept_carry_pass(&store, &target.key, &proof, &returned, None).unwrap();
+        seed_recorded_projection(&store, &target);
         TransferFixture {
             _directory: directory,
             descriptor,
@@ -5717,10 +5862,25 @@ mod custody_transfer_tests {
         accepted: Vec<Option<AcceptedCarryState>>,
         fences: Vec<Option<ResponseFence>>,
         ingress: Vec<Option<IngressOwnership>>,
+        journals: Vec<Option<String>>,
     }
 
     fn snapshot(store: &MidStore, held: &[&HeldReceipt]) -> CompleteSnapshot {
         CompleteSnapshot {
+            journals: held
+                .iter()
+                .map(|receipt| {
+                    with_domain_txn(store, |conn| {
+                        let (allocation, _, _) = allocation_for_key(conn, &receipt.key)?;
+                        Ok(conn.query_row(
+                            "SELECT local_transfer_json FROM d5_allocations WHERE allocation_id=?1",
+                            [allocation],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap()
+                })
+                .collect(),
             attempts: held
                 .iter()
                 .map(|receipt| load_attempt_by_key(store, &receipt.key).unwrap().unwrap())
@@ -5829,9 +5989,49 @@ mod custody_transfer_tests {
     fn d5_custody_transfer_all_obligations_survive_reopen() {
         let fixture = transfer_fixture(2);
         let before = snapshot(&fixture.store, &[&fixture.origin, &fixture.target]);
-        let proof = transfer_pass(&fixture.origin, &fixture.target);
+        let empty_view_proof = transfer_pass(&fixture.origin, &fixture.target);
+        assert!(accept_carry_pass(
+            &fixture.store,
+            &fixture.origin.key,
+            &empty_view_proof,
+            &[],
+            None
+        )
+        .is_err());
+        assert_eq!(
+            snapshot(&fixture.store, &[&fixture.origin, &fixture.target]),
+            before
+        );
+        let (_, returned) = frozen_pass(&fixture.target);
+        let mut proof = empty_view_proof.clone();
+        let unit = UnitRecordV1 {
+            unit: UnitKey::new("u1").unwrap(),
+            kind: UnitKindV1::Reduction,
+            coverage: UnitCoverageV1 { start: 0, end: 0 },
+            locator: Some(UnitLocatorV1 {
+                mid: returned[0].mid.clone(),
+                index: 0,
+            }),
+            sha256: crate::d5_protocol::unit_projection_digest("u1", 8, b"red"),
+        };
+        proof.members[0].validation = CarryMemberValidationV1::Projected {
+            unit: unit.unit.clone(),
+            row_version: 8,
+            sha256: unit.sha256.clone(),
+        };
+        proof.projection_digest.sha256 = crate::d5_protocol::aggregate_projection_digest(
+            8,
+            &[crate::d5_protocol::AggregateUnit {
+                unit: "u1",
+                kind: &unit.kind,
+                coverage: &unit.coverage,
+                bytes: b"red",
+            }],
+        );
+        proof.projection_digest.units = vec![unit.clone()];
         let accepted =
-            accept_carry_pass(&fixture.store, &fixture.origin.key, &proof, &[], None).unwrap();
+            accept_carry_pass(&fixture.store, &fixture.origin.key, &proof, &returned, None)
+                .unwrap();
         assert!(accepted.outstanding_carry.as_ref().unwrap().discharged);
         assert_eq!(
             accepted.sealed_receipt.as_ref(),
@@ -5841,7 +6041,10 @@ mod custody_transfer_tests {
         assert_eq!(after.accepted[0].as_ref().unwrap().proof, proof);
         assert_eq!(
             after.accepted[0].as_ref().unwrap().units,
-            before.accepted[0].as_ref().unwrap().units
+            vec![AcceptedUnit {
+                row_version: 8,
+                record: unit
+            }]
         );
         assert_eq!(after.accepted[0].as_ref().unwrap().proof, proof);
         let mut expected_origin = before.attempts[0].clone();
@@ -5871,11 +6074,16 @@ mod custody_transfer_tests {
                 **provenance,
                 ManifestProvenance::InheritedFrom {
                     receipt_id: fixture.origin.sealed.receipt_id.clone(),
-                    origin_identity: fixture.origin.sealed.manifest.as_ref().unwrap().messages
-                        [index]
-                        .blocks[0]
-                        .predecessor_identity
-                        .clone(),
+                    origin_identity: BlockIdentity {
+                        mid: fixture.origin.sealed.manifest.as_ref().unwrap().messages[index]
+                            .native_mid
+                            .clone(),
+                        index: fixture.origin.sealed.manifest.as_ref().unwrap().messages[index]
+                            .blocks[0]
+                            .index,
+                        ordinal: fixture.origin.sealed.manifest.as_ref().unwrap().messages[index]
+                            .ordinal,
+                    },
                 }
             );
         }
@@ -5893,7 +6101,15 @@ mod custody_transfer_tests {
             snapshot(&reopened, &[&fixture.origin, &fixture.target]),
             after
         );
-        accept_carry_pass(&reopened, &fixture.origin.key, &proof, &[], None).unwrap();
+        assert!(
+            accept_carry_pass(&reopened, &fixture.origin.key, &empty_view_proof, &[], None)
+                .is_err()
+        );
+        assert_eq!(
+            snapshot(&reopened, &[&fixture.origin, &fixture.target]),
+            after
+        );
+        accept_carry_pass(&reopened, &fixture.origin.key, &proof, &returned, None).unwrap();
         assert_eq!(
             snapshot(&reopened, &[&fixture.origin, &fixture.target]),
             after
@@ -5976,6 +6192,7 @@ mod custody_transfer_tests {
         let proof = transfer_pass(&fixture.origin, &fixture.target);
         assert_transfer_refused(&fixture, &proof, &[&fixture.origin, &fixture.target]);
     }
+    include!("d5_local_completion_tests.rs");
 }
 
 #[cfg(test)]
@@ -6677,7 +6894,7 @@ mod release_allocation_tests {
         .unwrap()
     }
 
-    fn fresh_receipt(
+    pub(super) fn fresh_receipt(
         store: &MidStore,
         key: &AttemptKey,
         ticket: &AdmissionTicket,
@@ -6720,7 +6937,7 @@ mod release_allocation_tests {
         receipt
     }
 
-    fn record_seal(
+    pub(super) fn record_seal(
         store: &MidStore,
         key: &AttemptKey,
         receipt: &ReceiptV1,
@@ -6937,6 +7154,7 @@ mod release_allocation_tests {
         )
         .unwrap();
         let edge = tests::edge(&fresh, &refreshed);
+        tests::save_redeem_request(&store, &fresh.key, &edge).unwrap();
         record_redeem_result(
             &store,
             &fresh.key,
@@ -7664,6 +7882,7 @@ mod alias_ingress_tests {
             later
         );
     }
+    include!("d5_alias_transfer_tests.rs");
 }
 
 #[cfg(test)]
@@ -7782,3 +8001,11 @@ mod sealed_budget_tests {
 #[cfg(test)]
 #[path = "../../tests/support/d5_canonical_transfer_bridge.rs"]
 mod d5_canonical_transfer_bridge;
+
+#[cfg(test)]
+#[path = "d5_transfer_tests.rs"]
+mod local_transfer_tests;
+
+#[cfg(test)]
+#[path = "d5_authorization_tests.rs"]
+mod local_authorization_tests;
