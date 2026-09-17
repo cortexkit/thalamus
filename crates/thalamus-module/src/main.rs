@@ -62,6 +62,7 @@ use thalamus_core::{
 mod attach_check;
 mod ck_map;
 mod command_client;
+mod d5_client;
 mod guidance_client;
 mod reduce_client;
 mod subc_transform;
@@ -1416,7 +1417,15 @@ async fn install_pipeline(
             profile: thalamus_core::d5_protocol::ProfileId::new(subc_transform::SERIALIZER_PROFILE)
                 .expect("compiled serializer profile is valid"),
             store: Arc::clone(&mids),
-            client: None,
+            client: Some(Arc::new(d5_client::D5Client::new(
+                Arc::clone(&consumer),
+                target.to_owned(),
+                BindIdentity {
+                    project_root: config.state_dir.clone(),
+                    harness: HARNESS_CLAUDE_CODE.to_owned(),
+                    session: "mc.lineage".to_owned(),
+                },
+            ))),
             durable_jobs: d5_jobs,
         })
         .with_scope_registry(d5_scopes),
