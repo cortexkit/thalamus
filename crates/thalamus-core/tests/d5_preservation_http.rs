@@ -103,7 +103,13 @@ fn run_isolated_child(name: &str, scenario: &str, environment: &[(&str, &str)]) 
     );
 }
 
+type HeaderPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 struct Harness {
+    pipeline_slot: thalamus_core::PipelineSlot,
     port: u16,
     upstream_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     transform_calls: Arc<AtomicUsize>,
@@ -137,6 +143,16 @@ impl Harness {
         pipeline: bool,
         override_pipeline: Option<TransformPipeline>,
     ) -> Self {
+        Self::start_with_header_pause(configured, pipeline, override_pipeline, None).await
+    }
+
+    async fn start_with_header_pause(
+        configured: bool,
+        pipeline: bool,
+        override_pipeline: Option<TransformPipeline>,
+        pause: Option<HeaderPause>,
+    ) -> Self {
+        let pause = Arc::new(Mutex::new(pause));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_port = listener.local_addr().unwrap().port();
         let upstream_bodies = Arc::new(Mutex::new(Vec::new()));
@@ -144,13 +160,20 @@ impl Harness {
         let upstream_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let bodies = Arc::clone(&bodies);
+                let pause = Arc::clone(&pause);
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(
                         move |request: Request<hyper::body::Incoming>| {
                             let bodies = Arc::clone(&bodies);
+                            let pause = Arc::clone(&pause);
                             async move {
                                 let body = request.into_body().collect().await.unwrap().to_bytes();
                                 bodies.lock().unwrap().push(body.to_vec());
+                                let cut = pause.lock().unwrap().take();
+                                if let Some((received, release)) = cut {
+                                    received.send(()).unwrap();
+                                    let _ = release.await;
+                                }
                                 Ok::<_, Infallible>(
                                     Response::builder()
                                         .status(201)
@@ -196,7 +219,7 @@ impl Harness {
             failure: Arc::new(Mutex::new(thalamus_core::FailureSink::open(
                 directory.path().join("failure.json"),
             ))),
-            pipeline: pipeline_slot,
+            pipeline: Arc::clone(&pipeline_slot),
             usage_store: None,
             usage_facts: thalamus_core::usage_facts::empty_usage_fact_slot(),
             usage_fact_stats: Default::default(),
@@ -222,6 +245,7 @@ impl Harness {
             thalamus_core::run_listener(listener, state).await.unwrap();
         });
         Self {
+            pipeline_slot,
             port,
             upstream_bodies,
             transform_calls,
@@ -1060,6 +1084,23 @@ mod carry_http {
         }
     }
 
+    struct NoEffectiveProjection {
+        stale: p::CarryProjectionV1,
+        normal: NormalProjection,
+    }
+    #[async_trait::async_trait]
+    impl Transform for NoEffectiveProjection {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            let mut result = self.normal.apply(input).await;
+            let mut stale = self.stale.clone();
+            stale.row_version = 0;
+            stale.manifest_digest = p::Digest::new("aa".repeat(32)).unwrap();
+            result.d5_carry = Some(stale);
+            result.d5_returned = None;
+            result
+        }
+    }
+
     struct SequenceProjection {
         proof: p::CarryProjectionV1,
         modes: Mutex<std::collections::VecDeque<Mode>>,
@@ -1480,6 +1521,85 @@ mod carry_http {
             deadline,
             max_body_bytes: 67_108_864,
         }
+    }
+
+    #[tokio::test]
+    async fn d5_live_send_holds_scope_and_row_generation_until_provider_headers() {
+        if isolate_scenario("default") {
+            return;
+        }
+        use std::future::Future;
+        let (_directory, db) = database();
+        let body = input();
+        let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
+            mode: Mode::Normal,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: Arc::clone(&db),
+            client: Some(peer),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let versions = thalamus_core::RowVersionTracker::default();
+        let pipeline = TransformPipeline::new(Box::new(NormalProjection(versions.clone())))
+            .with_d5(Arc::clone(&runtime));
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let harness = Harness::start_with_header_pause(
+            true,
+            false,
+            Some(pipeline),
+            Some((received_tx, release_rx)),
+        )
+        .await;
+        let mut response = Box::pin(harness.send(&body, &[]));
+        tokio::select! { result=&mut response => panic!("response completed before provider-header release: {}",result.0), result=received_rx => result.unwrap() }
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().as_slice(),
+            std::slice::from_ref(&body)
+        );
+        let owner = p::ScopeRequest {
+            predecessor_key: p::SessionKey::new("http-successor").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+        };
+        let mut waiting = Box::pin(runtime.open_and_reconcile(owner.clone()));
+        std::future::poll_fn(|cx| {
+            assert!(
+                waiting.as_mut().poll(cx).is_pending(),
+                "scope must remain owned while provider headers are pending"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut excess = Box::pin(runtime.open_and_reconcile(owner));
+        std::future::poll_fn(|cx| {
+            assert!(matches!(
+                excess.as_mut().poll(cx),
+                std::task::Poll::Ready(Err(thalamus_core::d5_admission::RuntimeError::Admission(
+                    thalamus_core::d5_admission::AdmissionError::Saturated
+                )))
+            ));
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(excess);
+        let mut generation = Box::pin(versions.admit("http-successor", 8));
+        std::future::poll_fn(|cx| {
+            assert!(
+                generation.as_mut().poll(cx).is_pending(),
+                "new row generation must not overtake provider headers"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        assert_eq!(response.await.0, StatusCode::CREATED);
+        let _owner = waiting.await.unwrap();
+        let _generation = generation.await;
+        assert_eq!(harness.upstream_bodies.lock().unwrap().as_slice(), &[body]);
     }
 
     #[test]
@@ -2209,12 +2329,13 @@ mod carry_http {
             client: Some(peer.clone()),
             durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
         }));
+        let stale = proof.clone();
         let pipeline = TransformPipeline::new(Box::new(Projection {
             proof,
             mode: Mode::EmptyReduction,
             versions: Default::default(),
         }))
-        .with_d5(runtime);
+        .with_d5(Arc::clone(&runtime));
         let harness = Harness::start_inner(true, false, Some(pipeline)).await;
         let response = harness.send(&body, &[]).await;
         assert_eq!(response.0, StatusCode::CREATED);
@@ -2234,7 +2355,38 @@ mod carry_http {
                 .unwrap()
                 .discharged
         );
-        assert_eq!(harness.upstream_bodies.lock().unwrap().as_slice(), &[body]);
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().as_slice(),
+            std::slice::from_ref(&body)
+        );
+        assert!(matches!(
+            runtime
+                .custody_requirements(
+                    p::SessionKey::new("http-successor").unwrap(),
+                    p::AgentId::new("parent").unwrap()
+                )
+                .await
+                .unwrap(),
+            thalamus_core::d5_local_transfer::CustodyRequirements::None
+        ));
+        *harness.pipeline_slot.write().unwrap() = Some(Arc::new(
+            TransformPipeline::new(Box::new(NoEffectiveProjection {
+                stale,
+                normal: NormalProjection(Default::default()),
+            }))
+            .with_d5(runtime),
+        ));
+        assert_eq!(harness.send(&body, &[]).await.0, StatusCode::CREATED);
+        assert_eq!(
+            store::load_accepted_carry(&db, &key).unwrap().unwrap(),
+            accepted,
+            "no effective obligation means no new carry verdict"
+        );
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().as_slice(),
+            &[body.clone(), body]
+        );
+        assert_eq!(peer.checks.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -2370,10 +2522,41 @@ mod preparation_http {
                 .is_some_and(|edge| edge.successor_key == current)
             {
                 let receipt = self.peer.receipt.lock().unwrap().clone().unwrap();
-                let (bytes, returned, proof) = rendered_carry(body, &resolved.assigned, &receipt);
+                let archive = self
+                    .peer
+                    .nested
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|_| {
+                        receipt.receipt_id.as_str() == "0f5c2d7e-1234-4abc-8def-0123456789ac"
+                    })
+                    .map(|fixture| fixture.archive.clone())
+                    .unwrap_or_else(|| {
+                        serde_json::from_slice::<serde_json::Value>(&normal()).unwrap()["messages"]
+                            .as_array()
+                            .unwrap()
+                            .clone()
+                    });
+                let (bytes, returned, proof) =
+                    rendered_carry(body, &resolved.assigned, &receipt, &archive);
                 result.outcome = thalamus_core::TransformOutcome::Rewritten(bytes);
                 result.d5_returned = Some(returned);
                 result.d5_carry = Some(proof);
+                if let Some(fixture) = self.peer.nested.lock().unwrap().as_ref() {
+                    match fixture.fault {
+                        1 => {
+                            result.d5_carry.as_mut().unwrap().members.remove(0);
+                        }
+                        2 => {
+                            result.d5_carry.as_mut().unwrap().row_version = 0;
+                        }
+                        3 => {
+                            result.d5_carry = None;
+                        }
+                        _ => {}
+                    }
+                }
             }
             result
         }
@@ -2451,30 +2634,29 @@ mod preparation_http {
         mut body: serde_json::Value,
         assigned: &[thalamus_core::AssignedMid],
         receipt: &p::ReceiptV1,
+        archive: &[serde_json::Value],
     ) -> (
         Vec<u8>,
         thalamus_core::d5_carry::ReturnedCarryPass,
         p::CarryProjectionV1,
     ) {
         let messages = body["messages"].as_array_mut().unwrap();
-        messages.insert(0, serde_json::json!({"role":"assistant","content":"reply"}));
-        messages.insert(0, serde_json::json!({"role":"user","content":"kept"}));
+        messages.splice(0..0, archive.iter().cloned());
         let encoded = messages
             .iter()
             .map(|message| serde_json::value::to_raw_value(message).unwrap())
             .collect::<Vec<_>>();
-        let mut stamps = vec![
-            thalamus_core::d5_carry::ReturnedIdentity {
-                harness_id: Some("ccm-0".to_owned()),
-                ordinal: Some(0),
+        let manifest = receipt.manifest.as_ref().unwrap();
+        assert_eq!(manifest.messages.len(), archive.len());
+        let mut stamps = manifest
+            .messages
+            .iter()
+            .map(|message| thalamus_core::d5_carry::ReturnedIdentity {
+                harness_id: Some(message.native_mid.to_string()),
+                ordinal: Some(message.ordinal),
                 synthetic: false,
-            },
-            thalamus_core::d5_carry::ReturnedIdentity {
-                harness_id: Some("ccm-1".to_owned()),
-                ordinal: Some(1),
-                synthetic: false,
-            },
-        ];
+            })
+            .collect::<Vec<_>>();
         stamps.extend(
             assigned
                 .iter()
@@ -2488,8 +2670,27 @@ mod preparation_http {
             messages: thalamus_core::d5_carry::capture_returned(&stamps, &encoded).unwrap(),
             folded_frontier: None,
         };
-        let proof = serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":receipt.receipt_id,"archive_id":receipt.refs.as_ref().unwrap().archive_id,"manifest_digest":MANIFEST,"row_version":1,"coverage_identity":null,"native_continuation_identity":{"mid":"ccm-2","index":0,"ordinal":2},"members":[{"identity":{"mid":"ccm-0","index":0,"ordinal":0},"validation":{"kind":"frozen","served_sha256":"b669cfeaebf735597688f9216162d72ac102cd69f76dc1aba4760791e77c3a69"}},{"identity":{"mid":"ccm-1","index":0,"ordinal":1},"validation":{"kind":"frozen","served_sha256":"93f5d77b513d7a74b5f58af3e90321ce1d46490f11c11e997519d1bbcee6bbca"}}],"projection_digest":{"sha256":"9a1f6b40b573a877279f33c6e43539088ac62c4b4d52c1e949651400a71b959e","row_version":1,"units":[]},"coverage_proof":[{"kind":"receipt_backed","covered":[{"mid":"ccm-0","index":0,"ordinal":0},{"mid":"ccm-1","index":0,"ordinal":1}]}]})).unwrap();
+        let identities = manifest
+            .messages
+            .iter()
+            .flat_map(|message| {
+                message
+                    .blocks
+                    .iter()
+                    .map(|block| block.predecessor_identity.clone())
+            })
+            .collect::<Vec<_>>();
+        let members = manifest.messages.iter().flat_map(|message| message.blocks.iter().map(|block| serde_json::json!({"identity":block.predecessor_identity,"validation":{"kind":"frozen","served_sha256":block.served.sha256}}))).collect::<Vec<_>>();
+        let proof = serde_json::from_value(serde_json::json!({"schema_version":1,"receipt_id":receipt.receipt_id,"archive_id":receipt.refs.as_ref().unwrap().archive_id,"manifest_digest":receipt.refs.as_ref().unwrap().manifest_digest,"row_version":1,"coverage_identity":null,"native_continuation_identity":receipt.frontiers.as_ref().unwrap().native_continuation_identity,"members":members,"projection_digest":{"sha256":"9a1f6b40b573a877279f33c6e43539088ac62c4b4d52c1e949651400a71b959e","row_version":1,"units":[]},"coverage_proof":[{"kind":"receipt_backed","covered":identities}]})).unwrap();
         (serde_json::to_vec(&body).unwrap(), returned, proof)
+    }
+
+    struct NestedFixture {
+        source: Vec<serde_json::Value>,
+        archive: Vec<serde_json::Value>,
+        origin_receipt: Option<p::ReceiptV1>,
+        origin_edge: Option<p::LineageEdge>,
+        fault: u8,
     }
 
     struct SourceUploadControl {
@@ -2508,6 +2709,7 @@ mod preparation_http {
 
     struct Peer {
         source_upload: Mutex<Option<SourceUploadControl>>,
+        nested: Mutex<Option<NestedFixture>>,
         db: Mutex<std::sync::Weak<thalamus_core::MidStore>>,
         template: p::ReceiptV1,
         receipt: Arc<Mutex<Option<p::ReceiptV1>>>,
@@ -2534,6 +2736,138 @@ mod preparation_http {
         expected_ordinary_body: Mutex<Vec<u8>>,
     }
     impl Peer {
+        fn prepare_nested(&self, request: p::PrepareRequest) -> p::PrepareResult {
+            const F2: &str = "f6335ef79a3d7737d5fab06462ebf88d2950cf0d8616e4b8f22ac0116191e48b";
+            const M2: &str = "5f731e40dc8c6903c84a47b084bfafd3b28fdbc82117c63709d55387dd50631e";
+            assert_eq!(request.predecessor_key.as_str(), format!("{P}␟1"));
+            assert_eq!(
+                request.attempt_id.as_str(),
+                "attempt:http-control-boot:0000000000000004"
+            );
+            assert_eq!(request.material_fingerprint.digest.as_str(), F2);
+            let p::PrepareSource::Inline { segment } = &request.source_segment else {
+                panic!("nested tiny fixture must be inline")
+            };
+            let mut nested = self.nested.lock().unwrap();
+            let fixture = nested.as_mut().unwrap();
+            assert_eq!(segment.messages.len(), 2);
+            for (position, message) in segment.messages.iter().enumerate() {
+                assert_eq!(message.ordinal, position as u64 + 2);
+                assert_eq!(message.mid.as_str(), format!("ccm-{}", position + 2));
+                let expected = serde_json::to_vec(
+                    &serde_json::json!({"text":fixture.source[position]["content"]}),
+                )
+                .unwrap();
+                assert_eq!(message.blocks[0].bytes, expected);
+            }
+            let origin = self.receipt.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                origin.receipt_id.as_str(),
+                "0f5c2d7e-1234-4abc-8def-0123456789ab"
+            );
+            fixture.origin_receipt = Some(origin.clone());
+            fixture.origin_edge = self.edge.lock().unwrap().clone();
+            let mut receipt = origin.clone();
+            receipt.receipt_id = p::ReceiptId::new("0f5c2d7e-1234-4abc-8def-0123456789ac").unwrap();
+            receipt.recognition_token = p::RecognitionToken::new("baisem2ekvthpcezvk5q").unwrap();
+            receipt.predecessor_key = request.predecessor_key.clone();
+            receipt.owner_key = request.predecessor_key.clone();
+            receipt.attempt_id = request.attempt_id.clone();
+            receipt.admission_ticket = request.admission_ticket.clone();
+            receipt.material_fingerprint = request.material_fingerprint;
+            receipt.ingress = request.ingress;
+            receipt.aliases = vec![p::ReceiptAlias {
+                attempt_id: request.attempt_id.clone(),
+                ticket: request.admission_ticket,
+            }];
+            let p::EnvelopeSlot::Available { record } = &request.budget.envelope else {
+                panic!("nested capture requires committed S envelope")
+            };
+            assert_eq!(
+                record.envelope_id.as_str(),
+                "env:http-control-boot:0000000000000003"
+            );
+            receipt.budget.envelope_id = Some(record.envelope_id.clone());
+            receipt.budget.request_sha256 = Some(record.request_sha256.clone());
+            receipt.budget.geometry_wire = request.budget.geometry;
+            let manifest = receipt.manifest.as_mut().unwrap();
+            for message in &mut manifest.messages {
+                message.native_position = None;
+                for block in &mut message.blocks {
+                    block.provenance = p::ManifestProvenance::InheritedFrom {
+                        receipt_id: origin.receipt_id.clone(),
+                        origin_identity: block.predecessor_identity.clone(),
+                    };
+                }
+            }
+            for (position, (len, source, served)) in [
+                (
+                    211,
+                    "d5a08c54f13990eb4a2d990b3b9d1d447eed91473c82f63f04caa985f7e3385a",
+                    "eaaf33a51e0ed5c2f369934abbd2df458cbc58adca9bec4b8c0ed24a3a750fe5",
+                ),
+                (
+                    19,
+                    "59b88349d824cde907206f98ffeb6e6e81dda421c462037396acd44cffb4c88d",
+                    "192faf7150b8b69785ac5e99d38dd5adf035782afc85b0b31caf5c87c313833b",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ordinal = position as u64 + 2;
+                let mut message = manifest.messages[0].clone();
+                message.ordinal = ordinal;
+                message.native_mid = p::Mid::new(format!("ccm-{ordinal}")).unwrap();
+                message.native_position = Some(position as u64);
+                let block = &mut message.blocks[0];
+                block.predecessor_identity = p::BlockIdentity {
+                    mid: message.native_mid.clone(),
+                    index: 0,
+                    ordinal,
+                };
+                block.provenance = p::ManifestProvenance::Native {
+                    attempt_id: request.attempt_id.clone(),
+                    predecessor_key: request.predecessor_key.clone(),
+                    message_position: position as u64,
+                };
+                block.source = p::ManifestBlockSource {
+                    len,
+                    sha256: p::Digest::new(source).unwrap(),
+                };
+                block.served = p::ManifestBlockSource {
+                    len,
+                    sha256: p::Digest::new(served).unwrap(),
+                };
+                manifest.messages.push(message);
+            }
+            let frontiers = receipt.frontiers.as_mut().unwrap();
+            frontiers.source_frontier = Some(3);
+            frontiers.lineage_anchor = 4;
+            frontiers.rebase_base = 3;
+            frontiers.native_continuation_identity = p::BlockIdentity {
+                mid: p::Mid::new("ccm-4").unwrap(),
+                index: 0,
+                ordinal: 4,
+            };
+            receipt.refs.as_mut().unwrap().archive_id = p::ArchiveId::new("99".repeat(32)).unwrap();
+            receipt.refs.as_mut().unwrap().manifest_digest = p::Digest::new(M2).unwrap();
+            *self.receipt.lock().unwrap() = Some(receipt.clone());
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("prepare:{}", request.attempt_id));
+            p::PrepareResult {
+                attempt_outcome: p::AttemptOutcome::Sealed {
+                    receipt: Box::new(receipt.clone()),
+                },
+                p_fence: p::PFence::Sealed {
+                    receipt_id: receipt.receipt_id,
+                },
+                fence_generation: 5,
+            }
+        }
+
         fn database(&self) -> Arc<thalamus_core::MidStore> {
             self.db
                 .lock()
@@ -2572,7 +2906,17 @@ mod preparation_http {
                 return Ok(p::ScopeResult::Opened {
                     incarnation: 1,
                     lineage_id: p::LineageId::new("fixture-lineage").unwrap(),
-                    resolve_generation: 1,
+                    resolve_generation: if self
+                        .receipt
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.predecessor_key == request.predecessor_key)
+                    {
+                        2
+                    } else {
+                        1
+                    },
                     created: false,
                 });
             }
@@ -2597,7 +2941,14 @@ mod preparation_http {
             &self,
             request: p::ResolveRequest,
         ) -> Result<p::ResolveResult, p::D5ClientError> {
-            if request.predecessor_key.as_str() != P {
+            if request.predecessor_key.as_str() != P
+                && !self
+                    .receipt
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.predecessor_key == request.predecessor_key)
+            {
                 assert!(request.attempt_id.is_none());
                 assert!(request.admission_ticket.is_none());
                 return Ok(p::ResolveResult::Resolved {
@@ -2626,7 +2977,12 @@ mod preparation_http {
                     .push("stalled-original-resolve".to_owned());
                 return std::future::pending().await;
             }
-            let edge = self.edge.lock().unwrap().clone();
+            let edge = self
+                .edge
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|edge| edge.predecessor_key == request.predecessor_key);
             let receipt = self.receipt.lock().unwrap().clone();
             let released = self.released.load(Ordering::SeqCst);
             let attempt_outcome = if let Some(attempt) = &request.attempt_id {
@@ -2706,10 +3062,16 @@ mod preparation_http {
             }
             Ok(p::TicketResult::Issued {
                 ticket: p::AdmissionTicket {
-                    predecessor_key: request.predecessor_key,
+                    predecessor_key: request.predecessor_key.clone(),
                     agent: request.agent,
                     incarnation: request.incarnation,
-                    resolve_generation: if self.receipt.lock().unwrap().is_some() {
+                    resolve_generation: if self
+                        .receipt
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.predecessor_key == request.predecessor_key)
+                    {
                         2
                     } else {
                         1
@@ -2721,6 +3083,9 @@ mod preparation_http {
             &self,
             request: p::PrepareRequest,
         ) -> Result<p::PrepareResult, p::D5ClientError> {
+            if request.predecessor_key.as_str() != P && self.nested.lock().unwrap().is_some() {
+                return Ok(self.prepare_nested(request));
+            }
             if let p::PrepareSource::Ref { upload } = &request.source_segment {
                 assert_eq!(
                     upload,
@@ -2952,11 +3317,35 @@ mod preparation_http {
             request: p::RedeemRequest,
         ) -> Result<p::RedeemResult, p::D5ClientError> {
             self.redeems.lock().unwrap().push(request.clone());
-            assert_eq!(request.predecessor_key.as_str(), P);
+            let nested = self.nested.lock().unwrap().is_some();
+            assert!(
+                request.predecessor_key.as_str() == P
+                    || (nested && request.predecessor_key.as_str() == format!("{P}␟1"))
+            );
             assert_eq!(request.agent.as_str(), "parent");
             let receipt = self.receipt.lock().unwrap().clone().unwrap();
+            if request.candidate.is_some() {
+                let key = p::AttemptKey {
+                    predecessor_key: receipt.predecessor_key.clone(),
+                    agent: receipt.agent.clone(),
+                    incarnation: receipt.incarnation,
+                    attempt_id: receipt.attempt_id.clone(),
+                    material_fingerprint: receipt.material_fingerprint.clone(),
+                };
+                let saved =
+                    thalamus_core::d5_local_transfer::load_redeem_request(&self.database(), &key)
+                        .unwrap()
+                        .expect("actual request must be durable before the RPC");
+                assert_eq!(saved, (key, request.clone()));
+            }
             assert!(request.observation.may_have_replied);
-            if let Some(existing) = self.edge.lock().unwrap().clone() {
+            if let Some(existing) = self
+                .edge
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|edge| edge.predecessor_key == request.predecessor_key)
+            {
                 let expected = p::SuccessorCandidate {
                     successor_key: existing.successor_key.clone(),
                     native_continuation_identity: existing.native_continuation_identity.clone(),
@@ -2990,11 +3379,18 @@ mod preparation_http {
             };
             assert_eq!(request.observation.scanned_role, Some(p::Role::User));
             assert_eq!(request.observation.native_user_index, Some(0));
-            assert_eq!(request.observation.scan_source, p::ScanSource::TextBlock);
+            assert_eq!(
+                request.observation.scan_source,
+                if nested {
+                    p::ScanSource::DirectScalar
+                } else {
+                    p::ScanSource::TextBlock
+                }
+            );
             assert_eq!(request.observation.scanned_kind, Some(p::BlockKind::Text));
             assert_eq!(
                 request.observation.scanned_identity.as_ref().unwrap().index,
-                1
+                if nested { 0 } else { 1 }
             );
             assert_eq!(
                 candidate.native_continuation_identity,
@@ -3019,7 +3415,12 @@ mod preparation_http {
                 format!("{:x}", Sha256::digest(expected_text.as_bytes()))
             );
             let edge = p::LineageEdge {
-                edge_id: p::EdgeId::new("native-fixture-edge").unwrap(),
+                edge_id: p::EdgeId::new(if request.predecessor_key.as_str() == P {
+                    "native-fixture-edge"
+                } else {
+                    "native-fixture-edge-2"
+                })
+                .unwrap(),
                 predecessor_key: request.predecessor_key,
                 successor_key: candidate.successor_key,
                 agent: request.agent,
@@ -3028,7 +3429,12 @@ mod preparation_http {
                 continuation_identity: candidate.continuation_identity,
                 native_continuation_identity: candidate.native_continuation_identity,
             };
-            let existing = self.edge.lock().unwrap().replace(edge.clone()).is_some();
+            let existing = self
+                .edge
+                .lock()
+                .unwrap()
+                .replace(edge.clone())
+                .is_some_and(|old| old.predecessor_key == edge.predecessor_key);
             if self.lose_redeem.swap(false, Ordering::SeqCst) {
                 return Err(p::D5ClientError::Timeout);
             }
@@ -3269,6 +3675,7 @@ mod preparation_http {
             expected_successor_body: Mutex::new(None),
             expected_ordinary_body: Mutex::new(normal()),
             source_upload: Mutex::new(None),
+            nested: Mutex::new(None),
         });
         let runtime = Arc::new(D5Runtime::new(D5Config {
             profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
@@ -3367,6 +3774,254 @@ mod preparation_http {
     }
 
     #[tokio::test]
+    async fn d5_nested_preservation_transfers_both_obligations_then_reopens_and_appends() {
+        if isolate_scenario("default") {
+            return;
+        }
+        let (directory, mut db, peer, mut harness) = setup_native(false).await;
+        let r1_text = "<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:0f5c2d7e-1234-4abc-8def-0123456789ab:aaisem2ekvthpcezvk5q\n</summary>";
+        let source = vec![
+            serde_json::json!({"role":"user","content":r1_text}),
+            serde_json::json!({"role":"user","content":"continue"}),
+        ];
+        let mut archive = serde_json::from_slice::<serde_json::Value>(&normal()).unwrap()
+            ["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        archive.extend(source.clone());
+        *peer.nested.lock().unwrap() = Some(NestedFixture {
+            source: source.clone(),
+            archive: archive.clone(),
+            origin_receipt: None,
+            origin_edge: None,
+            fault: 0,
+        });
+        assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+        let first_summary = harness.send(&summary(), &[]).await;
+        assert_eq!(first_summary.0, StatusCode::OK);
+        assert_eq!(reply_text(&first_summary.2), r1_text);
+        let first = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(P).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap()
+        .remove(0);
+        let mut s_body = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":source});
+        *peer.expected_marker_text.lock().unwrap() = Some(r1_text.to_owned());
+        *peer.expected_successor_body.lock().unwrap() = Some(expected_successor(&s_body));
+        assert_eq!(
+            harness
+                .send(&serde_json::to_vec(&s_body).unwrap(), &[])
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        let s = db.current_conversation_key(P, None).unwrap();
+        assert_eq!(s, format!("{P}␟1"));
+        assert!(matches!(
+            thalamus_core::d5_local_transfer::load_custody_requirements(
+                &db,
+                &p::SessionKey::new(s.clone()).unwrap(),
+                &p::AgentId::new("parent").unwrap()
+            )
+            .unwrap(),
+            thalamus_core::d5_local_transfer::CustodyRequirements::CurrentProof { .. }
+        ));
+        let instruction =
+            serde_json::from_slice::<serde_json::Value>(&summary()).unwrap()["messages"][2].clone();
+        s_body["messages"].as_array_mut().unwrap().push(instruction);
+        let second_summary = harness
+            .send(&serde_json::to_vec(&s_body).unwrap(), &[])
+            .await;
+        assert_eq!(
+            second_summary.0,
+            StatusCode::OK,
+            "nested summary refused: {:?}",
+            std::fs::read_to_string(harness._directory.path().join("failure.json"))
+        );
+        let r2_text = "<summary>\nConversation history compacted and preserved by Magic Context. Full context continues to be served automatically. mc-d5:0f5c2d7e-1234-4abc-8def-0123456789ac:baisem2ekvthpcezvk5q\n</summary>";
+        assert_eq!(reply_text(&second_summary.2), r2_text);
+        let second = store::load_owner_recovery_attempts(
+            &db,
+            &p::SessionKey::new(s.clone()).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap()
+        .remove(0);
+        assert!(second.redeemed_edge.is_none());
+        assert!(
+            !store::load_attempt_by_key(&db, &first.key)
+                .unwrap()
+                .unwrap()
+                .outstanding_carry
+                .unwrap()
+                .discharged,
+            "R2seal must not transfer or discharge R1"
+        );
+        let mut t_body = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":r2_text},{"role":"user","content":"nested continuation"}]});
+        *peer.expected_marker_text.lock().unwrap() = Some(r2_text.to_owned());
+        let expected = |body: &serde_json::Value| {
+            let mut full = body.clone();
+            full["messages"]
+                .as_array_mut()
+                .unwrap()
+                .splice(0..0, archive.clone());
+            serde_json::to_vec(&full).unwrap()
+        };
+        *peer.expected_successor_body.lock().unwrap() = Some(expected(&t_body));
+        peer.nested.lock().unwrap().as_mut().unwrap().fault = 1;
+        let omitted = harness
+            .send(&serde_json::to_vec(&t_body).unwrap(), &[])
+            .await;
+        assert_eq!(omitted.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(std::str::from_utf8(&omitted.2)
+            .unwrap()
+            .contains("d5_carry_proof_mismatch"));
+        assert_eq!(harness.upstream_bodies.lock().unwrap().len(), 2);
+        assert!(
+            store::load_attempt_by_key(&db, &second.key)
+                .unwrap()
+                .unwrap()
+                .redeemed_edge
+                .is_some(),
+            "authenticated E2 survives a failed local completion"
+        );
+        assert!(store::load_accepted_carry(&db, &second.key)
+            .unwrap()
+            .is_none());
+        assert!(
+            !store::load_attempt_by_key(&db, &first.key)
+                .unwrap()
+                .unwrap()
+                .outstanding_carry
+                .unwrap()
+                .discharged
+        );
+        peer.nested.lock().unwrap().as_mut().unwrap().fault = 0;
+        let response = harness
+            .send(&serde_json::to_vec(&t_body).unwrap(), &[])
+            .await;
+        assert_eq!(
+            response.0,
+            StatusCode::CREATED,
+            "nested T refused: {:?}",
+            std::fs::read_to_string(harness._directory.path().join("failure.json"))
+        );
+        let t = db.current_conversation_key(P, None).unwrap();
+        assert_eq!(t, format!("{P}␟2"));
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().last().unwrap(),
+            &expected(&t_body)
+        );
+        let thalamus_core::d5_local_transfer::CustodyRequirements::CurrentProof { target, pending } =
+            thalamus_core::d5_local_transfer::load_custody_requirements(
+                &db,
+                &p::SessionKey::new(t.clone()).unwrap(),
+                &p::AgentId::new("parent").unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("R2 current proof remains mandatory after local completion")
+        };
+        assert_eq!(target, second.key);
+        assert!(!pending);
+        for key in [&first.key, &second.key] {
+            let record = store::load_attempt_by_key(&db, key).unwrap().unwrap();
+            assert!(
+                !record.outstanding_carry.unwrap().discharged,
+                "local completion must not fabricate MC discharge"
+            );
+            assert!(store::load_accepted_carry(&db, key).unwrap().is_some());
+        }
+        assert_eq!(
+            peer.nested
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .origin_receipt
+                .as_ref(),
+            first.sealed_receipt.as_ref()
+        );
+        assert_eq!(peer.redeems.lock().unwrap().len(), 2);
+        let accepted_before = store::load_accepted_carry(&db, &second.key).unwrap();
+        let head_before = thalamus_core::d5_authorization::authorization_attribution(
+            &db,
+            &p::SessionKey::new(t.clone()).unwrap(),
+            &p::AgentId::new("parent").unwrap(),
+        )
+        .unwrap();
+        let sent_before = harness.upstream_bodies.lock().unwrap().len();
+        for (fault, code) in [
+            (1, "d5_carry_proof_mismatch"),
+            (2, "d5_carry_proof_mismatch"),
+            (3, "d5_carry_proof_missing"),
+        ] {
+            peer.nested.lock().unwrap().as_mut().unwrap().fault = fault;
+            let refused = harness
+                .send(&serde_json::to_vec(&t_body).unwrap(), &[])
+                .await;
+            assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(std::str::from_utf8(&refused.2).unwrap().contains(code));
+            assert_eq!(harness.upstream_bodies.lock().unwrap().len(), sent_before);
+            assert_eq!(
+                store::load_accepted_carry(&db, &second.key).unwrap(),
+                accepted_before
+            );
+            assert_eq!(
+                thalamus_core::d5_authorization::authorization_attribution(
+                    &db,
+                    &p::SessionKey::new(t.clone()).unwrap(),
+                    &p::AgentId::new("parent").unwrap()
+                )
+                .unwrap(),
+                head_before
+            );
+            assert!(
+                !store::load_attempt_by_key(&db, &first.key)
+                    .unwrap()
+                    .unwrap()
+                    .outstanding_carry
+                    .unwrap()
+                    .discharged
+            );
+        }
+        peer.nested.lock().unwrap().as_mut().unwrap().fault = 0;
+        (db, harness) = reopen_gateway(harness, db, &peer, &directory).await;
+        t_body["messages"].as_array_mut().unwrap().extend([
+            serde_json::json!({"role":"assistant","content":"nested response"}),
+            serde_json::json!({"role":"user","content":"append after reopening"}),
+        ]);
+        *peer.expected_successor_body.lock().unwrap() = Some(expected(&t_body));
+        assert_eq!(
+            harness
+                .send(&serde_json::to_vec(&t_body).unwrap(), &[])
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            harness.upstream_bodies.lock().unwrap().as_slice(),
+            &[expected(&t_body)]
+        );
+        assert_eq!(peer.redeems.lock().unwrap().len(), 2);
+        assert!(peer.release_ids.lock().unwrap().is_empty());
+        assert_eq!(
+            store::load_attempt_by_key(&db, &first.key)
+                .unwrap()
+                .unwrap()
+                .sealed_receipt,
+            first.sealed_receipt
+        );
+    }
+
+    fn owner_floor(db: &thalamus_core::MidStore) -> (u64, Option<u64>, Option<u64>) {
+        db.shared_store().with_conn_fenced(|conn| conn.query_row("SELECT owner_boot_epoch,last_epoch,last_sequence FROM d5_ordinary_heads WHERE predecessor_key=?1 AND agent='parent'",[P],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))).unwrap()
+    }
+
+    #[tokio::test]
     async fn d5_summary_survives_real_process_restart_and_preserves_tail_on_append() {
         let phase = std::env::var("D5_RESTART_PHASE").ok();
         if phase.is_none() {
@@ -3377,6 +4032,11 @@ mod preparation_http {
                 &name,
                 "restart",
                 &[("D5_RESTART_PHASE", "writer"), ("D5_RESTART_ROOT", root)],
+            );
+            run_isolated_child(
+                &name,
+                "restart",
+                &[("D5_RESTART_PHASE", "stale"), ("D5_RESTART_ROOT", root)],
             );
             run_isolated_child(
                 &name,
@@ -3398,6 +4058,19 @@ mod preparation_http {
             assert_eq!(reader["source_allocation"], writer["source_allocation"]);
             assert_eq!(reader["provider_sends"], 2);
             assert_eq!(reader["redeems"], 1);
+            assert!(
+                reader["owner_floor"][0].as_u64().unwrap()
+                    > writer["owner_floor"][0].as_u64().unwrap()
+            );
+            assert_eq!(reader["owner_floor"][1], writer["owner_floor"][1]);
+            assert_eq!(reader["owner_floor"][2], writer["owner_floor"][2]);
+            let stale: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(directory.path().join("stale.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stale["owner_floor"], writer["owner_floor"]);
+            assert_ne!(stale["pid"], writer["pid"]);
+            assert_eq!(stale["refused"], true);
             return;
         }
         record_case_entry("restart");
@@ -3417,14 +4090,14 @@ mod preparation_http {
             .unwrap()
             .remove(0);
             assert!(record.may_have_replied);
-            std::fs::write(root.join("writer.json"), serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"boot":process_allocator().boot_id().as_ref(),"summary":text,"receipt":peer.receipt.lock().unwrap().as_ref().unwrap(),"ticket":record.admission_ticket,"source_allocation":record.allocation})).unwrap()).unwrap();
+            std::fs::write(root.join("writer.json"), serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"boot":process_allocator().boot_id().as_ref(),"summary":text,"receipt":peer.receipt.lock().unwrap().as_ref().unwrap(),"ticket":record.admission_ticket,"source_allocation":record.allocation,"owner_floor":owner_floor(&db)})).unwrap()).unwrap();
             harness.shutdown().await;
             assert_eq!(Arc::strong_count(&db), 1);
             drop(Arc::try_unwrap(db).ok().unwrap());
             std::fs::copy(directory.path().join("carry.db"), root.join("carry.db")).unwrap();
             return;
         }
-        assert_eq!(phase.as_deref(), Some("reader"));
+        assert!(matches!(phase.as_deref(), Some("reader" | "stale")));
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("writer.json")).unwrap()).unwrap();
         let (_empty_directory, empty, peer, empty_harness) = setup_native(false).await;
@@ -3451,6 +4124,25 @@ mod preparation_http {
         );
         *peer.expected_marker_text.lock().unwrap() = Some(marker.clone());
         let runtime = request_runtime(&db, &peer).await;
+        if phase.as_deref() == Some("stale") {
+            let result = runtime
+                .open_and_reconcile(p::ScopeRequest {
+                    predecessor_key: p::SessionKey::new(P).unwrap(),
+                    agent: p::AgentId::new("parent").unwrap(),
+                })
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(thalamus_core::d5_admission::RuntimeError::Store(
+                        store::D5StoreError::NewerUnusable
+                    ))
+                ),
+                "new process cannot reactivate writer's historical boot label"
+            );
+            std::fs::write(root.join("stale.json"),serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"refused":true,"owner_floor":owner_floor(&db)})).unwrap()).unwrap();
+            return;
+        }
         let pipeline = TransformPipeline::new(Box::new(SourceProjection {
             db: Arc::clone(&db),
             peer: Arc::clone(&peer),
@@ -3489,7 +4181,7 @@ mod preparation_http {
         .remove(0);
         assert!(record.may_have_replied);
         assert!(peer.release_ids.lock().unwrap().is_empty());
-        std::fs::write(root.join("reader.json"), serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"boot":process_allocator().boot_id().as_ref(),"receipt":record.sealed_receipt,"ticket":record.admission_ticket,"source_allocation":record.allocation,"provider_sends":harness.upstream_bodies.lock().unwrap().len(),"redeems":peer.redeems.lock().unwrap().len()})).unwrap()).unwrap();
+        std::fs::write(root.join("reader.json"), serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"boot":process_allocator().boot_id().as_ref(),"receipt":record.sealed_receipt,"ticket":record.admission_ticket,"source_allocation":record.allocation,"provider_sends":harness.upstream_bodies.lock().unwrap().len(),"redeems":peer.redeems.lock().unwrap().len(),"owner_floor":owner_floor(&db)})).unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -4336,6 +5028,7 @@ mod preparation_http {
                 expected_successor_body: Mutex::new(None),
                 expected_ordinary_body: Mutex::new(normal()),
                 source_upload: Mutex::new(None),
+                nested: Mutex::new(None),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {
                 profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
@@ -4432,6 +5125,7 @@ mod preparation_http {
                 expected_successor_body: Mutex::new(None),
                 expected_ordinary_body: Mutex::new(normal()),
                 source_upload: Mutex::new(None),
+                nested: Mutex::new(None),
             });
             let runtime = Arc::new(D5Runtime::new(D5Config {
                 profile: p::ProfileId::new("claude-code-anthropic").unwrap(),

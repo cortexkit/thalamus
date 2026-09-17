@@ -562,6 +562,8 @@ pub struct D5Runtime {
     registration: std::sync::OnceLock<Arc<crate::d5_authorization::LeaseBootRegistration>>,
     #[cfg(test)]
     binding_cut: Option<Arc<BindingCut>>,
+    #[cfg(test)]
+    authorization_cut: Option<(bool, Arc<BindingCut>)>,
     scopes: Arc<ScopeAdmissionRegistry>,
 }
 
@@ -743,6 +745,8 @@ impl D5Runtime {
         use crate::d5_authorization::{self as authorization, AuthorizationResult};
         use crate::d5_local_transfer::{self as transfer, CustodyRequirements};
         let deadline = input.deadline;
+        #[cfg(test)]
+        let authorization_cut = self.authorization_cut.clone();
         deadline
             .wait(async {
                 self.config
@@ -793,12 +797,21 @@ impl D5Runtime {
                             deadline.0.into_std(),
                             max_body_bytes,
                         )?;
-                        match authorization::authorize_normal_send(
+                        #[cfg(test)]
+                        if let Some((false, cut)) = &authorization_cut {
+                            cut.pause();
+                        }
+                        let authorized = authorization::authorize_normal_send(
                             &envelope.store,
                             &envelope.boot,
                             prepared,
                             pass,
-                        )? {
+                        )?;
+                        #[cfg(test)]
+                        if let Some((true, cut)) = &authorization_cut {
+                            cut.pause();
+                        }
+                        match authorized {
                             AuthorizationResult::Authorized(token) => Ok(*token),
                             AuthorizationResult::AlreadyAuthorized => {
                                 Err(crate::mid::d5_store::D5StoreError::NewerUnusable)
@@ -837,6 +850,8 @@ impl D5Runtime {
             registration: std::sync::OnceLock::new(),
             #[cfg(test)]
             binding_cut: None,
+            #[cfg(test)]
+            authorization_cut: None,
             scopes: Arc::new(ScopeAdmissionRegistry::default()),
         }
     }
@@ -2055,6 +2070,7 @@ mod runtime_tests {
         ticket_probe: Mutex<Option<(Arc<crate::MidStore>, AttemptKey)>>,
         ticket_samples: std::sync::atomic::AtomicUsize,
         ticket_pause: Option<Arc<TicketPause>>,
+        capacity: Option<(bytes::Bytes, CapacityEstimateV1)>,
     }
 
     struct TicketPause {
@@ -2087,9 +2103,21 @@ mod runtime_tests {
         }
         async fn capacity_check(
             &self,
-            _: CapacityCheckRequest,
+            request: CapacityCheckRequest,
         ) -> Result<CapacityResult, D5ClientError> {
-            panic!("scope recovery must not check capacity")
+            let (body, estimate) = self
+                .capacity
+                .as_ref()
+                .expect("scope recovery must not check capacity");
+            let CapacityBody::Inline { bytes } = request.body else {
+                panic!("small worker fixture is inline")
+            };
+            assert_eq!(&bytes, body);
+            assert_eq!(request.model, estimate.model);
+            assert_eq!(request.geometry, estimate.geometry_wire);
+            Ok(CapacityResult::Checked {
+                estimate: estimate.clone(),
+            })
         }
         async fn scope_open(&self, request: ScopeRequest) -> Result<ScopeResult, D5ClientError> {
             assert_eq!(request, owner());
@@ -2193,6 +2221,7 @@ mod runtime_tests {
             ticket_probe: Mutex::new(None),
             ticket_samples: std::sync::atomic::AtomicUsize::new(0),
             ticket_pause: None,
+            capacity: None,
             fence: serde_json::from_str(r#"{"kind":"RESOLVED","attempt_outcome":null,"p_fence":{"kind":"none"},"fence_generation":4,"resolve_generation":0}"#).unwrap(),
         }
     }
@@ -2489,6 +2518,80 @@ mod runtime_tests {
                 4
             );
         }
+    }
+
+    #[test]
+    fn d5_running_final_authorization_keeps_owner_before_and_after_commit() {
+        use std::os::unix::process::CommandExt;
+        let Ok(phase) = std::env::var("D5_AUTHORIZATION_CUT") else {
+            struct Child(std::process::Child);
+            impl Drop for Child {
+                fn drop(&mut self) {
+                    if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                        let _ = std::process::Command::new("/bin/kill")
+                            .args(["-KILL", "--", &format!("-{}", self.0.id())])
+                            .status();
+                    }
+                    let _ = self.0.wait();
+                }
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            for phase in ["before", "after"] {
+                let witness = directory.path().join(phase);
+                let mut child = Child(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                        .env("D5_AUTHORIZATION_CUT", phase)
+                        .env("D5_AUTHORIZATION_WITNESS", &witness)
+                        .process_group(0)
+                        .spawn()
+                        .unwrap(),
+                );
+                assert!(
+                    child.0.wait().unwrap().success(),
+                    "authorization worker phase {phase} failed"
+                );
+                assert_eq!(std::fs::read_to_string(witness).unwrap(), phase);
+            }
+            return;
+        };
+        assert!(matches!(phase.as_str(), "before" | "after"));
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use std::future::Future;
+            let (_directory,db)=database();
+            let body=bytes::Bytes::from_static(br#"{"model":"claude-sonnet-4","system":"worker fixture","tools":[],"messages":[]}"#);
+            let geometry=GeometryV1 { usable_soft:167000,usable_hard:200000,absolute_wall:None,derivation:"scripted worker-cut fit fixture".to_owned(),reserve_accounting:crate::d5_protocol::ReserveAccounting::NoneDeclared };
+            let mut client=peer(true);
+            client.capacity=Some((body.clone(),CapacityEstimateV1 { schema_version:1,body_sha256:Digest::from_hash(&<sha2::Sha256 as sha2::Digest>::digest(&body)),body_bytes:body.len() as u64,model:ModelId::new("anthropic/claude-sonnet-4").unwrap(),geometry_wire:geometry.clone(),reserve_accounting:crate::d5_protocol::ReserveAccounting::NoneDeclared,estimator:CapacityEstimatorIdentity { identity:"mc-tokenizer".to_owned(),version:"scripted-fit-only".to_owned() },x:2,reserve:Known::Known { value:ReserveRecord { model:ModelId::new("anthropic/claude-sonnet-4").unwrap(),tokens:20000,source:ReserveSource::Config,units:TokenUnits::Tokens } },soft_bounded:167000,fit:CapacityFit::Fits }));
+            let client=Arc::new(client); let mut runtime=runtime(Arc::clone(&db),Some(Arc::clone(&client)));
+            let allocator=Arc::new(crate::IngressAllocator::with_boot_id("worker-cut-boot")); runtime.register_allocator(Arc::clone(&allocator)).await.unwrap();
+            let opened=runtime.open_and_reconcile(owner()).await.unwrap();
+            let envelope=runtime.prepare_normal_send(&opened,allocator.allocate().unwrap(),body.clone(),geometry,None,SessionId::new("worker-session").unwrap()).await.unwrap();
+            let checked=crate::d5_carry::check_final_body(client.as_ref(),envelope.record(),body).await.unwrap();
+            let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let request=hyper::Request::builder().method("POST").uri(format!("http://127.0.0.1:{}/v1/messages",listener.local_addr().unwrap().port())).body(()).unwrap();
+            let input=FinalOrdinary { envelope,checked,request,carry:None,deadline:PreparationDeadline::start(),max_body_bytes:67108864 };
+            let (release_tx,release_rx)=std::sync::mpsc::channel();
+            let cut=Arc::new(BindingCut { entered:Semaphore::new(0),release:Mutex::new(release_rx) });
+            runtime.authorization_cut=Some((phase=="after",Arc::clone(&cut)));
+            let mut caller=Box::pin(runtime.authorize_ordinary(input));
+            std::future::poll_fn(|cx| { assert!(caller.as_mut().poll(cx).is_pending()); std::task::Poll::Ready(()) }).await;
+            tokio::time::timeout(Duration::from_secs(5),cut.entered.acquire()).await.expect("actual final worker must reach its named cut").unwrap().forget();
+            let before=crate::d5_authorization::authorization_attribution(&db,&owner().predecessor_key,&owner().agent).unwrap();
+            assert_eq!(matches!(before,crate::d5_authorization::AuthorizationAttribution::Current(_)),phase=="after");
+            drop(caller); drop(opened);
+            let calls=client.scope_calls.load(Ordering::Relaxed);
+            let mut waiting=Box::pin(runtime.open_and_reconcile(owner()));
+            std::future::poll_fn(|cx| { assert!(waiting.as_mut().poll(cx).is_pending()); std::task::Poll::Ready(()) }).await;
+            assert_eq!(client.scope_calls.load(Ordering::Relaxed),calls,"running authorization must still own the exact scope");
+            let mut excess=Box::pin(runtime.open_and_reconcile(owner()));
+            std::future::poll_fn(|cx| { assert!(matches!(excess.as_mut().poll(cx),std::task::Poll::Ready(Err(RuntimeError::Admission(AdmissionError::Saturated))))); std::task::Poll::Ready(()) }).await; drop(excess);
+            release_tx.send(()).unwrap(); let _next=waiting.await.unwrap();
+            assert!(matches!(crate::d5_authorization::authorization_attribution(&db,&owner().predecessor_key,&owner().agent).unwrap(),crate::d5_authorization::AuthorizationAttribution::Current(_)));
+            let mut accept=Box::pin(listener.accept()); std::future::poll_fn(|cx| { assert!(accept.as_mut().poll(cx).is_pending()); std::task::Poll::Ready(()) }).await;
+        });
+        std::fs::write(std::env::var_os("D5_AUTHORIZATION_WITNESS").unwrap(), phase).unwrap();
     }
 
     #[tokio::test]
