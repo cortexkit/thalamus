@@ -1084,6 +1084,180 @@ mod carry_http {
         }
     }
 
+    struct OwnerProjection {
+        owner: String,
+        versions: thalamus_core::RowVersionTracker,
+    }
+    #[async_trait::async_trait]
+    impl Transform for OwnerProjection {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            let mut result = IdentityTransform.apply(input).await;
+            let (_, permit) = self.versions.admit(&self.owner, 1).await;
+            result.conversation_key = Some(self.owner.clone());
+            result.resolved_conversation_key = Some(self.owner.clone());
+            result.row_version = Some(1);
+            result.send_permit = Some(permit);
+            result
+        }
+    }
+
+    // Seed a ticket-bound attempt whose preparation outcome is still unknown.
+    // Removing the lineage client cannot prove that this earlier attempt never sealed.
+    fn seed_bound_unknown(db: &thalamus_core::MidStore) -> p::AttemptKey {
+        let key = p::AttemptKey {
+            predecessor_key: p::SessionKey::new("unresolved-owner").unwrap(),
+            agent: p::AgentId::new("parent").unwrap(),
+            incarnation: 2,
+            attempt_id: p::AttemptId::new("unresolved-attempt").unwrap(),
+            material_fingerprint: p::MaterialFingerprint {
+                digest: p::Digest::new(MATERIAL).unwrap(),
+                normalization_version: 1,
+                excluded_additions: vec![],
+            },
+        };
+        let scope = store::AttemptScope::from_key(&key);
+        store::record_restart_fence(
+            db,
+            &scope,
+            &p::ResolveResult::Resolved {
+                attempt_outcome: None,
+                p_fence: p::PFence::None,
+                fence_generation: 4,
+                resolve_generation: 1,
+            },
+        )
+        .unwrap();
+        let boot = store::register_ingress_boot(db, &scope, "unresolved-fixture-boot").unwrap();
+        store::record_ingress_ownership(
+            db,
+            &store::IngressOwnership {
+                scope,
+                boot_id: boot.boot_id,
+                watermark: boot.durable_watermark,
+                sequence_seen: 1,
+                ownership_id: "unresolved-owner-job".to_owned(),
+                fence_generation: 4,
+                acquired_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let issued = db
+            .assign_and_persist_fps(
+                key.predecessor_key.as_str(),
+                &[thalamus_core::MessageFps {
+                    content_fp: "kept".to_owned(),
+                    identity_fp: Some("fixture-kept".to_owned()),
+                }],
+                1,
+            )
+            .unwrap();
+        store::persist_attempt(
+            db,
+            &store::D5AttemptRecord {
+                key: key.clone(),
+                lineage_id: "fixture-lineage".to_owned(),
+                ingress_ownership_id: "unresolved-owner-job".to_owned(),
+                allocation: store::PositionalAllocation {
+                    allocation_id: "unresolved-allocation".to_owned(),
+                    messages: vec![store::PositionalIdentity {
+                        source_position: 0,
+                        mid: issued[0].mid.clone(),
+                        ordinal: issued[0].ordinal,
+                        source_digest: "fixture-kept".to_owned(),
+                    }],
+                    reservation_start: None,
+                },
+                admission_ticket: None,
+                receipt_id: None,
+                sealed_receipt: None,
+                release_authorization: None,
+                outcome: store::LocalAttemptOutcome::Unknown,
+                attempt_outcome: None,
+                redeemed_edge: None,
+                outstanding_carry: None,
+                aliases: vec![],
+                may_have_replied: false,
+                send_state: store::SendState::Open,
+                alias_open: true,
+                fence_generation: 4,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            store::AdmissionLimits {
+                attempts: std::num::NonZeroU64::new(256).unwrap(),
+                bytes: std::num::NonZeroU64::new(4194304).unwrap(),
+            },
+        )
+        .unwrap();
+        store::bind_ticket_cas(
+            db,
+            &key,
+            &p::AdmissionTicket {
+                predecessor_key: key.predecessor_key.clone(),
+                agent: key.agent.clone(),
+                incarnation: key.incarnation,
+                resolve_generation: 1,
+            },
+        )
+        .unwrap();
+        key
+    }
+
+    #[tokio::test]
+    async fn d5_no_client_owner_custody_and_installed_client_failure_cannot_fall_through() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for sealed in [false, true] {
+            let (_directory, db, key) = if sealed {
+                let (directory, db, key, _) = seed();
+                (directory, db, key)
+            } else {
+                let (directory, db) = database();
+                let key = seed_bound_unknown(&db);
+                (directory, db, key)
+            };
+            let before = store::load_attempt_by_key(&db, &key).unwrap();
+            let runtime = Arc::new(D5Runtime::new(D5Config {
+                profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                store: Arc::clone(&db),
+                client: None,
+                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+            }));
+            let pipeline = TransformPipeline::new(Box::new(OwnerProjection {
+                owner: key.predecessor_key.to_string(),
+                versions: Default::default(),
+            }))
+            .with_d5(runtime);
+            let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+            let response = harness.send(&input(), &[]).await;
+            assert_unavailable(response.0, &response.1, &response.2);
+            assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+            assert_eq!(store::load_attempt_by_key(&db, &key).unwrap(), before);
+        }
+        let (_directory, db) = database();
+        let body = input();
+        let peer = Arc::new(Peer {
+            capacity_pause: Mutex::new(None),
+            mode: Mode::Unavailable,
+            expected_body: body.clone(),
+            checks: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(D5Runtime::new(D5Config {
+            profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+            store: db,
+            client: Some(peer.clone()),
+            durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+        }));
+        let pipeline =
+            TransformPipeline::new(Box::new(NormalProjection(Default::default()))).with_d5(runtime);
+        let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+        let response = harness.send(&body, &[]).await;
+        assert_unavailable(response.0, &response.1, &response.2);
+        assert_eq!(peer.checks.load(Ordering::SeqCst), 1);
+        assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+    }
+
     struct NoEffectiveProjection {
         stale: p::CarryProjectionV1,
         normal: NormalProjection,
@@ -3771,6 +3945,97 @@ mod preparation_http {
         messages.extend(expected["messages"].as_array().unwrap().iter().cloned());
         expected["messages"] = serde_json::Value::Array(messages);
         serde_json::to_vec(&expected).unwrap()
+    }
+
+    #[tokio::test]
+    async fn d5_summary_before_first_successor_turn_waits_for_durable_redemption() {
+        for lose in [false, true] {
+            if isolate_scenario(if lose { "lost" } else { "direct" }) {
+                continue;
+            }
+            let (_directory, db, peer, harness) = setup_native(lose).await;
+            assert_eq!(harness.send(&normal(), &[]).await.0, StatusCode::CREATED);
+            let response = harness.send(&summary(), &[]).await;
+            assert_eq!(response.0, StatusCode::OK);
+            let text = format!("Native wrapper containing {}", reply_text(&response.2));
+            *peer.expected_marker_text.lock().unwrap() = Some(text.clone());
+            let mut source = serde_json::json!({"model":"claude-sonnet-4","system":"Primary working directory: /tmp/project","tools":[],"messages":[{"role":"user","content":[{"type":"text","text":"native preface"},{"type":"text","text":text}]},{"role":"user","content":"continue"}]});
+            source["messages"].as_array_mut().unwrap().push(
+                serde_json::from_slice::<serde_json::Value>(&summary()).unwrap()["messages"][2]
+                    .clone(),
+            );
+            let bytes = serde_json::to_vec(&source).unwrap();
+            let first = harness.send(&bytes, &[]).await;
+            assert_unavailable(first.0, &first.1, &first.2);
+            let successor =
+                p::SessionKey::new(db.current_conversation_key(P, None).unwrap()).unwrap();
+            if lose {
+                assert!(store::load_successor_carry_attempts(
+                    &db,
+                    &successor,
+                    &p::AgentId::new("parent").unwrap()
+                )
+                .unwrap()
+                .is_empty());
+                assert!(
+                    !peer
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|call| call.starts_with("open:")),
+                    "no successor scope before durable E1"
+                );
+                let retry = harness.send(&bytes, &[]).await;
+                assert_unavailable(retry.0, &retry.1, &retry.2);
+            }
+            let retained = store::load_successor_carry_attempts(
+                &db,
+                &successor,
+                &p::AgentId::new("parent").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(retained.len(), 1);
+            assert!(retained[0].redeemed_edge.is_some());
+            assert!(retained[0].may_have_replied);
+            assert!(store::load_accepted_carry(&db, &retained[0].key)
+                .unwrap()
+                .is_none());
+            assert!(
+                store::load_owner_recovery_attempts(
+                    &db,
+                    &successor,
+                    &p::AgentId::new("parent").unwrap()
+                )
+                .unwrap()
+                .is_empty(),
+                "missing committed successor envelope cannot mint a fresh attempt"
+            );
+            let calls = peer.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.starts_with("prepare:"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.starts_with("ticket:"))
+                    .count(),
+                1
+            );
+            let redeems = peer.redeems.lock().unwrap();
+            assert_eq!(redeems.len(), if lose { 2 } else { 1 });
+            if lose {
+                assert_eq!(redeems[0], redeems[1]);
+            }
+            assert_eq!(
+                harness.upstream_bodies.lock().unwrap().as_slice(),
+                &[normal()]
+            );
+        }
     }
 
     #[tokio::test]
