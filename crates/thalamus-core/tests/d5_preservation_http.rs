@@ -275,6 +275,26 @@ impl Harness {
         agents: &[&str],
         timeout: std::time::Duration,
     ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        self.send_options(body, agents, &["http-preservation-instance"], timeout)
+            .await
+    }
+
+    async fn send_with_instances(
+        &self,
+        body: &[u8],
+        instances: &[&str],
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        self.send_options(body, &[], instances, std::time::Duration::from_secs(5))
+            .await
+    }
+
+    async fn send_options(
+        &self,
+        body: &[u8],
+        agents: &[&str],
+        instances: &[&str],
+        timeout: std::time::Duration,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
         struct ConnectionTask(tokio::task::JoinHandle<Result<(), hyper::Error>>);
         impl Drop for ConnectionTask {
             fn drop(&mut self) {
@@ -299,8 +319,10 @@ impl Harness {
             .header("host", "localhost")
             .header("connection", "close")
             .header("x-claude-code-session-id", "http-preservation-session")
-            .header("x-ck-instance", "http-preservation-instance")
             .header("content-type", "application/json");
+        for instance in instances {
+            builder = builder.header("x-ck-instance", *instance);
+        }
         for agent in agents {
             builder = builder.header("x-claude-code-agent-id", *agent);
         }
@@ -1081,6 +1103,390 @@ mod carry_http {
             result.row_version = Some(7);
             result.send_permit = Some(permit);
             result
+        }
+    }
+
+    fn instance_cases() -> Vec<(&'static str, Vec<&'static str>)> {
+        vec![
+            ("wrapped", vec!["http-preservation-instance"]),
+            ("omitted", vec![]),
+            ("duplicate", vec!["same", "same"]),
+            ("ambiguous", vec!["first", "second"]),
+            ("invalid", vec!["not safe!"]),
+        ]
+    }
+
+    struct CorrelationObservation {
+        wire_message_count: usize,
+        instance_token: Option<String>,
+    }
+
+    struct InstanceObservedProjection {
+        seen: Arc<Mutex<Vec<CorrelationObservation>>>,
+        normal: NormalProjection,
+    }
+    #[async_trait::async_trait]
+    impl Transform for InstanceObservedProjection {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            self.seen.lock().unwrap().push(CorrelationObservation {
+                wire_message_count: input.wire_message_count,
+                instance_token: input.instance_token.clone(),
+            });
+            self.normal.apply(input).await
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_resolved_ordinary_finalizes_with_optional_instance_and_one_message() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (label, instances) in instance_cases() {
+            for single in [false, true] {
+                let (_directory, db) = database();
+                let mut value: serde_json::Value = serde_json::from_slice(&input()).unwrap();
+                if single {
+                    value["messages"] =
+                        serde_json::json!([{"role":"user","content":"first scoped turn"}]);
+                }
+                let body = serde_json::to_vec(&value).unwrap();
+                let peer = Arc::new(Peer {
+                    capacity_pause: Mutex::new(None),
+                    mode: Mode::Normal,
+                    expected_body: body.clone(),
+                    checks: AtomicUsize::new(0),
+                });
+                let runtime = Arc::new(D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client: Some(peer.clone()),
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                }));
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let pipeline = TransformPipeline::new(Box::new(InstanceObservedProjection {
+                    seen: Arc::clone(&seen),
+                    normal: NormalProjection(Default::default()),
+                }))
+                .with_d5(runtime);
+                let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+                let response = harness.send_with_instances(&body, &instances).await;
+                assert_eq!(response.0, StatusCode::CREATED, "{label}/single={single}");
+                assert_eq!(
+                    harness.upstream_bodies.lock().unwrap().as_slice(),
+                    std::slice::from_ref(&body)
+                );
+                assert_eq!(
+                    peer.checks.load(Ordering::SeqCst),
+                    1,
+                    "resolved {label}/single={single} must price actual bytes"
+                );
+                let observations = seen.lock().unwrap();
+                assert_eq!(observations.len(), 1);
+                assert_eq!(
+                    observations[0].wire_message_count,
+                    if single { 1 } else { 3 }
+                );
+                assert_eq!(
+                    observations[0].instance_token.as_deref(),
+                    if label == "wrapped" {
+                        Some("http-preservation-instance")
+                    } else {
+                        None
+                    }
+                );
+                assert!(matches!(
+                    thalamus_core::d5_authorization::authorization_attribution(
+                        &db,
+                        &p::SessionKey::new("http-successor").unwrap(),
+                        &p::AgentId::new("parent").unwrap()
+                    )
+                    .unwrap(),
+                    thalamus_core::d5_authorization::AuthorizationAttribution::Current(_)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_required_carry_and_capacity_do_not_depend_on_instance_correlation() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (label, instances) in instance_cases() {
+            for mode in [
+                Mode::Valid,
+                Mode::Missing,
+                Mode::Mismatch,
+                Mode::Unavailable,
+            ] {
+                let (_directory, db, key, proof) = seed();
+                let body = input();
+                let peer = Arc::new(Peer {
+                    capacity_pause: Mutex::new(None),
+                    mode,
+                    expected_body: output(&body).0,
+                    checks: AtomicUsize::new(0),
+                });
+                let runtime = Arc::new(D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client: Some(peer.clone()),
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                }));
+                let pipeline = TransformPipeline::new(Box::new(Projection {
+                    proof,
+                    mode,
+                    versions: Default::default(),
+                }))
+                .with_d5(runtime);
+                let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+                let before = store::load_attempt_by_key(&db, &key).unwrap();
+                let response = harness.send_with_instances(&body, &instances).await;
+                if matches!(mode, Mode::Valid) {
+                    assert_eq!(response.0, StatusCode::CREATED, "{label}");
+                    assert_eq!(peer.checks.load(Ordering::SeqCst), 1);
+                    assert_eq!(
+                        harness.upstream_bodies.lock().unwrap().as_slice(),
+                        &[output(&body).0]
+                    );
+                    assert!(store::load_accepted_carry(&db, &key).unwrap().is_some());
+                    assert!(matches!(
+                        thalamus_core::d5_authorization::authorization_attribution(
+                            &db,
+                            &p::SessionKey::new("http-successor").unwrap(),
+                            &p::AgentId::new("parent").unwrap()
+                        )
+                        .unwrap(),
+                        thalamus_core::d5_authorization::AuthorizationAttribution::Current(_)
+                    ));
+                } else {
+                    assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+                    assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+                    assert!(store::load_accepted_carry(&db, &key).unwrap().is_none());
+                    assert_eq!(store::load_attempt_by_key(&db, &key).unwrap(), before);
+                    assert_eq!(
+                        thalamus_core::d5_authorization::authorization_attribution(
+                            &db,
+                            &p::SessionKey::new("http-successor").unwrap(),
+                            &p::AgentId::new("parent").unwrap()
+                        )
+                        .unwrap(),
+                        thalamus_core::d5_authorization::AuthorizationAttribution::RetiredOrUnknown
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_no_client_and_failed_client_guards_ignore_instance_header_presence() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (label, instances) in instance_cases() {
+            for custody in [
+                "bound-owner",
+                "sealed-owner",
+                "incoming",
+                "broken-store",
+                "failed-client",
+            ] {
+                let (_directory, db, key) = match custody {
+                    "sealed-owner" | "incoming" => {
+                        let (directory, db, key, _) = seed();
+                        (directory, db, Some(key))
+                    }
+                    "bound-owner" => {
+                        let (directory, db) = database();
+                        let key = seed_bound_unknown(&db);
+                        (directory, db, Some(key))
+                    }
+                    _ => {
+                        let (directory, db) = database();
+                        (directory, db, None)
+                    }
+                };
+                let owner = if matches!(custody, "bound-owner" | "sealed-owner") {
+                    key.as_ref().unwrap().predecessor_key.to_string()
+                } else {
+                    "http-successor".to_owned()
+                };
+                let body = input();
+                let before = key
+                    .as_ref()
+                    .map(|key| store::load_attempt_by_key(&db, key).unwrap());
+                let peer = Arc::new(Peer {
+                    capacity_pause: Mutex::new(None),
+                    mode: Mode::Unavailable,
+                    expected_body: body.clone(),
+                    checks: AtomicUsize::new(0),
+                });
+                let runtime = Arc::new(D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client: if custody == "failed-client" {
+                        Some(peer.clone())
+                    } else {
+                        None
+                    },
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                }));
+                let pipeline = TransformPipeline::new(Box::new(OwnerProjection {
+                    owner,
+                    versions: Default::default(),
+                }))
+                .with_d5(runtime);
+                let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+                if custody == "broken-store" {
+                    db.shared_store()
+                        .with_conn_fenced(|conn| conn.execute_batch("DROP TABLE d5_attempts"))
+                        .unwrap();
+                }
+                let response = harness.send_with_instances(&body, &instances).await;
+                assert_eq!(
+                    response.0,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{label}/{custody}"
+                );
+                assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+                if let Some(key) = &key {
+                    assert_eq!(Some(store::load_attempt_by_key(&db, key).unwrap()), before);
+                    assert!(store::load_accepted_carry(&db, key).unwrap().is_none());
+                }
+                if custody != "broken-store" {
+                    assert_eq!(
+                        thalamus_core::d5_authorization::authorization_attribution(
+                            &db,
+                            &p::SessionKey::new("http-successor").unwrap(),
+                            &p::AgentId::new("parent").unwrap()
+                        )
+                        .unwrap(),
+                        thalamus_core::d5_authorization::AuthorizationAttribution::RetiredOrUnknown
+                    );
+                }
+                assert_eq!(
+                    peer.checks.load(Ordering::SeqCst),
+                    usize::from(custody == "failed-client")
+                );
+            }
+        }
+    }
+
+    struct FailedScopedTransform(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl Transform for FailedScopedTransform {
+        async fn apply(&self, input: &TransformInput) -> TransformResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut result = IdentityTransform.apply(input).await;
+            result.outcome = thalamus_core::TransformOutcome::Unavailable(
+                "declared MC transform failure".to_owned(),
+            );
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_optional_instance_never_converts_required_transform_failure_to_raw_send() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (_, instances) in instance_cases() {
+            for single in [false, true] {
+                let (_directory, db) = database();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let mut value: serde_json::Value = serde_json::from_slice(&input()).unwrap();
+                if single {
+                    value["messages"] =
+                        serde_json::json!([{"role":"user","content":"scoped first turn"}]);
+                }
+                let body = serde_json::to_vec(&value).unwrap();
+                let runtime = Arc::new(D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client: None,
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                }));
+                let pipeline =
+                    TransformPipeline::new(Box::new(FailedScopedTransform(Arc::clone(&calls))))
+                        .with_d5(runtime);
+                let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+                let response = harness.send_with_instances(&body, &instances).await;
+                assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_required_guidance_failure_is_not_unwrapped_raw_fallback() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (_, instances) in instance_cases() {
+            let harness = Harness::start(true, true).await;
+            let mut body: serde_json::Value = serde_json::from_slice(&input()).unwrap();
+            body["tools"] = serde_json::json!([{"name":"mcp__subc__magic-context_ctx_reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}]);
+            assert!(matches!(
+                thalamus_core::classify_ctx_reduce_tool(&body),
+                thalamus_core::ReduceToolSurface::Authorized(_)
+            ));
+            let response = harness
+                .send_with_instances(&serde_json::to_vec(&body).unwrap(), &instances)
+                .await;
+            assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(harness.transform_calls.load(Ordering::SeqCst), 0);
+            assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_instance_header_does_not_create_scope_for_title_or_liveness() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (_, instances) in instance_cases() {
+            let (_directory, db) = database();
+            let body=br#"{"model":"claude-sonnet-4","system":"title or liveness side request","tools":[],"messages":[{"role":"user","content":"title"}]}"#.to_vec();
+            let peer = Arc::new(Peer {
+                capacity_pause: Mutex::new(None),
+                mode: Mode::Normal,
+                expected_body: body.clone(),
+                checks: AtomicUsize::new(0),
+            });
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let runtime = Arc::new(D5Runtime::new(D5Config {
+                profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                store: Arc::clone(&db),
+                client: Some(peer.clone()),
+                durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+            }));
+            let pipeline = TransformPipeline::new(Box::new(InstanceObservedProjection {
+                seen: Arc::clone(&seen),
+                normal: NormalProjection(Default::default()),
+            }))
+            .with_d5(runtime);
+            let harness = Harness::start_inner(true, false, Some(pipeline)).await;
+            let response = harness.send_with_instances(&body, &instances).await;
+            assert_eq!(response.0, StatusCode::CREATED);
+            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(peer.checks.load(Ordering::SeqCst), 0);
+            assert_eq!(harness.upstream_bodies.lock().unwrap().as_slice(), &[body]);
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_missing_scope_on_multimessage_required_turn_refuses_without_instance() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (_, instances) in instance_cases() {
+            let harness = Harness::start(true, true).await;
+            let body=br#"{"model":"claude-sonnet-4","system":"no native project root","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"turn"}]}"#;
+            let response = harness.send_with_instances(body, &instances).await;
+            assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(harness.transform_calls.load(Ordering::SeqCst), 0);
+            assert!(harness.upstream_bodies.lock().unwrap().is_empty());
         }
     }
 
@@ -2012,6 +2418,78 @@ mod carry_http {
         );
         server.await.unwrap();
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn d5_optional_instance_preserves_final_none_to_custody_race_checks() {
+        if isolate_scenario("default") {
+            return;
+        }
+        for (label, instances) in instance_cases() {
+            for installed in [false, true] {
+                let (directory, db) = database();
+                let body = input();
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+                let (client, transform): (Option<Arc<dyn p::D5LineageClient>>, Box<dyn Transform>) =
+                    if installed {
+                        (
+                            Some(Arc::new(Peer {
+                                capacity_pause: Mutex::new(Some((entered_tx, resume_rx))),
+                                mode: Mode::Normal,
+                                expected_body: body.clone(),
+                                checks: AtomicUsize::new(0),
+                            })),
+                            Box::new(NormalProjection(Default::default())),
+                        )
+                    } else {
+                        (
+                            None,
+                            Box::new(NoClientBarrier {
+                                db: Arc::clone(&db),
+                                entered: Mutex::new(Some(entered_tx)),
+                                resume: Mutex::new(Some(resume_rx)),
+                                projection: NormalProjection(Default::default()),
+                            }),
+                        )
+                    };
+                let runtime = Arc::new(D5Runtime::new(D5Config {
+                    profile: p::ProfileId::new("claude-code-anthropic").unwrap(),
+                    store: Arc::clone(&db),
+                    client,
+                    durable_jobs: thalamus_core::proxy::default_durable_job_gate(),
+                }));
+                let harness = Harness::start_inner(
+                    true,
+                    false,
+                    Some(TransformPipeline::new(transform).with_d5(runtime)),
+                )
+                .await;
+                let mut response = Box::pin(harness.send_with_instances(&body, &instances));
+                tokio::select! { response=&mut response => panic!("{label}/installed={installed} completed before final decision barrier: {}",response.0), entered=entered_rx => entered.unwrap() }
+                let (_directory, _, key, _) = seed_database(false, (directory, Arc::clone(&db)));
+                let before = store::load_attempt_by_key(&db, &key).unwrap();
+                resume_tx.send(()).unwrap();
+                let response = response.await;
+                assert_eq!(
+                    response.0,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{label}/installed={installed}"
+                );
+                assert!(harness.upstream_bodies.lock().unwrap().is_empty());
+                assert_eq!(store::load_attempt_by_key(&db, &key).unwrap(), before);
+                assert!(store::load_accepted_carry(&db, &key).unwrap().is_none());
+                assert_eq!(
+                    thalamus_core::d5_authorization::authorization_attribution(
+                        &db,
+                        &p::SessionKey::new("http-successor").unwrap(),
+                        &p::AgentId::new("parent").unwrap()
+                    )
+                    .unwrap(),
+                    thalamus_core::d5_authorization::AuthorizationAttribution::RetiredOrUnknown
+                );
+            }
+        }
     }
 
     #[tokio::test]

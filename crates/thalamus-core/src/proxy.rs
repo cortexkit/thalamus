@@ -792,11 +792,7 @@ async fn forward(
     });
     // Opaque or malformed managed bodies cannot fall through merely because the
     // ordinary JSON view could not classify a hidden compaction instruction.
-    if state.transform_required
-        && is_messages_request
-        && exact_instance_token.is_some()
-        && messages_body.is_none()
-    {
+    if state.transform_required && is_messages_request && messages_body.is_none() {
         return Ok(d5_preservation_unavailable());
     }
     // An invalid native agent cannot be associated with parent custody. This
@@ -826,11 +822,10 @@ async fn forward(
         state.compaction_seen.fetch_add(1, Ordering::Relaxed);
         return Ok(d5_preservation_unavailable());
     }
-    // A wrapper token identifies traffic launched for context management. Requiring a
-    // valid session and at least two wire messages separates conversation turns from
-    // one-message title/liveness side requests without guessing from model names or text.
-    let is_managed_conversation_turn = exact_instance_token.is_some()
-        && request_identity.is_some()
+    // Multi-message turns on a configured context route need a native scope even
+    // without wrapper correlation. Unscoped one-message side requests remain separate;
+    // a one-message request that actually enters the scoped transform is finalized below.
+    let is_managed_conversation_turn = (state.transform_required || pipeline.is_some())
         && messages_body.as_ref().is_some_and(|body_json| {
             body_json
                 .get("messages")
@@ -839,13 +834,12 @@ async fn forward(
         })
         && !is_summary_request;
 
-    // A managed turn with no unambiguous native system scope cannot be routed safely.
-    // Forwarding it raw would also skip lineage resolution and instance-map publication,
-    // making the wrapper's session.resolve fail even though the turn reached the gateway.
+    // A required multi-message turn without a native scope cannot be routed safely.
+    // Optional instance correlation cannot turn missing scope into a raw-send permission.
     if is_managed_conversation_turn
         && request_identity
             .as_ref()
-            .is_some_and(|identity| identity.project_root.is_none())
+            .is_none_or(|identity| identity.project_root.is_none())
     {
         if request_identity
             .as_ref()
@@ -853,10 +847,15 @@ async fn forward(
         {
             state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
         }
+        let reason = if request_identity.is_none() {
+            "session scope missing or invalid"
+        } else {
+            "project scope missing or ambiguous"
+        };
         if let Ok(mut sink) = state.failure.lock() {
-            sink.fail("refused a managed turn: project scope missing or ambiguous".to_string());
+            sink.fail(format!("refused a managed turn: {reason}"));
         }
-        return Ok(transform_unavailable("project scope missing or ambiguous"));
+        return Ok(transform_unavailable(reason));
     }
 
     // A gateway asked to manage context, with nothing installed to do it, refuses the
@@ -1069,11 +1068,10 @@ async fn forward(
                     ReduceToolSurface::Authorized(name) => Some(name),
                     ReduceToolSurface::Absent | ReduceToolSurface::Unauthorized => None,
                 };
-                // Forward raw (no compaction) when the request is not a compaction
-                // candidate: a sub-request without a project_root (e.g. title-gen), or
-                // an `Untrusted` agent classification (a subagent-marked turn whose id
-                // we cannot trust — it must never key onto the parent lineage).
-                // Drift tripwire for a subagent outside the wrapper-managed refusal above:
+                // Unscoped side requests (for example, title generation) do not enter
+                // the conversation transform. Required multi-message scope failures
+                // and untrusted native agents have already been refused above.
+                // Drift tripwire for a subagent outside the required-turn refusal above:
                 // if its working directory could not be parsed, count the raw bypass so the
                 // miss remains observable (never a parent — see `subagent_parse_miss`).
                 if identity.project_root.is_none()
@@ -1082,8 +1080,9 @@ async fn forward(
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
                 }
                 // Tool presence is immutable wire evidence. If this request exposes the
-                // canonical tool but cannot carry usable full guidance, it must bypass
-                // the transform rather than report a contradictory inactive state.
+                // canonical tool but cannot carry usable full guidance, it cannot
+                // transform consistently. A required context route must refuse rather
+                // than silently send that conversational request raw.
                 let can_append_guidance = crate::guidance::has_appendable_system(&body_bytes);
                 let guidance = state.guidance.read().ok().and_then(|slot| slot.clone());
                 if let Some(provider) = guidance {
@@ -1116,6 +1115,15 @@ async fn forward(
                     &no_reduce_guidance
                 };
 
+                if state.transform_required
+                    && identity.project_root.is_some()
+                    && identity.agent.is_compactable()
+                    && !transform_surface_ready
+                {
+                    return Ok(transform_unavailable(
+                        "required transform guidance surface is unavailable",
+                    ));
+                }
                 if identity.project_root.is_some()
                     && identity.agent.is_compactable()
                     && transform_surface_ready
@@ -1313,7 +1321,9 @@ async fn forward(
     let mut normal_commit = None;
     let mut no_client_check = None;
     if let Some(runtime) = pipeline.as_ref().and_then(|pipeline| pipeline.d5_runtime()) {
-        if is_managed_conversation_turn || d5_send_scope.is_some() {
+        // An actual ordinary transform plan, not an optional wrapper token or
+        // message-count heuristic, creates the obligation to finalize this send.
+        if forward_plan.is_some() {
             let Some(key) = forward_plan
                 .as_ref()
                 .and_then(|plan| plan.resolved_scope_key.as_ref())
@@ -2673,7 +2683,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_reduce_tool_bypasses_transform_until_full_guidance_is_usable() {
+    fn advertised_reduce_tool_is_not_transform_ready_without_full_guidance() {
         let absent = GuidanceMaterial::none();
         let full = GuidanceMaterial {
             hash16: "0123456789abcdef".to_string(),
