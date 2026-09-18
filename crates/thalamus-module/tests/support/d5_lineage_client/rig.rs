@@ -5,6 +5,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "evidence.rs"]
+mod evidence;
+
 const PIN: &str = "d95a6d620d46e7f8905d47f31c937fa0705f500f";
 static BIN: OnceLock<PathBuf> = OnceLock::new();
 
@@ -66,16 +69,7 @@ pub struct Rig {
 impl Rig {
     pub async fn start() -> Self {
         let binary = daemon_binary();
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/cortexkit/thalamus/verification/d5-client-bg_6757e857")
-            .join(format!(
-                "rig-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+        let root = evidence::new_run("adapter");
         std::fs::create_dir_all(root.join("config/cortexkit")).unwrap();
         std::fs::create_dir_all(root.join("runtime")).unwrap();
         std::fs::write(

@@ -25,7 +25,71 @@ use subc_protocol::{manifest::*, BindIdentity};
 use thalamus_core::d5_protocol::*;
 
 const PEER: &str = "scripted-d5-peer";
-type Script = Arc<Mutex<VecDeque<(Value, HandlerOutcome)>>>;
+type Script = Arc<ScriptState>;
+#[derive(Default)]
+struct ScriptState {
+    queue: Mutex<VecDeque<(Value, HandlerOutcome)>>,
+    received: Mutex<Vec<Vec<u8>>>,
+    violations: Mutex<Vec<String>>,
+    hold: Mutex<Option<Arc<Hold>>>,
+}
+
+impl ScriptState {
+    fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, VecDeque<(Value, HandlerOutcome)>>> {
+        self.queue.lock()
+    }
+
+    fn assert_calls(&self, expected: &[Value]) {
+        let calls: Vec<Value> = self
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_slice(body).expect("received invalid application JSON"))
+            .collect();
+        assert_eq!(
+            calls, expected,
+            "every received application call must be accounted for"
+        );
+        let violations = self.violations.lock().unwrap();
+        assert!(violations.is_empty(), "script violations: {violations:?}");
+    }
+
+    fn violation(&self, message: String) -> HandlerOutcome {
+        self.violations.lock().unwrap().push(message.clone());
+        HandlerOutcome::Error {
+            code: "script_violation".into(),
+            message,
+        }
+    }
+}
+
+struct Hold {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    finished: tokio::sync::Semaphore,
+}
+
+impl Hold {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            finished: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    async fn wait(signal: &tokio::sync::Semaphore) {
+        tokio::time::timeout(Duration::from_secs(10), signal.acquire())
+            .await
+            .expect("peer barrier was not reached")
+            .unwrap()
+            .forget();
+    }
+}
+
 struct Peer {
     script: Script,
     binds: Arc<Mutex<Vec<Value>>>,
@@ -43,21 +107,33 @@ impl ModuleHandler for Peer {
         BindDecision::accept()
     }
     async fn handle(&self, _: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        let (expected, response) = self
-            .script
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected or duplicate application call");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap(),
-            expected,
-            "actual routed request changed identity or wire shape"
-        );
+        // Record before parsing or script lookup so an unexpected retry remains
+        // visible to the test even when the caller expects a transport error.
+        self.script.received.lock().unwrap().push(body.clone());
+        let step = self.script.lock().unwrap().pop_front();
+        let Some((expected, response)) = step else {
+            return self
+                .script
+                .violation("unexpected or duplicate application call".into());
+        };
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(actual) if actual == expected => {}
+            actual => {
+                return self
+                    .script
+                    .violation(format!("request mismatch: {actual:?}; expected {expected}"))
+            }
+        }
         if response == HandlerOutcome::Streamed {
-            // The request reached the peer, but the caller may cancel before a
-            // terminal reply. This deliberately leaves remote work ambiguous.
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let hold = self.script.hold.lock().unwrap().take();
+            let Some(hold) = hold else {
+                return self
+                    .script
+                    .violation("held response requires a barrier".into());
+            };
+            hold.entered.add_permits(1);
+            Hold::wait(&hold.release).await;
+            hold.finished.add_permits(1);
         }
         response
     }
@@ -127,16 +203,9 @@ async fn setup(
     Arc<Mutex<Vec<Value>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let script = Arc::new(Mutex::new(VecDeque::new()));
+    let script = Arc::new(ScriptState::default());
     let binds = Arc::new(Mutex::new(Vec::new()));
-    let peer = Peer {
-        script: script.clone(),
-        binds: binds.clone(),
-    };
-    let conn = rig.connection.clone();
-    let task = tokio::spawn(async move {
-        serve_with(&conn, manifest(), peer).await.unwrap();
-    });
+    let task = spawn_peer(rig, script.clone(), binds.clone());
     let mut probe = common::connect_consumer(&rig.connection).await;
     common::wait_for_catalog(&mut probe, PEER, Duration::from_secs(10)).await;
     let consumer = Arc::new(
@@ -162,7 +231,9 @@ async fn all_fourteen_operations_preserve_routed_wire_and_typed_negatives() {
     let (client, consumer, script, binds, task) = setup(&rig).await;
     let pairs = vectors::pairs();
     let mut operations = std::collections::BTreeSet::new();
+    let mut expected_calls = Vec::new();
     for (request, expected) in pairs {
+        expected_calls.push(request.clone());
         operations.insert(request["op"].as_str().unwrap().to_owned());
         script.lock().unwrap().push_back((
             request.clone(),
@@ -179,6 +250,7 @@ async fn all_fourteen_operations_preserve_routed_wire_and_typed_negatives() {
             "required operation omitted"
         );
     }
+    script.assert_calls(&expected_calls);
     assert_eq!(operations.len(), 14);
     {
         let binds = binds.lock().unwrap();
@@ -217,6 +289,17 @@ async fn wrong_malformed_empty_and_module_errors_never_become_success() {
         assert!(matches!(invoke(&client, request.clone()).await, Err(D5ClientError::Protocol(_))));
         assert!(script.lock().unwrap().is_empty());
     }
+    script.assert_calls(&vec![request.clone(); 5]);
+    consumer.close().await;
+    assert!(invoke(&client, request).await.is_err());
+    task.abort();
+}
+
+#[tokio::test]
+async fn module_unknown_channel_is_dispatched_exactly_once() {
+    let rig = rig::Rig::start().await;
+    let (client, consumer, script, _, task) = setup(&rig).await;
+    let request = json!({"op":"scope.open","P":"p","agent":"a"});
     script.lock().unwrap().push_back((
         request.clone(),
         HandlerOutcome::Error {
@@ -228,7 +311,15 @@ async fn wrong_malformed_empty_and_module_errors_never_become_success() {
         invoke(&client, request.clone()).await,
         Err(D5ClientError::Transport(_))
     ));
+    script.assert_calls(std::slice::from_ref(&request));
     assert!(script.lock().unwrap().is_empty());
+    let expected = vectors::pairs().remove(0).1;
+    script.lock().unwrap().push_back((
+        request.clone(),
+        HandlerOutcome::Response(serde_json::to_vec(&expected).unwrap()),
+    ));
+    assert_eq!(invoke(&client, request.clone()).await.unwrap(), expected);
+    script.assert_calls(&[request.clone(), request.clone()]);
     consumer.close().await;
     assert!(invoke(&client, request).await.is_err());
     task.abort();
@@ -272,29 +363,46 @@ async fn cancelled_prepare_recovers_with_original_ticket_and_no_automatic_replay
         .unwrap()
         .0
         .clone();
+    let hold = Hold::new();
+    *script.hold.lock().unwrap() = Some(hold.clone());
     script
         .lock()
         .unwrap()
         .push_back((prepare.clone(), HandlerOutcome::Streamed));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), invoke(&client, prepare.clone()))
-            .await
-            .is_err()
-    );
-    assert!(
-        script.lock().unwrap().is_empty(),
-        "prepare must reach the peer before cancellation"
-    );
+    {
+        let pending = invoke(&client, prepare.clone());
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("prepare completed before receipt barrier: {result:?}"),
+            () = Hold::wait(&hold.entered) => {}
+        }
+        script.assert_calls(std::slice::from_ref(&prepare));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("held prepare completed without release: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        // Dropping the polled future cancels locally only after confirmed receipt.
+    }
     let (resolve, expected) = pairs.iter().find(|(r, _)| r["op"] == "resolve").unwrap();
-    assert_eq!(resolve["admission_ticket"], prepare["admission_ticket"]);
-    assert_eq!(resolve["attempt_id"], prepare["attempt_id"]);
-    assert_eq!(resolve["F"], prepare["F"]);
+    for field in [
+        "P",
+        "agent",
+        "incarnation",
+        "admission_ticket",
+        "attempt_id",
+        "F",
+    ] {
+        assert_eq!(resolve[field], prepare[field], "recovery changed {field}");
+    }
     script.lock().unwrap().push_back((
         resolve.clone(),
         HandlerOutcome::Response(serde_json::to_vec(expected).unwrap()),
     ));
     assert_eq!(invoke(&client, resolve.clone()).await.unwrap(), *expected);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    hold.release.add_permits(1);
+    Hold::wait(&hold.finished).await;
+    script.assert_calls(&[prepare, resolve.clone()]);
     assert!(script.lock().unwrap().is_empty());
     consumer.close().await;
     task.abort();
@@ -309,18 +417,15 @@ async fn lost_response_remains_transport_error_and_capacity_cas_identity_is_unch
         .iter()
         .find(|(r, _)| r["op"] == "capacity.begin")
         .unwrap();
+    let hold = Hold::new();
+    *script.hold.lock().unwrap() = Some(hold.clone());
     script
         .lock()
         .unwrap()
         .push_back((request.clone(), HandlerOutcome::Streamed));
     let close = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !script.lock().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        Hold::wait(&hold.entered).await;
+        script.assert_calls(std::slice::from_ref(request));
         consumer.close().await;
     };
     let (result, ()) = tokio::join!(invoke(&client, request.clone()), close);
@@ -328,6 +433,8 @@ async fn lost_response_remains_transport_error_and_capacity_cas_identity_is_unch
         matches!(result, Err(D5ClientError::Transport(_))),
         "lost reply classification: {result:?}"
     );
+    hold.release.add_permits(1);
+    Hold::wait(&hold.finished).await;
     let replacement = Arc::new(
         SubcConsumer::connect(&rig.connection, ConsumerOptions::default())
             .await
@@ -351,6 +458,7 @@ async fn lost_response_remains_transport_error_and_capacity_cas_identity_is_unch
         *expected
     );
     assert!(script.lock().unwrap().is_empty());
+    script.assert_calls(&[request.clone(), request.clone()]);
     replacement.close().await;
     task.abort();
 }
@@ -407,6 +515,123 @@ async fn refused_route_does_not_dispatch_or_invent_a_negative_proof() {
     ));
     assert!(script.lock().unwrap().is_empty());
     assert_eq!(binds.lock().unwrap().len(), 1);
+    consumer.close().await;
+    task.abort();
+}
+
+fn spawn_peer(
+    rig: &rig::Rig,
+    script: Script,
+    binds: Arc<Mutex<Vec<Value>>>,
+) -> tokio::task::JoinHandle<()> {
+    let peer = Peer { script, binds };
+    let conn = rig.connection.clone();
+    tokio::spawn(async move {
+        serve_with(&conn, manifest(), peer).await.unwrap();
+    })
+}
+
+#[tokio::test]
+async fn same_adapter_recovers_route_after_actual_peer_disconnect_and_restart() {
+    let rig = rig::Rig::start().await;
+    let (client, consumer, script, binds, task) = setup(&rig).await;
+    let (request, expected) = vectors::pairs().remove(0);
+    script.lock().unwrap().push_back((
+        request.clone(),
+        HandlerOutcome::Response(serde_json::to_vec(&expected).unwrap()),
+    ));
+    assert_eq!(invoke(&client, request.clone()).await.unwrap(), expected);
+    let consumer_epoch = consumer.current_epoch();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let mut probe = common::connect_consumer(&rig.connection).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for corr in 100.. {
+            if !common::catalog_list(&mut probe, corr)
+                .await
+                .iter()
+                .any(|m| m["module_id"] == PEER)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer socket must disconnect, not just its handler task");
+    let task = spawn_peer(&rig, script.clone(), binds.clone());
+    common::wait_for_catalog(&mut probe, PEER, Duration::from_secs(10)).await;
+    script.lock().unwrap().push_back((
+        request.clone(),
+        HandlerOutcome::Response(serde_json::to_vec(&expected).unwrap()),
+    ));
+    assert_eq!(invoke(&client, request.clone()).await.unwrap(), expected);
+    assert_eq!(
+        consumer.current_epoch(),
+        consumer_epoch,
+        "same consumer connection must recover the peer route"
+    );
+    script.assert_calls(&[request.clone(), request]);
+    assert_eq!(
+        binds.lock().unwrap().len(),
+        2,
+        "restarted peer requires a fresh bind"
+    );
+    consumer.close().await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn sealed_prepare_and_original_ticket_resolve_preserve_positive_receipt() {
+    let rig = rig::Rig::start().await;
+    let (client, consumer, script, _, task) = setup(&rig).await;
+    // Independently authored JSON pins transport values, not a claim that an MC
+    // estimator or seal verifier approved this synthetic receipt.
+    let receipt: Value = serde_json::from_str(include_str!(
+        "support/d5_lineage_client/sealed_receipt.json"
+    ))
+    .unwrap();
+    let pairs = vectors::pairs();
+    let prepare = pairs
+        .iter()
+        .find(|(r, _)| r["op"] == "prepare" && r["source_segment"]["kind"] == "ref")
+        .unwrap()
+        .0
+        .clone();
+    let resolve = pairs
+        .iter()
+        .find(|(r, _)| r["op"] == "resolve")
+        .unwrap()
+        .0
+        .clone();
+    for request in [&prepare, &resolve] {
+        assert_eq!(request["P"], receipt["predecessor_key"]);
+        for field in [
+            "agent",
+            "incarnation",
+            "attempt_id",
+            "F",
+            "admission_ticket",
+        ] {
+            assert_eq!(
+                request[field], receipt[field],
+                "positive recovery changed {field}"
+            );
+        }
+    }
+    let outcome = json!({"kind":"SEALED","receipt":receipt});
+    let fence = json!({"kind":"SEALED","receipt_id":"0f5c2d7e-1234-4abc-8def-0123456789ab"});
+    let prepared = json!({"prepare":{"result":{"attempt_outcome":outcome,"p_fence":fence,"fence_generation":1}}});
+    let resolved = json!({"resolve":{"result":{"kind":"RESOLVED","attempt_outcome":outcome,"p_fence":fence,"fence_generation":1,"resolve_generation":0}}});
+    for (request, expected) in [(&prepare, prepared), (&resolve, resolved)] {
+        script.lock().unwrap().push_back((
+            request.clone(),
+            HandlerOutcome::Response(serde_json::to_vec(&expected).unwrap()),
+        ));
+        assert_eq!(invoke(&client, request.clone()).await.unwrap(), expected);
+    }
+    script.assert_calls(&[prepare, resolve]);
+    assert!(script.lock().unwrap().is_empty());
     consumer.close().await;
     task.abort();
 }

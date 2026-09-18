@@ -20,6 +20,8 @@
 //! and binds loopback ports.
 
 mod common;
+#[path = "support/d5_lineage_client/evidence.rs"]
+mod evidence;
 #[path = "support/d5_lineage_client/ordinary_peer.rs"]
 mod ordinary_peer;
 
@@ -236,9 +238,7 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
     let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
     assert!(thalamus_module.exists());
 
-    let rig = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join(".local/share/cortexkit/thalamus/verification/d5-client-bg_6757e857")
-        .join(unique_temp_dir("thalamus-real-daemon").file_name().unwrap());
+    let rig = evidence::new_run("http");
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
