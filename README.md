@@ -67,21 +67,25 @@ auth passed through untouched, SSE streamed intact.)
 
 ## Development
 
-```
-cargo test                 # unit tests + hermetic byte-honest relay proof
-cargo clippy --all-targets
-```
-
-The end-to-end gate (a real `ck-subc` supervising the module, real HTTP traffic
-relayed through it) is `#[ignore]` by default because it builds the sibling `ck-subc`
-and binds loopback ports:
+Before implementing a contribution, open an issue and obtain an explicit
+maintainer go-ahead. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```
-cargo test -p thalamus-module --test real_daemon_e2e -- --ignored --nocapture
+cargo test --locked --workspace --lib --bins
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+The daemon integration tests build a real `ck-subc` and bind loopback ports.
+Set `THALAMUS_SUBCONSCIOUS_ROOT` to a clean, isolated subconscious checkout at the
+exact revision pinned in `Cargo.toml`. Then run the integration gate with
+[cargo-nextest](https://nexte.st/), including the ignored daemon tests:
+
+```
+cargo nextest run --locked --workspace -E 'kind(test)' --run-ignored=all
 ```
 
 It is hermetic: a loopback mock stands in for `api.anthropic.com` (no network, no
 TLS, no real Claude Code). The live real-CC drive is verified separately.
 
-Sibling checkouts expected next to this repo: `../subconscious` (`subc-protocol`,
-`subc-transport`, `ck-subc`), `../magic-context`, and `../broca`.
+Library dependencies resolve through the committed `Cargo.lock`. A floating
+sibling checkout is not a substitute for the pinned daemon fixture above.
