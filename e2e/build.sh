@@ -28,8 +28,26 @@ if [ "$rev" != "$local_head" ]; then
   echo "      anything unpushed is not in this image"
 fi
 
+# The image clones private sibling repositories, so it needs a credential. The operator
+# supplies it; this script will not mint one.
+#
+# `gh auth token` prints the caller's ambient credential to stdout, and under governance
+# that credential is the operator's own. A verb whose OUTPUT is the token cannot be
+# governed by who is acting, because there is no acting-as for a string that is the
+# actor -- so the credential shim declines it, and that refusal is correct rather than a
+# gap to work around. A script helping itself to a token is not the same act as a person
+# handing one to a script they are running, even when the bytes are identical.
+#
+# No fallback: if the variable is absent the build stops. Falling back to minting would
+# restore exactly the path above, and would do it silently on the machines where it
+# still worked.
+if [ -z "${E2E_GH_TOKEN:-}" ]; then
+  echo "REFUSED: E2E_GH_TOKEN is not set, and this build clones private sibling repos."
+  echo "         Set it in your own shell first:  export E2E_GH_TOKEN=\"\$(gh auth token)\""
+  exit 2
+fi
 token="$(mktemp)"; trap 'rm -f "$token"' EXIT
-gh auth token > "$token"; chmod 600 "$token"
+printf '%s' "$E2E_GH_TOKEN" > "$token"; chmod 600 "$token"
 
 # Peer revisions default to their own master. Pin one through the environment to drive
 # against an exact peer commit -- a joint drill wants the revision the peer named, not
