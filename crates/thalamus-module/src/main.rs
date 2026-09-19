@@ -230,15 +230,20 @@ mod logs_dir_tests {
     fn call_site_targets_render_as_filterable_logger_names() {
         let dir = std::env::temp_dir().join(format!("thalamus-log-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut config = cortexkit_log::Config::in_dir("thalamus", &dir);
-        config.spec = Some("debug".to_string());
-        let handle = cortexkit_log::init(config).expect("install the fleet logger");
+        // No `spec`, so this runs the filter an unconfigured gateway actually gets. The
+        // supervising daemon here injects no CK_LOG, so the crate's default root decides
+        // what is emitted, and the healthy attach line is an `info` that exists to make
+        // silence meaningful -- under a stricter default it would vanish and take its own
+        // evidence with it. Forcing a level here would prove the names and hide that.
+        let handle = cortexkit_log::init(cortexkit_log::Config::in_dir("thalamus", &dir))
+            .expect("install the fleet logger");
 
         tracing::info!(target: "attach", "probe");
         tracing::warn!(target: "guidance", "probe");
         tracing::info!(target: "transform", "probe");
-        tracing::debug!(target: "reduce", "probe");
+        tracing::warn!(target: "reduce", "probe");
         tracing::error!("probe");
+        tracing::debug!(target: "reduce", "below the default threshold");
         drop(handle);
 
         let segment = std::fs::read_dir(&dir)
@@ -264,6 +269,13 @@ mod logs_dir_tests {
         assert!(
             rendered.contains("thalamus:"),
             "an untargeted site must fall back to the bare module id; got:\n{rendered}"
+        );
+        // The two per-attempt reduce records were env-gated off before this crate existed.
+        // They stay off under the default filter, so adopting the crate did not quietly
+        // turn a pair of debug records into ordinary output on every delivery.
+        assert!(
+            !rendered.contains("below the default threshold"),
+            "a debug record must stay below the default root level; got:\n{rendered}"
         );
     }
 }
