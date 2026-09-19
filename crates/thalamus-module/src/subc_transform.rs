@@ -3230,7 +3230,13 @@ mod tests {
             TransformOutcome::Unavailable(reason)
                 if reason.contains("row-version admission")
         ));
-        assert!(started.elapsed() < Duration::from_millis(250));
+        // The permit above is held for the whole test, so an admission wait that ignored
+        // its budget would never return at all. What this bound actually separates is the
+        // 15ms budget being honoured from one of the real tiers being used instead -- 120s
+        // ordinary, 1500s emergency. Those candidates are four orders of magnitude apart,
+        // so the bound only has to sit between them, and a bound close to either end buys
+        // no discrimination while inheriting every scheduler delay on a shared host.
+        assert!(started.elapsed() < Duration::from_secs(5));
         let snapshot = commands.snapshot(now_ms()).unwrap();
         assert_eq!(snapshot.retry_pending.count, 1);
         assert_eq!(snapshot.bound_waiting_current.count, 0);

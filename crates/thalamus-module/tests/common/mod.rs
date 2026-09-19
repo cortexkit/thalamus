@@ -155,10 +155,27 @@ pub async fn wait_for_catalog(stream: &mut TcpStream, module_id: &str, wait: Dur
         if modules.iter().any(|m| m["module_id"] == module_id) {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "module {module_id} did not appear in catalog within {wait:?}"
-        );
+        if Instant::now() >= deadline {
+            // Name what the catalog DID hold. A bare timeout cannot distinguish a daemon
+            // that never spawned the module, a module that crashed on startup, and a host
+            // too loaded to get there in time -- and those want different responses. The
+            // observed list separates the first two from the third for free, because an
+            // empty catalog and a catalog holding everything else are different failures.
+            let seen: Vec<String> = modules
+                .iter()
+                .filter_map(|m| m["module_id"].as_str().map(str::to_owned))
+                .collect();
+            panic!(
+                "module {module_id} did not appear in catalog within {wait:?}; \
+                 catalog held {} module(s): {}",
+                seen.len(),
+                if seen.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    seen.join(", ")
+                }
+            );
+        }
         corr += 1;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
