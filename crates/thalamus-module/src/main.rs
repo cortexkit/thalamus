@@ -1083,10 +1083,24 @@ where
                         })?;
                 }
                 status.set_attach_epoch_check(attach.clone());
-                if let AttachCheck::ValueSkew(diffs) = &attach {
-                    eprintln!(
+                // Print a line for every attach-epoch result, including a clean match, so
+                // that empty captured output means the check did not run rather than the
+                // check agreeing. Printing only on a mismatch collapses those two into the
+                // same silence, and a reader cannot separate them without another source.
+                // `Structural` cannot reach this point: install_pipeline records it as a
+                // failure and returns. `Unreachable` has already printed there.
+                match &attach {
+                    AttachCheck::ValueSkew(diffs) => eprintln!(
                         "thalamus attach epoch value-skew (transform ENABLED, rebuild due): {diffs}"
-                    );
+                    ),
+                    AttachCheck::Ok => eprintln!(
+                        "thalamus attach epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
+                        subc_transform::PROFILE_EPOCH,
+                        subc_transform::EXPECTED_TAGGER_EPOCH,
+                        subc_transform::MEMORY_RENDER_EPOCH,
+                        subc_transform::COMPARTMENT_RENDER_EPOCH,
+                    ),
+                    AttachCheck::Unreachable(_) | AttachCheck::Structural(_) => {}
                 }
                 if let Ok(mut slot) = status.transform_stats.lock() {
                     *slot = Some(pipeline.stats());
