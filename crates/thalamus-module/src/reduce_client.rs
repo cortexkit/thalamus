@@ -26,12 +26,6 @@ const REDUCE_QUEUE_CAPACITY: usize = 1024;
 const MAX_ATTEMPTS: usize = 10;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const METHOD: &str = "agent_drops.append";
-/// Set to report each exhausted attempt with the elapsed time when it failed.
-///
-/// The budget is a claim about how long delivery keeps trying, and the only visible
-/// evidence is one line saying it gave up: an attempt that consumes more than its share,
-/// or a loop that stops early, produces the same line as one that ran the whole budget.
-const TRACE_ENV: &str = "AIPROXY_TRACE_REDUCE_ATTEMPTS";
 
 struct Work {
     conversation_key: String,
@@ -123,8 +117,9 @@ where
                 }
                 Err(error) => {
                     stats.record_enqueue_failure(1);
-                    eprintln!(
-                        "thalamus ctx_reduce enqueue failed (session={}, tool_use_id={tool_use_id}): {error}",
+                    tracing::warn!(
+                        target: "reduce",
+                        "enqueue failed (session={}, tool_use_id={tool_use_id}): {error}",
                         work.conversation_key
                     );
                 }
@@ -159,13 +154,14 @@ fn enqueue_request_body(
 /// work and nearly the same message, but they mean opposite things about the budget: one
 /// says the outage outlasted it, the other says it never applied.
 fn trace_giving_up(attempt: usize, error: &impl fmt::Display, started: Instant, why: &str) {
-    if std::env::var(TRACE_ENV).is_ok() {
-        eprintln!(
-            "thalamus ctx_reduce gave up after attempt {} at {}ms ({why}): {error}",
-            attempt + 1,
-            started.elapsed().as_millis()
-        );
-    }
+    // Error, not debug: the other two records here describe an attempt inside a budget
+    // that still has room, and this one describes work that has been discarded.
+    tracing::error!(
+        target: "reduce",
+        "gave up after attempt {} at {}ms ({why}): {error}",
+        attempt + 1,
+        started.elapsed().as_millis()
+    );
 }
 
 /// Records a delivery that succeeded, named by the same id the model's call carried.
@@ -190,22 +186,20 @@ fn delivered_line(
 }
 
 fn trace_delivered(conversation_key: &str, tool_use_id: &str, queued: u64, duplicate: bool) {
-    if std::env::var(TRACE_ENV).is_ok() {
-        eprintln!(
-            "{}",
-            delivered_line(conversation_key, tool_use_id, queued, duplicate)
-        );
-    }
+    tracing::debug!(
+        target: "reduce",
+        "{}",
+        delivered_line(conversation_key, tool_use_id, queued, duplicate)
+    );
 }
 
 fn trace_attempt(attempt: usize, error: &impl fmt::Display, started: Instant) -> bool {
-    if std::env::var(TRACE_ENV).is_ok() {
-        eprintln!(
-            "thalamus ctx_reduce attempt {} failed at {}ms: {error}",
-            attempt + 1,
-            started.elapsed().as_millis()
-        );
-    }
+    tracing::debug!(
+        target: "reduce",
+        "attempt {} failed at {}ms: {error}",
+        attempt + 1,
+        started.elapsed().as_millis()
+    );
     true
 }
 

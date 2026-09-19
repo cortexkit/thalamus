@@ -199,8 +199,9 @@ impl GuidanceCache {
             return FetchOutcome::DefinitiveNone;
         }
         let head: String = String::from_utf8_lossy(&resp).chars().take(240).collect();
-        eprintln!(
-            "thalamus guidance freeze: guidance.get response unusable (treating as TRANSIENT, will retry next turn); raw head: {head}"
+        tracing::warn!(
+            target: "guidance",
+            "freeze deferred, response unusable, retrying next turn; raw head: {head}"
         );
         FetchOutcome::Transient
     }
@@ -231,8 +232,9 @@ impl GuidanceCache {
                 // module error) instead of swallowing it — the exact code names the
                 // failure. This whole `None` path is TRANSIENT (see `fetch`): the session
                 // is left unfrozen and retried, never frozen lifetime-none on a hiccup.
-                eprintln!(
-                    "thalamus guidance.get call failed (variant={variant}, session={session_id}, root={}): {e}",
+                tracing::warn!(
+                    target: "guidance",
+                    "guidance.get call failed (variant={variant}, session={session_id}, root={}): {e}",
                     self.bind_root
                 );
                 None

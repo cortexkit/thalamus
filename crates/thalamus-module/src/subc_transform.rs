@@ -1546,7 +1546,7 @@ impl Transform for SubcTransform {
                 // retirement, and exists so a refusal is visible here instead of only in
                 // the far side's own records.
                 if let Some(disposition) = resp.lineage_descent_disposition.as_deref() {
-                    eprintln!("thalamus: lineage descent {consumed} finished as {disposition}");
+                    tracing::info!(target: "transform", "lineage descent {consumed} finished as {disposition}");
                 }
                 let acknowledged = if let Some(runtime) = &input.d5_runtime {
                     let edges = Arc::clone(edges);
@@ -1572,7 +1572,7 @@ impl Transform for SubcTransform {
                     // The run stays outstanding and composes again next pass. The far side
                     // recognises a repeat and answers without copying twice, so the cost is
                     // one redundant round trip rather than duplicated work.
-                    eprintln!("thalamus: retiring a lineage descent failed: {error:?}");
+                    tracing::warn!(target: "transform", "retiring a lineage descent failed: {error:?}");
                 }
             }
 

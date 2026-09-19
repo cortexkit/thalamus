@@ -38,7 +38,7 @@ use std::{
     error::Error,
     ffi::OsString,
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -140,7 +140,132 @@ async fn main() -> Result<(), ModuleError> {
         return Ok(());
     }
     let config = ModuleConfig::from_env()?;
+    // Held for the whole process: dropping this handle stops the segment writer while the
+    // gateway keeps serving, which produces an empty log file rather than an error -- and
+    // an empty segment reads as a quiet gateway rather than a stopped writer.
+    let _log = install_logger(&config);
     run(config).await
+}
+
+/// Install the fleet logger, or carry on without it.
+///
+/// A gateway that cannot write its diagnostics is still a gateway; refusing to boot over
+/// a log directory would turn a reporting problem into an outage. The failure is written
+/// to stderr because at that moment stderr is all there is.
+fn install_logger(config: &ModuleConfig) -> Option<cortexkit_log::Handle> {
+    match cortexkit_log::init(cortexkit_log::Config::in_dir(
+        &config.module_id,
+        logs_dir_for(&config.state_dir),
+    )) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            eprintln!("thalamus could not install the fleet logger: {error}");
+            None
+        }
+    }
+}
+
+/// Where this instance's log segments belong, derived from its state directory.
+///
+/// The fleet shape is `<module data dir>/logs/`, and `state_dir` is `<module data
+/// dir>/aiproxy-state` by default, so its parent is that directory. Deriving from the
+/// state directory rather than resolving the data home again is what keeps an isolated
+/// instance isolated: a test rig or container that redirects `AIPROXY_STATE_DIR` gets
+/// its logs beside its own state, instead of appending to the segment an operator's
+/// supervised gateway is writing.
+fn logs_dir_for(state_dir: &Path) -> PathBuf {
+    match state_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("logs"),
+        _ => state_dir.join("logs"),
+    }
+}
+
+#[cfg(test)]
+mod logs_dir_tests {
+    use super::*;
+
+    /// Segments follow the state directory, so redirecting one redirects both.
+    ///
+    /// The alternative -- resolving the data home again here -- reads as equivalent and
+    /// is not: an instance that redirects its state to stay out of an operator's data
+    /// would keep appending to the operator's segment, because the second resolver never
+    /// hears about the redirection. That is one writer too many on a file someone counts
+    /// lines in, and nothing about it looks wrong from either side.
+    #[test]
+    fn segments_follow_a_redirected_state_directory() {
+        let redirected = PathBuf::from("/tmp/rig-7/state/aiproxy-state");
+        assert_eq!(
+            logs_dir_for(&redirected),
+            PathBuf::from("/tmp/rig-7/state/logs"),
+            "a redirected instance must keep its segments beside its own state"
+        );
+
+        let fleet = PathBuf::from("/home/u/.local/share/cortexkit/thalamus/aiproxy-state");
+        assert_eq!(
+            logs_dir_for(&fleet),
+            PathBuf::from("/home/u/.local/share/cortexkit/thalamus/logs"),
+            "the supervised shape is <module data dir>/logs"
+        );
+
+        // A parentless path has nowhere above it to put the directory; the segment still
+        // needs somewhere to go, and below is the only direction left.
+        assert_eq!(
+            logs_dir_for(Path::new("state")),
+            PathBuf::from("state/logs"),
+            "a relative leaf still resolves to a writable directory"
+        );
+    }
+
+    /// The target on each call site becomes the logger name an operator filters on.
+    ///
+    /// `CK_LOG` selects by logger name, so a target that does not render as
+    /// `thalamus.<component>` silently excludes those lines from the filter meant to
+    /// select them, and nothing fails: a line that is never emitted looks exactly like a
+    /// component that had nothing to say. The target strings are opaque to the compiler,
+    /// so this reads them back out of a real segment rather than trusting them.
+    ///
+    /// Installs the process-global subscriber, so it must remain the only test in this
+    /// binary that does.
+    #[test]
+    fn call_site_targets_render_as_filterable_logger_names() {
+        let dir = std::env::temp_dir().join(format!("thalamus-log-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = cortexkit_log::Config::in_dir("thalamus", &dir);
+        config.spec = Some("debug".to_string());
+        let handle = cortexkit_log::init(config).expect("install the fleet logger");
+
+        tracing::info!(target: "attach", "probe");
+        tracing::warn!(target: "guidance", "probe");
+        tracing::info!(target: "transform", "probe");
+        tracing::debug!(target: "reduce", "probe");
+        tracing::error!("probe");
+        drop(handle);
+
+        let segment = std::fs::read_dir(&dir)
+            .expect("the segment directory must exist")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+            .expect("a segment must have been created");
+        let rendered = std::fs::read_to_string(&segment).expect("read the segment");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for logger in [
+            "thalamus.attach",
+            "thalamus.guidance",
+            "thalamus.transform",
+            "thalamus.reduce",
+        ] {
+            assert!(
+                rendered.contains(&format!("{logger}:")),
+                "{logger} must render as a logger name so CK_LOG can select it; got:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered.contains("thalamus:"),
+            "an untargeted site must fall back to the bare module id; got:\n{rendered}"
+        );
+    }
 }
 
 /// What this binary is and how it is meant to be started. Deliberately says that the
@@ -402,7 +527,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
             // The accept loop only returns on a fatal listener error.
-            eprintln!("thalamus listener stopped: {e}");
+            tracing::error!("listener stopped: {e}");
         }
     });
 
@@ -1083,18 +1208,22 @@ where
                         })?;
                 }
                 status.set_attach_epoch_check(attach.clone());
-                // Print a line for every attach-epoch result, including a clean match, so
-                // that empty captured output means the check did not run rather than the
-                // check agreeing. Printing only on a mismatch collapses those two into the
-                // same silence, and a reader cannot separate them without another source.
+                // Record every attach-epoch result, including a clean match, so that empty
+                // output means the check did not run rather than the check agreeing.
+                // Recording only a mismatch collapses those two into the same silence, and
+                // a reader cannot separate them without another source. The healthy line is
+                // `info` for that reason: at `warn` it would not be written, and its absence
+                // is exactly what it exists to make meaningful.
                 // `Structural` cannot reach this point: install_pipeline records it as a
-                // failure and returns. `Unreachable` has already printed there.
+                // failure and returns. `Unreachable` has already reported there.
                 match &attach {
-                    AttachCheck::ValueSkew(diffs) => eprintln!(
-                        "thalamus attach epoch value-skew (transform ENABLED, rebuild due): {diffs}"
+                    AttachCheck::ValueSkew(diffs) => tracing::warn!(
+                        target: "attach",
+                        "epoch value-skew (transform ENABLED, rebuild due): {diffs}"
                     ),
-                    AttachCheck::Ok => eprintln!(
-                        "thalamus attach epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
+                    AttachCheck::Ok => tracing::info!(
+                        target: "attach",
+                        "epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
                         subc_transform::PROFILE_EPOCH,
                         subc_transform::EXPECTED_TAGGER_EPOCH,
                         subc_transform::MEMORY_RENDER_EPOCH,
@@ -1367,8 +1496,9 @@ async fn install_pipeline(
         // transform); if magic-context never comes up the transform's own calls degrade
         // to raw, and if it comes up incompatible `validate_rewritten` fences bad wire.
         AttachCheck::Unreachable(reason) => {
-            eprintln!(
-                "thalamus attach status unreachable at boot (transform ENABLED, status belt unavailable): {reason}"
+            tracing::info!(
+                target: "attach",
+                "status unreachable at boot (transform ENABLED, status belt unavailable): {reason}"
             );
         }
         AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
@@ -1398,8 +1528,9 @@ async fn install_pipeline(
     let guidance = match run_guidance_smoke(&guidance_cache).await {
         GuidanceSmoke::Pass => Some(Arc::clone(&guidance_cache)),
         GuidanceSmoke::Fail(reason) => {
-            eprintln!(
-                "thalamus guidance smoke FAILED (guidance append OFF, value leg intact): {reason}"
+            tracing::warn!(
+                target: "guidance",
+                "smoke FAILED (guidance append OFF, value leg intact): {reason}"
             );
             None
         }
@@ -1423,8 +1554,9 @@ async fn install_pipeline(
     let descent_edges = match DescentEdgeStore::from_shared(mids.shared_store()) {
         Ok(edges) => Some(Arc::new(edges)),
         Err(error) => {
-            eprintln!(
-                "thalamus descent edge store unavailable (lineage descent OFF, value leg intact): {error:?}"
+            tracing::warn!(
+                target: "transform",
+                "descent edge store unavailable (lineage descent OFF, value leg intact): {error:?}"
             );
             None
         }

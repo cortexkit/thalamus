@@ -78,6 +78,17 @@ cortexkit-store = { git = "https://github.com/cortexkit/commons.git", rev = "43c
 cortexkit-store-types = { git = "https://github.com/cortexkit/commons.git", rev = "43ca3541ca0969e2e1eff46c46876158911a95a6" }
 cortexkit-lease = { git = "https://github.com/cortexkit/commons.git", rev = "43ca3541ca0969e2e1eff46c46876158911a95a6" }
 
+# Fleet log format, pinned separately from the storage group above. `default-features
+# = false` drops the crate's optional `cortexkit-store-types` path dependency, which
+# would otherwise arrive from a newer commons revision than the storage group's and
+# put two copies of `StorageDescriptor` in the graph -- the type this module decodes
+# from the daemon's HELLO_ACK to open its leased store. Dropping it costs one helper
+# for deriving a data directory, which this module already resolves for itself.
+cortexkit-log = { git = "https://github.com/cortexkit/commons.git", rev = "b13e7fcee60b42accc256e9c05284ad044b9f8f6", default-features = false }
+# The emission API. cortexkit-log installs the subscriber; call sites use `tracing`
+# directly, so it is a direct dependency here rather than a re-export.
+tracing = "0.1"
+
 # Message-identity hashing and the SQLite backend cortexkit-store uses (bundled,
 # version-aligned with commons).
 sha2 = "0.10"
