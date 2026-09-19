@@ -835,6 +835,13 @@ impl ModuleHandler for MockTransform {
         match req.get("kind").and_then(|k| k.as_str()) {
             Some("status") => {
                 // Report the complete epoch vocabulary matching this build's attach pins.
+                //
+                // thalamus-module is a binary with no library target, so these cannot be
+                // imported from the constants they mirror: they are hand-copied and must be
+                // updated in the same change. The drive below asserts the resulting
+                // attach_epoch_check is `ok`, which is what makes that mirroring checkable
+                // rather than a claim -- a value skew is deliberately non-disabling, so
+                // without that assertion a stale literal here changes nothing observable.
                 return HandlerOutcome::Response(
                     serde_json::to_vec(&serde_json::json!({
                                     "ok": true,
@@ -842,8 +849,8 @@ impl ModuleHandler for MockTransform {
                                     "initialized": true,
                                     "row_version": 1,
                                     "epochs": {
-                    "profile_epoch": 1,
-                    "tagger_epoch": 3,
+                    "profile_epoch": 3,
+                    "tagger_epoch": 4,
                     "memory_render_epoch": 2,
                                         "compartment_render_epoch": 2,
                                     },
@@ -1300,6 +1307,15 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
     assert_eq!(
         status_rw["transform"]["unavailable"], 0,
         "no degrade has happened yet"
+    );
+    // The mock reports the epoch vocabulary above; this build compares it against its own
+    // pins at attach. Asserting `ok` here is what keeps those hand-copied literals honest:
+    // a mismatch classifies as a value skew, which by design keeps serving, so nothing else
+    // in this suite would notice the two drifting apart.
+    assert_eq!(
+        status_rw["attach_epoch_check"]["status"], "ok",
+        "the mock's epochs must match this build's attach pins: {}",
+        status_rw["attach_epoch_check"]
     );
 
     // Now flip the transform UNAVAILABLE. A conversation that has been folded knows only

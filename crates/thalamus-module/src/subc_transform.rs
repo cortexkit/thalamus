@@ -77,9 +77,9 @@ fn model_key(wire_model_id: &str) -> Option<String> {
 /// content-only recomposition for every version bump, so the served bytes stay correct
 /// and a difference only means this build's expectations are stale and it should be
 /// rebuilt. Change these ONLY in a deploy coordinated with magic-context.
-pub const PROFILE_EPOCH: u32 = 2;
+pub const PROFILE_EPOCH: u32 = 3;
 /// Off-wire compatibility assertion for Magic Context's active tagger feature set.
-pub const EXPECTED_TAGGER_EPOCH: u32 = 3;
+pub const EXPECTED_TAGGER_EPOCH: u32 = 4;
 /// Frozen opaque client-prefix member. Do not change this when the status pin changes.
 const LEGACY_RENDER_CONFIG_TF: u32 = 1;
 /// Frozen opaque client-prefix member, mirroring `LEGACY_RENDER_CONFIG_TF`.
@@ -3586,7 +3586,7 @@ mod tests {
 
     #[test]
     fn status_repin_cannot_change_frozen_request_local_tagger_member() {
-        assert_eq!(EXPECTED_TAGGER_EPOCH, 3);
+        assert_eq!(EXPECTED_TAGGER_EPOCH, 4);
         assert_eq!(LEGACY_RENDER_CONFIG_TF, 1);
         assert_eq!(
             build_render_config("abc", false),
