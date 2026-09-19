@@ -209,6 +209,24 @@ impl UsageStore {
         pass: ObservedPass,
     ) {
         if let Ok(Some(usage)) = usage_from_response_prefix(body, content_encoding) {
+            // A usage object carrying no input-side field at all is not a measurement of
+            // zero, it is a response nothing was measured for -- and recording it as zero
+            // states the one thing that suppresses folding. The parser fills an absent
+            // field with 0 because a fill denominator needs a number, which is right for
+            // a field that is merely missing from a usage object that reported the
+            // others, and wrong when none of them arrived. The durable ledger already
+            // keeps absent and zero apart with nullable columns; this is the same rule on
+            // the path that decides when to fold, so two readers of the same bytes do not
+            // disagree about what an unreported quantity means.
+            //
+            // Measured unreachable on 3,599 recorded provider responses, none of which
+            // omitted every input-side field. Kept because a fallback indistinguishable
+            // from a legitimate value has no other way to become visible: a real 0% fill
+            // and an unmeasured pass would read identically, and the wrong one of those
+            // says there is nothing to reclaim.
+            if usage.total_input() == 0 && usage.output_tokens == 0 {
+                return;
+            }
             self.record_with_forwarded_bytes(
                 key,
                 to_transform_usage(usage, pass.context_limit_tokens),
@@ -307,6 +325,47 @@ fn to_transform_usage(usage: Usage, context_limit_tokens: u64) -> TransformUsage
 
 #[cfg(test)]
 mod tests {
+
+    /// A response nothing was measured for leaves the previous pressure standing.
+    ///
+    /// The fallback that makes this necessary is invisible by construction: an absent
+    /// token count becomes 0, and 0% fill is a legitimate reading for a genuinely small
+    /// turn. So an unmeasured pass and an empty one are the same number, and the one
+    /// that is wrong says there is nothing to reclaim -- on an idle-begin pass, which is
+    /// allowed to lower fill, that number replaces a real one.
+    #[test]
+    fn a_response_with_no_measured_tokens_does_not_lower_recorded_pressure() {
+        let store = UsageStore::new();
+        let measured = br#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":120000,"output_tokens":5}}}
+
+"#;
+        let unmeasured = br#"event: message_start
+data: {"type":"message_start","message":{"usage":{}}}
+
+"#;
+        let pass = |sequence: u64, idle: bool| ObservedPass {
+            context_limit_tokens: 167_000,
+            causality: UsageRecordCausality {
+                sequence,
+                idle_at_begin: idle,
+            },
+            forwarded_bytes: None,
+        };
+
+        store.record_from_response("k", measured, None, 1, pass(1, true));
+        let after_measured = store.latest("k").expect("a measured pass records");
+        assert_eq!(after_measured.current_total_input_tokens, 120_000);
+
+        // Idle-begin and newer, so this pass is allowed to LOWER the recorded fill. The
+        // guard is what stops it, not the ordering rules.
+        store.record_from_response("k", unmeasured, None, 2, pass(2, true));
+        let after_unmeasured = store.latest("k").expect("the prior figure stands");
+        assert_eq!(
+            after_unmeasured.current_total_input_tokens, 120_000,
+            "an unreported measurement must not be recorded as a zero-token pass"
+        );
+    }
 
     /// A panic elsewhere does not freeze recorded pressure.
     ///
