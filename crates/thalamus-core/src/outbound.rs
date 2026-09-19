@@ -324,6 +324,79 @@ mod tests {
         validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap();
     }
 
+    /// Every check in the validator is reachable, proven one violation at a time.
+    ///
+    /// The checks run in order and each returns on the first failure, so a body that
+    /// breaks several proves only that the earliest one fires. The later a check sits,
+    /// the more ways there are for a fixture to never reach it -- and a fixture that
+    /// stops early passes the test while leaving the check it names unexercised, which
+    /// looks identical to coverage. So each body here is valid in every respect but one,
+    /// and is matched against the message that names ITS OWN check rather than against
+    /// `is_err()`: the marker cap is last, and every other check stands between a
+    /// careless fixture and it.
+    #[test]
+    fn each_check_is_reachable_by_a_body_that_breaks_only_it() {
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (json!({}), "no messages array"),
+            (json!({"messages": []}), "empty messages array"),
+            (
+                json!({"messages":[{"role":"system","content":"s"}]}),
+                "messages[0].role == system",
+            ),
+            (
+                json!({"messages":[{"role":"user","content":"x"},{"content":"y"}]}),
+                "messages[1] has no string role",
+            ),
+            (
+                json!({"messages":[{"role":"user","content":"x"},{"role":"tool","content":"y"}]}),
+                "messages[1] has unsupported role 'tool'",
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":"x"},
+                    {"role":"system","content":"s"},
+                    {"role":"user","content":"y"}
+                ]}),
+                "messages[1] system is followed by 'user'",
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":"x"},
+                    {"role":"assistant","content":[{"type":"thinking","thinking":"a","signature":"s"}]},
+                    {"role":"assistant","content":[{"type":"thinking","thinking":"b","signature":"s"}]}
+                ]}),
+                "reasoning",
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"r"}]}
+                ]}),
+                "tool_use",
+            ),
+            (
+                json!({"messages":[
+                    {"role":"user","content":[
+                        {"type":"text","text":"a","cache_control":{"type":"ephemeral"}},
+                        {"type":"text","text":"b","cache_control":{"type":"ephemeral"}},
+                        {"type":"text","text":"c","cache_control":{"type":"ephemeral"}},
+                        {"type":"text","text":"d","cache_control":{"type":"ephemeral"}},
+                        {"type":"text","text":"e","cache_control":{"type":"ephemeral"}}
+                    ]}
+                ]}),
+                "cache_control markers exceed the cap",
+            ),
+        ];
+
+        for (body, expected) in cases {
+            let error = validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap())
+                .expect_err(&format!("expected a refusal naming {expected}"));
+            assert!(
+                error.contains(expected),
+                "refused for the wrong reason: wanted {expected}, got {error}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_missing_empty_or_leading_system_messages() {
         for body in [
