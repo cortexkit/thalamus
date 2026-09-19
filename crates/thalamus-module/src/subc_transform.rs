@@ -458,15 +458,36 @@ where
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
         // A module Error frame can mean either a handler-signaled outage or a
-        // correctness rejection. `store_unavailable` is Magic Context's storage-down
-        // signal. `transform_failed` is a correctness rejection, and unknown future
-        // codes take the raw-only side. A module that is down entirely
-        // never produces a Module frame — that arrives transport-tier (NotSent /
-        // OutcomeUnknown) and stays Unavailable below.
+        // correctness rejection. Both refuse the turn, so the choice here decides which
+        // counter moves rather than what the caller is served, and the two counters are
+        // read for different questions: `raw_only_fence` means the payload was wrong,
+        // `unavailable` means the peer could not answer. Filing an outage under the
+        // correctness counter costs nothing today and costs a diagnosis later, when it
+        // can no longer separate a corrupt response from a peer restart.
+        //
+        // The four storage codes are named rather than prefix-matched. They are Magic
+        // Context's storage-availability family: the store is opening, waiting on its
+        // lease, failed to open, or absent. None of them say anything about the response,
+        // so all of them are outages. A future `store_`-prefixed code is deliberately not
+        // covered: matching a shape would classify a code this build has never seen,
+        // where the unknown arm makes someone decide. `transform_failed` is the
+        // correctness rejection. Unknown codes stay on the raw-only side because one may
+        // be reporting a bad payload, and that is the side where being wrong is safe.
+        //
+        // Outage does not mean transient. `store_open_failed` is terminal for the peer's
+        // process: it stops retrying the open, and a schema or corruption arm needs an
+        // operator. The other three clear on their own. That difference decides whether
+        // to wait or to escalate, and it survives in the reason text below, surfaced as
+        // `last_unavailable_reason`. It is deliberately not branched on here, because
+        // the peer's message wording would become a wire contract this build depends on.
+        //
+        // A module that is down entirely never produces a Module frame — that arrives
+        // transport-tier (NotSent / OutcomeUnknown) and stays Unavailable below.
         Ok(Err(CallError::Module(err))) => {
             let reason = format!("transform error: {} — {}", err.code, err.message);
             match err.code.as_str() {
-                "store_unavailable" => Err(TransformOutcome::Unavailable(reason)),
+                "store_unavailable" | "store_opening" | "store_lease_wait"
+                | "store_open_failed" => Err(TransformOutcome::Unavailable(reason)),
                 "transform_failed" => Err(TransformOutcome::RawOnlyFence(reason)),
                 _ => Err(TransformOutcome::RawOnlyFence(reason)),
             }
@@ -4272,6 +4293,37 @@ mod tests {
                 );
             }
             other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    /// The storage family classifies as an outage, not as a payload fence.
+    ///
+    /// Both outcomes refuse the turn, so this decides which counter moves rather than
+    /// what the caller is served. `raw_only_fence` is read as "the response was wrong";
+    /// a peer restarting its store is not that, and filing it there leaves the counter
+    /// unable to separate a corrupt payload from an ordinary bounce.
+    #[tokio::test]
+    async fn storage_codes_classify_as_outage_not_payload_fence() {
+        for code in [
+            "store_unavailable",
+            "store_opening",
+            "store_lease_wait",
+            "store_open_failed",
+        ] {
+            match module_error_outcome(code, "store is not ready").await {
+                TransformOutcome::Unavailable(reason) => {
+                    assert!(reason.contains(code), "preserves code: {reason}");
+                }
+                other => panic!("{code} must be an outage, got {other:?}"),
+            }
+        }
+
+        // An unrecognised code keeps the payload-fence side: this build cannot tell
+        // whether it describes a bad response, and that is the side where being wrong
+        // is safe. A prefix match over `store_` would have swallowed this one.
+        match module_error_outcome("store_future_code_nobody_has_classified", "unknown").await {
+            TransformOutcome::RawOnlyFence(_) => {}
+            other => panic!("an unknown code must not be classified by shape, got {other:?}"),
         }
     }
 
