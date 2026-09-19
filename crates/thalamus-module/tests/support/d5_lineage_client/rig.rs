@@ -85,20 +85,75 @@ fn sweep_orphans_from_earlier_runs() {
     let Some(marker) = runs_root.to_str() else {
         return;
     };
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-eo", "pid=,command="])
-        .output()
-    else {
+    let Some(listing) = process_listing() else {
+        // No listing, no sweep. A missed sweep costs one stale process that the next
+        // run will find; refusing to start costs every test in this file.
         return;
     };
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in listing.lines() {
         let Some((pid, command)) = line.trim_start().split_once(char::is_whitespace) else {
             continue;
         };
         if !is_orphan_of_this_rig(command, marker) {
             continue;
         }
-        let _ = Command::new("/bin/kill").args(["-KILL", pid]).status();
+        // Bounded for the same reason as the listing: this runs before any test does.
+        let _ = run_bounded(Command::new("/bin/kill").args(["-KILL", pid]), None);
+    }
+}
+
+/// The process listing, or `None` if it could not be had within the deadline.
+fn process_listing() -> Option<String> {
+    let out = evidence::runs_root().join(format!("ps-{}.txt", std::process::id()));
+    let _ = std::fs::create_dir_all(out.parent()?);
+    let handle = std::fs::File::create(&out).ok()?;
+    let ok = run_bounded(
+        Command::new("/bin/ps")
+            .args(["-eo", "pid=,command="])
+            .stdout(handle),
+        Some(&out),
+    );
+    let listing = std::fs::read_to_string(&out).ok();
+    let _ = std::fs::remove_file(&out);
+    if ok {
+        listing
+    } else {
+        None
+    }
+}
+
+/// Run a command to completion within a deadline, or kill it and give up.
+///
+/// `Command::output()` and `status()` are unbounded waits on something this process
+/// does not control. That is ordinarily fine and was not fine here: the listing runs
+/// BEFORE the first test, so a process table that does not answer does not fail one
+/// test, it stops the file. macOS makes that reachable -- a path under the per-user
+/// temp directory can block any process touching it while the system's policy daemon
+/// evaluates it, and a wait on the blocked process inherits the block.
+///
+/// An expired child is killed and then ABANDONED rather than waited on, because a
+/// process stuck in the kernel does not necessarily answer a signal either, and
+/// reaping it would restore exactly the wait this deadline exists to bound.
+fn run_bounded(command: &mut Command, on_giving_up: Option<&std::path::Path>) -> bool {
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if started.elapsed() >= DEADLINE {
+            let _ = child.kill();
+            if let Some(path) = on_giving_up {
+                let _ = std::fs::remove_file(path);
+            }
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
