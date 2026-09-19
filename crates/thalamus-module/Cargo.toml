@@ -27,7 +27,6 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
-subc-core = { workspace = true }
 cortexkit-store = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

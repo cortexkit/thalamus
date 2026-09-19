@@ -11,8 +11,10 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 #   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
 #   ck-thalamus     = the subc wire binary (HELLO handshake + frame loop + listener)
 #
-# Wire contract crates use git-revision pins from subconscious; subc-core is a
-# dev-only dependency for real-daemon tests. Durable MID/lineage storage uses one
+# Wire contract crates use git-revision pins from subconscious, taken from the crate
+# that defines each symbol rather than from the daemon library that re-exports it: a
+# dependency on the daemon would claim this binary uses it, when it only speaks the
+# wire. Durable MID/lineage storage uses one
 # pinned commons revision for cortexkit-store (leased, migrated SQLite),
 # cortexkit-store-types (the StorageDescriptor wire shape), and cortexkit-lease.
 # Panic behaviour is stated rather than inherited, because containment depends on it.
@@ -58,7 +60,6 @@ panic = "unwind"
 # than the full tree, since the consumed code can be identical while docs differ.
 subc-protocol = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
 subc-transport = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
-subc-core = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
 subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
