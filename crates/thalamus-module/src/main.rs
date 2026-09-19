@@ -1025,6 +1025,7 @@ impl StatusView {
                     })),
                     "raw_retries": s.raw_retries(),
                     "last_raw_retry_status": s.last_raw_retry_status(),
+                    "turns_observed": s.turns_observed(),
                     "refusals": s.refusals(),
                     "upstream_429": s.upstream_429(),
                 })

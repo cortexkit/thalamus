@@ -166,10 +166,27 @@ pub struct TransformStats {
     /// and every one of them carried an ordinary rate_limit_error. A split field would
     /// have implied a distinction the evidence does not support.
     upstream_429: AtomicU64,
+    /// Every turn this boot classified, whatever the outcome: the denominator for the
+    /// rest of this surface.
+    ///
+    /// Without it a zero is ambiguous. `raw_only_fence: 0` reads as a gateway fencing
+    /// nothing, and reads exactly the same on a gateway that has served no turn since it
+    /// started -- which is the state a freshly deployed one is in, and the state this one
+    /// was in for eight days. Every other counter here has the same problem, so the
+    /// surface published thirty numbers and nothing that said whether any of them had
+    /// been measured.
+    ///
+    /// The outcome counters do sum to this, but that is a fact a reader has to already
+    /// know, along with the fact that the set is exhaustive. A denominator costs one
+    /// field and asks nothing of them. It is also counted BEFORE the outcome match rather
+    /// than derived from it, so an unrecognised label leaves this higher than the sum
+    /// instead of vanishing into the fallback arm.
+    turns_observed: AtomicU64,
 }
 
 impl TransformStats {
     fn record_plan(&self, plan: &ForwardPlan) {
+        self.turns_observed.fetch_add(1, Ordering::Relaxed);
         let counter = match plan.outcome_label {
             "rewritten" => &self.rewritten,
             "passthrough" => &self.passthrough,
@@ -230,6 +247,10 @@ impl TransformStats {
 
     pub fn refusals(&self) -> u64 {
         self.refusals.load(Ordering::Relaxed)
+    }
+
+    pub fn turns_observed(&self) -> u64 {
+        self.turns_observed.load(Ordering::Relaxed)
     }
 
     pub fn raw_retries(&self) -> u64 {
@@ -484,6 +505,61 @@ mod tests {
         assert!(!plan.is_rewritten());
         assert!(plan.degraded);
         assert_eq!(plan.outcome_label, "raw_only_fence");
+    }
+
+    /// A reader can tell "nothing went wrong" from "nothing was measured".
+    ///
+    /// Every counter on this surface is zero on a gateway that has served no turn, and
+    /// zero on a gateway serving turns cleanly. Those are opposite states and they render
+    /// identically, so the surface needs one number that says which it is. This asserts
+    /// the denominator rises with EVERY outcome rather than with successes -- a count that
+    /// tracked only rewrites would read zero on a boot where every turn fenced, which is
+    /// precisely the boot someone is reading the page during.
+    #[test]
+    fn the_surface_carries_the_denominator_for_its_own_zeros() {
+        let stats = TransformStats::default();
+
+        assert_eq!(
+            stats.turns_observed(),
+            0,
+            "a fresh boot has measured nothing, and must say so"
+        );
+
+        for label in ["rewritten", "passthrough", "unavailable", "raw_only_fence"] {
+            stats.record_plan(&ForwardPlan {
+                d5_failure: None,
+                d5_carry: None,
+                d5_returned: None,
+                channel2_directive: None,
+                bytes: Vec::new(),
+                scope_key: "s1".to_string(),
+                resolved_scope_key: Some("s1".to_string()),
+                degraded: false,
+                outcome_label: label,
+                outcome_reason: None,
+                authorized_reduce_tool_name: None,
+                surface_state: TransformSurfaceState::Inactive,
+                row_version: None,
+                send_permit: None,
+                lineage_request: None,
+            });
+        }
+
+        assert_eq!(
+            stats.turns_observed(),
+            4,
+            "every classified turn counts, whatever its outcome"
+        );
+        // The sum is the same number by a different route. Asserting both is what proves
+        // the denominator is not simply one of the outcome counters wearing another name.
+        assert_eq!(
+            stats.rewritten.load(Ordering::Relaxed)
+                + stats.passthrough.load(Ordering::Relaxed)
+                + stats.unavailable.load(Ordering::Relaxed)
+                + stats.raw_only_fence.load(Ordering::Relaxed),
+            stats.turns_observed(),
+            "the outcome counters must account for every observed turn"
+        );
     }
 
     /// A pass that succeeds but takes far too long must be reportable on its own.
