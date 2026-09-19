@@ -160,6 +160,19 @@ pub struct CommandSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CommandRuntimeSnapshot {
+    /// Every enqueue this boot attempted, whatever became of it: the denominator for the
+    /// counters below.
+    ///
+    /// They record only the two outcomes that reached the queue -- a fresh insert and a
+    /// duplicate -- so a boot that refused every enqueue against a full queue reports the
+    /// same zeros as a boot nothing was ever queued on. Those are opposite states, and the
+    /// first one is a gateway silently dropping the commands it exists to deliver.
+    ///
+    /// Counted before the outcome is known rather than summed from the outcomes, so a
+    /// refusal that increments nothing still moves it. `attempts - queued - duplicate` is
+    /// then the number of enqueues the queue turned away, which no counter here reports
+    /// directly and which is the one worth noticing.
+    pub enqueue_attempts: u64,
     pub queued: u64,
     pub duplicate: u64,
     pub bound: u64,
@@ -365,6 +378,7 @@ impl DeferredCommandStore {
             }))
         })?;
 
+        self.stats.update(|snapshot| snapshot.enqueue_attempts += 1);
         match transaction {
             TransactionResult::Full => Err(CommandStoreError::QueueFull),
             TransactionResult::Existing(result) => {
@@ -1081,6 +1095,71 @@ mod tests {
         drop(reopened_mids);
         drop(reopened_store);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A refused enqueue is visible, rather than looking like an idle boot.
+    ///
+    /// `queued` and `duplicate` between them cover only the enqueues that REACHED the
+    /// queue. A full queue increments neither, so a boot dropping every command it was
+    /// asked to deliver publishes the same two zeros as a boot nothing was asked of --
+    /// and the first is the failure this queue exists to make impossible. The attempt
+    /// count is what separates them, and the refusals are recoverable from it by
+    /// subtraction.
+    #[test]
+    fn enqueues_the_queue_turned_away_are_still_counted() {
+        let (_path, _shared, commands) = store("attempts");
+
+        assert_eq!(
+            commands.stats().snapshot().enqueue_attempts,
+            0,
+            "a boot that has been asked for nothing must say so"
+        );
+
+        assert!(enqueue(&commands, "token-a", "cmd-a", 10).queued);
+        assert!(!enqueue(&commands, "token-a", "cmd-a-again", 10).queued);
+
+        // Fill to capacity so the next enqueue is refused outright.
+        commands
+            .store
+            .with_conn_fenced(|conn| {
+                for index in 0..COMMAND_QUEUE_CAPACITY {
+                    conn.execute(
+                        "INSERT INTO pending_instance_commands (
+                            instance_token, command_kind, command_id, args_json, clamped,
+                            state, created_at_ms, bind_deadline_ms, enqueue_boot_id,
+                            min_request_sequence, updated_at_ms
+                         ) VALUES (?1, 'wrapup', ?2, '{\"keep\":20}', 0,
+                            'awaiting_trigger', 1, 1000, 'boot-a', 1, 1)",
+                        params![format!("fill-{index}"), format!("fill-cmd-{index}")],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let refused = commands.enqueue(EnqueueCommand {
+            instance_token: "overflow".into(),
+            command_id: "overflow-command".into(),
+            keep: 20,
+            clamped: false,
+            created_at_ms: 3,
+            enqueue_boot_id: "boot-a".into(),
+            min_request_sequence: 1,
+        });
+        assert!(matches!(refused, Err(CommandStoreError::QueueFull)));
+
+        let stats = commands.stats().snapshot();
+        assert_eq!(
+            stats.enqueue_attempts, 3,
+            "every attempt counts, including the one the queue refused"
+        );
+        assert_eq!(stats.queued, 1);
+        assert_eq!(stats.duplicate, 1);
+        assert_eq!(
+            stats.enqueue_attempts - stats.queued - stats.duplicate,
+            1,
+            "the refused enqueue must be recoverable by subtraction"
+        );
     }
 
     #[test]

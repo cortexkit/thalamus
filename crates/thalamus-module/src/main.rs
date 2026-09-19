@@ -3551,6 +3551,13 @@ mod tests {
             1
         );
         assert_eq!(snapshot["ctx_commands"]["current_boot"]["queued"], 1);
+        // The denominator has to reach the page, not just the struct. A field added to a
+        // serialized type is published by derive and therefore easy to assume rather than
+        // check -- and a counter nobody can read is the same as one that was never kept.
+        assert_eq!(
+            snapshot["ctx_commands"]["current_boot"]["enqueue_attempts"], 1,
+            "the enqueue denominator must be visible on the status surface"
+        );
         assert!(snapshot["ctx_commands"]["snapshot_error"].is_null());
     }
 
