@@ -23,8 +23,12 @@
 //!   AIPROXY_CAPTURE_DIR  request/response dump dir; capture disabled when unset
 //!   AIPROXY_RESPONSE_DUMP_DIR  opt-in: raw magic-context TransformResponse bytes +
 //!                        parsed coverage_ordinal per pass (a boundary-diagnostic)
-//!   AIPROXY_STATE_DIR    dir for the durable failure-state file; default a temp
-//!                        subdir keyed by module id
+//!   AIPROXY_STATE_DIR    dir for the durable failure-state file. Defaults to
+//!                        <data-home>/cortexkit/<module id>/aiproxy-state, which is
+//!                        the path a deployed gateway uses, so a harness that spawns
+//!                        this binary must set this or XDG_DATA_HOME to keep its
+//!                        writes out of the operator's state. The temp directory is
+//!                        the last resort when neither home variable is set.
 //!
 //! The daemon owns this process's stdio, so stderr is invisible; every failure
 //! path instead writes a readable reason into the durable failure state
