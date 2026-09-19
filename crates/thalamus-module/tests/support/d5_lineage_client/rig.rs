@@ -66,8 +66,54 @@ pub struct Rig {
     pub connection: PathBuf,
 }
 
+/// Terminate gateways left behind by earlier runs of this rig.
+///
+/// The rig's `Drop` kills the daemon's process group and the pinned daemon puts
+/// supervised modules in that same group, so an ordinary finish leaves nothing. A
+/// harness killed outright never runs `Drop` at all, and a gateway deliberately
+/// outlives the loss of its control connection rather than dropping in-flight
+/// requests, so the module survives its daemon and is reparented. Cleanup that runs
+/// at exit cannot cover being killed; the next start is the only point that always
+/// arrives. An orphan matters beyond the process: it holds a lease and an open
+/// database under a directory an operator may be about to reclaim.
+///
+/// Matching is by the `--subc` path, which names one connection file, rather than by
+/// a process name a supervised gateway also answers to. Only paths under this rig's
+/// own runs directory qualify.
+fn sweep_orphans_from_earlier_runs() {
+    let runs_root = evidence::runs_root();
+    let Some(marker) = runs_root.to_str() else {
+        return;
+    };
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-eo", "pid=,command="])
+        .output()
+    else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((pid, command)) = line.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !is_orphan_of_this_rig(command, marker) {
+            continue;
+        }
+        let _ = Command::new("/bin/kill").args(["-KILL", pid]).status();
+    }
+}
+
+/// Decide whether one command line names a gateway belonging to this rig.
+///
+/// Separated from the sweep because this predicate is the whole safety boundary:
+/// everything it accepts gets killed, and the same binary name appears in the
+/// operator's own supervised process. It is tested directly against both shapes.
+fn is_orphan_of_this_rig(command: &str, runs_root: &str) -> bool {
+    command.contains("ck-thalamus") && command.contains(runs_root)
+}
+
 impl Rig {
     pub async fn start() -> Self {
+        sweep_orphans_from_earlier_runs();
         let binary = daemon_binary();
         let root = evidence::new_run("adapter");
         std::fs::create_dir_all(root.join("config/cortexkit")).unwrap();
@@ -148,5 +194,48 @@ impl Drop for Rig {
             .args(["-KILL", "--", &format!("-{}", self.child.id())])
             .status();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    /// The sweep kills by pattern, so the pattern is what has to be right.
+    ///
+    /// The dangerous direction is not failing to reap an orphan, which costs a stale
+    /// process; it is matching the gateway serving live traffic, which is the same
+    /// binary name under a different connection file. Both shapes are asserted here
+    /// because a predicate that has only ever seen the one it should accept cannot
+    /// show that it rejects anything.
+    #[test]
+    fn sweep_matches_this_rig_and_spares_the_supervised_gateway() {
+        let runs_root =
+            "/Users/someone/.local/share/cortexkit/thalamus/verification/d5-lineage-client";
+
+        let orphan = format!(
+            "/repo/target/debug/ck-thalamus --subc {runs_root}/adapter-123-456-0/runtime/subc-connection.json"
+        );
+        assert!(
+            is_orphan_of_this_rig(&orphan, runs_root),
+            "a gateway launched against this rig's own run directory is ours to reap"
+        );
+
+        let supervised = "/Users/someone/.local/share/cortexkit/bin/ck-thalamus --subc /Users/someone/.local/share/cortexkit/run/subc-connection.json";
+        assert!(
+            !is_orphan_of_this_rig(supervised, runs_root),
+            "the supervised gateway shares the binary name and must never match"
+        );
+
+        // A different rig's runs directory is also not ours: the binary name alone
+        // decides nothing, which is the property that keeps the two cases apart.
+        let other_rig = format!(
+            "/repo/target/debug/ck-thalamus --subc {}/other-rig/run/subc-connection.json",
+            runs_root.trim_end_matches("/d5-lineage-client")
+        );
+        assert!(
+            !is_orphan_of_this_rig(&other_rig, runs_root),
+            "only this rig's runs directory qualifies"
+        );
     }
 }
