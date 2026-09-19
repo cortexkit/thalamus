@@ -8,7 +8,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    process,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -35,10 +34,11 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A process-unique temp path under the OS temp dir (no collision across tests).
+/// A process-unique scratch path, under the single directory this project owns in
+/// the shared temp root rather than beside everything else in it.
 pub fn unique_temp_dir(label: &str) -> PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{label}-{}-{n}", process::id()))
+    thalamus_core::test_scratch_dir(&format!("{label}-{n}"))
 }
 
 /// Connect to a daemon from its connection file and complete the client HMAC

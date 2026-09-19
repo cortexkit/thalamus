@@ -907,12 +907,7 @@ mod tests {
     use serde_json::json;
 
     fn temp_store(label: &str) -> Arc<SqliteStore> {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("thalamus-mid-{label}-{}-{n}", std::process::id()));
+        let dir = crate::test_scratch_dir(&format!("mid-{label}"));
         std::fs::create_dir_all(&dir).unwrap();
         let descriptor = StorageDescriptor {
             module_id: "thalamus".to_string(),

@@ -390,14 +390,7 @@ mod tests {
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
     fn store(name: &str) -> std::sync::Arc<SqliteStore> {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "thalamus-descent-{name}-{}-{unique}",
-            std::process::id()
-        ));
+        let dir = crate::test_scratch_dir(&format!("descent-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         let descriptor = StorageDescriptor {
             module_id: "thalamus".to_string(),

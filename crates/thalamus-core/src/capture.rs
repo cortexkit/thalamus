@@ -274,14 +274,7 @@ mod tests {
     use super::*;
 
     fn tmp_dir(label: &str) -> PathBuf {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "thalamus-capture-{label}-{}-{n}",
-            std::process::id()
-        ))
+        crate::test_scratch_dir(&format!("capture-{label}"))
     }
 
     #[test]

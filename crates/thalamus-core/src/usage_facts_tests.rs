@@ -6,14 +6,7 @@ use super::*;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
 fn store(name: &str) -> Arc<SqliteStore> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "thalamus-usage-{name}-{}-{unique}",
-        std::process::id()
-    ));
+    let dir = crate::test_scratch_dir(&format!("usage-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
     let descriptor = StorageDescriptor {
         module_id: "thalamus".to_string(),

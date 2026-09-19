@@ -228,7 +228,7 @@ mod logs_dir_tests {
     /// binary that does.
     #[test]
     fn call_site_targets_render_as_filterable_logger_names() {
-        let dir = std::env::temp_dir().join(format!("thalamus-log-names-{}", std::process::id()));
+        let dir = thalamus_core::test_scratch_dir("log-names");
         let _ = std::fs::remove_dir_all(&dir);
         // No `spec`, so this runs the filter an unconfigured gateway actually gets. The
         // supervising daemon here injects no CK_LOG, so the crate's default root decides
@@ -2450,7 +2450,7 @@ mod tests {
     use super::*;
 
     fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
-        let dir = std::env::temp_dir().join(format!("thalamus-health-{}", std::process::id()));
+        let dir = thalamus_core::test_scratch_dir("health");
         StatusView {
             listen: "127.0.0.1:0".into(),
             bound_addr: "127.0.0.1:0".into(),
@@ -2501,8 +2501,7 @@ mod tests {
     }
 
     fn test_config(label: &str) -> ModuleConfig {
-        let state_dir =
-            std::env::temp_dir().join(format!("ck-thalamus-test-{label}-{}", std::process::id()));
+        let state_dir = thalamus_core::test_scratch_dir(&format!("config-{label}"));
         ModuleConfig {
             connection_file_path: PathBuf::from("/tmp/subc.json"),
             module_id: "thalamus".into(),
@@ -2547,7 +2546,7 @@ mod tests {
     /// inside a temp directory, which is exactly the shape a test harness produces.
     #[test]
     fn the_unconfigured_state_directory_avoids_the_self_cleaning_temp_path() {
-        let home = std::env::temp_dir().join(format!("thalamus-home-{}", std::process::id()));
+        let home = thalamus_core::test_scratch_dir("home");
         let previous_xdg = std::env::var_os("XDG_DATA_HOME");
         std::env::set_var("XDG_DATA_HOME", &home);
 
@@ -2968,11 +2967,7 @@ mod tests {
 
     #[test]
     fn status_snapshot_separates_lifetime_history_from_current_boot() {
-        let dir = std::env::temp_dir().join(format!(
-            "thalamus-failure-scope-{}-{}",
-            std::process::id(),
-            now_ms_i64()
-        ));
+        let dir = thalamus_core::test_scratch_dir("failure-scope");
         let path = dir.join("failure.json");
         let mut sink = FailureSink::open(&path);
         sink.fail("failure from a prior boot");
@@ -3614,7 +3609,7 @@ mod tests {
     fn a_capture_sink_that_could_not_open_reports_no_directory() {
         // A path under a FILE cannot be created as a directory, which is the failure
         // the sink swallows.
-        let file = std::env::temp_dir().join(format!("thalamus-cap-{}", std::process::id()));
+        let file = thalamus_core::test_scratch_dir("cap");
         std::fs::write(&file, b"x").unwrap();
         let refused = CaptureSink::to_dir(file.join("dump"));
         assert!(!refused.is_enabled());
@@ -3625,7 +3620,7 @@ mod tests {
 
         // The positive half: a sink that DID open names its directory, so the check
         // above is about the failure rather than about `dir()` always being None.
-        let good = std::env::temp_dir().join(format!("thalamus-cap-ok-{}", std::process::id()));
+        let good = thalamus_core::test_scratch_dir("cap-ok");
         let opened = CaptureSink::to_dir(&good);
         assert!(opened.is_enabled());
         assert_eq!(opened.dir(), Some(good.as_path()));

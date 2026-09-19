@@ -178,14 +178,7 @@ mod tests {
     use super::*;
 
     fn tmp_path(label: &str) -> PathBuf {
-        let n = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "thalamus-failure-{label}-{}-{n}.json",
-            std::process::id()
-        ))
+        crate::test_scratch_dir(&format!("failure-{label}"))
     }
 
     #[test]

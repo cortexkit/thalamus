@@ -142,8 +142,7 @@ async fn spawn_proxy(
 ) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let capture_dir =
-        std::env::temp_dir().join(format!("thalamus-bh-{}-{}", std::process::id(), port));
+    let capture_dir = thalamus_core::test_scratch_dir("bh");
     std::fs::create_dir_all(&capture_dir).unwrap();
     let descriptor = cortexkit_store::StorageDescriptor {
         module_id: "thalamus".into(),

@@ -295,7 +295,7 @@ mod tests {
     /// somewhere the OS deletes, which is what the state directory default now handles.
     #[test]
     fn a_writer_that_cannot_open_its_file_counts_the_loss() {
-        let dir = std::env::temp_dir().join(format!("thalamus-dl-{}", std::process::id()));
+        let dir = crate::test_scratch_dir("dl");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("decisions-launch.jsonl"))
             .expect("occupy the log path with a directory");
@@ -326,7 +326,7 @@ mod tests {
     /// A healthy log reports no failures, so the assertion above is not trivially true.
     #[test]
     fn a_healthy_log_reports_no_write_failures() {
-        let dir = std::env::temp_dir().join(format!("thalamus-dl-ok-{}", std::process::id()));
+        let dir = crate::test_scratch_dir("dl-ok");
         let _ = std::fs::remove_dir_all(&dir);
         let log = super::DecisionLog::to_dir(&dir, "launch");
 
@@ -349,17 +349,9 @@ mod tests {
     }
 
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_dir(label: &str) -> PathBuf {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "thalamus-declog-{label}-{}-{n}",
-            std::process::id()
-        ))
+        crate::test_scratch_dir(&format!("declog-{label}"))
     }
 
     fn row(key: &str, outcome: &'static str, degrades: u32) -> DecisionRow {

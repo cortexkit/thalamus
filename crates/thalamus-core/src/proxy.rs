@@ -2866,14 +2866,7 @@ mod tests {
     }
 
     fn temp_capture_dir(label: &str) -> std::path::PathBuf {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "thalamus-proxy-tests-{label}-{}-{now}",
-            std::process::id()
-        ))
+        crate::test_scratch_dir(&format!("proxy-tests-{label}"))
     }
 
     #[test]

@@ -129,3 +129,27 @@ pub use usage_stream::{UsageFactStats, UsageFactStatsSnapshot, TERMINAL_STATUSES
 pub mod d5_local_transfer;
 
 pub mod d5_authorization;
+
+/// A directory for one test's scratch, under a single directory this project owns.
+///
+/// Tests here leave their scratch behind: most build a store or a capture directory
+/// and hand back something that is not a guard, so there is nothing to clean up on
+/// drop. That is survivable on its own and was not survivable in the shared temp
+/// root, where every name sat at the top level -- a full suite left thousands of
+/// entries there, and the directory is a commons. Anything that walks it, including
+/// other projects' cache sweeps, pays for every entry in it.
+///
+/// Rooting the scratch under one owned directory makes this project's share of that
+/// walk a single entry, and makes the whole of it removable in one step. It does not
+/// make the scratch self-cleaning, which would need each caller to hold a guard.
+pub fn test_scratch_dir(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join("thalamus-tests");
+    // Ignored: a caller that needs the directory creates it, and one that writes a
+    // file under it fails on the write with a better message than this could give.
+    let _ = std::fs::create_dir_all(&root);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    root.join(format!("{label}-{}-{unique}", std::process::id()))
+}

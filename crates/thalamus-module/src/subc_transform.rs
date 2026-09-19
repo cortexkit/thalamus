@@ -2199,11 +2199,7 @@ mod tests {
         Arc<DeferredCommandStore>,
         Arc<cortexkit_store::SqliteStore>,
     ) {
-        let path = std::env::temp_dir().join(format!(
-            "thalamus-transform-{label}-{}-{}.sqlite3",
-            std::process::id(),
-            now_ms()
-        ));
+        let path = thalamus_core::test_scratch_dir("transform");
         let descriptor = StorageDescriptor {
             module_id: "thalamus".into(),
             storage_namespace: format!("transform-{label}"),

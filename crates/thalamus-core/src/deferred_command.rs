@@ -861,11 +861,7 @@ mod tests {
     }
 
     fn store(label: &str) -> (PathBuf, Arc<SqliteStore>, DeferredCommandStore) {
-        let path = std::env::temp_dir().join(format!(
-            "thalamus-command-{label}-{}-{}.sqlite3",
-            std::process::id(),
-            crate::capture::now_ms()
-        ));
+        let path = crate::test_scratch_dir("command");
         let descriptor = descriptor(&path, label);
         let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
         let commands = DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap();

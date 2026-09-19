@@ -12,11 +12,7 @@ use thalamus_core::{
 };
 
 fn replay_store() -> (PathBuf, MidStore) {
-    let directory = std::env::temp_dir().join(format!(
-        "thalamus-replay-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
+    let directory = thalamus_core::test_scratch_dir("replay");
     std::fs::create_dir_all(&directory).unwrap();
     let descriptor = cortexkit_store::StorageDescriptor {
         module_id: "thalamus".to_string(),
