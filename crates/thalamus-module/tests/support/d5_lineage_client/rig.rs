@@ -77,7 +77,14 @@ impl Rig {
             r#"{"version":1,"modules":{}}"#,
         )
         .unwrap();
-        let log = std::fs::File::create(root.join("daemon.log")).unwrap();
+        // Both streams land in one file because the daemon's diagnostics arrive on
+        // STDOUT: subc-core installs `tracing_subscriber::fmt()`, whose default
+        // writer is `io::stdout`. Attaching only stderr produced a daemon.log that
+        // was always empty, which reads like a daemon with nothing to say rather
+        // than one whose output was thrown away.
+        let log_path = root.join("daemon.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let log_err = log.try_clone().unwrap();
         use std::os::unix::process::CommandExt;
         let child = Command::new(binary)
             .process_group(0)
@@ -85,8 +92,8 @@ impl Rig {
             .env("XDG_RUNTIME_DIR", root.join("runtime"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("SUBC_PORT", "0")
-            .stdout(Stdio::null())
-            .stderr(log)
+            .stdout(log)
+            .stderr(log_err)
             .spawn()
             .unwrap();
         let connection = root.join("runtime/subc-connection.json");
@@ -102,6 +109,26 @@ impl Rig {
         })
         .await
         .expect("daemon connection file");
+        // Require a line from a daemon that has demonstrably started, so this file
+        // can distinguish a quiet daemon from a discarded one. Bounded rather than
+        // immediate: the startup line is emitted around the same instant the
+        // connection file appears and can land just after it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "daemon published its connection file but {} stayed empty, so daemon-side diagnostics are being discarded",
+                log_path.display()
+            )
+        });
         rig
     }
 }

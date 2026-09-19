@@ -276,13 +276,24 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
     )
     .unwrap();
 
+    // The daemon's diagnostics arrive on STDOUT, not stderr: subc-core's main
+    // installs `tracing_subscriber::fmt()`, whose default writer is `io::stdout`.
+    // Measured on a binary built from the pinned revision, an idle boot writes its
+    // startup line to stdout and nothing at all to stderr. Discarding stdout
+    // therefore discarded every daemon-side line, so a daemon that refused a bind,
+    // a route or a handshake left no evidence beside the test that hit it -- and a
+    // harness with no record is indistinguishable from a daemon with nothing to say.
+    // stderr stays inherited so a fatal bootstrap `eprintln!` still surfaces in the
+    // test output directly.
+    let daemon_log = rig.join("daemon.log");
+    let log = std::fs::File::create(&daemon_log).unwrap();
     let child = Command::new(&ck_subc)
         .process_group(0)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_DATA_HOME", &data_home)
         .env("SUBC_PORT", "0")
-        .stdout(Stdio::null())
+        .stdout(log)
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
@@ -302,6 +313,35 @@ async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -
             "daemon did not publish a connection file within {DAEMON_START_TIMEOUT:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Assert the capture actually captured. A redirection that silently fails to
+    // attach leaves exactly the empty file the old arrangement produced, so the
+    // only way this file distinguishes a quiet daemon from a discarded one is to
+    // require a line from a daemon that has demonstrably started.
+    //
+    // Bounded rather than immediate: the startup line names the connection file, so
+    // it is emitted around the same instant the file appears and can land just after
+    // it. Reading once caught that window on the fastest run of the suite. The wait
+    // is far longer than the gap between the two writes, so a daemon whose output is
+    // genuinely being discarded still fails here rather than passing slowly.
+    let log_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if !std::fs::read_to_string(&daemon_log)
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < log_deadline,
+            "daemon published its connection file but {} stayed empty, so \
+             daemon-side diagnostics are being discarded and any failure here \
+             will have no daemon-side evidence",
+            daemon_log.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
     RealDaemon {
