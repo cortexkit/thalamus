@@ -804,6 +804,16 @@ def conversation_keys(decisions):
                 try:
                     row = json.loads(line)
                 except ValueError:
+                    # Skipping a bad line is safe ONLY because the writer emits each row
+                    # as one complete buffer including its newline, from a single thread
+                    # draining a channel (decision_log.rs). Producers hand rows over and
+                    # never hold the file, so appends cannot interleave mid-line.
+                    #
+                    # If that ever changes, this skip becomes the thing that hides it: a
+                    # torn line and an event that never happened are the same absence from
+                    # here, and the reader has no way to tell them apart. Nothing about
+                    # that dependency is visible at this end, which is why it is written
+                    # down at this end.
                     continue
                 exchange = row.get("exchange_id")
                 if exchange is not None and row.get("resolved_key"):
