@@ -97,6 +97,12 @@ fi
 stage "a conversation grows, compacts, and the summary request is passed through untouched" \
   in_container bash -c 'cd /state/work && python3 /e2e/drive.py --turns 14 --corpus /corpus >/dev/null 2>&1; python3 /e2e/assert_compaction.py'
 
+# Reads the compactions the stage above already drove, rather than driving its own. The
+# probe observes and delegates, so both stages measure the same events and this one costs
+# a file read.
+stage "a function hook sees those compactions, with the identity the engine holds" \
+  in_container bash -c 'python3 /e2e/assert_hook_fires.py'
+
 # Placed before the outage stage because it is the slowest thing here and the only one
 # that needs a healthy consumer for its whole duration.
 stage "a long session accumulates many compartments without corrupting the older ones" \

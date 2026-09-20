@@ -91,7 +91,15 @@ RUN apt-get update -qq && apt-get install -y -qq \
       ca-certificates python3 sqlite3 procps \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code
+# Pinned, because this image is where harness behaviour gets measured. An unpinned
+# install makes the artifact under test whatever npm served that day, so a result cannot
+# be attributed to a version and a behaviour change cannot be told from a rebuild.
+#
+# Raise this deliberately: function-hook declarations are early access and may change
+# between releases, so a bump carries a re-read of what the hooks still promise.
+ARG CLAUDE_CODE_VERSION=2.1.278
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+ && claude --version
 
 COPY --from=build /src/*/target/release/ck-* /usr/local/bin/
 # Reads a module's own status surface. Without it the only evidence available inside the
@@ -112,3 +120,10 @@ RUN useradd -m -u 1001 ck \
 
 USER ck
 WORKDIR /state/work
+
+# A plugin placed here auto-loads next session as <name>@skills-dir, which is the only
+# install path that needs no marketplace and no interactive step.
+#
+# It observes and delegates, so it does not change what the compaction stages measure --
+# see the comment in observer.ts for why that matters and how it is arranged.
+COPY --chown=ck:ck hook-probe /home/ck/.claude/skills/thalamus-hook-probe

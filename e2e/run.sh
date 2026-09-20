@@ -11,6 +11,11 @@ export XDG_DATA_HOME=/state/data
 # about a lock file rather than about the missing directory.
 export XDG_RUNTIME_DIR=/run/ck
 
+# Function hooks are off unless asked for. The probe plugin in this image observes
+# compactions and delegates them unchanged, so turning them on adds a record and changes
+# nothing the other stages measure.
+export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
+
 mkdir -p "$XDG_CONFIG_HOME/cortexkit" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" \
          /state/data/thalamus /state/work
 
