@@ -101,7 +101,7 @@ stage "a conversation grows, compacts, and the summary request is passed through
 # probe observes and delegates, so both stages measure the same events and this one costs
 # a file read.
 stage "a function hook sees those compactions, with the identity the engine holds" \
-  in_container bash -c 'python3 /e2e/assert_hook_fires.py'
+  in_container bash -c 'python3 /e2e/assert_hook_fires.py --require-carry'
 
 # Placed before the outage stage because it is the slowest thing here and the only one
 # that needs a healthy consumer for its whole duration.

@@ -60,10 +60,49 @@ def compaction_requests(capture_dir):
     return seen
 
 
+def successors(capture_dir, after_ms):
+    """Forwarded bodies sent after a compaction, oldest first.
+
+    Selected by the capture's own modification time rather than by exchange number, so a
+    run that rotated or restarted cannot pair a record with a body from before the
+    compaction it describes.
+    """
+    out = []
+    for path in sorted(glob.glob(os.path.join(capture_dir, "*-fwd-body"))):
+        try:
+            stamp = os.path.getmtime(path) * 1000.0
+        except OSError:
+            continue
+        if stamp >= after_ms:
+            out.append(path)
+    return out
+
+
+def carries(path, shape):
+    """Whether a forwarded body contains every message the hook returned."""
+    try:
+        with open(path, "rb") as handle:
+            body = handle.read()
+    except OSError:
+        return False
+    for piece in shape:
+        head = (piece.get("head") or "").strip()
+        if not head:
+            continue
+        if head.encode("utf-8") not in body:
+            return False
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe-log", default="/state/work/hook-probe.jsonl")
     ap.add_argument("--capture-dir", default="/state/data/thalamus/aiproxy-dump")
+    ap.add_argument(
+        "--require-carry",
+        action="store_true",
+        help="also assert the returned array reaches the successor's first two turns",
+    )
     args = ap.parse_args()
 
     checks = 0
@@ -121,6 +160,35 @@ def main():
             )
         elif not row.get("coreMessages"):
             failures.append(f"record {index}: the engine produced no messages to delegate")
+
+    # Whether the array the hook RETURNED is the array the successor runs on. A separate
+    # property from the hook firing, one call later, and the one the preservation contract
+    # turns on: if turn 2 carries it verbatim, carry is native and needs no marker; if
+    # turn 2 rebuilds from engine state we cannot see, the existing obligation stands.
+    #
+    # Off by default because a run whose compaction ends the conversation has no successor
+    # turns, and absence there is a property of the drive rather than of the engine.
+    if args.require_carry:
+        for index, row in enumerate(rows):
+            shape = [p for p in row.get("coreShape") or [] if (p.get("head") or "").strip()]
+            checks += 1
+            if not shape:
+                failures.append(f"record {index}: nothing recorded to look for downstream")
+                continue
+            following = successors(args.capture_dir, row.get("atMs", 0))[:2]
+            if not following:
+                failures.append(
+                    f"record {index}: no request followed this compaction, so carry "
+                    "cannot be observed in this run"
+                )
+                continue
+            for turn, path in enumerate(following, 1):
+                checks += 1
+                if not carries(path, shape):
+                    failures.append(
+                        f"record {index} turn {turn}: {os.path.basename(path)} does not "
+                        "carry the messages the hook returned"
+                    )
 
     for line in failures:
         print(f"FAIL {line}")

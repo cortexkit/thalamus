@@ -37,6 +37,24 @@ export const register: Register = (on) => {
       coreMessages: 'messages' in core ? core.messages.length : null,
       coreHandles:
         'messages' in core ? core.messages.map((m: { handle?: string }) => m.handle ?? null) : [],
+      // Enough of each returned message to find it again in a provider request body.
+      //
+      // The question this run exists to settle is not only whether the hook fires, but
+      // whether the array it returns is the array the successor conversation runs on --
+      // a different property, one call later, and the one the preservation contract
+      // turns on. Recording a prefix and a length makes that checkable from outside
+      // without copying whole conversations into a log.
+      //
+      // A prefix rather than a digest because a hooks module cannot import `node:crypto`
+      // any more than it can import `node:fs`; the engine's surface is all there is.
+      coreShape:
+        'messages' in core
+          ? core.messages.map((m: { role?: string; text?: string }) => ({
+              role: m.role ?? null,
+              len: (m.text ?? '').length,
+              head: (m.text ?? '').slice(0, 64),
+            }))
+          : [],
       atMs: Date.now(),
     }
     // Read-modify-write, because the engine offers whole-file writes rather than appends.
