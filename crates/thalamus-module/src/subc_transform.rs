@@ -719,7 +719,7 @@ impl SubcTransform {
                 // The replacement still happened; only the record of it is lost. Reporting
                 // no descent starts the conversation fresh, which loses history but never
                 // corrupts it.
-                eprintln!("thalamus: recording a lineage descent failed: {error:?}");
+                tracing::warn!(target: "transform", "recording a lineage descent failed: {error:?}");
                 return None;
             }
         } else {
@@ -742,7 +742,7 @@ impl SubcTransform {
             }),
             Ok(None) => None,
             Err(error) => {
-                eprintln!("thalamus: composing a lineage descent failed: {error:?}");
+                tracing::warn!(target: "transform", "composing a lineage descent failed: {error:?}");
                 None
             }
         }
@@ -2199,7 +2199,7 @@ mod tests {
         Arc<DeferredCommandStore>,
         Arc<cortexkit_store::SqliteStore>,
     ) {
-        let path = thalamus_core::test_scratch_dir("transform");
+        let path = thalamus_core::test_scratch_dir(&format!("transform-{label}"));
         let descriptor = StorageDescriptor {
             module_id: "thalamus".into(),
             storage_namespace: format!("transform-{label}"),

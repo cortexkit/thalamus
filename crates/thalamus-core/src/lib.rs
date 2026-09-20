@@ -147,9 +147,25 @@ pub fn test_scratch_dir(label: &str) -> std::path::PathBuf {
     // Ignored: a caller that needs the directory creates it, and one that writes a
     // file under it fails on the write with a better message than this could give.
     let _ = std::fs::create_dir_all(&root);
+    // A counter as well as the clock, because the clock alone was not enough here.
+    //
+    // Observed: two runs of the module suite, two DIFFERENT tests, both failing in this
+    // helper's caller with `Migration("table mid_sidecar already exists")` -- which is
+    // two stores opening one SQLite file, so two calls composed one path. With the
+    // counter, six consecutive runs are clean against two of two failing before it.
+    //
+    // THE MECHANISM IS NOT CONFIRMED. The obvious candidate is clock resolution being
+    // coarser than the nanosecond unit suggests, but 64 threads composing this name
+    // concurrently produced no duplicate, so that explanation is unsupported by the one
+    // test available for it. The counter is a guarantee rather than a fix for a named
+    // cause: within a process it cannot repeat, whatever the clock does.
+    //
+    // The clock stays so a directory left behind can still be dated.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    root.join(format!("{label}-{}-{unique}", std::process::id()))
+    root.join(format!("{label}-{}-{unique}-{seq}", std::process::id()))
 }
