@@ -93,7 +93,7 @@ const LEGACY_RENDER_CONFIG_TF: u32 = 1;
 /// every live session. Keeping the wire member frozen means the status pin can be raised
 /// to clear an attach-time value skew without emitting a single different request byte.
 const LEGACY_RENDER_CONFIG_PE: u32 = 1;
-pub const MEMORY_RENDER_EPOCH: u32 = 2;
+pub const MEMORY_RENDER_EPOCH: u32 = 3;
 pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 
 /// Build the render_config v2 string: `{profile}␟{harness}␟pe{pe}␟tf{tf}␟g{g16}`,

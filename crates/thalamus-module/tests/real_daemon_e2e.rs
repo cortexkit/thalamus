@@ -851,7 +851,7 @@ impl ModuleHandler for MockTransform {
                                     "epochs": {
                     "profile_epoch": 3,
                     "tagger_epoch": 4,
-                    "memory_render_epoch": 2,
+                    "memory_render_epoch": 3,
                                         "compartment_render_epoch": 2,
                                     },
                                 }))
