@@ -365,8 +365,6 @@ impl Workload {
             ))),
             pipeline: slot,
             usage_store: None,
-            usage_facts: thalamus_core::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Default::default(),
             instance_map: None,
             context_limit_tokens: 167000,
             subagent_parse_miss: Default::default(),

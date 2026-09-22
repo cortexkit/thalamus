@@ -59,8 +59,7 @@ use thalamus_core::{
     run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
     FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidLatencyStats,
     MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker,
-    TransformPipeline, TransformStats, Upstream, UsageCursor, UsageFactSlot, UsageFactStats,
-    UsageFactStore, UsageStore, MAX_REQUEST_SEQUENCE, TERMINAL_STATUSES,
+    TransformPipeline, TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
 };
 
 mod attach_check;
@@ -97,10 +96,6 @@ const DEFAULT_MODULE_ID: &str = "thalamus";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8378";
 const DEFAULT_TRANSFORM_TARGET: &str = "magic-context";
 const PROXY_STATUS_OP: &str = "proxy.status";
-const USAGE_EXPORT_OP: &str = "usage.export";
-const USAGE_DESCRIBE_OP: &str = "usage.describe";
-const USAGE_PROTOCOL_VERSION: u32 = 1;
-const DEFAULT_USAGE_EXPORT_LIMIT: usize = 100;
 const SESSION_COMMAND_ENQUEUE_OP: &str = "session.command.enqueue";
 
 /// How often the in-memory usage, instance, and lineage maps are swept.
@@ -473,8 +468,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let guidance_slot = empty_guidance_slot();
     let reduce_sink_slot = empty_reduce_sink_slot();
     let reduce_stats = Arc::new(ReduceStats::default());
-    let usage_fact_slot = thalamus_core::empty_usage_fact_slot();
-    let usage_fact_stats = Arc::new(UsageFactStats::default());
     // The usage tracker feeds the transform's fold pressure signal, and the instance
     // map backs `session.resolve`; both are only relevant when a transform is
     // configured. The instance map is shared between the serve loop (which upserts on
@@ -518,8 +511,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         failure: Arc::clone(&failure),
         pipeline: Arc::clone(&pipeline_slot),
         usage_store: usage_store.clone(),
-        usage_facts: Arc::clone(&usage_fact_slot),
-        usage_fact_stats: Arc::clone(&usage_fact_stats),
         instance_map: instance_map.clone(),
         context_limit_tokens: config.context_limit_tokens,
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
@@ -585,8 +576,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         attach_epoch_check: Mutex::new(None),
         storage: Mutex::new(None),
         store_guard: Mutex::new(None),
-        usage_facts: Arc::clone(&usage_fact_slot),
-        usage_fact_stats: Arc::clone(&usage_fact_stats),
         mid_latency_stats: Mutex::new(None),
         transform_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
@@ -665,7 +654,6 @@ struct BootStores {
     report: StoreBootReport,
     mids: Option<Arc<MidStore>>,
     commands: Option<Arc<DeferredCommandStore>>,
-    usage_facts: Option<Arc<UsageFactStore>>,
 }
 
 /// A read-only snapshot source for `proxy.status`.
@@ -769,9 +757,6 @@ struct StatusView {
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
     store_guard: Mutex<Option<Arc<MidStore>>>,
-    /// The same late-filled durable usage ledger read by response bodies and management.
-    usage_facts: UsageFactSlot,
-    usage_fact_stats: Arc<UsageFactStats>,
     /// Shared rolling resolve timings from the MID sidecar, filled when the store boots.
     mid_latency_stats: Mutex<Option<MidLatencyStats>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
@@ -927,12 +912,6 @@ impl StatusView {
                     }),
                 }
             });
-        let usage_ledger = self
-            .usage_facts
-            .read()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned());
-        let usage_stats = self.usage_fact_stats.snapshot();
         // The epoch comparison runs once, when the transform plane attaches, and the
         // decision it drives is deliberately fixed for that connection: a transform must
         // not switch itself on or off mid-session because a peer's reported epochs moved.
@@ -1066,23 +1045,6 @@ impl StatusView {
                     .load(Ordering::Relaxed),
             },
             "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
-            "usage": {
-                "ledger_available": usage_ledger.is_some(),
-                "producer_lineage": usage_ledger.as_ref().map(|ledger| ledger.boot_ms()),
-                "recorded": usage_stats.recorded,
-                "collection_failures": usage_stats.collection_failures,
-                // Null means no ledger was available to inspect; zero means an available
-                // ledger has rejected no writes during this boot.
-                "write_failures": usage_ledger.as_ref().map(|ledger| ledger.write_failures()),
-                "terminal_status": {
-                    "completed": usage_stats.completed,
-                    "incomplete": usage_stats.incomplete,
-                    "invalid": usage_stats.invalid,
-                    "event_too_large": usage_stats.event_too_large,
-                    "decode_error": usage_stats.decode_error,
-                    "unsupported_encoding": usage_stats.unsupported_encoding,
-                },
-            },
             "ctx_commands": ctx_commands,
             "ctx_reduce": {
                 "armed": reduce.armed,
@@ -1159,7 +1121,6 @@ where
         report: boot,
         mids: mid_store,
         commands: command_store,
-        usage_facts,
     } = boot_mid_store(&ack, config);
     if !boot.ok {
         if let Some(error) = &boot.error {
@@ -1183,12 +1144,6 @@ where
     if let Ok(mut slot) = status.command_store.lock() {
         *slot = command_store.clone();
     }
-    if let Some(usage_facts) = usage_facts {
-        if let Ok(mut slot) = status.usage_facts.write() {
-            *slot = Some(usage_facts);
-        }
-    }
-
     if let (Some(mids), Some(commands), Some(target)) =
         (mid_store, command_store, config.transform_target.as_deref())
     {
@@ -1310,7 +1265,6 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
                 },
                 mids: None,
                 commands: None,
-                usage_facts: None,
             };
         }
     };
@@ -1330,7 +1284,6 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
                 },
                 mids: None,
                 commands: None,
-                usage_facts: None,
             };
         }
     };
@@ -1346,7 +1299,6 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
                 },
                 mids: None,
                 commands: None,
-                usage_facts: None,
             };
         }
     };
@@ -1360,29 +1312,8 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
             },
             mids: None,
             commands: None,
-            usage_facts: None,
         };
     }
-    let usage_facts =
-        match UsageFactStore::from_shared(mids.shared_store(), now_ms_i64().max(0) as u64) {
-            Ok(usage_facts) => Arc::new(usage_facts),
-            Err(error) => {
-                return BootStores {
-                    report: StoreBootReport {
-                        ok: false,
-                        store_path,
-                        descriptor_source: source,
-                        error: Some(format!("open usage fact store: {error:?}")),
-                    },
-                    // Retain the lease owner even though the complete storage boot failed.
-                    // Releasing it here would let another writer open the same database while
-                    // this process remains alive and serving its refusal/status surfaces.
-                    mids: Some(mids),
-                    commands: None,
-                    usage_facts: None,
-                };
-            }
-        };
     BootStores {
         report: StoreBootReport {
             ok: true,
@@ -1392,7 +1323,6 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
         },
         mids: Some(mids),
         commands: Some(commands),
-        usage_facts: Some(usage_facts),
     }
 }
 
@@ -1954,123 +1884,6 @@ struct ManagementError {
     message: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UsageExportParams {
-    #[serde(default)]
-    cursor: Option<UsageExportCursor>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UsageExportCursor {
-    boot_ms: u64,
-    rowid: i64,
-}
-
-fn usage_export(
-    status: &StatusView,
-    params: &serde_json::Value,
-) -> Result<serde_json::Value, ManagementError> {
-    let params = if params.is_null() {
-        json!({})
-    } else {
-        params.clone()
-    };
-    let params: UsageExportParams =
-        serde_json::from_value(params).map_err(|error| ManagementError {
-            code: "invalid_request",
-            message: format!("invalid usage.export params: {error}"),
-        })?;
-    let limit = params.limit.unwrap_or(DEFAULT_USAGE_EXPORT_LIMIT);
-    if !(1..=thalamus_core::usage_facts::MAX_PAGE).contains(&limit) {
-        return Err(ManagementError {
-            code: "invalid_request",
-            message: format!(
-                "usage.export limit must be an integer from 1 through {}",
-                thalamus_core::usage_facts::MAX_PAGE
-            ),
-        });
-    }
-    let cursor = match params.cursor {
-        Some(cursor) => {
-            if cursor.boot_ms > i64::MAX as u64 || cursor.rowid < 0 {
-                return Err(ManagementError {
-                    code: "invalid_request",
-                    message:
-                        "usage.export cursor must contain an in-range boot_ms and nonnegative rowid"
-                            .into(),
-                });
-            }
-            Some(UsageCursor {
-                boot_ms: cursor.boot_ms,
-                rowid: cursor.rowid,
-            })
-        }
-        None => None,
-    };
-    let ledger = status
-        .usage_facts
-        .read()
-        .ok()
-        .and_then(|slot| slot.as_ref().cloned())
-        .ok_or_else(|| ManagementError {
-            code: "usage_ledger_unavailable",
-            message: "usage ledger is unavailable".into(),
-        })?;
-    let page = ledger
-        .export(cursor, limit)
-        .map_err(|error| ManagementError {
-            code: "usage_export_failed",
-            message: format!("usage ledger export failed: {error:?}"),
-        })?;
-    serde_json::to_value(page).map_err(|error| ManagementError {
-        code: "usage_export_failed",
-        message: format!("usage page serialization failed: {error}"),
-    })
-}
-
-fn usage_describe(params: &serde_json::Value) -> Result<serde_json::Value, ManagementError> {
-    if !params.is_null() && params.as_object().is_none_or(|object| !object.is_empty()) {
-        return Err(ManagementError {
-            code: "invalid_request",
-            message: "usage.describe accepts no params".into(),
-        });
-    }
-    Ok(json!({
-        "producer": thalamus_core::usage_facts::PRODUCER,
-        "provider_protocol": thalamus_core::usage_facts::PROVIDER,
-        "protocol_version": USAGE_PROTOCOL_VERSION,
-        "harness": HARNESS_CLAUDE_CODE,
-        "terminal_statuses": TERMINAL_STATUSES,
-        "measurements": [
-            {"role":"input", "unit":"token", "kind":"anthropic_message_start", "source":"body"},
-            {"role":"cache_read", "unit":"token", "kind":"anthropic_message_start", "source":"body"},
-            {"role":"cache_write", "unit":"token_cache_5m", "kind":"anthropic_message_start", "source":"body"},
-            {"role":"cache_write", "unit":"token_cache_1h", "kind":"anthropic_message_start", "source":"body"},
-            {"role":"cache_write", "unit":"token_cache_unsplit", "kind":"anthropic_message_start", "source":"body"},
-            {"role":"output", "unit":"token", "kind":"anthropic_message_delta", "source":"body"},
-            {"role":"reasoning", "unit":"token", "kind":"anthropic_message_delta", "source":"body"},
-        ],
-        "absence": "unreported measurements and optional event fields are omitted; reported zero is preserved",
-        "export": {
-            "default_limit": DEFAULT_USAGE_EXPORT_LIMIT,
-            "max_limit": thalamus_core::usage_facts::MAX_PAGE,
-            "cursor": {
-                "fields": ["boot_ms", "rowid"],
-                "order": "lexicographic_ascending",
-                "empty_page": "echoes_input_cursor",
-            },
-            "high_water": {
-                "meaning": "greatest retained cursor in the same SQLite snapshot, independent of the page filter; null means the observed ledger was empty",
-                "consumer_rule": "a value below the saved cursor detects a retained-ledger regression, not every possible restore",
-            },
-        },
-    }))
-}
-
 fn enqueue_session_command(
     status: &StatusView,
     params: serde_json::Value,
@@ -2179,36 +1992,6 @@ async fn handle_status_request(
 
     let result = match request.method.as_str() {
         PROXY_STATUS_OP => status.snapshot(),
-        USAGE_EXPORT_OP => match usage_export(status, &request.params) {
-            Ok(value) => value,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    error.code,
-                    &error.message,
-                )
-                .await;
-            }
-        },
-        USAGE_DESCRIBE_OP => match usage_describe(&request.params) {
-            Ok(value) => value,
-            Err(error) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    error.code,
-                    &error.message,
-                )
-                .await;
-            }
-        },
         SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
             Ok(v) => v,
             Err(msg) => {
@@ -2248,7 +2031,7 @@ async fn handle_status_request(
                 corr,
                 "unknown_method",
                 &format!(
-                    "unknown method '{other}', expected '{PROXY_STATUS_OP}', '{USAGE_EXPORT_OP}', '{USAGE_DESCRIBE_OP}', '{SESSION_RESOLVE_OP}', or '{SESSION_COMMAND_ENQUEUE_OP}'"
+                    "unknown method '{other}', expected '{PROXY_STATUS_OP}', '{SESSION_RESOLVE_OP}', or '{SESSION_COMMAND_ENQUEUE_OP}'"
                 ),
             )
             .await;
@@ -2351,14 +2134,6 @@ fn manifest(module_id: &str) -> ModuleManifest {
             operations: vec![
                 ManagementOperation {
                     name: PROXY_STATUS_OP.to_string(),
-                    kind: ManagementOperationKind::Query,
-                },
-                ManagementOperation {
-                    name: USAGE_EXPORT_OP.to_string(),
-                    kind: ManagementOperationKind::Query,
-                },
-                ManagementOperation {
-                    name: USAGE_DESCRIBE_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
@@ -2469,8 +2244,6 @@ mod tests {
             attach_epoch_check: Mutex::new(None),
             storage: Mutex::new(storage),
             store_guard: Mutex::new(None),
-            usage_facts: thalamus_core::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             mid_latency_stats: Mutex::new(None),
             transform_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
@@ -2487,18 +2260,6 @@ mod tests {
             command_id_counter: AtomicU64::new(0),
             command_store: Mutex::new(None),
         }
-    }
-
-    fn status_with_usage(
-        label: &str,
-    ) -> (Arc<StatusView>, Arc<UsageFactStore>, std::path::PathBuf) {
-        let config = test_config(label);
-        std::fs::create_dir_all(&config.state_dir).unwrap();
-        let shared = Arc::new(cortexkit_store::open_sqlite(&dev_descriptor(&config)).unwrap());
-        let ledger = Arc::new(UsageFactStore::from_shared(shared, 5_000).unwrap());
-        let status = Arc::new(status_with_storage(None));
-        *status.usage_facts.write().unwrap() = Some(Arc::clone(&ledger));
-        (status, ledger, config.state_dir)
     }
 
     fn test_config(label: &str) -> ModuleConfig {
@@ -3171,276 +2932,6 @@ mod tests {
             let error = enqueue_session_command(&status, params).unwrap_err();
             assert_eq!(error.code, "invalid_request");
         }
-    }
-
-    #[test]
-    fn usage_management_validation_is_strict_and_unavailable_is_explicit() {
-        let status = status_with_storage(None);
-        let unavailable = usage_export(&status, &serde_json::Value::Null).unwrap_err();
-        assert_eq!(unavailable.code, "usage_ledger_unavailable");
-
-        let invalid_params = vec![
-            json!({"limit": 0}),
-            json!({"limit": 1001}),
-            json!({"limit": 1.0}),
-            json!({"limit": "1"}),
-            json!({"extra": true}),
-            json!({"cursor": {"boot_ms": 1, "rowid": -1}}),
-            json!({"cursor": {"boot_ms": 18_446_744_073_709_551_615_u64, "rowid": 0}}),
-            json!({"cursor": {"boot_ms": 1, "rowid": 0, "extra": true}}),
-        ];
-        for params in invalid_params {
-            let error = usage_export(&status, &params).unwrap_err();
-            assert_eq!(error.code, "invalid_request", "params {params}");
-        }
-        let describe_error = usage_describe(&json!({"extra": true})).unwrap_err();
-        assert_eq!(describe_error.code, "invalid_request");
-        let described = usage_describe(&serde_json::Value::Null).unwrap();
-        assert_eq!(described["harness"], "claude-code");
-        assert_eq!(
-            described["terminal_statuses"],
-            serde_json::to_value(TERMINAL_STATUSES).unwrap()
-        );
-
-        let config = test_config("usage-empty-export");
-        std::fs::create_dir_all(&config.state_dir).unwrap();
-        let shared = Arc::new(cortexkit_store::open_sqlite(&dev_descriptor(&config)).unwrap());
-        let ledger = Arc::new(UsageFactStore::from_shared(shared, 5_000).unwrap());
-        *status.usage_facts.write().unwrap() = Some(ledger);
-        let saved = json!({"boot_ms": 9_000, "rowid": 44});
-        let params = json!({"cursor": saved.clone(), "limit": 1});
-        let empty = usage_export(&status, &params).unwrap();
-        assert_eq!(empty["events"], json!([]));
-        assert_eq!(empty["cursor"], saved);
-        assert!(empty.as_object().unwrap().contains_key("high_water"));
-        assert!(empty["high_water"].is_null());
-        assert_eq!(empty["limit_applied"], 1);
-        assert_eq!(empty["more"], false);
-        let _ = std::fs::remove_dir_all(&config.state_dir);
-    }
-
-    #[tokio::test]
-    async fn management_handler_exports_a_real_stored_page_and_errors_strictly() {
-        use thalamus_core::usage_facts::{MeasuredTokens, UsageFact};
-
-        let (status, ledger, state_dir) = status_with_usage("usage-handler-page");
-        ledger
-            .record(&UsageFact {
-                exchange_id: 42,
-                occurred_at_ms: Some(4_900),
-                emitted_at_ms: 5_100,
-                charge_basis: "unknown".into(),
-                model: Some("claude-test".into()),
-                vendor_request_id: Some("req-handler".into()),
-                terminal_status: Some("completed".into()),
-                tokens: MeasuredTokens {
-                    input: Some(0),
-                    output: Some(9),
-                    ..Default::default()
-                },
-            })
-            .unwrap();
-        let (writer, mut replies) = mpsc::channel(4);
-        let request = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            9,
-            81,
-            serde_json::to_vec(&json!({"method":"usage.export","params":{"limit":1}})).unwrap(),
-        )
-        .unwrap();
-        handle_status_request(request, &writer, &status)
-            .await
-            .unwrap();
-        let response = replies.recv().await.unwrap();
-        assert_eq!(response.header.ty, FrameType::Response);
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        let page = &body["result"];
-        let mut keys: Vec<_> = page
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["cursor", "events", "high_water", "limit_applied", "more"]
-        );
-        assert_eq!(page["events"].as_array().unwrap().len(), 1);
-        assert_eq!(page["events"][0]["producer_ref"], "42");
-        assert_eq!(page["events"][0]["terminal_status"], "completed");
-        assert_eq!(page["events"][0]["measurements"][0]["quantity_units"], 0);
-        assert_eq!(page["cursor"], page["high_water"]);
-        assert_eq!(page["limit_applied"], 1);
-        let high_water = page["high_water"].clone();
-        let saved = json!({
-            "boot_ms": high_water["boot_ms"].as_u64().unwrap() + 1,
-            "rowid": 999,
-        });
-        let above = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            9,
-            82,
-            serde_json::to_vec(&json!({
-                "method":"usage.export",
-                "params":{"cursor":saved.clone(),"limit":1}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        handle_status_request(above, &writer, &status)
-            .await
-            .unwrap();
-        let response = replies.recv().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        let empty = &body["result"];
-        assert!(empty["events"].as_array().unwrap().is_empty());
-        assert_eq!(empty["cursor"], saved);
-        assert_eq!(empty["high_water"], high_water);
-        assert_eq!(empty["more"], false);
-
-        let invalid = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            9,
-            83,
-            serde_json::to_vec(&json!({"method":"usage.export","params":{"limit":0}})).unwrap(),
-        )
-        .unwrap();
-        handle_status_request(invalid, &writer, &status)
-            .await
-            .unwrap();
-        let error = replies.recv().await.unwrap();
-        assert_eq!(error.header.ty, FrameType::Error);
-        let error: ErrorBody = serde_json::from_slice(&error.body).unwrap();
-        assert_eq!(error.code, "invalid_request");
-
-        drop(status);
-        drop(ledger);
-        let _ = std::fs::remove_dir_all(state_dir);
-    }
-
-    #[tokio::test]
-    async fn tcp_provider_response_is_exported_through_management_handler() {
-        use bytes::Bytes;
-        use http_body_util::Full;
-        use hyper::{Request, Response};
-        use hyper_util::rt::TokioIo;
-        use std::convert::Infallible;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (status, ledger, state_dir) = status_with_usage("usage-tcp-management");
-        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = upstream_listener.local_addr().unwrap().port();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = upstream_listener.accept().await.unwrap();
-            let service = hyper::service::service_fn(
-                |_request: Request<hyper::body::Incoming>| async {
-                    let sse = Bytes::from_static(b"data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-tcp\",\"usage\":{\"input_tokens\":0}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(200)
-                            .header("content-type", "text/event-stream")
-                            .header("request-id", "req-tcp-management")
-                            .body(Full::new(sse))
-                            .unwrap(),
-                    )
-                },
-            );
-            hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-                .unwrap();
-        });
-
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_addr = proxy_listener.local_addr().unwrap();
-        let upstream = Upstream::http_loopback(upstream_port);
-        let failure = Arc::new(Mutex::new(FailureSink::open(
-            state_dir.join("proxy-failure.json"),
-        )));
-        let proxy_state = ProxyState {
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure,
-            pipeline: empty_pipeline_slot(),
-            transform_required: false,
-            usage_store: None,
-            usage_facts: Arc::clone(&status.usage_facts),
-            usage_fact_stats: Arc::clone(&status.usage_fact_stats),
-            instance_map: None,
-            channel2_ledger: Default::default(),
-            context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_answered: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: thalamus_core::default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("tcp-management")),
-        };
-        let proxy_task = tokio::spawn(async move {
-            run_listener(proxy_listener, proxy_state).await.unwrap();
-        });
-
-        let request_body = br#"{"model":"claude-test","messages":[],"stream":true}"#;
-        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
-        let request = format!(
-            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            request_body.len()
-        );
-        client.write_all(request.as_bytes()).await.unwrap();
-        client.write_all(request_body).await.unwrap();
-        client.flush().await.unwrap();
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        assert!(String::from_utf8_lossy(&response).contains("message_stop"));
-
-        let (writer, mut replies) = mpsc::channel(1);
-        let export = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            9,
-            91,
-            serde_json::to_vec(&json!({"method":"usage.export","params":{"limit":10}})).unwrap(),
-        )
-        .unwrap();
-        handle_status_request(export, &writer, &status)
-            .await
-            .unwrap();
-        let response = replies.recv().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        println!("USAGE_EXPORT_PAGE {}", body);
-        println!(
-            "USAGE_DESCRIBE {}",
-            usage_describe(&serde_json::Value::Null).unwrap()
-        );
-        let event = &body["result"]["events"][0];
-        assert_eq!(event["producer_ref"], "1");
-        assert_eq!(event["model"], "claude-tcp");
-        assert_eq!(event["vendor_request_id"], "req-tcp-management");
-        assert_eq!(event["terminal_status"], "completed");
-        assert_eq!(status.usage_fact_stats.snapshot().recorded, 1);
-
-        proxy_task.abort();
-        let _ = proxy_task.await;
-        upstream_task.await.unwrap();
-        drop(status);
-        drop(ledger);
-        let _ = std::fs::remove_dir_all(state_dir);
     }
 
     #[test]

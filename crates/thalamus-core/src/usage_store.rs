@@ -214,10 +214,8 @@ impl UsageStore {
             // states the one thing that suppresses folding. The parser fills an absent
             // field with 0 because a fill denominator needs a number, which is right for
             // a field that is merely missing from a usage object that reported the
-            // others, and wrong when none of them arrived. The durable ledger already
-            // keeps absent and zero apart with nullable columns; this is the same rule on
-            // the path that decides when to fold, so two readers of the same bytes do not
-            // disagree about what an unreported quantity means.
+            // others, and wrong when none of them arrived. Treating an unmeasured pass
+            // as zero would suppress the next fold even though no fill was reported.
             //
             // Measured unreachable on 3,599 recorded provider responses, none of which
             // omitted every input-side field. Kept because a fallback indistinguishable

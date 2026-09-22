@@ -31,7 +31,6 @@
 
 use std::{
     convert::Infallible,
-    future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -68,7 +67,7 @@ use crate::{
     identity::{
         exact_instance_token_from_headers, extract_identity, AgentClass, INSTANCE_TOKEN_HEADER,
     },
-    ingress::{IngressAllocator, RequestStamp},
+    ingress::IngressAllocator,
     instance_map::InstanceMap,
     lineage_cohort::LineageRequest,
     outbound::validate_anthropic_outbound,
@@ -76,9 +75,7 @@ use crate::{
     reduce_intercept::{parse_reduce_calls, ReduceSink, ReduceStats},
     tool_surface::{classify_ctx_reduce_tool, ReduceToolSurface},
     transform::TransformGeometry,
-    usage_facts::UsageFactSlot,
     usage_store::{ObservedPass, UsageRecordCausality, UsageStore},
-    usage_stream::{EncodedUsageStream, StreamStatus, UsageFactStats},
 };
 
 /// The default fill denominator for the transform's usage signal
@@ -406,12 +403,6 @@ pub struct ProxyState {
     /// updated from each response's `message_start` usage. `None` when no transform
     /// is configured (usage is only meaningful for the fold decision).
     pub usage_store: Option<UsageStore>,
-    /// Durable provider-usage ledger, filled after the daemon supplies the shared leased
-    /// database. Accounting reads the slot only at response termination so a stream that
-    /// began during handshake can still be written after storage becomes available.
-    pub usage_facts: UsageFactSlot,
-    /// Outcomes reported by the response collectors themselves.
-    pub usage_fact_stats: Arc<UsageFactStats>,
     /// The instance-token → conversation-key map backing `session.resolve`. Upserted
     /// on each PARENT request carrying a valid `x-ck-instance`, so a magic-context
     /// `ctx_*` tool call can resolve the human's active conversation. `None` when no
@@ -672,21 +663,6 @@ fn append_guidance_to_body(body: &[u8], guidance_block: Option<&[u8]>) -> Vec<u8
     }
 }
 
-fn usage_exchange_id(
-    capture: &CaptureSink,
-    capture_id: Option<u64>,
-    request_stamp: Option<&RequestStamp>,
-) -> Option<u64> {
-    if capture.is_enabled() {
-        // A boot that started in the capture-id namespace must never switch to ingress
-        // ids: an exhausted capture counter could otherwise collide with a fact already
-        // written under a small capture id and INSERT OR IGNORE would hide the loss.
-        capture_id
-    } else {
-        request_stamp.map(|stamp| stamp.request_sequence)
-    }
-}
-
 async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
@@ -694,7 +670,6 @@ async fn forward(
     let mut ordinary_phase = None;
     let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
-    let usage_exchange_id = usage_exchange_id(&state.capture, exchange_id, request_stamp.as_ref());
 
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
@@ -1686,10 +1661,6 @@ async fn forward(
     let lineage_request = forward_plan
         .as_mut()
         .and_then(ForwardPlan::take_lineage_request);
-    let vendor_request_id = resp_headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("request-id"))
-        .map(|(_, value)| value.clone());
     let mut tee = TeeBody::new(
         resp_body,
         state.capture.clone(),
@@ -1698,15 +1669,6 @@ async fn forward(
         resp_headers,
         ResponseRecords {
             usage: usage_record,
-            fact: is_messages_request.then(|| UsageFactRecord {
-                ledger: Arc::clone(&state.usage_facts),
-                stats: Arc::clone(&state.usage_fact_stats),
-                exchange_id: usage_exchange_id,
-                occurred_at_ms: request_stamp
-                    .as_ref()
-                    .and_then(|stamp| i64::try_from(stamp.request_observed_at_ms).ok()),
-                vendor_request_id,
-            }),
             reduce: reduce_record,
             lineage: lineage_request,
         },
@@ -2036,16 +1998,14 @@ impl Body for ProxyBody {
 /// The cap on the in-RAM verbatim copy the tee retains (16 MiB). The tee streams
 /// every byte to the client untouched; this only bounds the side copy kept for the
 /// disk capture and complete response-tool parsing, so a pathological or hostile
-/// upstream (a gzip bomb, an endless body) cannot OOM the proxy. Usage accounting has
-/// its own incremental collector because terminal output can arrive after this prefix.
+/// upstream (a gzip bomb, an endless body) cannot OOM the proxy.
 /// Only the diagnostic capture of an unusually large body is truncated (its true length
 /// is still recorded).
 const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
-/// Maximum encoded bytes synchronously parsed in one body poll. A compressed slice can
-/// expand, but bounding its input also bounds the decoder work before the task yields.
-const USAGE_FRAME_SLICE_BYTES: usize = 4 * 1024;
+/// Maximum bytes delivered in one response frame slice.
+const DELIVERY_FRAME_SLICE_BYTES: usize = 4 * 1024;
 /// Delivered bytes allowed before forcing a cooperative scheduler turn.
-const USAGE_DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
+const DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
 
 /// A response body that passes upstream frames through to the client while
 /// accumulating a bounded verbatim copy, flushing the response capture on
@@ -2076,18 +2036,11 @@ pub struct TeeBody<B = Incoming> {
     /// one session: a subagent and a conversation resumed after `/clear` each carry their
     /// own pressure, and keying on the bare session id would pool them with the parent's.
     usage_record: Option<UsageRecord>,
-    /// Incremental accounting is independent of the bounded capture side copy. It sees
-    /// every upstream byte, including terminal usage beyond the capture cap.
-    usage_collector: Option<EncodedUsageStream>,
-    usage_fact: Option<UsageFactRecord>,
-    /// A data frame already received from upstream. Accounting finishes for the whole
-    /// frame before its first delivery slice is exposed, so client Drop cannot discard
-    /// provider bytes that were already received.
+    /// Undelivered remainder of a received frame, sliced to bound each poll.
     pending_data: Option<Bytes>,
     /// Bounds consecutive `Ready` delivery even when the downstream collector repeatedly
     /// polls without yielding.
     delivered_since_yield: usize,
-    accounting_task: Option<tokio::task::JoinHandle<(EncodedUsageStream, Bytes)>>,
     /// Exact lineage and nonblocking sink for `ctx_reduce` calls recovered at clean
     /// EOF. The module worker performs all daemon IPC asynchronously.
     reduce_record: Option<ReduceRecord>,
@@ -2103,18 +2056,8 @@ enum StreamOutcome {
 
 struct ResponseRecords {
     usage: Option<UsageRecord>,
-    fact: Option<UsageFactRecord>,
     reduce: Option<ReduceRecord>,
     lineage: Option<LineageRequest>,
-}
-
-#[derive(Clone)]
-struct UsageFactRecord {
-    ledger: UsageFactSlot,
-    stats: Arc<UsageFactStats>,
-    exchange_id: Option<u64>,
-    occurred_at_ms: Option<i64>,
-    vendor_request_id: Option<String>,
 }
 
 /// What is needed at end-of-stream to record a turn's usage against its conversation.
@@ -2134,24 +2077,6 @@ struct UsageRecord {
     forwarded_bytes: u64,
 }
 
-async fn account_received_frame(
-    mut collector: EncodedUsageStream,
-    data: Bytes,
-) -> (EncodedUsageStream, Bytes) {
-    let mut offset = 0;
-    while offset < data.len() || collector.has_pending_work() {
-        let step = collector.push_step(&data[offset..]);
-        if !step.made_progress() {
-            break;
-        }
-        offset += step.consumed;
-        // One decoder step is the work quantum. Yielding after each step makes the bound
-        // effective on a current-thread runtime rather than merely splitting a tight loop.
-        tokio::task::yield_now().await;
-    }
-    (collector, data)
-}
-
 impl<B> TeeBody<B> {
     fn new(
         upstream: B,
@@ -2161,10 +2086,6 @@ impl<B> TeeBody<B> {
         resp_headers: Vec<(String, String)>,
         records: ResponseRecords,
     ) -> Self {
-        let usage_collector = records
-            .fact
-            .as_ref()
-            .map(|_| EncodedUsageStream::new(Self::content_encoding_from(&resp_headers)));
         Self {
             _d5_scope: None,
             _no_client_permit: None,
@@ -2177,11 +2098,8 @@ impl<B> TeeBody<B> {
             resp_headers,
             flushed: false,
             usage_record: records.usage,
-            usage_collector,
-            usage_fact: records.fact,
             pending_data: None,
             delivered_since_yield: 0,
-            accounting_task: None,
             reduce_record: records.reduce,
             lineage_request: records.lineage,
         }
@@ -2191,8 +2109,7 @@ impl<B> TeeBody<B> {
     /// length, but stop growing the in-RAM buffer once it reaches the cap (the
     /// front, which holds the `message_start` usage event, is what we keep).
     /// Record bytes as they are delivered to the client. Capture length and content keep
-    /// their historical delivered-byte meaning; accounting separately covers a whole frame
-    /// as soon as upstream supplies it.
+    /// their historical delivered-byte meaning.
     fn record_delivery(&mut self, data: &[u8]) {
         self.body_len = self.body_len.saturating_add(data.len());
         append_capped(&mut self.accumulated, data, TEE_ACCUMULATE_CAP);
@@ -2211,85 +2128,13 @@ impl<B> TeeBody<B> {
 
     fn next_pending_frame(&mut self) -> Option<Frame<Bytes>> {
         let pending = self.pending_data.as_mut()?;
-        let take = pending.len().min(USAGE_FRAME_SLICE_BYTES);
+        let take = pending.len().min(DELIVERY_FRAME_SLICE_BYTES);
         let data = pending.split_to(take);
         if pending.is_empty() {
             self.pending_data = None;
         }
         self.record_delivery(&data);
         Some(Frame::data(data))
-    }
-
-    fn persist_usage_fact(
-        record: UsageFactRecord,
-        collector: EncodedUsageStream,
-        status: u16,
-        outcome: StreamOutcome,
-        terminal_ms: u64,
-    ) {
-        let mut usage = collector.finish(matches!(outcome, StreamOutcome::CleanEof));
-        if status != 200 {
-            usage.status = StreamStatus::Invalid;
-        }
-        record.stats.record_status(usage.status);
-
-        let (Some(exchange_id), Ok(emitted_at_ms)) =
-            (record.exchange_id, i64::try_from(terminal_ms))
-        else {
-            record.stats.record_collection_failure();
-            return;
-        };
-        let fact = usage.into_fact(
-            exchange_id,
-            record.occurred_at_ms,
-            emitted_at_ms,
-            "unknown".to_string(),
-            record.vendor_request_id,
-        );
-        let ledger = record
-            .ledger
-            .read()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned());
-        let Some(ledger) = ledger else {
-            record.stats.record_collection_failure();
-            return;
-        };
-        if ledger.record(&fact).is_ok() {
-            record.stats.record_persisted();
-        }
-    }
-
-    fn finish_usage_fact(&mut self, outcome: StreamOutcome, terminal_ms: u64) {
-        let Some(record) = self.usage_fact.take() else {
-            return;
-        };
-        if let Some(task) = self.accounting_task.take() {
-            let status = self.status;
-            let stats = Arc::clone(&record.stats);
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                task.abort();
-                stats.record_collection_failure();
-                return;
-            };
-            // Drop cannot await accounting already in flight. Transfer terminal ownership
-            // to one finalizer that awaits the bounded cooperative parser and persists the
-            // incomplete fact; no received frame bytes are abandoned.
-            runtime.spawn(async move {
-                match task.await {
-                    Ok((collector, _received)) => {
-                        Self::persist_usage_fact(record, collector, status, outcome, terminal_ms)
-                    }
-                    Err(_) => stats.record_collection_failure(),
-                }
-            });
-            return;
-        }
-        let Some(collector) = self.usage_collector.take() else {
-            record.stats.record_collection_failure();
-            return;
-        };
-        Self::persist_usage_fact(record, collector, self.status, outcome, terminal_ms);
     }
 
     fn schedule_reduce_interception(&self) {
@@ -2366,7 +2211,6 @@ impl<B> TeeBody<B> {
                 &self.accumulated,
             );
         }
-        self.finish_usage_fact(outcome, terminal_ms);
         let clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);
         // Record usage before removing cohort membership. Otherwise a successor could
         // begin from an idle lineage and read the previous turn's stale pressure value.
@@ -2419,29 +2263,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(task) = this.accounting_task.as_mut() {
-            match Pin::new(task).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => {
-                    this.accounting_task = None;
-                    match result {
-                        Ok((collector, received)) => {
-                            this.usage_collector = Some(collector);
-                            this.pending_data = Some(received);
-                        }
-                        Err(error) => {
-                            if let Some(record) = this.usage_fact.take() {
-                                record.stats.record_collection_failure();
-                            }
-                            return Poll::Ready(Some(Err(format!(
-                                "usage accounting task failed before response delivery: {error}"
-                            ))));
-                        }
-                    }
-                }
-            }
-        }
-        if this.delivered_since_yield >= USAGE_DELIVERY_BUDGET_BYTES {
+        if this.delivered_since_yield >= DELIVERY_BUDGET_BYTES {
             this.delivered_since_yield = 0;
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -2454,44 +2276,18 @@ where
             return Poll::Ready(frame.map(Ok));
         }
         match Pin::new(&mut this.upstream).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if this.usage_collector.is_some() {
-                    match frame.into_data() {
-                        Ok(data) if !data.is_empty() => {
-                            // The accounting task owns the frame until parsing catches up, then
-                            // returns the same `Bytes` allocation for byte-identical delivery.
-                            // No body copy or queue is created.
-                            let collector = this.usage_collector.take().expect("checked above");
-                            match tokio::runtime::Handle::try_current() {
-                                Ok(runtime) => {
-                                    this.accounting_task = Some(
-                                        runtime.spawn(account_received_frame(collector, data)),
-                                    );
-                                }
-                                Err(_) => {
-                                    if let Some(record) = this.usage_fact.take() {
-                                        record.stats.record_collection_failure();
-                                    }
-                                    this.record_delivery(&data);
-                                    return Poll::Ready(Some(Ok(Frame::data(data))));
-                                }
-                            }
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                        Ok(data) => {
-                            this.record_delivery(&data);
-                            Poll::Ready(Some(Ok(Frame::data(data))))
-                        }
-                        Err(frame) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) if !data.is_empty() => {
+                    this.pending_data = Some(data);
+                    let frame = this.next_pending_frame();
+                    if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+                        this.delivered_since_yield += data.len();
                     }
-                } else {
-                    if let Some(data) = frame.data_ref() {
-                        this.record_delivery(data);
-                    }
-                    Poll::Ready(Some(Ok(frame)))
+                    Poll::Ready(frame.map(Ok))
                 }
-            }
+                Ok(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                Err(frame) => Poll::Ready(Some(Ok(frame))),
+            },
             Poll::Ready(Some(Err(e))) => {
                 // Upstream stream error: flush what we captured, surface the error.
                 this.flush_capture(StreamOutcome::UpstreamError);
@@ -2625,40 +2421,6 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
-    }
-
-    fn usage_ledger(label: &str) -> (UsageFactSlot, Arc<crate::UsageFactStore>) {
-        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
-
-        let dir = temp_capture_dir(label);
-        fs::create_dir_all(&dir).unwrap();
-        let descriptor = StorageDescriptor {
-            module_id: "thalamus".into(),
-            storage_namespace: label.into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: dir.join("store.db").to_string_lossy().into_owned(),
-            },
-        };
-        let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
-        let ledger = Arc::new(crate::UsageFactStore::from_shared(shared, 5_000).unwrap());
-        let slot = crate::empty_usage_fact_slot();
-        *slot.write().unwrap() = Some(Arc::clone(&ledger));
-        (slot, ledger)
-    }
-
-    fn usage_record(
-        ledger: UsageFactSlot,
-        stats: Arc<UsageFactStats>,
-        exchange_id: u64,
-    ) -> UsageFactRecord {
-        UsageFactRecord {
-            ledger,
-            stats,
-            exchange_id: Some(exchange_id),
-            occurred_at_ms: Some(4_900),
-            vendor_request_id: Some(format!("req-{exchange_id}")),
-        }
     }
 
     struct HintedBody {
@@ -3003,8 +2765,6 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: empty_pipeline_slot(),
             usage_store: None,
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -3129,8 +2889,6 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: pipeline_slot,
             usage_store: None,
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -3307,8 +3065,6 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
             pipeline: pipeline_slot,
             usage_store: Some(UsageStore::new()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -3459,8 +3215,6 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
             pipeline: pipeline_slot,
             usage_store: Some(UsageStore::new()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -3950,8 +3704,6 @@ mod tests {
             ))),
             pipeline: empty_pipeline_slot(),
             usage_store: Some(UsageStore::new()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -4057,8 +3809,6 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
             pipeline: empty_pipeline_slot(),
             usage_store: Some(UsageStore::new()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -4528,8 +4278,6 @@ mod tests {
             failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
             pipeline: pipeline_slot,
             usage_store: Some(UsageStore::new()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -4786,8 +4534,6 @@ data: {"type":"message_stop"}
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: slot,
             usage_store: Some(usage_store.clone()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -4974,8 +4720,6 @@ data: {"type":"message_stop"}
             failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
             pipeline: empty_pipeline_slot(),
             usage_store: None,
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -5177,8 +4921,6 @@ data: {"type":"message_stop"}
             failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
             pipeline: pipeline_slot,
             usage_store: Some(UsageStore::new()),
-            usage_facts: crate::usage_facts::empty_usage_fact_slot(),
-            usage_fact_stats: Arc::new(UsageFactStats::default()),
             instance_map: None,
             context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
@@ -5279,7 +5021,6 @@ data: {"type":"message_stop"}
             vec![("content-encoding".to_string(), "gzip".to_string())],
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: Some((
                     sink.clone(),
                     Arc::clone(&stats),
@@ -5335,7 +5076,6 @@ data: {"type":"message_stop"}
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: Some((
                     sink.clone(),
                     Arc::clone(&stats),
@@ -5372,7 +5112,6 @@ data: {"type":"message_stop"}
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: Some((
                     sink.clone(),
                     Arc::clone(&stats),
@@ -5405,7 +5144,6 @@ data: {"type":"message_stop"}
             vec![("content-type".to_string(), "text/event-stream".to_string())],
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: Some((
                     sink.clone(),
                     Arc::clone(&stats),
@@ -5440,7 +5178,6 @@ data: {"type":"message_stop"}
             Vec::new(),
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: None,
                 lineage: Some(clean_request),
             },
@@ -5467,7 +5204,6 @@ data: {"type":"message_stop"}
             Vec::new(),
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: None,
                 lineage: Some(error_request),
             },
@@ -5500,7 +5236,6 @@ data: {"type":"message_stop"}
             vec![("content-type".to_string(), "text/plain".to_string())],
             ResponseRecords {
                 usage: None,
-                fact: None,
                 reduce: None,
                 lineage: Some(lineage_request),
             },
@@ -5642,256 +5377,15 @@ data: {"type":"message_stop"}
         }
     }
 
-    fn large_usage_sse(minimum_bytes: usize) -> Vec<u8> {
-        let mut body = b"data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":0}}}\n\n".to_vec();
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut state = 0x9e3779b97f4a7c15_u64;
-        while body.len() < minimum_bytes {
-            let mut text = Vec::with_capacity(16 * 1024);
-            for _ in 0..text.capacity() {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                text.push(alphabet[(state as usize) % alphabet.len()]);
-            }
-            body.extend_from_slice(
-                b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"",
-            );
-            body.extend_from_slice(&text);
-            body.extend_from_slice(b"\"}}\n\n");
-        }
-        body.extend_from_slice(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":496}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
-        body
-    }
-
     #[tokio::test]
-    async fn terminal_usage_beyond_capture_cap_is_persisted_for_plain_and_gzip_streams() {
-        use flate2::{write::GzEncoder, Compression};
-        use http_body_util::BodyExt;
-        use std::io::Write;
-
-        let decoded = large_usage_sse(24 * 1024 * 1024);
-        for (label, encoding, wire) in [
-            ("large-plain", None, decoded.clone()),
-            ("large-gzip", Some("gzip"), {
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                encoder.write_all(&decoded).unwrap();
-                encoder.finish().unwrap()
-            }),
-        ] {
-            assert!(
-                wire.len() > TEE_ACCUMULATE_CAP,
-                "{label} fixture must put terminal usage beyond the capture prefix ({} bytes)",
-                wire.len()
-            );
-            let (slot, ledger) = usage_ledger(label);
-            let stats = Arc::new(UsageFactStats::default());
-            let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
-                Bytes::from(wire.clone()),
-            ))]));
-            let headers = encoding
-                .map(|value| vec![("content-encoding".to_string(), value.to_string())])
-                .unwrap_or_default();
-            let returned = TeeBody::new(
-                upstream,
-                CaptureSink::disabled(),
-                None,
-                200,
-                headers,
-                ResponseRecords {
-                    usage: None,
-                    fact: Some(usage_record(slot, Arc::clone(&stats), 1)),
-                    reduce: None,
-                    lineage: None,
-                },
-            )
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-            assert_eq!(returned.as_ref(), wire.as_slice());
-
-            let page = ledger.export(None, 10).unwrap();
-            assert_eq!(page.events.len(), 1);
-            assert_eq!(page.events[0].terminal_status.as_deref(), Some("completed"));
-            let measurements = &page.events[0].measurements;
-            assert!(measurements.iter().any(|measurement| {
-                measurement.role == "input" && measurement.quantity_units == 0
-            }));
-            assert!(measurements.iter().any(|measurement| {
-                measurement.role == "cache_read" && measurement.quantity_units == 0
-            }));
-            assert!(measurements.iter().any(|measurement| {
-                measurement.role == "output" && measurement.quantity_units == 496
-            }));
-            assert!(
-                !measurements
-                    .iter()
-                    .any(|measurement| measurement.role == "cache_write"),
-                "an omitted cache-write quantity must not become a zero measurement"
-            );
-            assert_eq!(stats.snapshot().recorded, 1);
-            assert_eq!(stats.snapshot().completed, 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn malformed_usage_is_invalid_and_drop_after_eof_does_not_duplicate_row() {
+    async fn streamed_response_records_context_fill_at_eof() {
         use http_body_util::BodyExt;
 
-        let sse = Bytes::from_static(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":-1}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
-        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(sse))]));
-        let (slot, ledger) = usage_ledger("malformed-terminal");
-        let stats = Arc::new(UsageFactStats::default());
-        TeeBody::new(
-            upstream,
-            CaptureSink::disabled(),
-            None,
-            200,
-            Vec::new(),
-            ResponseRecords {
-                usage: None,
-                fact: Some(usage_record(slot, Arc::clone(&stats), 7)),
-                reduce: None,
-                lineage: None,
-            },
-        )
-        .collect()
-        .await
-        .unwrap();
-        // EOF flushes first and Drop runs afterward; terminal ownership must not insert twice.
-        let page = ledger.export(None, 10).unwrap();
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(page.events[0].terminal_status.as_deref(), Some("invalid"));
-        assert_eq!(page.events[0].measurements.len(), 1);
-        assert_eq!(page.events[0].measurements[0].role, "input");
-        assert_eq!(stats.snapshot().recorded, 1);
-        assert_eq!(stats.snapshot().invalid, 1);
-    }
-
-    #[tokio::test]
-    async fn drop_after_one_slice_keeps_usage_from_the_whole_received_frame() {
-        use http_body_util::BodyExt;
-
-        let padding = "x".repeat(6 * 1024);
-        let received = Bytes::from(format!(
-            "data: {{\"type\":\"message_start\",\"message\":{{\"padding\":\"{padding}\",\"usage\":{{\"input_tokens\":12}}}}}}\n\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":34}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
-        ));
-        assert!(received.len() > USAGE_FRAME_SLICE_BYTES);
+        let usage_store = UsageStore::new();
+        let response = Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
-            received.clone(),
+            response.clone(),
         ))]));
-        let capture_dir = temp_capture_dir("received-before-drop");
-        let capture = CaptureSink::to_dir(&capture_dir);
-        let exchange_id = capture.next_exchange().unwrap();
-        let (slot, ledger) = usage_ledger("received-before-drop-ledger");
-        let stats = Arc::new(UsageFactStats::default());
-        let mut tee = TeeBody::new(
-            upstream,
-            capture,
-            Some(exchange_id),
-            200,
-            Vec::new(),
-            ResponseRecords {
-                usage: None,
-                fact: Some(usage_record(slot, Arc::clone(&stats), exchange_id)),
-                reduce: None,
-                lineage: None,
-            },
-        );
-        let first = tee.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(first, received.slice(..USAGE_FRAME_SLICE_BYTES));
-        drop(tee);
-
-        let page = ledger.export(None, 10).unwrap();
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(
-            page.events[0].terminal_status.as_deref(),
-            Some("incomplete")
-        );
-        assert!(page.events[0]
-            .measurements
-            .iter()
-            .any(|measurement| measurement.role == "input" && measurement.quantity_units == 12));
-        assert!(page.events[0]
-            .measurements
-            .iter()
-            .any(|measurement| measurement.role == "output" && measurement.quantity_units == 34));
-
-        let captured = fs::read(capture_dir.join("000-resp-body")).unwrap();
-        assert_eq!(captured, first.as_ref());
-        let meta: serde_json::Value =
-            serde_json::from_slice(&fs::read(capture_dir.join("000-resp-meta.json")).unwrap())
-                .unwrap();
-        assert_eq!(meta["body_len"], USAGE_FRAME_SLICE_BYTES);
-        assert_eq!(
-            stats.snapshot().incomplete,
-            1,
-            "accounting covers received bytes while capture retains delivered-byte semantics"
-        );
-        let _ = fs::remove_dir_all(capture_dir);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn drop_while_accounting_is_in_flight_preserves_received_usage() {
-        let received = Bytes::from(large_usage_sse(256 * 1024));
-        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
-            received,
-        ))]));
-        let (slot, ledger) = usage_ledger("in-flight-drop");
-        let stats = Arc::new(UsageFactStats::default());
-        let mut tee = TeeBody::new(
-            upstream,
-            CaptureSink::disabled(),
-            None,
-            200,
-            Vec::new(),
-            ResponseRecords {
-                usage: None,
-                fact: Some(usage_record(slot, Arc::clone(&stats), 1)),
-                reduce: None,
-                lineage: None,
-            },
-        );
-        std::future::poll_fn(|cx| {
-            assert!(Pin::new(&mut tee).poll_frame(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert!(tee.accounting_task.is_some());
-        assert!(ledger.export(None, 10).unwrap().events.is_empty());
-        drop(tee);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while stats.snapshot().recorded == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("received-frame finalizer did not persist");
-        let page = ledger.export(None, 10).unwrap();
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(
-            page.events[0].terminal_status.as_deref(),
-            Some("incomplete")
-        );
-        assert!(page.events[0]
-            .measurements
-            .iter()
-            .any(|m| m.role == "output" && m.quantity_units == 496));
-        assert_eq!(stats.snapshot().recorded, 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn accounting_and_delivery_budgets_allow_a_sibling_task_to_progress() {
-        use http_body_util::BodyExt;
-        use std::sync::atomic::AtomicBool;
-
-        let received = Bytes::from(large_usage_sse(512 * 1024));
-        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
-            received.clone(),
-        ))]));
-        let (slot, _ledger) = usage_ledger("cooperative-accounting");
-        let stats = Arc::new(UsageFactStats::default());
         let tee = TeeBody::new(
             upstream,
             CaptureSink::disabled(),
@@ -5899,136 +5393,35 @@ data: {"type":"message_stop"}
             200,
             Vec::new(),
             ResponseRecords {
-                usage: None,
-                fact: Some(usage_record(slot, stats, 1)),
-                reduce: None,
-                lineage: None,
-            },
-        );
-        let sibling_progressed = Arc::new(AtomicBool::new(false));
-        let sibling_flag = Arc::clone(&sibling_progressed);
-        tokio::spawn(async move {
-            sibling_flag.store(true, Ordering::SeqCst);
-        });
-        let started = std::time::Instant::now();
-        let returned = tee.collect().await.unwrap().to_bytes();
-        let elapsed = started.elapsed();
-        assert_eq!(returned, received);
-        assert!(
-            sibling_progressed.load(Ordering::SeqCst),
-            "a continuously Ready response body monopolized the current-thread executor"
-        );
-        eprintln!(
-            "ordinary usage parse: bytes={} elapsed_us={}",
-            returned.len(),
-            elapsed.as_micros()
-        );
-    }
-
-    #[tokio::test]
-    async fn exhausted_capture_ids_do_not_fall_back_or_collide_with_ingress_ids() {
-        use http_body_util::BodyExt;
-
-        let capture_dir = temp_capture_dir("exhausted-capture-id");
-        let capture = CaptureSink::to_dir(&capture_dir);
-        capture.exhaust_counter_for_test();
-        let stamp = IngressAllocator::with_boot_id("collision-control")
-            .allocate()
-            .unwrap();
-        let selected = usage_exchange_id(&capture, capture.next_exchange(), Some(&stamp));
-        assert_eq!(selected, None);
-
-        let (slot, ledger) = usage_ledger("exhausted-capture-ledger");
-        ledger
-            .record(&crate::usage_facts::UsageFact {
-                exchange_id: stamp.request_sequence,
-                occurred_at_ms: None,
-                emitted_at_ms: 1,
-                charge_basis: "unknown".into(),
-                model: None,
-                vendor_request_id: None,
-                terminal_status: Some("completed".into()),
-                tokens: Default::default(),
-            })
-            .unwrap();
-        let stats = Arc::new(UsageFactStats::default());
-        let sse = Bytes::from_static(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
-        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(sse))]));
-        TeeBody::new(
-            upstream,
-            capture,
-            None,
-            200,
-            Vec::new(),
-            ResponseRecords {
-                usage: None,
-                fact: Some(UsageFactRecord {
-                    ledger: slot,
-                    stats: Arc::clone(&stats),
-                    exchange_id: selected,
-                    occurred_at_ms: None,
-                    vendor_request_id: None,
+                usage: Some(UsageRecord {
+                    store: usage_store.clone(),
+                    scope_key: "streamed-scope".into(),
+                    context_limit: 100,
+                    sequence: 1,
+                    idle_at_begin: true,
+                    forwarded_bytes: 1000,
                 }),
                 reduce: None,
                 lineage: None,
             },
-        )
-        .collect()
-        .await
-        .unwrap();
-
-        let page = ledger.export(None, 10).unwrap();
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(page.events[0].producer_ref, "1");
-        assert_eq!(stats.snapshot().recorded, 0);
-        assert_eq!(stats.snapshot().collection_failures, 1);
-        let _ = fs::remove_dir_all(capture_dir);
-    }
-
-    #[tokio::test]
-    async fn provider_error_without_usage_is_stored_as_invalid_not_free() {
-        use http_body_util::BodyExt;
-
-        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
-            Bytes::from_static(b"{\"type\":\"error\",\"error\":{\"message\":\"rate limited\"}}"),
-        ))]));
-        let (slot, ledger) = usage_ledger("provider-error");
-        let stats = Arc::new(UsageFactStats::default());
-        TeeBody::new(
-            upstream,
-            CaptureSink::disabled(),
-            None,
-            429,
-            vec![("content-type".to_string(), "application/json".to_string())],
-            ResponseRecords {
-                usage: None,
-                fact: Some(usage_record(slot, Arc::clone(&stats), 9)),
-                reduce: None,
-                lineage: None,
-            },
-        )
-        .collect()
-        .await
-        .unwrap();
-
-        let page = ledger.export(None, 10).unwrap();
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(page.events[0].terminal_status.as_deref(), Some("invalid"));
-        assert!(
-            page.events[0].measurements.is_empty(),
-            "an error with no usage remains visible without fabricated zero measurements"
         );
-        assert_eq!(stats.snapshot().invalid, 1);
-        assert_eq!(stats.snapshot().recorded, 1);
+        assert_eq!(tee.collect().await.unwrap().to_bytes(), response);
+        let fill = usage_store
+            .latest("streamed-scope")
+            .expect("streamed response records fill");
+        assert_eq!(fill.current_total_input_tokens, 12);
+        assert_eq!(fill.context_limit_tokens, 100);
     }
 
+    /// The fold scheduler must not act on pressure from a response that never finished. The
+    /// opening event already carries input tokens, so a truncated stream looks measured; and
+    /// because the pass did not complete, the lineage must still read as idle for whatever
+    /// request comes next rather than as having just finished one.
     #[tokio::test]
-    async fn partial_200_stream_keeps_input_fact_but_not_transform_pressure() {
+    async fn truncated_200_stream_records_no_transform_pressure() {
         let dir = temp_capture_dir("partial-200");
         let capture = CaptureSink::to_dir(&dir);
         let exchange_id = capture.next_exchange().unwrap();
-        let (ledger_slot, ledger) = usage_ledger("partial-fact");
-        let usage_stats = Arc::new(UsageFactStats::default());
         let scope_key = "scope-key";
         let usage_store = UsageStore::new();
         let observations = crate::ResponseObservationStore::new();
@@ -6055,11 +5448,6 @@ data: {"type":"message_stop"}
                     idle_at_begin: true,
                     forwarded_bytes: 1_000,
                 }),
-                fact: Some(usage_record(
-                    ledger_slot,
-                    Arc::clone(&usage_stats),
-                    exchange_id,
-                )),
                 reduce: None,
                 lineage: Some(lineage_request),
             },
@@ -6073,28 +5461,50 @@ data: {"type":"message_stop"}
             "the client still sees the upstream body error"
         );
 
-        assert_eq!(usage_store.latest(scope_key), None);
-        let page = ledger.export(None, 10).unwrap();
-        assert_eq!(page.events.len(), 1);
         assert_eq!(
-            page.events[0].terminal_status.as_deref(),
-            Some("incomplete")
+            usage_store.latest(scope_key),
+            None,
+            "a truncated stream must not become the fill reading the scheduler folds on"
         );
-        assert!(page.events[0]
-            .measurements
-            .iter()
-            .any(|measurement| measurement.role == "input" && measurement.quantity_units == 7));
-        assert!(!page.events[0]
-            .measurements
-            .iter()
-            .any(|measurement| measurement.role == "output"));
-        assert_eq!(usage_stats.snapshot().incomplete, 1);
         let successor = observations.begin_request(scope_key, 2, i64::MAX).unwrap();
         assert!(successor.ticket().idle_at_begin);
         assert_eq!(successor.ticket().prev_clean_completed_at_ms, None);
         let captured = fs::read(dir.join("000-resp-body")).unwrap();
         assert_eq!(captured, data.as_ref());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delivery_budget_allows_a_sibling_task_to_progress() {
+        use http_body_util::BodyExt;
+        use std::sync::atomic::AtomicBool;
+
+        let received = Bytes::from(vec![b'x'; 512 * 1024]);
+        let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+            received.clone(),
+        ))]));
+        let tee = TeeBody::new(
+            upstream,
+            CaptureSink::disabled(),
+            None,
+            200,
+            Vec::new(),
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                lineage: None,
+            },
+        );
+        let sibling_progressed = Arc::new(AtomicBool::new(false));
+        let sibling_flag = Arc::clone(&sibling_progressed);
+        tokio::spawn(async move {
+            sibling_flag.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(tee.collect().await.unwrap().to_bytes(), received);
+        assert!(
+            sibling_progressed.load(Ordering::SeqCst),
+            "a continuously Ready response body monopolized the current-thread executor"
+        );
     }
 
     #[test]

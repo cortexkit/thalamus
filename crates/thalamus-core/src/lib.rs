@@ -57,9 +57,7 @@ pub mod tool_surface;
 pub mod transcript_read;
 pub mod transform;
 pub mod turn_phase;
-pub mod usage_facts;
 pub mod usage_store;
-pub mod usage_stream;
 
 pub use cache_probe::{
     decode_body, parse_message_start_usage, usage_from_capture, CacheReport, TurnRow, Usage,
@@ -120,11 +118,7 @@ pub use transform::{
     Channel2Directive, IdentityTransform, Transform, TransformGeometry, TransformInput,
     TransformOutcome, TransformResult, TransformSurfaceState, TransformUsage,
 };
-pub use usage_facts::{
-    empty_usage_fact_slot, Cursor as UsageCursor, UsageFactSlot, UsageFactStore,
-};
 pub use usage_store::{UsageRecordCausality, UsageStore};
-pub use usage_stream::{UsageFactStats, UsageFactStatsSnapshot, TERMINAL_STATUSES};
 
 pub mod d5_local_transfer;
 

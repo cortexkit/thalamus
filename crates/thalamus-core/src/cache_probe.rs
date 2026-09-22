@@ -35,8 +35,8 @@
 //!
 //! THE HAZARD IS THAT THE FIRST EVENT LOOKS FINISHED. It is a well-formed usage
 //! object with every field present and every value plausible, so nothing about it
-//! invites a second look. Anything that needs OUTPUT — billing, spend attribution,
-//! anything reported to a ledger — must read the terminal `message_delta` instead,
+//! invites a second look. Anything that needs OUTPUT — billing or spend attribution
+//! in a downstream consumer — must read the terminal `message_delta` instead,
 //! or it will under-report by two orders of magnitude, uniformly, in a way no
 //! consumer can detect: a small output count from a gateway is indistinguishable
 //! from a gateway on a quiet box.

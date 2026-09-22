@@ -27,7 +27,7 @@ use thalamus_core::{
     build_upstream_client, empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot,
     run_listener, validate_anthropic_outbound, CaptureSink, DecisionLog, FailureSink,
     IdentityTransform, IngressAllocator, ProxyState, ReduceStats, Transform, TransformInput,
-    TransformPipeline, TransformResult, Upstream, UsageFactStats, UsageStore,
+    TransformPipeline, TransformResult, Upstream, UsageStore,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -461,8 +461,6 @@ async fn spawn_proxy(
         pipeline,
         transform_required: true,
         usage_store: Some(usage_store.clone()),
-        usage_facts: thalamus_core::empty_usage_fact_slot(),
-        usage_fact_stats: Arc::new(UsageFactStats::default()),
         instance_map: None,
         channel2_ledger: Default::default(),
         context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
