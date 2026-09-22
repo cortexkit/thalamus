@@ -114,6 +114,13 @@ struct Harness {
     upstream_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     transform_calls: Arc<AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    // Each served connection runs in its own detached task holding a clone of the
+    // proxy state, and through it the pipeline and the store. Aborting the listener
+    // stops new accepts but cannot reach those tasks, so shutdown waits on this instead:
+    // a connection task drops its state before it returns its permit, so every permit
+    // back means no connection still holds anything.
+    connections: Arc<tokio::sync::Semaphore>,
+    idle_permits: usize,
     _directory: tempfile::TempDir,
 }
 
@@ -210,6 +217,8 @@ impl Harness {
                 ObservedTransform(Arc::clone(&transform_calls)),
             ))));
         }
+        let connections = thalamus_core::default_connection_semaphore();
+        let idle_permits = connections.available_permits();
         let state = ProxyState {
             transform_required: configured,
             channel2_ledger: Default::default(),
@@ -233,7 +242,7 @@ impl Harness {
             transcript_reads_after_compaction: Default::default(),
             decision_log: thalamus_core::DecisionLog::disabled(),
             context_1m_seen: Default::default(),
-            connection_semaphore: thalamus_core::default_connection_semaphore(),
+            connection_semaphore: Arc::clone(&connections),
             guidance: thalamus_core::empty_guidance_slot(),
             reduce_sink: thalamus_core::empty_reduce_sink_slot(),
             reduce_stats: Default::default(),
@@ -250,6 +259,8 @@ impl Harness {
             upstream_bodies,
             transform_calls,
             tasks: vec![proxy_task, upstream_task],
+            connections,
+            idle_permits,
             _directory: directory,
         }
     }
@@ -262,6 +273,26 @@ impl Harness {
         for task in tasks {
             let _ = task.await;
         }
+        // A response reaching the client does not mean the connection that served it has
+        // finished: the server side ends only once it observes the close, and under load
+        // that lands after a caller has moved on. Tests that follow shutdown by checking
+        // they hold the last reference to the store, or by copying its file to simulate a
+        // restart, need every connection gone first.
+        //
+        // Bounded, and loud on expiry: a connection that never finishes is a leak worth
+        // failing on, not a delay to wait out.
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while self.connections.available_permits() < self.idle_permits {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "{} of {} served connections still running 10s after shutdown",
+            self.idle_permits - self.connections.available_permits(),
+            self.idle_permits
+        );
     }
 
     async fn send(&self, body: &[u8], agents: &[&str]) -> (StatusCode, hyper::HeaderMap, Bytes) {
