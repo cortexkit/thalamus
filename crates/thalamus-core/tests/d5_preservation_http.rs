@@ -5511,8 +5511,13 @@ mod preparation_http {
         let mut body = large_source_case(&peer);
         let normal_bytes = serde_json::to_vec(&body).unwrap();
         *peer.expected_ordinary_body.lock().unwrap() = normal_bytes.clone();
+        // The default 5 s guard exists to fail a hung request, not to measure speed, and
+        // this test moves a source large enough to need a chunked upload. Measured alone on
+        // a loaded host it took 1.3-5.0 s, so 5 s left no margin and the guard fired on a
+        // request that was still progressing. A generous bound keeps the hang check.
+        let guard = std::time::Duration::from_secs(60);
         assert_eq!(
-            harness.send(&normal_bytes, &[]).await.0,
+            harness.send_with_timeout(&normal_bytes, &[], guard).await.0,
             StatusCode::CREATED
         );
         let instruction: serde_json::Value = serde_json::from_slice(&summary()).unwrap();
@@ -5520,7 +5525,9 @@ mod preparation_http {
             .as_array_mut()
             .unwrap()
             .push(instruction["messages"][2].clone());
-        let response = harness.send(&serde_json::to_vec(&body).unwrap(), &[]).await;
+        let response = harness
+            .send_with_timeout(&serde_json::to_vec(&body).unwrap(), &[], guard)
+            .await;
         assert_unavailable(response.0, &response.1, &response.2);
         assert_eq!(
             harness.upstream_bodies.lock().unwrap().as_slice(),
