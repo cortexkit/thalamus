@@ -233,11 +233,22 @@ async fn mock_respond(
 /// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
-    let ck_subc = build_ck_subc();
     let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
     assert!(thalamus_module.exists());
-
     let rig = evidence::new_run("http");
+    start_real_daemon_running(upstream_port, transform_target, thalamus_module, rig).await
+}
+
+/// Like `start_real_daemon`, but the daemon supervises `program` as the gateway module.
+/// Lets a test put a wrapper between the daemon and the gateway so it can observe how the
+/// gateway process ends, which the daemon would otherwise be the only witness to.
+async fn start_real_daemon_running(
+    upstream_port: u16,
+    transform_target: Option<&str>,
+    thalamus_module: PathBuf,
+    rig: PathBuf,
+) -> RealDaemon {
+    let ck_subc = build_ck_subc();
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
@@ -1790,4 +1801,130 @@ async fn installed_client_capacity_covers_exact_provider_bytes() {
             ["body_sha256"]
     );
     peer.abort();
+}
+
+/// A gateway supervised by a real daemon, with a wrapper shell between them that records
+/// the gateway's pid and, once it ends, its exit status. The daemon only ever sees the
+/// wrapper, so the test -- not the daemon -- is the one witness to how the gateway ended.
+struct WitnessedGateway {
+    daemon: RealDaemon,
+    pid_file: PathBuf,
+    exit_file: PathBuf,
+}
+
+async fn start_witnessed_gateway() -> WitnessedGateway {
+    let (upstream_port, _) = spawn_mock_upstream().await;
+    let rig = evidence::new_run("lifecycle");
+    let pid_file = rig.join("gateway.pid");
+    let exit_file = rig.join("gateway.exit");
+    let wrapper = rig.join("gateway-wrapper.sh");
+    let gateway = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
+    // Backgrounded then waited on, so `$!` names the gateway itself rather than a
+    // subshell, and `$?` after `wait` is its exit status: its own code for an exit,
+    // 128 plus the signal number for a death by signal.
+    let script = format!(
+        "#!/bin/sh\n\"{gateway}\" \"$@\" &\nchild=$!\necho \"$child\" > \"{pid}\"\nwait \"$child\"\necho \"$?\" > \"{exit}\"\n",
+        gateway = gateway.display(),
+        pid = pid_file.display(),
+        exit = exit_file.display(),
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let daemon = start_real_daemon_running(upstream_port, None, wrapper, rig).await;
+    // Registration means the handshake finished, so what follows exercises a serving
+    // gateway rather than one that lost its daemon mid-handshake, which is an error exit
+    // on a different path.
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    WitnessedGateway {
+        daemon,
+        pid_file,
+        exit_file,
+    }
+}
+
+impl WitnessedGateway {
+    fn gateway_pid(&self) -> String {
+        std::fs::read_to_string(&self.pid_file)
+            .expect("the wrapper records the gateway pid before the gateway registers")
+            .trim()
+            .to_string()
+    }
+
+    /// The gateway's exit status once it has ended, or `None` if it is still running
+    /// when `within` expires.
+    async fn exit_status(&self, within: Duration) -> Option<i32> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&self.exit_file) {
+                if let Ok(code) = text.trim().parse() {
+                    return Some(code);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// The daemon asks a module to stop by closing its connection -- at a shutdown and at
+/// every supervised restart -- so a gateway must end on its own when that happens.
+///
+/// The daemon is killed outright here rather than asked to shut down, because a daemon
+/// shutting down gracefully signals its modules after a deadline and the test could not
+/// tell a gateway that stopped from one that was stopped. A killed daemon sends nothing:
+/// the only thing the gateway observes is its connection closing.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn gateway_exits_cleanly_when_its_daemon_connection_closes() {
+    let witnessed = start_witnessed_gateway().await;
+    let daemon_pid = witnessed.daemon.process_group.to_string();
+    let killed = std::process::Command::new("/bin/kill")
+        .args(["-KILL", &daemon_pid])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "could not kill the daemon");
+
+    // Every other module in the fleet exits within about three seconds of this; the
+    // bound leaves room for a loaded host without approaching the daemon's own 25 s
+    // shutdown deadline, which is the delay this exists to remove.
+    let status = witnessed.exit_status(Duration::from_secs(10)).await;
+    assert_eq!(
+        status,
+        Some(0),
+        "gateway pid {} did not exit cleanly within 10 s of its daemon connection \
+         closing (None means it is still running)",
+        witnessed.gateway_pid()
+    );
+}
+
+/// The counterpart: a gateway asked to stop by signal dies by that signal rather than
+/// catching it and reporting success. Kept beside the EOF test so the two endings stay
+/// distinguishable -- a change that turned SIGTERM into a clean exit, or EOF into a
+/// signal death, fails one of them by name.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn gateway_dies_by_signal_on_sigterm() {
+    let witnessed = start_witnessed_gateway().await;
+    let gateway_pid = witnessed.gateway_pid();
+    let signalled = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &gateway_pid])
+        .status()
+        .unwrap();
+    assert!(
+        signalled.success(),
+        "could not signal gateway pid {gateway_pid}"
+    );
+
+    let status = witnessed.exit_status(Duration::from_secs(10)).await;
+    assert_eq!(
+        status,
+        Some(128 + 15),
+        "gateway pid {gateway_pid} did not die by SIGTERM (None means it is still running)"
+    );
 }
