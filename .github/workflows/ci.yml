@@ -50,9 +50,9 @@ jobs:
         with:
           path: thalamus
 
-      # Cargo resolves private Git-revision dependencies from cortexkit/subconscious,
-      # cortexkit/commons, and cortexkit/broca. The real-daemon E2E also builds subc-core
-      # from a sibling subconscious checkout pinned to the same revision as Cargo. The
+      # Cargo resolves private Git-revision dependencies from cortexkit/commons and
+      # cortexkit/broca; the subc crates come from crates.io. The real-daemon E2E also
+      # builds subc-core from a sibling cortexkit/subconscious checkout. The
       # default GITHUB_TOKEN is scoped to this repo, so mint a short-lived token from the
       # org-installed cortexkit-ci GitHub App (Contents: read) for all three repositories.
       # Pinned to an immutable commit rather than a moving tag so a compromised or
@@ -83,12 +83,13 @@ jobs:
           "https://github.com/"
 
       # The E2E harness builds this exact sibling source tree directly. Keep the checkout
-      # pinned to the same immutable revision as the workspace's subc dependency group.
+      # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], the
+      # commit the workspace's subc crates were published from.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: d95a6d620d46e7f8905d47f31c937fa0705f500f
+          ref: db14cb86e2f6c29f8aaffaa4fb44edbbe39ed517
           path: subconscious
           token: ${{ steps.app-token.outputs.token }}
 

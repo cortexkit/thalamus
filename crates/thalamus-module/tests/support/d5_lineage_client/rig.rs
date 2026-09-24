@@ -8,7 +8,9 @@ use std::{
 #[path = "evidence.rs"]
 mod evidence;
 
-const PIN: &str = "d95a6d620d46e7f8905d47f31c937fa0705f500f";
+// The subconscious commit named in `[workspace.metadata.subc-test-daemon]` of the
+// workspace Cargo.toml; `probes/pin_reachability.py` refuses a tree where they differ.
+const PIN: &str = "db14cb86e2f6c29f8aaffaa4fb44edbbe39ed517";
 static BIN: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn daemon_binary() -> PathBuf {
@@ -178,12 +180,12 @@ impl Rig {
             r#"{"version":1,"modules":{}}"#,
         )
         .unwrap();
-        // Both streams land in one file because the daemon's diagnostics arrive on
-        // STDOUT: subc-core installs `tracing_subscriber::fmt()`, whose default
-        // writer is `io::stdout`. Attaching only stderr produced a daemon.log that
-        // was always empty, which reads like a daemon with nothing to say rather
-        // than one whose output was thrown away.
+        // The daemon's diagnostics go to its own dated log file under the data home
+        // set below, so they stay inside this run directory. Both standard streams
+        // still land in daemon.log: stderr carries the daemon's only messages from
+        // before that log file exists, such as a failure to create it.
         let log_path = root.join("daemon.log");
+        let data_home = root.join("data");
         let log = std::fs::File::create(&log_path).unwrap();
         let log_err = log.try_clone().unwrap();
         use std::os::unix::process::CommandExt;
@@ -191,7 +193,7 @@ impl Rig {
             .process_group(0)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_RUNTIME_DIR", root.join("runtime"))
-            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_DATA_HOME", &data_home)
             .env("SUBC_PORT", "0")
             .stdout(log)
             .stderr(log_err)
@@ -210,23 +212,20 @@ impl Rig {
         })
         .await
         .expect("daemon connection file");
-        // Require a line from a daemon that has demonstrably started, so this file
+        // Require a line from a daemon that has demonstrably started, so this run
         // can distinguish a quiet daemon from a discarded one. Bounded rather than
         // immediate: the startup line is emitted around the same instant the
         // connection file appears and can land just after it.
         tokio::time::timeout(Duration::from_secs(10), async {
-            while std::fs::read_to_string(&log_path)
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-            {
+            while !crate::common::daemon_has_logged(&data_home) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "daemon published its connection file but {} stayed empty, so daemon-side diagnostics are being discarded",
+                "daemon published its connection file but wrote no log under {} (stdout and stderr in {}), so daemon-side diagnostics are being discarded",
+                data_home.join("cortexkit/run/logs").display(),
                 log_path.display()
             )
         });

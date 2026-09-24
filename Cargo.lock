@@ -932,8 +932,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.2.0"
-source = "git+https://github.com/cortexkit/subconscious.git?rev=d95a6d62#d95a6d620d46e7f8905d47f31c937fa0705f500f"
+version = "0.18.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13cf9f0a51ea20e9bda58be96ef021070b9b5f6a6943feb1950230d2bfcf1989"
 dependencies = [
  "async-trait",
  "serde",
@@ -947,8 +948,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.1.0"
-source = "git+https://github.com/cortexkit/subconscious.git?rev=d95a6d62#d95a6d620d46e7f8905d47f31c937fa0705f500f"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bdca31556b2f6dd08d64d68cef4ed627d58281e3d3af54d1077d5d7cf6e980f"
 dependencies = [
  "serde",
  "serde_json",
@@ -957,8 +959,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.9.0"
-source = "git+https://github.com/cortexkit/subconscious.git?rev=d95a6d62#d95a6d620d46e7f8905d47f31c937fa0705f500f"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "041d2e2fb92e833b2506d54cd7e280206b8eaa2b1f8c010be8517846957ec344"
 dependencies = [
  "serde",
  "serde_json",
@@ -966,11 +969,13 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.4.0"
-source = "git+https://github.com/cortexkit/subconscious.git?rev=d95a6d62#d95a6d620d46e7f8905d47f31c937fa0705f500f"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30cbf8874a24a6bdbdf342a14efa372835923f0658c0b98ba260dbca27783e3b"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

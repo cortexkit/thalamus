@@ -77,7 +77,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 The daemon integration tests build a real `ck-subc` and bind loopback ports.
 Set `THALAMUS_SUBCONSCIOUS_ROOT` to a clean, isolated subconscious checkout at the
-exact revision pinned in `Cargo.toml`. Then run the integration gate with
+exact revision in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. Then run the integration gate with
 [cargo-nextest](https://nexte.st/), including the ignored daemon tests:
 
 ```

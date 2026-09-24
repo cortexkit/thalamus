@@ -215,11 +215,11 @@ async fn enqueue_one(
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
-    let identity = BindIdentity {
-        project_root: bind_root.to_path_buf(),
-        harness: harness.to_string(),
-        session: conversation_key.to_string(),
-    };
+    let identity = BindIdentity::new(
+        bind_root.to_path_buf(),
+        harness.to_string(),
+        conversation_key.to_string(),
+    );
     let body = enqueue_request_body(conversation_key, command_id, drop_ranges_raw)?;
     let started = Instant::now();
 
@@ -304,6 +304,12 @@ fn retryable(error: &CallError) -> bool {
         CallError::OutcomeUnknown(_) => true,
         CallError::Module(body) => retryable_module_code(&body.code),
         CallError::SubscriptionBackpressure(_) => false,
+        // Raised only by the SDK's capability resolver before any request is sent. This
+        // client addresses its module by id and never resolves a capability, and a
+        // resolution answer would not change by asking again, so none is retried.
+        CallError::CapabilityUnprovided { .. }
+        | CallError::CapabilityAmbiguous { .. }
+        | CallError::InvalidCapabilityIdentifier { .. } => false,
     }
 }
 

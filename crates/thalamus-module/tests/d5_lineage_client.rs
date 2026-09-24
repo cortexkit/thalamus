@@ -140,20 +140,15 @@ impl ModuleHandler for Peer {
 }
 
 fn manifest() -> ModuleManifest {
-    ModuleManifest {
-        module_id: PEER.into(),
-        module_version: "0.0.0".into(),
-        protocol_ver: subc_protocol::PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        provides: vec![ProviderRole::InternalService {
+    ModuleManifest::builder(PEER, "0.0.0")
+        .trust_tier(Some(TrustTier::FirstParty))
+        .provides(vec![ProviderRole::InternalService {
             service_id: "mc.lineage".into(),
             transport: InternalTransport::Bulk,
             agent_facing: false,
             operations: vec![],
-        }],
-        consumes: vec![],
-        scheduled_tasks: vec![],
-        bindings: Bindings {
+        }])
+        .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
                 scope: StorageScope::Project,
@@ -164,8 +159,14 @@ fn manifest() -> ModuleManifest {
                 requires: vec![],
                 optional: vec![],
             },
-        },
-    }
+        }))
+        // Filled by the linked subc-protocol crate, so the declared wire version is
+        // the one this peer actually speaks.
+        .provenance(Some(
+            build_provenance_from_source(BuildGitShaSource::NeverDerived, None, None)
+                .expect("provenance with no supplied build facts has nothing to reject"),
+        ))
+        .build()
 }
 
 async fn invoke(client: &D5Client, request: Value) -> Result<Value, D5ClientError> {
@@ -216,11 +217,7 @@ async fn setup(
     let client = D5Client::new(
         consumer.clone(),
         PEER.into(),
-        BindIdentity {
-            project_root: rig.root.clone(),
-            harness: "d5-wire-test".into(),
-            session: "mc.lineage".into(),
-        },
+        BindIdentity::new(rig.root.clone(), "d5-wire-test", "mc.lineage"),
     );
     (client, consumer, script, binds, task)
 }
@@ -336,11 +333,7 @@ async fn unavailable_peer_is_an_error_not_an_absent_client() {
     let client = D5Client::new(
         consumer.clone(),
         "not-installed".into(),
-        BindIdentity {
-            project_root: rig.root.clone(),
-            harness: "d5-wire-test".into(),
-            session: "mc.lineage".into(),
-        },
+        BindIdentity::new(rig.root.clone(), "d5-wire-test", "mc.lineage"),
     );
     assert!(tokio::time::timeout(
         Duration::from_secs(40),
@@ -443,11 +436,7 @@ async fn lost_response_remains_transport_error_and_capacity_cas_identity_is_unch
     let reattached = D5Client::new(
         replacement.clone(),
         PEER.into(),
-        BindIdentity {
-            project_root: rig.root.clone(),
-            harness: "d5-wire-test".into(),
-            session: "mc.lineage".into(),
-        },
+        BindIdentity::new(rig.root.clone(), "d5-wire-test", "mc.lineage"),
     );
     script.lock().unwrap().push_back((
         request.clone(),
@@ -503,11 +492,7 @@ async fn refused_route_does_not_dispatch_or_invent_a_negative_proof() {
     let client = D5Client::new(
         consumer.clone(),
         PEER.into(),
-        BindIdentity {
-            project_root: rig.root.clone(),
-            harness: "d5-wire-test".into(),
-            session: "refused".into(),
-        },
+        BindIdentity::new(rig.root.clone(), "d5-wire-test", "refused"),
     );
     assert!(matches!(
         invoke(&client, json!({"op":"scope.open","P":"p","agent":"a"})).await,

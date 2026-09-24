@@ -34,6 +34,28 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the daemon has written at least one line to its own log.
+///
+/// The daemon logs to a dated file under its data home,
+/// `$XDG_DATA_HOME/cortexkit/run/logs/subc.<YYYY-MM-DD>.log`, and writes nothing to
+/// stdout. A harness that points `XDG_DATA_HOME` inside its run directory therefore
+/// keeps the daemon's evidence beside the test, and this is how it confirms that the
+/// evidence is actually arriving rather than assuming it: a startup line is written
+/// around the moment the connection file appears, so a daemon that is up and whose
+/// file is still empty is one whose diagnostics are going somewhere else.
+pub fn daemon_has_logged(data_home: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(data_home.join("cortexkit/run/logs")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("subc.")
+            && name.ends_with(".log")
+            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+    })
+}
+
 /// A process-unique scratch path, under the single directory this project owns in
 /// the shared temp root rather than beside everything else in it.
 pub fn unique_temp_dir(label: &str) -> PathBuf {
@@ -185,11 +207,11 @@ fn json_route_open(project_root: &Path, session: &str) -> Value {
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.to_string(),
     };
-    let identity = BindIdentity {
-        project_root: project_root.to_path_buf(),
-        harness: "thalamus-e2e".to_string(),
-        session: session.to_string(),
-    };
+    let identity = BindIdentity::new(
+        project_root.to_path_buf(),
+        "thalamus-e2e".to_string(),
+        session.to_string(),
+    );
     serde_json::json!({
         "op": "route.open",
         "target": target,

@@ -46,8 +46,8 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use subc_client_rs::{serve_with, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
-    Bindings, IdentityBinding, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
-    StorageScope, Tool, TrustTier,
+    build_provenance_from_source, Bindings, BuildGitShaSource, IdentityBinding, ModuleManifest,
+    ProviderRole, StorageBinding, StorageKind, StorageScope, Tool, TrustTier,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -286,15 +286,14 @@ async fn start_real_daemon_running(
     )
     .unwrap();
 
-    // The daemon's diagnostics arrive on STDOUT, not stderr: subc-core's main
-    // installs `tracing_subscriber::fmt()`, whose default writer is `io::stdout`.
-    // Measured on a binary built from the pinned revision, an idle boot writes its
-    // startup line to stdout and nothing at all to stderr. Discarding stdout
-    // therefore discarded every daemon-side line, so a daemon that refused a bind,
-    // a route or a handshake left no evidence beside the test that hit it -- and a
-    // harness with no record is indistinguishable from a daemon with nothing to say.
-    // stderr stays inherited so a fatal bootstrap `eprintln!` still surfaces in the
-    // test output directly.
+    // The daemon's diagnostics go to its own dated log file under the data home,
+    // `<data_home>/cortexkit/run/logs/subc.<date>.log`, which sits inside this rig so a
+    // daemon that refused a bind, a route or a handshake leaves its evidence beside
+    // the test that hit it. A harness with no record is indistinguishable from a daemon
+    // with nothing to say, which is why the wait below requires that file to fill.
+    // Stdout is still kept in daemon.log so anything printed there is not lost.
+    // stderr stays inherited so a fatal bootstrap `eprintln!` (including a failure
+    // to set up that log file) still surfaces in the test output directly.
     let daemon_log = rig.join("daemon.log");
     let log = std::fs::File::create(&daemon_log).unwrap();
     let child = Command::new(&ck_subc)
@@ -325,10 +324,10 @@ async fn start_real_daemon_running(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Assert the capture actually captured. A redirection that silently fails to
-    // attach leaves exactly the empty file the old arrangement produced, so the
-    // only way this file distinguishes a quiet daemon from a discarded one is to
-    // require a line from a daemon that has demonstrably started.
+    // Assert the capture actually captured. A log that lands somewhere other than
+    // this rig leaves an empty directory here, so the only way the rig distinguishes
+    // a quiet daemon from a discarded one is to require a line from a daemon that has
+    // demonstrably started.
     //
     // Bounded rather than immediate: the startup line names the connection file, so
     // it is emitted around the same instant the file appears and can land just after
@@ -337,19 +336,15 @@ async fn start_real_daemon_running(
     // genuinely being discarded still fails here rather than passing slowly.
     let log_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if !std::fs::read_to_string(&daemon_log)
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
+        if common::daemon_has_logged(&data_home) {
             break;
         }
         assert!(
             tokio::time::Instant::now() < log_deadline,
-            "daemon published its connection file but {} stayed empty, so \
+            "daemon published its connection file but wrote no log under {}, so \
              daemon-side diagnostics are being discarded and any failure here \
              will have no daemon-side evidence",
-            daemon_log.display()
+            data_home.join("cortexkit/run/logs").display()
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -839,12 +834,9 @@ fn transform_response(
 }
 
 fn mock_transform_manifest() -> ModuleManifest {
-    ModuleManifest {
-        module_id: MOCK_TRANSFORM_ID.to_string(),
-        module_version: "0.0.0".to_string(),
-        protocol_ver: subc_protocol::PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        provides: vec![
+    ModuleManifest::builder(MOCK_TRANSFORM_ID, "0.0.0")
+        .trust_tier(Some(TrustTier::FirstParty))
+        .provides(vec![
             ProviderRole::InternalService {
                 service_id: "mc.lineage".into(),
                 transport: subc_protocol::manifest::InternalTransport::Bulk,
@@ -863,10 +855,8 @@ fn mock_transform_manifest() -> ModuleManifest {
                 emits_push: false,
                 sub_supervises: false,
             },
-        ],
-        consumes: Vec::new(),
-        scheduled_tasks: Vec::new(),
-        bindings: Bindings {
+        ])
+        .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
                 scope: StorageScope::Project,
@@ -877,8 +867,14 @@ fn mock_transform_manifest() -> ModuleManifest {
                 requires: Vec::new(),
                 optional: Vec::new(),
             },
-        },
-    }
+        }))
+        // Filled by the linked subc-protocol crate, so the declared wire version is
+        // the one this mock actually speaks.
+        .provenance(Some(
+            build_provenance_from_source(BuildGitShaSource::NeverDerived, None, None)
+                .expect("provenance with no supplied build facts has nothing to reject"),
+        ))
+        .build()
 }
 
 /// Spawn the in-process mock transform: it self-connects to the daemon and

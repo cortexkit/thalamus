@@ -954,15 +954,15 @@ impl SubcTransform {
     /// parent, its subagents, and a post-`/clear` lineage as SEPARATE conversations
     /// to magic-context — the piece that closes the silent-truncation path.
     fn bind_identity(&self, key: &str, input: &TransformInput) -> BindIdentity {
-        BindIdentity {
-            project_root: input
+        BindIdentity::new(
+            input
                 .project_root
                 .as_deref()
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default(),
-            harness: HARNESS_CLAUDE_CODE.to_string(),
-            session: key.to_string(),
-        }
+            HARNESS_CLAUDE_CODE.to_string(),
+            key.to_string(),
+        )
     }
 }
 
@@ -2245,6 +2245,7 @@ mod tests {
                 return Err(CallError::Module(subc_protocol::ErrorBody {
                     code: "store_unavailable".into(),
                     message: "mock unavailable".into(),
+                    detail: None,
                 }));
             }
             if matches!(mode, MockTransformMode::GarbageResponse) {
@@ -4249,6 +4250,7 @@ mod tests {
                 Err::<Vec<u8>, CallError>(CallError::Module(subc_protocol::ErrorBody {
                     code,
                     message,
+                    detail: None,
                 }))
             },
             Duration::from_secs(1),

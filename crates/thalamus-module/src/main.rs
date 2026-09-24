@@ -76,7 +76,8 @@ use reduce_client::{spawn_reduce_sink, ReduceEnqueueSink};
 use subc_client_rs::CallOptions;
 use subc_protocol::{
     manifest::{
-        Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
+        build_provenance_from_source, Bindings, BuildGitShaSource, Concurrency, IdentityBinding,
+        IdentityScope, ManagementOperation, ManagementOperationKind, ManifestProvenance,
         ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
     },
     session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
@@ -1507,11 +1508,11 @@ async fn install_pipeline(
             client: Some(Arc::new(d5_client::D5Client::new(
                 Arc::clone(&consumer),
                 target.to_owned(),
-                BindIdentity {
-                    project_root: config.state_dir.clone(),
-                    harness: HARNESS_CLAUDE_CODE.to_owned(),
-                    session: "mc.lineage".to_owned(),
-                },
+                BindIdentity::new(
+                    config.state_dir.clone(),
+                    HARNESS_CLAUDE_CODE.to_owned(),
+                    "mc.lineage".to_owned(),
+                ),
             ))),
             durable_jobs: d5_jobs,
         })
@@ -1614,6 +1615,13 @@ fn structural_attach_call_error(error: &CallError) -> Option<String> {
         | CallError::OutcomeUnknown(_)
         | CallError::SubscriptionBackpressure(_)
         | CallError::StaleRouteHandle(_) => None,
+        // Capability-resolution failures come only from the SDK's provider resolver,
+        // which this probe does not use: it names its target module directly. Should one
+        // ever arrive it says nothing about whether this build can talk to the peer, so it
+        // stays clearable like every other code this classifier does not recognise.
+        CallError::CapabilityUnprovided { .. }
+        | CallError::CapabilityAmbiguous { .. }
+        | CallError::InvalidCapabilityIdentifier { .. } => None,
     }
 }
 
@@ -1642,11 +1650,11 @@ async fn fetch_and_classify_status(
     };
     let mut last_err = String::new();
     for attempt in 0..ATTACH_STATUS_RETRIES {
-        let identity = BindIdentity {
-            project_root: probe_root.to_path_buf(),
-            harness: HARNESS_CLAUDE_CODE.to_string(),
-            session: "thalamus-attach-probe".to_string(),
-        };
+        let identity = BindIdentity::new(
+            probe_root.to_path_buf(),
+            HARNESS_CLAUDE_CODE.to_string(),
+            "thalamus-attach-probe".to_string(),
+        );
         match consumer
             .call(
                 route_target.clone(),
@@ -2088,6 +2096,7 @@ async fn send_route_error(
     let body = serde_json::to_vec(&ErrorBody {
         code: code.to_string(),
         message: message.to_string(),
+        detail: None,
     })
     .map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
@@ -2119,33 +2128,35 @@ fn control_flags() -> Flags {
 /// Scoped per project and session for route identity. Storage `owns_schema: true`
 /// because the module owns its MID and lineage tables in the managed SQLite store.
 fn manifest(module_id: &str) -> ModuleManifest {
-    ModuleManifest {
-        module_id: module_id.to_string(),
-        module_version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol_ver: PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        provides: vec![ProviderRole::ManagementSurface {
+    ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
+        .trust_tier(Some(TrustTier::FirstParty))
+        .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
                     name: PROXY_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
+                    description: None,
                 },
                 ManagementOperation {
                     name: SESSION_RESOLVE_OP.to_string(),
                     kind: ManagementOperationKind::Query,
+                    description: None,
                 },
                 ManagementOperation {
                     name: SESSION_COMMAND_ENQUEUE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: None,
                 },
             ],
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
-        }],
-        consumes: Vec::new(),
-        scheduled_tasks: Vec::new(),
-        bindings: Bindings {
+            // Stated rather than defaulted. This is the delivery every management surface
+            // received before the field existed, and the one this module was written for:
+            // concurrent requests across channels, FIFO within a channel.
+            concurrency: Concurrency::ModuleManaged,
+        }])
+        .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
                 scope: StorageScope::Project,
@@ -2156,8 +2167,21 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 requires: Vec::new(),
                 optional: Vec::new(),
             },
-        },
-    }
+        }))
+        .provenance(Some(manifest_provenance()))
+        .build()
+}
+
+/// Build facts this binary declares in its manifest.
+///
+/// The helper fills `wire_crate_version` from the subc-protocol crate actually linked
+/// in, so the version the daemon's census reads cannot drift from the code that speaks
+/// the wire. No build step here records the source commit, so the commit is declared
+/// as never derived rather than left silently absent. With no caller-supplied values
+/// there is nothing to reject, so the error branch is unreachable.
+fn manifest_provenance() -> ManifestProvenance {
+    build_provenance_from_source(BuildGitShaSource::NeverDerived, None, None)
+        .expect("provenance with no supplied build facts has nothing to reject")
 }
 
 /// The connection file, or an error naming what was wrong with the arguments.
@@ -2219,6 +2243,66 @@ impl Error for ModuleError {}
 mod tests {
     use super::*;
 
+    /// One raw wire frame: the 21-byte header written out byte by byte, then the body.
+    ///
+    /// Built by hand rather than through `Frame::build` so the encoder cannot normalise
+    /// the flags byte on the way out. The question is what the reader does with the byte
+    /// a peer actually sends.
+    fn raw_frame(frame_type: FrameType, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.push(PROTOCOL_VERSION);
+        bytes.push(frame_type as u8);
+        bytes.push(flags);
+        bytes.extend_from_slice(&7u16.to_le_bytes()); // channel
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // epoch
+        bytes.extend_from_slice(&42u64.to_le_bytes()); // correlation id
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Bit 7 of the flags byte marks a request as a held-open subscription. Peers set it
+    /// on subscribe streams, and this module reads every frame from the daemon through
+    /// `read_frame`. A reader that still treats the bit as reserved refuses the frame,
+    /// and since one refused frame fails the whole connection read, a single subscriber
+    /// anywhere would take the gateway's daemon connection down.
+    #[tokio::test]
+    async fn frame_reader_accepts_the_subscription_flag() {
+        const SUBSCRIPTION_BIT: u8 = 0b1000_0000;
+        let bytes = raw_frame(FrameType::Request, SUBSCRIPTION_BIT, b"{}");
+        let frame = read_frame(&mut bytes.as_slice())
+            .await
+            .expect("a subscription-flagged frame must decode")
+            .expect("one whole frame was supplied");
+        assert_eq!(frame.header.flags.0, SUBSCRIPTION_BIT);
+        assert!(frame.header.flags.is_subscription());
+        assert_eq!(frame.header.corr, 42);
+        assert_eq!(frame.body, b"{}");
+    }
+
+    /// The flags byte still has values the protocol reserves: priority bits 1-2 set to
+    /// `0b11`. Accepting the subscription bit must not have turned the reader into one
+    /// that accepts any flags byte at all.
+    #[tokio::test]
+    async fn frame_reader_still_refuses_a_reserved_priority() {
+        const RESERVED_PRIORITY: u8 = 0b0000_0110;
+        let bytes = raw_frame(FrameType::Request, RESERVED_PRIORITY, b"{}");
+        let error = read_frame(&mut bytes.as_slice())
+            .await
+            .expect_err("a reserved priority value must be refused");
+        assert!(
+            matches!(
+                error,
+                subc_transport::FrameIoError::DecodeHeader(
+                    subc_protocol::DecodeError::ReservedPriorityBits {
+                        flags: RESERVED_PRIORITY
+                    }
+                )
+            ),
+            "unexpected refusal: {error:?}"
+        );
+    }
+
     fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
         let dir = thalamus_core::test_scratch_dir("health");
         StatusView {
@@ -2276,6 +2360,7 @@ mod tests {
             subc_ops: Vec::new(),
             subc_capabilities: Vec::new(),
             storage,
+            machine_id: None,
         }
     }
 
@@ -2440,6 +2525,7 @@ mod tests {
                 subc_ops: Vec::new(),
                 subc_capabilities: Vec::new(),
                 storage: None,
+                machine_id: None,
             })
             .unwrap();
             let frame =
@@ -2567,6 +2653,7 @@ mod tests {
         let not_ready = CallError::Module(ErrorBody {
             code: "store_unavailable".to_string(),
             message: "store not opened (no HELLO_ACK storage seam yet)".to_string(),
+            detail: None,
         });
         assert!(
             structural_attach_call_error(&not_ready).is_none(),
@@ -2577,6 +2664,7 @@ mod tests {
         let cannot_parse = CallError::Module(ErrorBody {
             code: "unrecognized_request_shape".to_string(),
             message: "this build cannot read that request".to_string(),
+            detail: None,
         });
         assert!(
             structural_attach_call_error(&cannot_parse).is_some(),
@@ -2595,6 +2683,7 @@ mod tests {
         let unfamiliar = CallError::Module(ErrorBody {
             code: "some_code_added_later".to_string(),
             message: "a condition this build has never heard of".to_string(),
+            detail: None,
         });
         assert!(
             structural_attach_call_error(&unfamiliar).is_none(),
@@ -2617,6 +2706,7 @@ mod tests {
         let error = CallError::Module(ErrorBody {
             code: "unrecognized_request_shape".into(),
             message: "status is not implemented".into(),
+            detail: None,
         });
         let reason = structural_attach_call_error(&error).expect("ERROR frame is structural");
         assert!(reason.contains("unrecognized_request_shape"));
@@ -2639,6 +2729,7 @@ mod tests {
             let not_routable = CallError::Module(ErrorBody {
                 code: code.into(),
                 message: "peer is not routable yet".into(),
+                detail: None,
             });
             assert!(
                 structural_attach_call_error(&not_routable).is_none(),

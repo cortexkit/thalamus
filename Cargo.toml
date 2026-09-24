@@ -11,7 +11,7 @@ members = ["crates/thalamus-core", "crates/thalamus-module"]
 #   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
 #   ck-thalamus     = the subc wire binary (HELLO handshake + frame loop + listener)
 #
-# Wire contract crates use git-revision pins from subconscious, taken from the crate
+# Wire contract crates are the subc releases on crates.io, taken from the crate
 # that defines each symbol rather than from the daemon library that re-exports it: a
 # dependency on the daemon would claim this binary uses it, when it only speaks the
 # wire. Durable MID/lineage storage uses one
@@ -44,23 +44,37 @@ panic = "unwind"
 # fetches the whole sibling workspace and resolves its internal path deps inside the
 # fetched tree, so it is reproducible from any location.
 #
-# Whole subc group pinned to ONE subconscious rev so every subc crate resolves to a
-# single git source and unifies: subc-client-rs's internal `subc-protocol` is a path
-# dep within the subconscious tree, so pinning subc-protocol from a different source
-# (e.g. a registry version) would compile two incompatible subc-protocol copies. The
-# registry end-state waits until subc-client-rs itself publishes to crates.io.
+# The subc wire group (subc-protocol, subc-transport, subc-client-rs, and the
+# subc-control crate subc-client-rs pulls in) comes from crates.io, not from git.
+# It used to be pinned to one subconscious git revision, because subc-client-rs was
+# only available from git and its own `subc-protocol` was a path dependency inside
+# that tree: taking subc-protocol from anywhere else would have compiled two
+# incompatible copies of the wire types. Now the whole group is published, each
+# crate depends on the others by registry version, and cargo unifies them into one
+# copy per crate. `cargo tree -i subc-protocol` must show exactly one version from
+# one source; a second copy is a type split even when it compiles.
 #
-# A rev is only as durable as the upstream history containing it. If that history is
-# rewritten, the old commit stops being reachable from any branch and a fresh clone no
-# longer carries it, so cargo can no longer resolve these dependencies. The failure is
-# cold-build only:
-# machines that already fetched the object keep building, so local work and warm CI stay
-# green while anyone cloning for the first time cannot build at all. When re-pinning
-# after such a rewrite, compare the `crates/` tree hash at the old and new revs rather
-# than the full tree, since the consumed code can be identical while docs differ.
-subc-protocol = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
-subc-transport = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
-subc-client-rs = { git = "https://github.com/cortexkit/subconscious.git", rev = "d95a6d62" }
+# Take the versions as a set. subc-client-rs states which subc-protocol it speaks,
+# so moving one without the others either fails to resolve or splits the types.
+# The newest release of each that agree is what belongs here.
+#
+# The daemon the integration tests run against is a separate fact, recorded in
+# `[workspace.metadata.subc-test-daemon]` below: the subconscious commit these
+# releases were published from, so the daemon under test speaks the same protocol
+# as the crates linked here.
+#
+# A git rev (the commons and broca pins below, and that daemon commit) is only as
+# durable as the upstream history containing it. If that history is rewritten, the
+# old commit stops being reachable from any branch and a fresh clone no longer
+# carries it. The failure is cold-build only: machines that already fetched the
+# object keep building, so local work and warm CI stay green while anyone cloning
+# for the first time cannot build at all. `probes/pin_reachability.py` checks this
+# from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
+# tree hash at the old and new revs rather than the full tree, since the consumed
+# code can be identical while docs differ.
+subc-protocol = "0.25.1"
+subc-transport = "0.7.4"
+subc-client-rs = "0.18.4"
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
 # types shared with magic-context's transform; broca-provider carries the feature-free
@@ -118,3 +132,18 @@ bytes = "1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "ring", "http1", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-stream = "0.1"
+
+# The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo
+# ignores this table; it exists so the fact has one written home. It is the
+# subconscious commit the subc crates above were published from, so the daemon under
+# test and the crates linked into this binary speak the same protocol. Three other
+# places hold the same commit and must move with it: the sibling checkout in
+# `.github/workflows/ci.yml`, the `PIN` constant in
+# `crates/thalamus-module/tests/support/d5_lineage_client/rig.rs`, and any local
+# checkout named by `THALAMUS_SUBCONSCIOUS_ROOT`. `probes/pin_reachability.py`
+# refuses a tree where the first two disagree with this table, or where the daemon
+# source at this commit declares different subc crate versions from those in
+# Cargo.lock.
+[workspace.metadata.subc-test-daemon]
+repository = "cortexkit/subconscious"
+rev = "db14cb86e2f6c29f8aaffaa4fb44edbbe39ed517"

@@ -123,11 +123,11 @@ async fn open_route(
     let request = json!({
         "op": "route.open",
         "target": target,
-        "identity": BindIdentity {
-            project_root: project_root.to_path_buf(),
-            harness: "thalamus-verify".to_string(),
-            session: "thalamus-verify".to_string(),
-        },
+        "identity": BindIdentity::new(
+            project_root.to_path_buf(),
+            "thalamus-verify".to_string(),
+            "thalamus-verify".to_string(),
+        ),
     });
     let frame = control_request(stream, 1, request).await?;
     let value = response_json(frame)?;

@@ -213,11 +213,11 @@ impl GuidanceCache {
     /// transient project_root) so route.open always succeeds.
     pub async fn fetch_variant_raw(&self, session_id: &str, variant: &str) -> Option<Vec<u8>> {
         let body = guidance_request_body(session_id, variant)?;
-        let identity = BindIdentity {
-            project_root: std::path::PathBuf::from(&self.bind_root),
-            harness: self.harness.clone(),
-            session: session_id.to_string(),
-        };
+        let identity = BindIdentity::new(
+            std::path::PathBuf::from(&self.bind_root),
+            self.harness.clone(),
+            session_id.to_string(),
+        );
         let target = RouteTarget::ToolProvider {
             module_id: self.module_id.clone(),
         };
