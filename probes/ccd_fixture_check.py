@@ -185,15 +185,21 @@ def _merged_file_messages(path, include_meta):
             continue
         messages.append({"role": "user", "blocks": list(blocks), "segment": segment, "aid": None})
     logical = []
-    seen_assistant = set()
+    first_assistant = {}
     seen_user = {}
     for m in messages:
         if m is None:
             continue
         if m["role"] == "assistant" and m["aid"]:
-            if m["aid"] in seen_assistant:
+            # A provider id seen before is the same message: a replay adds nothing, and
+            # any block the first occurrence lacks is appended to it, never dropped.
+            first = first_assistant.get(m["aid"])
+            if first is not None:
+                for b in m["blocks"]:
+                    if b not in first["blocks"]:
+                        first["blocks"].append(b)
                 continue
-            seen_assistant.add(m["aid"])
+            first_assistant[m["aid"]] = m
         elif m["role"] == "user":
             ids = tuple(b[1] for b in m["blocks"] if b[0] == "tool_result")
             key = ("tr", ids) if ids else ("c", canonical("user", m["blocks"]))
