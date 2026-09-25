@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""Assert that a summary request left no durable state behind.
+"""Assert that a summary request was refused and left no durable state behind.
 
-Run inside the container after a drive. The invariant is that a request carrying the
-harness's summary instruction never appears in the decision log, because every durable
-effect the gateway has sits behind that log. A summary request is not a turn, and treating
-it as one reissues message identities and folds our own projection into the summary.
-
-How the request LEAVES is a separate question with two correct answers, and this checks
-whichever applies rather than pinning one: forwarded byte-identical when the gateway is
-not answering summaries itself, or not forwarded at all when it is. Requiring the first
-unconditionally makes this stage fail by design the moment local answering is enabled,
-which is what it did -- the earlier version reported no summary requests at all, because
-it only considered requests that had been forwarded.
+Run inside the container after a drive. Claude Code compacts through the Thalamus hook,
+which cuts its history at Magic Context's fold boundary instead of asking the provider for
+a summary, so a summary request reaching the gateway means a session is running without
+the hook. The gateway refuses it with a retryable 503: the provider must receive nothing
+(no forwarded copy exists), and the request must not appear in the decision log, because
+every durable effect the gateway has sits behind that log.
 
 Each check reports what it examined, so a run that found nothing to check says so instead
 of passing. A count of zero compactions is the answer to a different question than a
@@ -78,9 +73,8 @@ def main():
         forwarded = os.path.join(CAPTURES, f"{exchange}-fwd-body")
         sent = os.path.exists(forwarded)
         if is_compaction(request):
-            # Kept whether or not it was forwarded: an answered summary request has no
-            # forwarded copy, and skipping it here is what made every compaction
-            # invisible to this stage.
+            # Kept whether or not it was forwarded: a refused summary request has no
+            # forwarded copy, and skipping it here would make every refusal invisible.
             compactions.append(
                 (int(exchange), digest(request), digest(forwarded) if sent else None)
             )
@@ -94,34 +88,28 @@ def main():
 
     logged = logged_exchanges()
 
-    answered = 0
     for exchange, received, forwarded in compactions:
-        if forwarded is None:
-            # Answered here: the provider never saw it, so there is nothing to compare.
-            # The durable-state check below still applies and is the point of the stage.
-            answered += 1
-        elif received != forwarded:
+        if forwarded is not None:
             failures.append(
-                f"ex{exchange}: summary request was modified in flight "
-                f"(received {received}, forwarded {forwarded})"
+                f"ex{exchange}: summary request reached the provider "
+                f"(received {received}, forwarded {forwarded}); it must be refused"
             )
         if exchange in logged:
             failures.append(f"ex{exchange}: summary request was recorded as a turn")
 
-    passed_through = len(compactions) - answered
-    print(f"PASS  {len(compactions)} summary request(s) left no durable state "
-          f"({answered} answered here, {passed_through} forwarded unmodified)"
+    print(f"PASS  {len(compactions)} summary request(s) refused, none forwarded, "
+          f"none left durable state"
           if not failures else "FAIL")
     for f in failures:
         print(f"  {f}")
 
-    # An ordinary turn that the gateway rewrote proves the comparison can tell the two
-    # apart. Without it, every request being forwarded untouched would satisfy the checks
-    # above just as well as the bypass does.
+    # An ordinary turn that the gateway forwarded, rewritten, proves captures of forwarded
+    # bodies are being written at all. Without it, a capture that records no forwards
+    # would satisfy "nothing was forwarded" just as well as a refusal does.
     rewritten = [o for o in ordinary if o[1] != o[2]]
     if not rewritten:
-        print("NO CONTROL: no ordinary turn was rewritten in this run, so an unmodified")
-        print("  forward is not evidence of anything specific to summary requests")
+        print("NO CONTROL: no ordinary turn was rewritten and forwarded in this run, so a")
+        print("  missing forwarded copy is not evidence of anything specific to summary requests")
         return 2
     print(f"CONTROL  {len(rewritten)}/{len(ordinary)} ordinary turn(s) were rewritten")
 
