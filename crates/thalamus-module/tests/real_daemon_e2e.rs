@@ -1915,7 +1915,7 @@ async fn a_hook_cut_reaches_magic_context_as_kept_mids_and_folded_through() {
     // A tool arc early on, then plain turns. The mock folds the first message it is sent
     // into a summary, so the kept tail starts with a plain assistant answer: folding a
     // tool call there would strand its result and the provider-validity gate would refuse.
-    let kept = vec![
+    let kept = [
         serde_json::json!({ "role": "assistant", "content": "reading" }),
         serde_json::json!({ "role": "user", "content": "now summarise the file" }),
     ];
