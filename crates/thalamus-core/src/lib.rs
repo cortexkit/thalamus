@@ -33,6 +33,7 @@ pub mod deferred_command;
 pub mod descent_edge;
 pub mod failure;
 pub mod guidance;
+pub mod hook_cut;
 pub mod identity;
 pub mod ingress;
 pub mod instance_map;
@@ -70,6 +71,10 @@ pub use guidance::{
     append_system_block, consolidate_system_anchor, consolidated_system_marker_count,
     AppendOutcome, GuidanceMaterial, GuidanceProvider, GuidanceVariant,
 };
+pub use hook_cut::{
+    CompactionCutService, CutRecord, CutRequest, CutResponse, CutState, FoldBoundary,
+    FoldBoundarySource, WireAlignments,
+};
 pub use identity::{
     exact_instance_token_from_headers, extract_identity, is_valid_instance_token, AgentClass,
     RequestIdentity, HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
@@ -83,7 +88,7 @@ pub use lineage_cohort::{
 pub use message_array::{replace_messages_array, MessageArrayError};
 pub use mid::{
     assign_mids, content_fingerprint, AssignedMid, AtomicCommandBind, HistoricalPin, MessageFps,
-    MidLatencyMetricSnapshot, MidLatencySnapshot, MidLatencyStats, MidStore, PinnedMid,
+    MidLatencyMetricSnapshot, MidLatencySnapshot, MidLatencyStats, MidStore, PassFps, PinnedMid,
     MID_LATENCY_SAMPLE_CAP,
 };
 pub use outbound::{

@@ -1048,13 +1048,14 @@ def cmd_skeletons(args):
 
 
 def cmd_compaction(args):
-    """Assert a summary request was forwarded untouched and not treated as a turn.
+    """Assert a summary request was refused, sent nothing upstream, and was not a turn.
 
-    The harness asks for a summary when its own local history nears the limit it
-    enforces on itself. The gateway recognises that request, keeps it out of the
-    transform, and forwards it exactly as it arrived, so the assertions are: the
-    request was recognised, the bytes sent upstream are the bytes received, and it
-    left no decision row behind (a summary request is not a turn).
+    Claude Code compacts through the Thalamus hook, which cuts its history at Magic
+    Context's fold boundary instead of asking the provider for a summary. A summary
+    request reaching the gateway therefore means a session ran without the hook, and the
+    gateway refuses it with a retryable 503. The assertions are: the request was
+    recognised, nothing was forwarded upstream for it, and it left no decision row behind
+    (a summary request is not a turn).
 
     Reads the exchange from the capture directory, so it runs after the drive
     rather than during it.
@@ -1116,20 +1117,16 @@ def cmd_compaction(args):
 
     info(f"summary request at exchange {found}")
 
-    # It must have been forwarded byte for byte. The forward capture is written from
-    # the exact bytes sent upstream, so comparing it with the request capture checks
-    # the wire rather than a counter.
+    # Nothing may have gone upstream. The forward capture is written from the exact bytes
+    # sent upstream, so its absence checks the wire rather than a counter. A capture
+    # directory that holds no forward at all proves nothing, so require one elsewhere.
     forwarded_path = os.path.join(captures, f"{found}-fwd-body")
-    if check(os.path.exists(forwarded_path),
-             "the summary request was forwarded upstream",
-             "no fwd-body capture exists for this exchange"):
-        with open(os.path.join(captures, f"{found}-req-body"), "rb") as handle:
-            received_bytes = handle.read()
-        with open(forwarded_path, "rb") as handle:
-            forwarded_bytes = handle.read()
-        check(forwarded_bytes == received_bytes,
-              "the summary request was forwarded byte-identically",
-              f"{len(received_bytes)} bytes received, {len(forwarded_bytes)} bytes forwarded")
+    any_forward = any(name.endswith("-fwd-body") for name in os.listdir(captures))
+    if check(any_forward, "the capture directory records forwarded bodies at all",
+             "no -fwd-body capture exists, so a missing one here would mean nothing"):
+        check(not os.path.exists(forwarded_path),
+              "the summary request was refused and nothing was forwarded upstream",
+              f"{forwarded_path} exists: the summary request reached the provider")
 
     # A summary request is not a turn, so it must leave no decision row behind. Rows
     # carry the exchange they describe, which identifies them exactly -- a time window

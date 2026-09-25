@@ -587,7 +587,13 @@ struct MockTransform {
     usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
     transform_seen: TransformCapture,
+    /// The answer to `session.fold_boundary` and every such request received.
+    fold_boundary: FoldBoundaryMock,
 }
+
+/// What the mock answers to `session.fold_boundary` (none set: `unknown_session`), and
+/// the requests it received, in order.
+type FoldBoundaryMock = Arc<Mutex<(Option<serde_json::Value>, Vec<serde_json::Value>)>>;
 
 #[async_trait]
 impl ModuleHandler for MockTransform {
@@ -619,6 +625,14 @@ impl ModuleHandler for MockTransform {
                 }))
                 .unwrap(),
             );
+        }
+        if req.get("method").and_then(|method| method.as_str()) == Some("session.fold_boundary") {
+            let mut boundary = self.fold_boundary.lock().unwrap();
+            boundary.1.push(req);
+            let answer = boundary.0.clone().unwrap_or_else(|| {
+                serde_json::json!({"state": "unknown_session", "served_mid": null, "row_version": 0})
+            });
+            return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
         }
         if req.get("method").and_then(|method| method.as_str()) == Some("agent_drops.append") {
             self.reduce_seen.lock().unwrap().push(req);
@@ -859,17 +873,24 @@ fn spawn_mock_transform_full(
     let usage_seen = Arc::new(Mutex::new(Vec::new()));
     let reduce_seen = Arc::new(Mutex::new(Vec::new()));
     let transform_seen = Arc::new(Mutex::new(Vec::new()));
-    let handler = MockTransform {
-        unavailable: Arc::clone(&unavailable),
-        usage_seen: Arc::clone(&usage_seen),
-        reduce_seen: Arc::clone(&reduce_seen),
-        transform_seen: Arc::clone(&transform_seen),
-    };
+    spawn_mock_transform_handler(
+        connection_file,
+        MockTransform {
+            unavailable: Arc::clone(&unavailable),
+            usage_seen: Arc::clone(&usage_seen),
+            reduce_seen: Arc::clone(&reduce_seen),
+            transform_seen: Arc::clone(&transform_seen),
+            fold_boundary: Arc::new(Mutex::new((None, Vec::new()))),
+        },
+    );
+    (unavailable, usage_seen, reduce_seen, transform_seen)
+}
+
+fn spawn_mock_transform_handler(connection_file: &Path, handler: MockTransform) {
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
         let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
     });
-    (unavailable, usage_seen, reduce_seen, transform_seen)
 }
 
 /// A CC-shaped request body: the transform-relevant fields, a system block with
@@ -1821,5 +1842,199 @@ async fn gateway_dies_by_signal_on_sigterm() {
         status,
         Some(128 + 15),
         "gateway pid {gateway_pid} did not die by SIGTERM (None means it is still running)"
+    );
+}
+
+/// A conversation body with the given messages and a project scope the gateway can read.
+fn cc_messages_body(project_root: &str, messages: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "tools": [],
+        "system": [
+            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
+        ],
+        "messages": messages,
+        "stream": true
+    }))
+    .unwrap()
+}
+
+/// POST the compaction hook's request to the gateway's cut endpoint and return the
+/// decoded JSON answer.
+async fn post_compaction_cut(proxy_addr: &str, body: &serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::to_vec(body).unwrap();
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let head = format!(
+        "POST /thalamus/v1/compaction-cut HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut buf))
+        .await
+        .expect("the cut endpoint must answer")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200"), "cut endpoint: {text}");
+    // The body may arrive chunked, so read the one JSON object out of it.
+    serde_json::from_str(&text[text.find('{').unwrap()..=text.rfind('}').unwrap()]).unwrap()
+}
+
+/// A compaction cut through the real daemon: a turn, a cut the hook asks the gateway for
+/// (Magic Context's mock serving `session.fold_boundary` over the transform route), and a
+/// post-cut turn whose transform request carries the kept messages under their MIDs,
+/// `folded_through`, and no boundary.
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn a_hook_cut_reaches_magic_context_as_kept_mids_and_folded_through() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let transform_seen: TransformCapture = Arc::new(Mutex::new(Vec::new()));
+    let fold_boundary: FoldBoundaryMock = Arc::new(Mutex::new((None, Vec::new())));
+    spawn_mock_transform_handler(
+        &daemon.connection_file,
+        MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            usage_seen: Arc::new(Mutex::new(Vec::new())),
+            reduce_seen: Arc::new(Mutex::new(Vec::new())),
+            transform_seen: Arc::clone(&transform_seen),
+            fold_boundary: Arc::clone(&fold_boundary),
+        },
+    );
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, &daemon.rig, "hook-cut", 1).await;
+    let bound = wait_installed(&mut consumer, route).await;
+    let root = daemon.rig.to_str().unwrap().to_string();
+    let session = "hook-cut-e2e";
+
+    // A tool arc early on, then plain turns. The mock folds the first message it is sent
+    // into a summary, so the kept tail starts with a plain assistant answer: folding a
+    // tool call there would strand its result and the provider-validity gate would refuse.
+    let kept = [
+        serde_json::json!({ "role": "assistant", "content": "reading" }),
+        serde_json::json!({ "role": "user", "content": "now summarise the file" }),
+    ];
+    let mut first_turn = vec![
+        serde_json::json!({ "role": "user", "content": "open the project" }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": "toolu_e2e_1", "name": "Read", "input": {} }]
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": [{ "type": "tool_result", "tool_use_id": "toolu_e2e_1", "content": "file" }]
+        }),
+        serde_json::json!({ "role": "assistant", "content": "opened it" }),
+        serde_json::json!({ "role": "user", "content": "read the file" }),
+    ];
+    first_turn.extend(kept.iter().cloned());
+    let response = drive_cc_request(
+        &bound,
+        session,
+        &cc_messages_body(&root, serde_json::Value::Array(first_turn)),
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let pre = transform_seen.lock().unwrap()[0].clone();
+    let key = pre["session_id"].as_str().unwrap().to_string();
+    let pre_mids: Vec<String> = pre["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["mid"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(pre_mids.len(), 7);
+    assert!(pre.get("folded_through").is_none());
+
+    // Magic Context has served compartments through "read the file".
+    fold_boundary.lock().unwrap().0 = Some(serde_json::json!({
+        "state": "served", "served_mid": pre_mids[4], "row_version": 3
+    }));
+    let entry = |role: &str, text: &str, calls: &[&str], results: &[&str]| {
+        serde_json::json!({
+            "role": role, "text": text, "tool_use_ids": calls, "tool_result_ids": results
+        })
+    };
+    let answer = post_compaction_cut(
+        &bound,
+        &serde_json::json!({
+            "session_id": session,
+            "agent_id": null,
+            "trigger": "auto",
+            "messages": [
+                entry("user", "open the project", &[], &[]),
+                entry("assistant", "", &["toolu_e2e_1"], &[]),
+                entry("user", "", &[], &["toolu_e2e_1"]),
+                entry("assistant", "opened it", &[], &[]),
+                entry("user", "read the file", &[], &[]),
+                entry("assistant", "reading", &[], &[]),
+                entry("user", "now summarise the file", &[], &[]),
+                entry("assistant", "it is a file", &[], &[]),
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        answer["cut"]["index"], 5,
+        "the latest clean cut at or before the boundary: {answer}"
+    );
+    let boundary_text = answer["cut"]["boundary_text"].as_str().unwrap().to_string();
+    assert_eq!(
+        fold_boundary.lock().unwrap().1,
+        vec![serde_json::json!({ "method": "session.fold_boundary", "session_id": key })],
+        "the boundary is asked for with the exact session id the transform carries"
+    );
+
+    // What Claude Code sends after installing the hook's array.
+    let mut after = vec![serde_json::json!({ "role": "user", "content": boundary_text })];
+    after.extend(kept.iter().cloned());
+    after.push(serde_json::json!({ "role": "assistant", "content": "it is a file" }));
+    after.push(serde_json::json!({ "role": "user", "content": "thanks" }));
+    let response = drive_cc_request(
+        &bound,
+        session,
+        &cc_messages_body(&root, serde_json::Value::Array(after)),
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+
+    let post = transform_seen.lock().unwrap()[1].clone();
+    assert_eq!(post["session_id"], key, "no epoch bump");
+    assert!(post.get("lineage_switched").is_none(), "no lineage switch");
+    assert_eq!(post["folded_through"], pre_mids[4]);
+    let post_mids: Vec<String> = post["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["mid"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        post_mids.len(),
+        4,
+        "Magic Context receives the pass without the boundary"
+    );
+    assert_eq!(
+        post_mids[..2],
+        pre_mids[5..],
+        "kept messages keep their MIDs"
+    );
+    assert!(!post.to_string().contains(&boundary_text));
+    let sent = upstream_record.lock().unwrap().clone().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&sent).contains(&boundary_text),
+        "the boundary must never reach the provider"
     );
 }
