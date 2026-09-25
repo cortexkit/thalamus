@@ -1800,6 +1800,9 @@ fn now_ms() -> i64 {
 mod replay_tests;
 
 #[cfg(test)]
+mod hook_cut_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ck_map::tests::text_msg as text;
