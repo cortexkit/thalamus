@@ -444,8 +444,10 @@ pub struct ProxyState {
     /// that decides whether the earlier conversation's history is carried forward or
     /// deliberately left behind.
     ///
-    /// Empty when nothing consumes it, in which case every replacement reports as
-    /// unexplained, which is the safe direction.
+    /// The request path no longer records into it: a gateway that manages context refuses
+    /// summary requests, so no replacement follows one, and a plain forwarder has no
+    /// transform to consume a note. It therefore stays empty, and every replacement
+    /// reports as unexplained, which is the safe direction.
     pub compaction_observations: crate::compaction_observation::CompactionObservations,
     /// Reads by the model of the harness's own conversation transcript, split by whether
     /// the conversation had already been compacted.
