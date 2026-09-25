@@ -652,9 +652,6 @@ def cmd_arc(args):
 # gateway itself does.
 REDUCE_TOOL_NAME = "mcp__subc__magic-context_ctx_reduce"
 COMPACT_PROMPT_PREFIX = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
-SUMMARY_OPEN = "<summary>"
-SUMMARY_CLOSE = "</summary>"
-SUMMARY_SOURCE = os.path.join("crates", "thalamus-core", "src", "compaction_response.rs")
 
 
 def reduce_call_identities(captures):
@@ -1050,36 +1047,14 @@ def cmd_skeletons(args):
         )
 
 
-def served_summary_text(repo):
-    """The reply text the build serves, read from its source.
-
-    Read rather than duplicated: a copy kept here would drift out of agreement with
-    the build silently, and comparing it against this probe's own expectations would
-    pass whatever the build actually sends.
-    """
-    path = os.path.join(repo, SUMMARY_SOURCE)
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            source = handle.read()
-    except OSError:
-        return None
-    match = re.search(r"PLACEHOLDER_SUMMARY[^=]*=\s*(.+?);", source, re.S)
-    if not match:
-        return None
-    # The literal spans lines with backslash continuations, so the escape alternative
-    # has to be able to match a backslash-newline pair -- without DOTALL it cannot,
-    # and the search silently finds no text at all.
-    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1), re.S))
-
-
 def cmd_compaction(args):
-    """Assert a summary request was answered here rather than by the provider.
+    """Assert a summary request was forwarded untouched and not treated as a turn.
 
     The harness asks for a summary when its own local history nears the limit it
-    enforces on itself. Answering it here is what lets that history be truncated,
-    so the assertions are: the request was recognised, it never went upstream, the
-    reply carried the summary form the harness looks for, and the conversation's
-    stored identities did not move (a summary request is not a turn).
+    enforces on itself. The gateway recognises that request, keeps it out of the
+    transform, and forwards it exactly as it arrived, so the assertions are: the
+    request was recognised, the bytes sent upstream are the bytes received, and it
+    left no decision row behind (a summary request is not a turn).
 
     Reads the exchange from the capture directory, so it runs after the drive
     rather than during it.
@@ -1141,29 +1116,20 @@ def cmd_compaction(args):
 
     info(f"summary request at exchange {found}")
 
-    # It must not have been forwarded. The request capture is written before the
-    # decision to answer locally, so the request is always present; a forward body
-    # or an upstream response is what would show it went to the provider anyway.
-    forwarded = os.path.exists(os.path.join(captures, f"{found}-fwd-body"))
-    check(not forwarded, "the summary request was not forwarded upstream",
-          "a fwd-body capture exists, so the provider answered this, not us")
-
-    response_meta = os.path.join(captures, f"{found}-resp-meta.json")
-    check(not os.path.exists(response_meta),
-          "no upstream response was recorded for the summary request",
-          "an upstream response capture exists for this exchange")
-
-    # And the reply must carry the form the harness looks for, read from the source
-    # that serves it rather than from a copy here -- comparing two of this probe's own
-    # constants would assert a property of the probe and pass in every build.
-    served = served_summary_text(args.repo)
-    if served is None:
-        skipped("the reply carries the summary form the harness extracts",
-                f"could not read the served text from {SUMMARY_SOURCE}")
-    else:
-        check(SUMMARY_OPEN in served and SUMMARY_CLOSE in served,
-              "the reply carries the summary form the harness extracts",
-              f"the served text does not carry {SUMMARY_OPEN}/{SUMMARY_CLOSE}: {served[:80]}")
+    # It must have been forwarded byte for byte. The forward capture is written from
+    # the exact bytes sent upstream, so comparing it with the request capture checks
+    # the wire rather than a counter.
+    forwarded_path = os.path.join(captures, f"{found}-fwd-body")
+    if check(os.path.exists(forwarded_path),
+             "the summary request was forwarded upstream",
+             "no fwd-body capture exists for this exchange"):
+        with open(os.path.join(captures, f"{found}-req-body"), "rb") as handle:
+            received_bytes = handle.read()
+        with open(forwarded_path, "rb") as handle:
+            forwarded_bytes = handle.read()
+        check(forwarded_bytes == received_bytes,
+              "the summary request was forwarded byte-identically",
+              f"{len(received_bytes)} bytes received, {len(forwarded_bytes)} bytes forwarded")
 
     # A summary request is not a turn, so it must leave no decision row behind. Rows
     # carry the exchange they describe, which identifies them exactly -- a time window
@@ -1602,11 +1568,6 @@ def is_compaction_body(request):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rig-root", default=RIG_ROOT)
-    parser.add_argument(
-        "--repo",
-        default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        help="the checkout whose source serves the reply",
-    )
     parser.add_argument("--captures", default=None)
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--connection", default=None)

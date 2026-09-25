@@ -65,8 +65,6 @@ pub struct Channel2Directive {
 /// the module's real transform maps them onto a subc BindIdentity.
 #[derive(Debug, Clone)]
 pub struct TransformInput {
-    /// Shared durable preservation runtime installed with this pipeline.
-    pub d5_runtime: Option<std::sync::Arc<crate::d5_admission::D5Runtime>>,
     /// Whether the native request continues the newest assistant tool batch.
     pub mid_turn: bool,
     /// The raw request body bytes (the self-contained Anthropic request).
@@ -114,11 +112,6 @@ pub struct TransformInput {
 /// use that exact key and skip work when it is absent.
 #[derive(Debug)]
 pub struct TransformResult {
-    /// Local transport/decoding failures stay distinct from an absent carry field.
-    pub d5_failure: Option<crate::d5_carry::D5Failure>,
-    pub d5_carry: Option<crate::d5_protocol::CarryProjectionV1>,
-    /// Actual pre-marker output, constructed only for a local outstanding obligation.
-    pub d5_returned: Option<crate::d5_carry::ReturnedCarryPass>,
     pub outcome: TransformOutcome,
     pub conversation_key: Option<String>,
     pub resolved_conversation_key: Option<String>,
@@ -194,55 +187,11 @@ impl TransformOutcome {
     }
 }
 
-/// The existing Anthropic per-model configuration identity, shared by transform
-/// and final-capacity requests so their reserve configuration cannot diverge.
-pub fn anthropic_model_key(wire_model_id: &str) -> Option<String> {
-    let id = wire_model_id.trim();
-    (!id.is_empty()).then(|| format!("anthropic/{}", id.to_ascii_lowercase()))
-}
-
-/// Native source coordinates resolved through the same MID sidecar as ordinary
-/// transforms, before any remote preservation attempt is admitted.
-pub struct D5SourceMaterial {
-    pub predecessor_key: crate::d5_protocol::SessionKey,
-    pub agent: crate::d5_protocol::AgentId,
-    pub messages: Vec<crate::d5_protocol::NormalizedMessage>,
-    pub positions: Vec<crate::mid::d5_store::PositionalIdentity>,
-}
-
-/// The transform seam for ordinary forwarding and native preservation capture.
+/// The transform seam. A single async method: given a request, decide how to
+/// forward it (or report unavailable).
 #[async_trait]
 pub trait Transform: Send + Sync {
     async fn apply(&self, input: &TransformInput) -> TransformResult;
-
-    /// Resolve only the native source after removing a recognized compaction
-    /// addition. Implementations without durable positional identity cannot capture.
-    async fn capture_compaction(
-        &self,
-        _body: &[u8],
-        _identity: &crate::RequestIdentity,
-        _jobs: &crate::d5_admission::DurableJobGate,
-    ) -> Result<D5SourceMaterial, String> {
-        Err("durable native source capture is unavailable".to_owned())
-    }
-
-    /// The conversation a request belongs to, without disturbing it.
-    ///
-    /// Read-only by contract: resolving a conversation normally mints message identities
-    /// and can move it onto a new lineage, which is the right behaviour for a turn and the
-    /// wrong behaviour for anything that merely needs to name the conversation. Callers
-    /// that are not processing a turn use this instead.
-    ///
-    /// The returned key includes the conversation's current lineage, so a key taken before
-    /// that lineage forks no longer matches one taken after. Anything correlating a key
-    /// back to stored state depends on this: a key minted before a fork must fail to match
-    /// afterwards rather than resolve onto the superseded lineage's rows.
-    ///
-    /// Returns `None` when the conversation has no history to name yet, or when the
-    /// implementation keeps no such state.
-    fn conversation_key(&self, _session_id: &str, _agent_id: Option<&str>) -> Option<String> {
-        None
-    }
 }
 
 /// The identity transform: healthy, always declines to rewrite. This is the P1
@@ -257,9 +206,6 @@ impl Transform for IdentityTransform {
         // The identity transform resolves no lineage: the pipeline falls back to the
         // bare session-id key (backward-compatible).
         TransformResult {
-            d5_failure: None,
-            d5_carry: None,
-            d5_returned: None,
             channel2_directive: None,
             outcome: TransformOutcome::Passthrough,
             conversation_key: None,
@@ -281,7 +227,6 @@ mod tests {
         let t = IdentityTransform;
         let result = t
             .apply(&TransformInput {
-                d5_runtime: None,
                 mid_turn: false,
                 body: b"{}".to_vec(),
                 wire_message_count: 0,

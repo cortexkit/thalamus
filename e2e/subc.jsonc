@@ -29,10 +29,6 @@
         // which is most of what this arrangement exists to avoid.
         "AIPROXY_UPSTREAM_HTTP": "127.0.0.1:8899",
         "AIPROXY_CAPTURE_DIR": "/state/data/thalamus/aiproxy-dump",
-          // Answer the harness's summary request here rather than forwarding it.
-          // Forwarding has the provider write a second account of a conversation
-          // this gateway already supplies, and bills for reading the whole thing.
-          "AIPROXY_ANSWER_COMPACTION": "1",
         "AIPROXY_STATE_DIR": "/state/data/thalamus/aiproxy-state",
         "AIPROXY_RESPONSE_DUMP_DIR": "/state/data/thalamus/aiproxy-response-dump"
       }

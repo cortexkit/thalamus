@@ -18,46 +18,6 @@ pub struct RequestStamp {
     pub request_observed_at_ms: u64,
 }
 
-impl RequestStamp {
-    /// Render the captured Unix millisecond clock in the canonical UTC wire profile.
-    /// Out-of-profile years refuse rather than truncate or invent a replacement time.
-    pub fn canonical_timestamp(&self) -> Result<String, &'static str> {
-        let millis = self.request_observed_at_ms;
-        if millis > 253_402_300_799_999 {
-            return Err("request timestamp exceeds year 9999");
-        }
-        let seconds = millis / 1000;
-        let days = seconds / 86_400;
-        // Gregorian civil-date conversion using complete 400-year eras, with March
-        // as the first month so leap days occur at the end of each calendar year.
-        let shifted = days + 719_468;
-        let era = shifted / 146_097;
-        let day_of_era = shifted % 146_097;
-        let year_of_era =
-            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-        let mut year = year_of_era + era * 400;
-        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-        let month_from_march = (5 * day_of_year + 2) / 153;
-        let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-        let month = if month_from_march < 10 {
-            month_from_march + 3
-        } else {
-            month_from_march - 9
-        };
-        if month <= 2 {
-            year += 1;
-        }
-        let within_day = seconds % 86_400;
-        Ok(format!(
-            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-            within_day / 3600,
-            (within_day % 3600) / 60,
-            within_day % 60,
-            millis % 1000
-        ))
-    }
-}
-
 /// Process-local allocator for request timing and command causal fences.
 #[derive(Debug)]
 pub struct IngressAllocator {
@@ -133,32 +93,6 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn d5_request_timestamp_matches_independent_utc_boundaries() {
-        for (millis, expected) in [
-            (0, "1970-01-01T00:00:00.000Z"),
-            (951_782_400_123, "2000-02-29T00:00:00.123Z"),
-            (4_107_542_400_999, "2100-03-01T00:00:00.999Z"),
-            (1_789_355_231_000, "2026-09-14T03:07:11.000Z"),
-            (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
-        ] {
-            let stamp = RequestStamp {
-                boot_id: Arc::from("clock-test"),
-                request_sequence: 1,
-                request_observed_at_ms: millis,
-            };
-            assert_eq!(stamp.canonical_timestamp().unwrap(), expected);
-        }
-        for millis in [253_402_300_800_000, u64::MAX] {
-            let stamp = RequestStamp {
-                boot_id: Arc::from("clock-test"),
-                request_sequence: 1,
-                request_observed_at_ms: millis,
-            };
-            assert!(stamp.canonical_timestamp().is_err());
-        }
-    }
 
     #[test]
     fn allocates_nonzero_monotonic_sequences() {

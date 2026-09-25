@@ -20,10 +20,8 @@
 //! and binds loopback ports.
 
 mod common;
-#[path = "support/d5_lineage_client/evidence.rs"]
+#[path = "support/evidence.rs"]
 mod evidence;
-#[path = "support/d5_lineage_client/ordinary_peer.rs"]
-mod ordinary_peer;
 
 use std::{
     convert::Infallible,
@@ -268,7 +266,6 @@ async fn start_real_daemon_running(
         "modules": {
             MODULE_ID: {
                 "program": thalamus_module,
-                "reserved": true,
                 "args": [],
                 "env": {
                     "AIPROXY_LISTEN": "127.0.0.1:0",
@@ -590,51 +587,11 @@ struct MockTransform {
     usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
     transform_seen: TransformCapture,
-    lineage_seen: Arc<Mutex<Vec<serde_json::Value>>>,
-    lineage_fault: u8,
 }
 
 #[async_trait]
 impl ModuleHandler for MockTransform {
-    async fn on_bind(
-        &self,
-        req: &subc_client_rs::RouteBindRequest,
-    ) -> subc_client_rs::BindDecision {
-        if let subc_protocol::RouteTarget::InternalService {
-            module_id,
-            service_id,
-        } = &req.target
-        {
-            assert_eq!(module_id, MOCK_TRANSFORM_ID);
-            assert_eq!(service_id, "mc.lineage");
-            assert_eq!(
-                req.principal,
-                Some(subc_protocol::Principal::Reserved {
-                    module_id: MODULE_ID.into()
-                })
-            );
-            assert_eq!(req.identity.session, "mc.lineage");
-            assert_eq!(req.identity.harness, "claude-code");
-        }
-        subc_client_rs::BindDecision::accept()
-    }
     async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        let lineage_request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        if lineage_request.get("op").is_some() {
-            self.lineage_seen
-                .lock()
-                .unwrap()
-                .push(lineage_request.clone());
-            match self.lineage_fault {
-                2 => return HandlerOutcome::Response(b"{".to_vec()),
-                3 => return HandlerOutcome::Response(br#"{"ticket":{"result":{"kind":"ISSUED","ticket":{"resolve_generation":0,"P":"p","agent":"a","incarnation":1}}}}"#.to_vec()),
-                4 => return HandlerOutcome::Response(br#"{"scope.open":{"result":{"kind":"UNKNOWN"}}}"#.to_vec()),
-                _ => {}
-            }
-            if let Some(response) = ordinary_peer::response(&lineage_request) {
-                return HandlerOutcome::Response(serde_json::to_vec(&response).unwrap());
-            }
-        }
         if self.unavailable.load(Ordering::SeqCst) {
             // `store_unavailable` is Magic Context's outage-class code. Required
             // transforms must refuse the turn rather than forward raw history.
@@ -836,26 +793,18 @@ fn transform_response(
 fn mock_transform_manifest() -> ModuleManifest {
     ModuleManifest::builder(MOCK_TRANSFORM_ID, "0.0.0")
         .trust_tier(Some(TrustTier::FirstParty))
-        .provides(vec![
-            ProviderRole::InternalService {
-                service_id: "mc.lineage".into(),
-                transport: subc_protocol::manifest::InternalTransport::Bulk,
-                agent_facing: false,
-                operations: vec![],
-            },
-            ProviderRole::ToolProvider {
-                tools: vec![Tool {
-                    name: "transform".to_string(),
-                    description: None,
-                    execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
-                    schema: serde_json::json!({ "type": "object" }),
-                }],
-                identity_scope: Vec::new(),
-                concurrency: subc_protocol::manifest::Concurrency::StatelessParallel,
-                emits_push: false,
-                sub_supervises: false,
-            },
-        ])
+        .provides(vec![ProviderRole::ToolProvider {
+            tools: vec![Tool {
+                name: "transform".to_string(),
+                description: None,
+                execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
+                schema: serde_json::json!({ "type": "object" }),
+            }],
+            identity_scope: Vec::new(),
+            concurrency: subc_protocol::manifest::Concurrency::StatelessParallel,
+            emits_push: false,
+            sub_supervises: false,
+        }])
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
@@ -915,8 +864,6 @@ fn spawn_mock_transform_full(
         usage_seen: Arc::clone(&usage_seen),
         reduce_seen: Arc::clone(&reduce_seen),
         transform_seen: Arc::clone(&transform_seen),
-        lineage_seen: Arc::new(Mutex::new(Vec::new())),
-        lineage_fault: 0,
     };
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
@@ -1680,59 +1627,6 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-#[tokio::test]
-#[ignore = "builds the pinned daemon and binds loopback ports"]
-async fn installed_client_missing_or_invalid_lineage_refuses_without_provider_bytes() {
-    for fault in 1..=4 {
-        let (upstream_port, upstream_record) = spawn_mock_upstream().await;
-        let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-        let transform_seen = Arc::new(Mutex::new(Vec::new()));
-        let lineage_seen = Arc::new(Mutex::new(Vec::new()));
-        let handler = MockTransform {
-            unavailable: Arc::new(AtomicBool::new(false)),
-            usage_seen: Arc::new(Mutex::new(Vec::new())),
-            reduce_seen: Arc::new(Mutex::new(Vec::new())),
-            transform_seen: transform_seen.clone(),
-            lineage_seen: lineage_seen.clone(),
-            lineage_fault: fault,
-        };
-        let mut manifest = mock_transform_manifest();
-        if fault == 1 {
-            manifest
-                .provides
-                .retain(|role| !matches!(role, ProviderRole::InternalService { .. }));
-        }
-        let connection = daemon.connection_file.clone();
-        let peer = tokio::spawn(async move {
-            serve_with(&connection, manifest, handler).await.unwrap();
-        });
-        let mut consumer = connect_consumer(&daemon.connection_file).await;
-        wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-        wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-        let route = route_open(&mut consumer, &daemon.rig, "negative-lineage", 1).await;
-        let bound = wait_installed(&mut consumer, route).await;
-        let body = cc_request_body(daemon.rig.to_str().unwrap(), "missing-lineage");
-        let response = drive_cc_request(&bound, "negative-lineage", &body).await;
-        assert!(
-            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503"),
-            "fault {fault}: {}",
-            String::from_utf8_lossy(&response)
-        );
-        assert!(String::from_utf8_lossy(&response).contains("d5_preservation_unavailable"));
-        assert_eq!(
-            transform_seen.lock().unwrap().len(),
-            1,
-            "ToolProvider still works"
-        );
-        assert!(
-            upstream_record.lock().unwrap().is_none(),
-            "failure must not become the no-client raw baseline"
-        );
-        assert_eq!(lineage_seen.lock().unwrap().len(), usize::from(fault != 1));
-        peer.abort();
-    }
-}
-
 async fn wait_installed(consumer: &mut TcpStream, route: common::Route) -> String {
     tokio::time::timeout(Duration::from_secs(30), async {
         for corr in 10.. {
@@ -1748,55 +1642,60 @@ async fn wait_installed(consumer: &mut TcpStream, route: common::Route) -> Strin
     .expect("configured pipeline must install")
 }
 
+/// A production-shaped gateway serves an ordinary managed turn with nothing registered
+/// beside the transform itself.
+///
+/// The gateway is configured to require its transform, and the only peer module offers
+/// the `transform` tool and no internal service. The first turn after the pipeline
+/// installs must be transformed and forwarded: the provider receives Magic Context's
+/// folded array and the harness receives the provider's reply. A gateway that depended
+/// on any further service would refuse this turn with a 503 and send the provider
+/// nothing, which is what the assertions on the upstream catch.
 #[tokio::test]
 #[ignore = "builds the pinned daemon and binds loopback ports"]
-async fn installed_client_capacity_covers_exact_provider_bytes() {
-    use sha2::{Digest, Sha256};
+async fn ordinary_managed_turn_is_transformed_and_forwarded_with_only_the_transform_registered() {
+    let manifest = mock_transform_manifest();
+    assert!(
+        manifest
+            .provides
+            .iter()
+            .all(|role| matches!(role, ProviderRole::ToolProvider { .. })),
+        "the peer must register the transform tool and nothing else"
+    );
+
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let lineage_seen = Arc::new(Mutex::new(Vec::new()));
-    let handler = MockTransform {
-        unavailable: Arc::new(AtomicBool::new(false)),
-        usage_seen: Arc::new(Mutex::new(Vec::new())),
-        reduce_seen: Arc::new(Mutex::new(Vec::new())),
-        transform_seen: Arc::new(Mutex::new(Vec::new())),
-        lineage_seen: lineage_seen.clone(),
-        lineage_fault: 0,
-    };
-    let connection = daemon.connection_file.clone();
-    let peer = tokio::spawn(async move {
-        serve_with(&connection, mock_transform_manifest(), handler)
-            .await
-            .unwrap();
-    });
+    let (_unavailable, _usage, transform_seen) =
+        spawn_mock_transform_capturing(&daemon.connection_file);
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-    let route = route_open(&mut consumer, &daemon.rig, "capacity-wire", 1).await;
+    let route = route_open(&mut consumer, &daemon.rig, "only-transform", 1).await;
     let bound = wait_installed(&mut consumer, route).await;
-    let body = cc_request_body(daemon.rig.to_str().unwrap(), "capacity-wire");
-    let response = drive_cc_request(&bound, "capacity-wire", &body).await;
-    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
-    let sent = upstream_record.lock().unwrap().clone().unwrap();
-    let seen = lineage_seen.lock().unwrap();
-    assert_eq!(
-        seen.iter()
-            .map(|r| r["op"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["scope.open", "resolve", "capacity.check"]
+
+    let body = cc_request_body(daemon.rig.to_str().unwrap(), "only-transform");
+    let response = drive_cc_request(&bound, "only-transform", &body).await;
+    let response_text = String::from_utf8_lossy(&response);
+    assert!(
+        response_text.starts_with("HTTP/1.1 200"),
+        "an ordinary managed turn must be served, not refused: {response_text}"
     );
-    let checked_body = ordinary_peer::decode_body(&seen[2]);
     assert_eq!(
-        checked_body, sent,
-        "capacity must cover final provider bytes, not input or pre-guidance bytes"
+        transform_seen.lock().unwrap().len(),
+        1,
+        "the turn must go through the transform exactly once"
     );
-    assert_ne!(checked_body, body);
+    let sent = upstream_record
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the provider must receive the turn");
+    assert_ne!(sent, body, "the provider must not receive the raw array");
+    let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&sent)),
-        ordinary_peer::response(&seen[2]).unwrap()["capacity.check"]["result"]["estimate"]
-            ["body_sha256"]
+        sent["messages"][0]["content"][0]["text"], "SUMMARY",
+        "the provider must receive the transformed array"
     );
-    peer.abort();
 }
 
 /// A gateway supervised by a real daemon, with a wrapper shell between them that records

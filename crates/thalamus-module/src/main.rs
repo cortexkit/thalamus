@@ -65,7 +65,6 @@ use thalamus_core::{
 mod attach_check;
 mod ck_map;
 mod command_client;
-mod d5_client;
 mod guidance_client;
 mod reduce_client;
 mod subc_transform;
@@ -483,7 +482,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // transformed, so they leave no trace in the per-turn decision record and this counter
     // is the only sign the skip is happening.
     let compaction_seen = Arc::new(AtomicU64::new(0));
-    let compaction_answered = Arc::new(AtomicU64::new(0));
     let transcript_reads_before_compaction = Arc::new(AtomicU64::new(0));
     let transcript_reads_after_compaction = Arc::new(AtomicU64::new(0));
     let row_versions = thalamus_core::RowVersionTracker::default();
@@ -512,7 +510,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         context_limit_tokens: config.context_limit_tokens,
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
-        compaction_answered: Arc::clone(&compaction_answered),
         compaction_observations: compaction_observations.clone(),
         transcript_reads_before_compaction: Arc::clone(&transcript_reads_before_compaction),
         transcript_reads_after_compaction: Arc::clone(&transcript_reads_after_compaction),
@@ -580,7 +577,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
-        compaction_answered: Arc::clone(&compaction_answered),
         transcript_reads_before_compaction: Arc::clone(&transcript_reads_before_compaction),
         transcript_reads_after_compaction: Arc::clone(&transcript_reads_after_compaction),
         context_1m_seen: Arc::clone(&context_1m_seen),
@@ -771,7 +767,6 @@ struct StatusView {
     /// `proxy.status`.
     subagent_parse_miss: Arc<AtomicU64>,
     compaction_seen: Arc<AtomicU64>,
-    compaction_answered: Arc<AtomicU64>,
     transcript_reads_before_compaction: Arc<AtomicU64>,
     transcript_reads_after_compaction: Arc<AtomicU64>,
     /// Shared with the serve loop: the count of requests carrying the `context-1m` beta.
@@ -1027,7 +1022,6 @@ impl StatusView {
             }),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
             "compaction_seen": self.compaction_seen.load(Ordering::Relaxed),
-            "compaction_answered": self.compaction_answered.load(Ordering::Relaxed),
             // Split rather than summed: a read after compaction is the model restoring
             // history the served context replaced, which is the rate worth knowing. A read
             // before it is odd but harmless, and one total would hide the first in the second.
@@ -1159,17 +1153,6 @@ where
         .await
         {
             Ok((pipeline, deadline_stats, ttl_stats, guidance, reduce_sink, attach)) => {
-                if let Some(runtime) = pipeline.d5_runtime() {
-                    runtime
-                        .register_allocator(Arc::clone(&status.ingress_allocator))
-                        .await
-                        .map_err(|error| {
-                            record_and_wrap(
-                                failure,
-                                format!("trusted preservation boot registration: {error:?}"),
-                            )
-                        })?;
-                }
                 status.set_attach_epoch_check(attach.clone());
                 // Record every attach-epoch result, including a clean match, so that empty
                 // output means the check did not run rather than the check agreeing.
@@ -1499,25 +1482,6 @@ async fn install_pipeline(
             None
         }
     };
-    let (d5_scopes, d5_jobs) = row_versions.d5_admission_state();
-    let d5_runtime = Arc::new(
-        thalamus_core::d5_admission::D5Runtime::new(thalamus_core::d5_admission::D5Config {
-            profile: thalamus_core::d5_protocol::ProfileId::new(subc_transform::SERIALIZER_PROFILE)
-                .expect("compiled serializer profile is valid"),
-            store: Arc::clone(&mids),
-            client: Some(Arc::new(d5_client::D5Client::new(
-                Arc::clone(&consumer),
-                target.to_owned(),
-                BindIdentity::new(
-                    config.state_dir.clone(),
-                    HARNESS_CLAUDE_CODE.to_owned(),
-                    "mc.lineage".to_owned(),
-                ),
-            ))),
-            durable_jobs: d5_jobs,
-        })
-        .with_scope_registry(d5_scopes),
-    );
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
@@ -1544,7 +1508,7 @@ async fn install_pipeline(
     let deadline_stats = transform.deadline_stats();
     let ttl_stats = transform.ttl_stats();
     Ok((
-        TransformPipeline::new(Box::new(transform)).with_d5(d5_runtime),
+        TransformPipeline::new(Box::new(transform)),
         deadline_stats,
         ttl_stats,
         guidance,
@@ -2329,7 +2293,6 @@ mod tests {
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_answered: Arc::new(AtomicU64::new(0)),
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             context_1m_seen: Arc::new(AtomicU64::new(0)),

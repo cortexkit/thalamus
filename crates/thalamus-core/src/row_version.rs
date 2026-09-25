@@ -32,8 +32,6 @@ impl std::fmt::Debug for LineageSendPermit {
 #[derive(Debug, Clone, Default)]
 pub struct RowVersionTracker {
     inner: Arc<Mutex<RowVersionState>>,
-    d5_scopes: Arc<crate::d5_admission::ScopeAdmissionRegistry>,
-    d5_jobs: Arc<std::sync::OnceLock<crate::d5_admission::DurableJobGate>>,
 }
 
 #[derive(Debug, Default)]
@@ -43,21 +41,6 @@ struct RowVersionState {
 }
 
 impl RowVersionTracker {
-    /// Preserve D5 gates across value-leg reattachments just as row-version gates
-    /// survive them. Connection tokens remain separate from these durable jobs.
-    pub fn d5_admission_state(
-        &self,
-    ) -> (
-        Arc<crate::d5_admission::ScopeAdmissionRegistry>,
-        crate::d5_admission::DurableJobGate,
-    ) {
-        let jobs = self
-            .d5_jobs
-            .get_or_init(crate::proxy::default_durable_job_gate)
-            .clone();
-        (Arc::clone(&self.d5_scopes), jobs)
-    }
-
     /// Serialize and admit one exact-lineage generation before local rendering begins.
     pub async fn admit(
         &self,

@@ -5,7 +5,6 @@
 //! that pins first-seen identities across passes in the module's leased SQLite store.
 
 pub mod assign;
-pub mod d5_store;
 pub mod store;
 
 pub use assign::{

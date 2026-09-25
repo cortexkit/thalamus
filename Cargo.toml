@@ -136,14 +136,12 @@ tokio-stream = "0.1"
 # The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo
 # ignores this table; it exists so the fact has one written home. It is the
 # subconscious commit the subc crates above were published from, so the daemon under
-# test and the crates linked into this binary speak the same protocol. Three other
+# test and the crates linked into this binary speak the same protocol. Two other
 # places hold the same commit and must move with it: the sibling checkout in
-# `.github/workflows/ci.yml`, the `PIN` constant in
-# `crates/thalamus-module/tests/support/d5_lineage_client/rig.rs`, and any local
-# checkout named by `THALAMUS_SUBCONSCIOUS_ROOT`. `probes/pin_reachability.py`
-# refuses a tree where the first two disagree with this table, or where the daemon
-# source at this commit declares different subc crate versions from those in
-# Cargo.lock.
+# `.github/workflows/ci.yml` and any local checkout named by
+# `THALAMUS_SUBCONSCIOUS_ROOT`. `probes/pin_reachability.py` refuses a tree where
+# the workflow disagrees with this table, or where the daemon source at this commit
+# declares different subc crate versions from those in Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
 rev = "db14cb86e2f6c29f8aaffaa4fb44edbbe39ed517"

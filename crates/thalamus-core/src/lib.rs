@@ -27,15 +27,7 @@ pub mod channel2;
 pub mod channel2_ledger;
 pub mod compaction;
 pub mod compaction_observation;
-pub mod compaction_response;
 pub mod conversation_key;
-pub mod d5_admission;
-pub mod d5_carry;
-pub mod d5_instrument;
-pub mod d5_normalize;
-pub mod d5_protocol;
-pub mod d5_recognition;
-pub mod d5_returned;
 pub mod decision_log;
 pub mod deferred_command;
 pub mod descent_edge;
@@ -119,10 +111,6 @@ pub use transform::{
     TransformOutcome, TransformResult, TransformSurfaceState, TransformUsage,
 };
 pub use usage_store::{UsageRecordCausality, UsageStore};
-
-pub mod d5_local_transfer;
-
-pub mod d5_authorization;
 
 /// A directory for one test's scratch, under a single directory this project owns.
 ///

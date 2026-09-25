@@ -22,12 +22,12 @@ A comment cannot enforce agreement between two files; this can.
 
 The subc crates come from crates.io rather than git, so no git pin ties the daemon
 the integration tests build to the protocol this binary links. That commit lives
-in `[workspace.metadata.subc-test-daemon]` instead, and it is held to three things:
-the workflow's subconscious checkout and the test rig's `PIN` constant must name
-the same commit, and the daemon source at that commit must declare the same
-version of every subc crate that Cargo.lock resolves from the registry. The last
-one is what catches a crate bump that left the daemon behind: the files would all
-still agree with each other while the daemon under test spoke an older protocol.
+in `[workspace.metadata.subc-test-daemon]` instead, and it is held to two things:
+the workflow's subconscious checkout must name the same commit, and the daemon
+source at that commit must declare the same version of every subc crate that
+Cargo.lock resolves from the registry. The second is what catches a crate bump
+that left the daemon behind: the files would all still agree with each other
+while the daemon under test spoke an older protocol.
 
 Exit 0 all pins reachable and the two copies agree.
 Exit 1 a pin is orphaned, or the workflow drifted from Cargo.toml.
@@ -47,7 +47,6 @@ ROOT = Path(__file__).resolve().parent.parent
 CARGO = ROOT / "Cargo.toml"
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 LOCK = ROOT / "Cargo.lock"
-RIG = ROOT / "crates" / "thalamus-module" / "tests" / "support" / "d5_lineage_client" / "rig.rs"
 
 PIN = re.compile(r'github\.com/cortexkit/([a-z-]+)\.git",\s*rev\s*=\s*"([0-9a-f]{7,40})"')
 CHECKOUT_REF = re.compile(
@@ -56,7 +55,6 @@ CHECKOUT_REF = re.compile(
 TEST_DAEMON_TABLE = "[workspace.metadata.subc-test-daemon]"
 TABLE_REPO = re.compile(r'^repository\s*=\s*"cortexkit/([a-z-]+)"\s*$', re.MULTILINE)
 TABLE_REV = re.compile(r'^rev\s*=\s*"([0-9a-f]{40})"\s*$', re.MULTILINE)
-RIG_PIN = re.compile(r'const PIN: &str = "([0-9a-f]{40})";')
 LOCK_PACKAGE = re.compile(
     r'^\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"\nsource = "registry\+',
     re.MULTILINE,
@@ -261,22 +259,6 @@ def main() -> int:
                 )
             else:
                 print(f"  {repo:<14} {wf_rev[:8]}  workflow agrees with the manifest")
-
-    # The lineage-client rig refuses to build any daemon but its own PIN, so a PIN
-    # left behind fails every test that uses it, but only on a machine that runs the
-    # daemon tests. Checked here so the disagreement is named where it starts.
-    if daemon is not None:
-        rig_pin = RIG_PIN.search(RIG.read_text()) if RIG.is_file() else None
-        if rig_pin is None:
-            print(f"no PIN constant found in {RIG.relative_to(ROOT)}")
-            unmeasurable.append("test rig PIN")
-        elif rig_pin.group(1) != daemon[1]:
-            failures.append(
-                f"the test rig pins the daemon at {rig_pin.group(1)[:8]} while "
-                f"{TEST_DAEMON_TABLE} names {daemon[1][:8]}"
-            )
-        else:
-            print(f"  {'test rig':<14} {daemon[1][:8]}  agrees with the manifest")
 
     if unmeasurable:
         print(f"\nCOULD NOT MEASURE: {', '.join(unmeasurable)}")
