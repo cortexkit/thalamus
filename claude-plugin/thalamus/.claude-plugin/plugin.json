@@ -1,0 +1,6 @@
+{
+  "name": "thalamus",
+  "version": "0.1.0",
+  "description": "Compacts Claude Code sessions run through the Thalamus gateway by cutting history at Magic Context's fold boundary instead of summarising it.",
+  "author": { "name": "CortexKit" }
+}

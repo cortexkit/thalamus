@@ -24,7 +24,26 @@
 #                    port), used to point ANTHROPIC_BASE_URL at the gateway. Dev rigs
 #                    pin a nonstandard port EXPLICITLY (e.g. 8377); the default points
 #                    at prod so a bare invocation never silently routes to a rig.
+#   THALAMUS_PLUGIN_DIR  the Thalamus Claude Code plugin to load (default: the
+#                    repository's claude-plugin/thalamus beside this script).
 set -euo pipefail
+
+# Locate the repository through any symlink this script was installed as.
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do
+  link="$(readlink "$source_path")"
+  case "$link" in
+    /*) source_path="$link" ;;
+    *)  source_path="$(dirname "$source_path")/$link" ;;
+  esac
+done
+script_dir="$(cd "$(dirname "$source_path")" && pwd)"
+plugin_dir="${THALAMUS_PLUGIN_DIR:-$script_dir/../claude-plugin/thalamus}"
+if [ ! -f "$plugin_dir/hooks/hooks.json" ]; then
+  echo "ck-claude: no Thalamus plugin at $plugin_dir" >&2
+  exit 1
+fi
+plugin_dir="$(cd "$plugin_dir" && pwd)"
 
 # Mint a per-launch token. Prefer uuidgen; fall back to /proc-independent randomness.
 if command -v uuidgen >/dev/null 2>&1; then
@@ -49,22 +68,20 @@ esac
 export CK_INSTANCE_TOKEN="$instance_token"
 export ANTHROPIC_BASE_URL="http://${base_host}"
 
-# Native compaction is left ENABLED, deliberately.
+# Native compaction stays ENABLED, and runs through the Thalamus plugin's hook.
 #
-# It used to be disabled here. The gateway holds a compaction boundary of its own, and a
-# native compaction rewrites the harness's array in place under a stable session id --
-# a non-prefix change the gateway could not follow, so it was shut off at the source.
+# The harness keeps its OWN full copy of the conversation and decides from that copy
+# whether a turn will fit. Shrinking the request on the wire does nothing for that copy,
+# so with compaction disabled a long session walks into its own ceiling and refuses to
+# send at all. So Claude Code compacts at its own threshold, but the plugin's
+# `session.compact` function hook replaces the summary with a cut: it asks the gateway
+# where Magic Context's fold boundary is and keeps everything after it, so nothing is
+# dropped that Magic Context does not already hold. The gateway refuses a summary
+# request outright, because one arriving means the hook is not running.
 #
-# That is no longer true, and leaving it off costs more than it saves. The gateway now
-# recognises a summary request and passes it through untouched, then treats the replaced
-# history as descending from the conversation it came from, so the new conversation
-# inherits the old one's compartments instead of starting empty.
-#
-# What disabling it actually caused: the harness keeps its OWN full copy of the
-# conversation and decides from that copy whether a turn will fit. Shrinking the request
-# on the wire does nothing for that copy, so a long session walked into its own ceiling
-# and refused to send at all -- a wall no amount of reclaim can move, and one that gets
-# WIDER the better the folding works, since the wire looks healthy throughout.
+# Function hooks are still behind this switch in Claude Code, and the plugin is loaded
+# from the repository rather than installed, so both are passed on every launch.
+export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
 
 # Merge our header into any existing ANTHROPIC_CUSTOM_HEADERS (newline-separated).
 instance_header="x-ck-instance: ${instance_token}"
@@ -75,4 +92,4 @@ else
   export ANTHROPIC_CUSTOM_HEADERS="${instance_header}"
 fi
 
-exec claude "$@"
+exec claude --plugin-dir "$plugin_dir" "$@"
