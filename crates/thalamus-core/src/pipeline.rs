@@ -300,6 +300,9 @@ impl TransformStats {
 pub struct TransformPipeline {
     transform: Box<dyn Transform>,
     stats: Arc<TransformStats>,
+    /// Answers the compaction hook's cut requests. Installed with the pipeline because
+    /// it needs the same store and the same route to Magic Context.
+    cut_service: Option<Arc<crate::hook_cut::CompactionCutService>>,
 }
 
 impl TransformPipeline {
@@ -307,7 +310,19 @@ impl TransformPipeline {
         Self {
             transform,
             stats: Arc::new(TransformStats::default()),
+            cut_service: None,
         }
+    }
+
+    /// Serve the compaction-cut endpoint with `service`.
+    pub fn with_cut_service(mut self, service: Arc<crate::hook_cut::CompactionCutService>) -> Self {
+        self.cut_service = Some(service);
+        self
+    }
+
+    /// The service answering the compaction hook, when one is installed.
+    pub fn cut_service(&self) -> Option<Arc<crate::hook_cut::CompactionCutService>> {
+        self.cut_service.clone()
     }
 
     pub fn record_final_plan(&self, plan: &ForwardPlan) {

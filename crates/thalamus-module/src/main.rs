@@ -66,6 +66,7 @@ mod attach_check;
 mod ck_map;
 mod command_client;
 mod guidance_client;
+mod hook_cut_client;
 mod reduce_client;
 mod subc_transform;
 use attach_check::AttachCheck;
@@ -1482,6 +1483,19 @@ async fn install_pipeline(
             None
         }
     };
+    // The compaction-cut endpoint reads the same pins the transform writes, and aligns
+    // the hook's transcript against the pass the transform last resolved, so both share
+    // the store and one record of recent passes.
+    let alignments = thalamus_core::WireAlignments::new();
+    let cut_service = Arc::new(thalamus_core::CompactionCutService::new(
+        Arc::clone(&mids),
+        Arc::new(hook_cut_client::SubcFoldBoundary::new(
+            Arc::clone(&consumer),
+            target.to_string(),
+            config.state_dir.clone(),
+        )),
+        alignments.clone(),
+    ));
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
@@ -1497,6 +1511,7 @@ async fn install_pipeline(
     if let Some(edges) = descent_edges {
         transform = transform.with_descent(compaction_observations, edges);
     }
+    transform = transform.with_hook_cut(alignments);
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
     // diagnostic drive can capture responses without turning on full wire capture.
@@ -1508,7 +1523,7 @@ async fn install_pipeline(
     let deadline_stats = transform.deadline_stats();
     let ttl_stats = transform.ttl_stats();
     Ok((
-        TransformPipeline::new(Box::new(transform)),
+        TransformPipeline::new(Box::new(transform)).with_cut_service(cut_service),
         deadline_stats,
         ttl_stats,
         guidance,

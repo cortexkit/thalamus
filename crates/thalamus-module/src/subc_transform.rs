@@ -30,8 +30,9 @@ use thalamus_core::{
     compaction_observation::CompactionObservations,
     descent_edge::{DescentEdgeStore, WireHop},
     AtomicCommandBind, BoundCommand, CommandWakeSink, DeferredCommandStore, LineageSendPermit,
-    MidStore, ResponseObservationStore, RowVersionObservation, RowVersionTracker, Transform,
-    TransformInput, TransformOutcome, TransformResult, TransformUsage, UsageStore,
+    MidStore, PassFps, ResponseObservationStore, RowVersionObservation, RowVersionTracker,
+    Transform, TransformInput, TransformOutcome, TransformResult, TransformUsage, UsageStore,
+    WireAlignments,
 };
 
 use crate::ck_map::{
@@ -184,6 +185,11 @@ struct TransformRequest<'a> {
     /// means nothing is waiting, and the module keeps serving whatever it holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     channel2_delivered_id: Option<String>,
+    /// The MID of the last message a compaction cut removed, on every pass after the cut
+    /// until a later cut replaces it. Every message in `messages` has a greater ordinal.
+    /// Absent before any cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folded_through: Option<String>,
     /// The conversation this request's history replaced, when it replaced one.
     ///
     /// Flattened so an ordinary turn sends no descent fields at all rather than a nest
@@ -638,6 +644,9 @@ pub struct SubcTransform {
     /// could not be opened, in which case no descent is ever reported and the far side
     /// starts each replaced conversation fresh.
     descent_edges: Option<Arc<DescentEdgeStore>>,
+    /// Where each resolved pass is recorded for the compaction-cut endpoint to align the
+    /// hook's transcript against. Absent when no cut endpoint is served.
+    alignments: Option<WireAlignments>,
     #[cfg(test)]
     test_budget: Option<Duration>,
 }
@@ -669,9 +678,16 @@ impl SubcTransform {
             response_dump_dir: None,
             compaction_observations: None,
             descent_edges: None,
+            alignments: None,
             #[cfg(test)]
             test_budget: None,
         }
+    }
+
+    /// Record every resolved pass for the compaction-cut endpoint.
+    pub fn with_hook_cut(mut self, alignments: WireAlignments) -> Self {
+        self.alignments = Some(alignments);
+        self
     }
 
     /// Supply the two halves of descent reporting: the map of summary requests already
@@ -992,10 +1008,14 @@ impl Transform for SubcTransform {
             })
             .collect();
         let atomic_command = atomic_command_bind(input, now_ms());
-        let (resolved, bound_command) = match self.mids.resolve_and_assign_fps_with_command(
+        let leading_text = conversation.first().and_then(sole_user_text);
+        let (resolved, bound_command) = match self.mids.resolve_and_assign_fps_cut_aware(
             &input.session_id,
             agent_id,
-            &fps,
+            PassFps {
+                fps: &fps,
+                leading_text,
+            },
             now_ms(),
             atomic_command.map(|candidate| (&*self.commands, candidate)),
             input
@@ -1010,6 +1030,22 @@ impl Transform for SubcTransform {
         };
         let key = resolved.conversation_key;
         let assigned = resolved.assigned;
+        // A compaction-cut boundary is Claude Code's copy of the gateway's own marker, not
+        // conversation. Magic Context never receives it: the array it gets starts with the
+        // first kept message under its existing MID, and its rendered array replaces
+        // everything before that, so the provider never sees the boundary either.
+        if resolved.boundary_stripped {
+            conversation.remove(0);
+        }
+        let folded_through = resolved
+            .folded_through
+            .map(thalamus_core::mid::mid_for_ordinal);
+        if let Some(alignments) = self.alignments.as_ref() {
+            alignments.record(
+                &key,
+                pass_alignment(input.project_root.clone(), &conversation, &assigned),
+            );
+        }
 
         // A replacement is only worth carrying history across if a summary request
         // explained it; anything else is a rewind or a resumed session, where inheriting
@@ -1095,6 +1131,7 @@ impl Transform for SubcTransform {
                     usable_hard: input.geometry.usable_hard,
                     derivation: input.geometry.derivation.clone(),
                 }),
+                folded_through: folded_through.clone(),
                 descent: descent.clone(),
             };
             let body = match serde_json::to_vec(&request) {
@@ -1673,6 +1710,60 @@ fn array_fingerprint(conversation: &[CkMessage]) -> String {
     encoded
 }
 
+/// The text of a user message made of exactly one text block, whether the wire carried it
+/// as a string or as a one-element block list. A compaction-cut boundary always has this
+/// shape, since the hook returns it as a plain user message with text and nothing else.
+fn sole_user_text(message: &CkMessage) -> Option<&str> {
+    if message.role != Role::User {
+        return None;
+    }
+    match message.content.as_slice() {
+        [broca_ck::ContentBlock {
+            kind: broca_ck::ContentKind::Text { text },
+            ..
+        }] => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// Describe a resolved pass for the compaction-cut endpoint: each message's ordinal, role,
+/// text and tool ids, which is what the hook's transcript can be matched against.
+fn pass_alignment(
+    project_root: Option<String>,
+    conversation: &[CkMessage],
+    assigned: &[thalamus_core::AssignedMid],
+) -> thalamus_core::hook_cut::PassAlignment {
+    use broca_ck::ContentKind;
+    use thalamus_core::hook_cut::{AlignRole, WireAlign};
+    let messages = conversation
+        .iter()
+        .zip(assigned)
+        .map(|(message, assigned)| {
+            let role = match message.role {
+                Role::User | Role::Tool => AlignRole::User,
+                Role::Assistant => AlignRole::Assistant,
+                Role::System => AlignRole::System,
+            };
+            let mut texts = Vec::new();
+            let mut calls = Vec::new();
+            let mut results = Vec::new();
+            for block in &message.content {
+                match &block.kind {
+                    ContentKind::Text { text } => texts.push(text.as_str()),
+                    ContentKind::ToolCall { id, .. } => calls.push(id.clone()),
+                    ContentKind::ToolResult { id, .. } => results.push(id.clone()),
+                    _ => {}
+                }
+            }
+            WireAlign::new(assigned.ordinal, role, &texts, calls, results)
+        })
+        .collect();
+    thalamus_core::hook_cut::PassAlignment {
+        project_root,
+        messages,
+    }
+}
+
 fn atomic_command_bind(input: &TransformInput, now_ms: i64) -> Option<AtomicCommandBind<'_>> {
     let project_root = input.project_root.as_deref()?;
     if !std::path::Path::new(project_root).is_absolute() {
@@ -1911,6 +2002,7 @@ mod tests {
             response_dump_dir: None,
             compaction_observations: None,
             descent_edges: None,
+            alignments: None,
             test_budget,
         };
         (transform, commands, wake, shared)
@@ -2073,6 +2165,7 @@ mod tests {
                 response_dump_dir: None,
                 compaction_observations: None,
                 descent_edges: None,
+                alignments: None,
                 test_budget: None,
             };
 
@@ -2471,6 +2564,7 @@ mod tests {
                 usable_hard: 200_000,
                 derivation: "test".into(),
             }),
+            folded_through: None,
             descent: None,
         };
         let wire = serde_json::to_value(&request).unwrap();
@@ -2520,6 +2614,7 @@ mod tests {
             messages: Vec::new(),
             usage: None,
             geometry: None,
+            folded_through: None,
             descent,
         };
         serde_json::to_value(&request).unwrap()
@@ -2894,6 +2989,7 @@ mod tests {
             messages,
             usage: None,
             geometry: None,
+            folded_through: None,
             descent: None,
         };
         let bytes = serde_json::to_vec(&request).expect("submit serialization must not fail");
