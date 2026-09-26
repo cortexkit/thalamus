@@ -1098,6 +1098,86 @@ async fn forward(
             .as_ref()
             .and_then(|plan| plan.channel2_directive.as_ref()),
     ));
+    // On models that bind signed thinking to its prefix, a managed turn replaying such
+    // thinking asks the provider to drop blocks whose prefix changed rather than refuse
+    // the request: this gateway's rewrites are exactly such a change. The body member
+    // and its `anthropic-beta` token are applied together or not at all. Only turns the
+    // transform handled qualify; side requests and anything forwarded without rewriting
+    // never reach here with a plan.
+    let mut anthropic_beta_override: Option<HeaderValue> = None;
+    let binding_candidate = is_managed_conversation_turn
+        && forward_plan.is_some()
+        && messages_body
+            .as_ref()
+            .and_then(|body_json| body_json.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(crate::thinking_binding::is_prefix_bound_thinking_model);
+    if binding_candidate {
+        let stats = pipeline.as_ref().map(|pipeline| pipeline.stats());
+        let betas: Result<Vec<&str>, _> = parts
+            .headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(HeaderValue::to_str)
+            .collect();
+        let control = match betas {
+            Ok(betas) => {
+                crate::thinking_binding::plan_thinking_binding_control(&forward_bytes, &betas)
+            }
+            Err(_) => crate::thinking_binding::BindingControl::Failed(
+                "an anthropic-beta header value is not visible ASCII".to_string(),
+            ),
+        };
+        // A header value that cannot be built turns the whole control into a failure, so
+        // the body is never changed without the header that makes it legal.
+        let control = match control {
+            crate::thinking_binding::BindingControl::Set {
+                body,
+                anthropic_beta: Some(beta),
+            } => match HeaderValue::from_str(&beta) {
+                Ok(value) => {
+                    anthropic_beta_override = Some(value);
+                    crate::thinking_binding::BindingControl::Set {
+                        body,
+                        anthropic_beta: Some(beta),
+                    }
+                }
+                Err(error) => crate::thinking_binding::BindingControl::Failed(format!(
+                    "the merged anthropic-beta value is not a valid header: {error}"
+                )),
+            },
+            other => other,
+        };
+        match control {
+            crate::thinking_binding::BindingControl::NotApplicable => {}
+            crate::thinking_binding::BindingControl::Preserved => {
+                if let Some(stats) = stats.as_ref() {
+                    stats.record_binding_controls_preserved();
+                }
+            }
+            crate::thinking_binding::BindingControl::Set { body, .. } => {
+                tracing::debug!(
+                    target: "thalamus.proxy",
+                    added_bytes = body.len() - forward_bytes.len(),
+                    header_changed = anthropic_beta_override.is_some(),
+                    "set thinking block_binding drop_block on a managed turn"
+                );
+                forward_bytes = Bytes::from(body);
+                if let Some(stats) = stats.as_ref() {
+                    stats.record_binding_controls_set();
+                }
+            }
+            crate::thinking_binding::BindingControl::Failed(reason) => {
+                tracing::debug!(
+                    target: "thalamus.proxy",
+                    "thinking block_binding control not applied: {reason}"
+                );
+                if let Some(stats) = stats.as_ref() {
+                    stats.record_binding_controls_failed();
+                }
+            }
+        }
+    }
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
     // the exact bytes we send (a transform changes the length).
@@ -1122,7 +1202,16 @@ async fn forward(
             if should_strip_request_header(name.as_str(), &connection_nominated) {
                 continue;
             }
+            // A replacement value covers every `anthropic-beta` line the client sent.
+            if anthropic_beta_override.is_some()
+                && name.as_str().eq_ignore_ascii_case("anthropic-beta")
+            {
+                continue;
+            }
             builder = builder.header(name, value);
+        }
+        if let Some(beta) = anthropic_beta_override.as_ref() {
+            builder = builder.header("anthropic-beta", beta.clone());
         }
         builder = builder.header(
             HOST,
@@ -5136,5 +5225,416 @@ data: {"type":"message_stop"}
             "a response header named by Connection must be stripped"
         );
         assert!(forwarded.contains(&"content-type"));
+    }
+
+    /// The thinking-binding control as the provider receives it, through the real proxy.
+    mod thinking_binding_wire {
+        use super::*;
+        use crate::thinking_binding::THINKING_BINDING_BETA;
+        use hyper::body::Incoming;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const MEMBER: &str = r#""block_binding":{"prefix_mismatch_behavior":"drop_block"}"#;
+        const SIGNED_REPLAY: &str = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig=="},{"type":"text","text":"yo"}]},{"role":"user","content":"next"}]"#;
+
+        /// What the mock provider saw: path, every `anthropic-beta` value, body bytes.
+        #[derive(Clone, Debug)]
+        struct Received {
+            path: String,
+            betas: Vec<String>,
+            body: Vec<u8>,
+        }
+
+        impl Received {
+            fn has_member(&self) -> bool {
+                String::from_utf8_lossy(&self.body).contains(MEMBER)
+            }
+            fn has_token(&self) -> bool {
+                self.betas
+                    .iter()
+                    .flat_map(|v| v.split(','))
+                    .any(|t| t.trim() == THINKING_BINDING_BETA)
+            }
+        }
+
+        /// A transform that claims to have rewritten the body while returning it as it
+        /// came, so the bytes the provider receives differ from the client's only by
+        /// what the proxy itself adds afterwards.
+        struct RewriteVerbatim;
+        #[async_trait::async_trait]
+        impl crate::Transform for RewriteVerbatim {
+            async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
+                crate::TransformResult {
+                    channel2_directive: None,
+                    outcome: crate::TransformOutcome::Rewritten(input.body.clone()),
+                    conversation_key: Some(input.session_id.clone()),
+                    resolved_conversation_key: Some(input.session_id.clone()),
+                    surface_state: crate::transform::TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+
+        struct Request1<'a> {
+            path: &'a str,
+            instance: bool,
+            betas: &'a [&'a str],
+            body: Vec<u8>,
+        }
+
+        fn body(model: &str, thinking: Option<&str>, messages: &str) -> Vec<u8> {
+            let thinking = thinking
+                .map(|t| format!(r#""thinking":{t},"#))
+                .unwrap_or_default();
+            format!(
+                r#"{{"model":"{model}","max_tokens":64000,{thinking}"system":[{{"type":"text","text":"Primary working directory: /w/p"}}],"messages":{messages},"stream":true}}"#
+            )
+            .into_bytes()
+        }
+
+        fn managed(body: Vec<u8>, betas: &'static [&'static str]) -> Request1<'static> {
+            Request1 {
+                path: "/v1/messages",
+                instance: true,
+                betas,
+                body,
+            }
+        }
+
+        /// Send one request through a fresh proxy with a verbatim-rewriting pipeline and
+        /// return what the provider received plus the pipeline's stats.
+        async fn exchange(
+            request: Request1<'_>,
+        ) -> (Option<Received>, Arc<crate::pipeline::TransformStats>) {
+            let record: Arc<Mutex<Option<Received>>> = Arc::new(Mutex::new(None));
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let upstream_port = listener.local_addr().unwrap().port();
+            let for_server = Arc::clone(&record);
+            let upstream_task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let record = Arc::clone(&for_server);
+                    async move {
+                        let path = req.uri().path_and_query().unwrap().as_str().to_string();
+                        let betas = req
+                            .headers()
+                            .get_all("anthropic-beta")
+                            .iter()
+                            .map(|v| v.to_str().unwrap().to_string())
+                            .collect();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        *record.lock().unwrap() = Some(Received {
+                            path,
+                            betas,
+                            body: body.to_vec(),
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(b"data: {}\n\n")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+
+            let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(RewriteVerbatim)));
+            let stats = pipeline.stats();
+            let state = compaction_test_state(upstream_port);
+            *state.pipeline.write().unwrap() = Some(pipeline);
+            let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+            let mut head = format!(
+                "POST {} HTTP/1.1\r\nHost: localhost\r\nX-Claude-Code-Session-Id: binding\r\n",
+                request.path
+            );
+            if request.instance {
+                head.push_str("X-Ck-Instance: fixture-instance\r\n");
+            }
+            for beta in request.betas {
+                head.push_str(&format!("anthropic-beta: {beta}\r\n"));
+            }
+            head.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                request.body.len()
+            ));
+            let mut socket = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&request.body).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                response.starts_with(b"HTTP/1.1 200"),
+                "the exchange must succeed: {}",
+                String::from_utf8_lossy(&response)
+            );
+
+            proxy_task.abort();
+            let _ = proxy_task.await;
+            upstream_task.abort();
+            let _ = upstream_task.await;
+            let received = record.lock().unwrap().clone();
+            (received, stats)
+        }
+
+        /// The upstream bytes with the inserted member removed, for a byte comparison
+        /// against the client's body.
+        fn without_member(spliced: &[u8], inserted: &str) -> Vec<u8> {
+            let text = String::from_utf8(spliced.to_vec()).unwrap();
+            assert_eq!(text.matches(inserted).count(), 1, "exactly one insertion");
+            text.replacen(inserted, "", 1).into_bytes()
+        }
+
+        #[tokio::test]
+        async fn opus_5_5_managed_turn_reaches_the_provider_with_member_and_appended_token() {
+            let raw = body(
+                "claude-opus-5-5",
+                Some(r#"{"type":"adaptive"}"#),
+                SIGNED_REPLAY,
+            );
+            let (received, stats) = exchange(managed(
+                raw.clone(),
+                &["claude-code-20250219,oauth-2025-04-20"],
+            ))
+            .await;
+            let received = received.expect("the provider must receive the turn");
+            assert_eq!(received.path, "/v1/messages");
+            assert!(String::from_utf8_lossy(&received.body)
+                .contains(&format!(r#""thinking":{{"type":"adaptive",{MEMBER}}}"#)));
+            assert_eq!(
+                without_member(&received.body, &format!(",{MEMBER}")),
+                raw,
+                "every byte outside the inserted member must be the client's"
+            );
+            assert_eq!(
+                received.betas,
+                vec![format!(
+                    "claude-code-20250219,oauth-2025-04-20,{THINKING_BINDING_BETA}"
+                )],
+                "the token is appended to the existing value, once"
+            );
+            assert_eq!(stats.turns_observed(), 1);
+            assert_eq!(stats.binding_controls_set(), 1);
+            assert_eq!(stats.binding_controls_preserved(), 0);
+            assert_eq!(stats.binding_controls_failed(), 0);
+        }
+
+        #[tokio::test]
+        async fn fable_5_1_managed_turn_gets_the_header_created_when_absent() {
+            let raw = body(
+                "claude-fable-5-1-20260901",
+                Some(r#"{"type":"enabled","budget_tokens":2048}"#),
+                SIGNED_REPLAY,
+            );
+            let (received, stats) = exchange(managed(raw.clone(), &[])).await;
+            let received = received.expect("the provider must receive the turn");
+            assert_eq!(without_member(&received.body, &format!(",{MEMBER}")), raw);
+            assert_eq!(received.betas, vec![THINKING_BINDING_BETA.to_string()]);
+            assert_eq!(stats.binding_controls_set(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_token_the_client_already_sent_is_not_duplicated() {
+            let raw = body(
+                "claude-opus-5-5",
+                Some(r#"{"type":"adaptive"}"#),
+                SIGNED_REPLAY,
+            );
+            let (received, _) = exchange(managed(
+                raw.clone(),
+                &[
+                    "claude-code-20250219",
+                    "thinking-binding-controls-2026-08-01",
+                ],
+            ))
+            .await;
+            let received = received.unwrap();
+            assert!(received.has_member());
+            assert_eq!(
+                received.betas,
+                vec![
+                    "claude-code-20250219".to_string(),
+                    THINKING_BINDING_BETA.to_string()
+                ],
+                "headers already carrying the token go out unchanged"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_client_block_binding_is_forwarded_byte_for_byte_and_counted_preserved() {
+            let raw = body(
+                "claude-opus-5-5",
+                Some(r#"{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}"#),
+                SIGNED_REPLAY,
+            );
+            let betas: &[&str] = &["claude-code-20250219,thinking-binding-controls-2026-08-01"];
+            let (received, stats) = exchange(managed(raw.clone(), betas)).await;
+            let received = received.unwrap();
+            assert_eq!(received.body, raw);
+            assert_eq!(received.betas, vec![betas[0].to_string()]);
+            assert_eq!(stats.turns_observed(), 1);
+            assert_eq!(stats.binding_controls_preserved(), 1);
+            assert_eq!(stats.binding_controls_set(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_thinking_value_the_splice_cannot_take_goes_out_unchanged_and_counted() {
+            let raw = body("claude-opus-5-5", Some(r#""adaptive""#), SIGNED_REPLAY);
+            let (received, stats) = exchange(managed(raw.clone(), &["claude-code-20250219"])).await;
+            let received = received.unwrap();
+            assert_eq!(received.body, raw);
+            assert_eq!(received.betas, vec!["claude-code-20250219".to_string()]);
+            assert_eq!(stats.turns_observed(), 1);
+            assert_eq!(stats.binding_controls_failed(), 1);
+            assert_eq!(stats.binding_controls_set(), 0);
+        }
+
+        #[tokio::test]
+        async fn turns_outside_the_qualifying_shape_are_forwarded_untouched() {
+            let first_turn =
+                r#"[{"role":"user","content":"hi"},{"role":"user","content":"again"}]"#;
+            let cases: Vec<(&str, Request1<'static>)> = vec![
+                (
+                    "claude-sonnet-5",
+                    managed(
+                        body(
+                            "claude-sonnet-5",
+                            Some(r#"{"type":"adaptive"}"#),
+                            SIGNED_REPLAY,
+                        ),
+                        &["x-1"],
+                    ),
+                ),
+                (
+                    "claude-opus-5",
+                    managed(
+                        body(
+                            "claude-opus-5",
+                            Some(r#"{"type":"adaptive"}"#),
+                            SIGNED_REPLAY,
+                        ),
+                        &["x-1"],
+                    ),
+                ),
+                (
+                    "thinking disabled",
+                    managed(
+                        body(
+                            "claude-opus-5-5",
+                            Some(r#"{"type":"disabled"}"#),
+                            SIGNED_REPLAY,
+                        ),
+                        &["x-1"],
+                    ),
+                ),
+                (
+                    "no thinking field",
+                    managed(body("claude-opus-5-5", None, SIGNED_REPLAY), &["x-1"]),
+                ),
+                (
+                    "no signed thinking replayed",
+                    managed(
+                        body(
+                            "claude-opus-5-5",
+                            Some(r#"{"type":"adaptive"}"#),
+                            first_turn,
+                        ),
+                        &["x-1"],
+                    ),
+                ),
+                (
+                    "side request without the wrapper's instance token",
+                    Request1 {
+                        path: "/v1/messages",
+                        instance: false,
+                        betas: &["x-1"],
+                        body: body(
+                            "claude-opus-5-5",
+                            Some(r#"{"type":"adaptive"}"#),
+                            SIGNED_REPLAY,
+                        ),
+                    },
+                ),
+                (
+                    "count_tokens",
+                    Request1 {
+                        path: "/v1/messages/count_tokens?beta=true",
+                        instance: true,
+                        betas: &["x-1"],
+                        body: body(
+                            "claude-opus-5-5",
+                            Some(r#"{"type":"adaptive"}"#),
+                            SIGNED_REPLAY,
+                        ),
+                    },
+                ),
+            ];
+            for (label, request) in cases {
+                let raw = request.body.clone();
+                let (received, stats) = exchange(request).await;
+                let received = received.unwrap_or_else(|| panic!("{label}: nothing forwarded"));
+                assert_eq!(received.body, raw, "{label}: body must be the client's");
+                assert_eq!(
+                    received.betas,
+                    vec!["x-1".to_string()],
+                    "{label}: header untouched"
+                );
+                assert_eq!(
+                    stats.binding_controls_set()
+                        + stats.binding_controls_preserved()
+                        + stats.binding_controls_failed(),
+                    0,
+                    "{label}: nothing to count"
+                );
+            }
+        }
+
+        /// The body member is a 400 without its header token, so the provider must never
+        /// see one without the other on a turn this gateway changed.
+        #[tokio::test]
+        async fn field_and_header_are_never_sent_apart() {
+            let requests = vec![
+                managed(
+                    body(
+                        "claude-opus-5-5",
+                        Some(r#"{"type":"adaptive"}"#),
+                        SIGNED_REPLAY,
+                    ),
+                    &["a-1,b-2"],
+                ),
+                managed(body("claude-fable-5-1", Some(r#"{}"#), SIGNED_REPLAY), &[]),
+                managed(
+                    body(
+                        "claude-sonnet-5",
+                        Some(r#"{"type":"adaptive"}"#),
+                        SIGNED_REPLAY,
+                    ),
+                    &["a-1"],
+                ),
+            ];
+            let expect_control = [true, true, false];
+            for (request, expected) in requests.into_iter().zip(expect_control) {
+                let (received, _) = exchange(request).await;
+                let received = received.unwrap();
+                assert_eq!(
+                    received.has_member(),
+                    received.has_token(),
+                    "member and token must travel together: member={} token={}",
+                    received.has_member(),
+                    received.has_token()
+                );
+                assert_eq!(received.has_member(), expected);
+            }
+        }
     }
 }

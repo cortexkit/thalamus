@@ -25,6 +25,8 @@ rusqlite = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 async-trait = { workspace = true }
+# Diagnostic lines from the proxy; the host module installs the subscriber.
+tracing = { workspace = true }
 
 # gzip decompression for the cache-read probe (the captured SSE response bodies
 # are gzipped, since the proxy forwards CC's gzip-advertising request verbatim).
