@@ -5412,8 +5412,8 @@ data: {"type":"message_stop"}
             assert!(String::from_utf8_lossy(&received.body)
                 .contains(&format!(r#""thinking":{{"type":"adaptive",{MEMBER}}}"#)));
             assert_eq!(
-                without_member(&received.body, &format!(",{MEMBER}")),
-                raw,
+                String::from_utf8_lossy(&without_member(&received.body, &format!(",{MEMBER}"))),
+                String::from_utf8_lossy(&raw),
                 "every byte outside the inserted member must be the client's"
             );
             assert_eq!(
@@ -5438,7 +5438,10 @@ data: {"type":"message_stop"}
             );
             let (received, stats) = exchange(managed(raw.clone(), &[])).await;
             let received = received.expect("the provider must receive the turn");
-            assert_eq!(without_member(&received.body, &format!(",{MEMBER}")), raw);
+            assert_eq!(
+                String::from_utf8_lossy(&without_member(&received.body, &format!(",{MEMBER}"))),
+                String::from_utf8_lossy(&raw)
+            );
             assert_eq!(received.betas, vec![THINKING_BINDING_BETA.to_string()]);
             assert_eq!(stats.binding_controls_set(), 1);
         }
@@ -5480,7 +5483,10 @@ data: {"type":"message_stop"}
             let betas: &[&str] = &["claude-code-20250219,thinking-binding-controls-2026-08-01"];
             let (received, stats) = exchange(managed(raw.clone(), betas)).await;
             let received = received.unwrap();
-            assert_eq!(received.body, raw);
+            assert_eq!(
+                String::from_utf8_lossy(&received.body),
+                String::from_utf8_lossy(&raw)
+            );
             assert_eq!(received.betas, vec![betas[0].to_string()]);
             assert_eq!(stats.turns_observed(), 1);
             assert_eq!(stats.binding_controls_preserved(), 1);
@@ -5492,7 +5498,10 @@ data: {"type":"message_stop"}
             let raw = body("claude-opus-5-5", Some(r#""adaptive""#), SIGNED_REPLAY);
             let (received, stats) = exchange(managed(raw.clone(), &["claude-code-20250219"])).await;
             let received = received.unwrap();
-            assert_eq!(received.body, raw);
+            assert_eq!(
+                String::from_utf8_lossy(&received.body),
+                String::from_utf8_lossy(&raw)
+            );
             assert_eq!(received.betas, vec!["claude-code-20250219".to_string()]);
             assert_eq!(stats.turns_observed(), 1);
             assert_eq!(stats.binding_controls_failed(), 1);
@@ -5583,7 +5592,11 @@ data: {"type":"message_stop"}
                 let raw = request.body.clone();
                 let (received, stats) = exchange(request).await;
                 let received = received.unwrap_or_else(|| panic!("{label}: nothing forwarded"));
-                assert_eq!(received.body, raw, "{label}: body must be the client's");
+                assert_eq!(
+                    String::from_utf8_lossy(&received.body),
+                    String::from_utf8_lossy(&raw),
+                    "{label}: body must be the client's"
+                );
                 assert_eq!(
                     received.betas,
                     vec!["x-1".to_string()],
