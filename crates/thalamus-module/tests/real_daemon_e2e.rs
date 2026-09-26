@@ -22,6 +22,8 @@
 mod common;
 #[path = "support/evidence.rs"]
 mod evidence;
+#[path = "support/orphan_sweep.rs"]
+mod orphan_sweep;
 
 use std::{
     convert::Infallible,
@@ -97,6 +99,18 @@ impl Drop for RealDaemon {
         // Retain the isolated captures and state for review after a failed assertion.
         eprintln!("real-daemon evidence retained at {}", self.rig.display());
     }
+}
+
+/// Reap daemons and gateways that killed earlier runs of this harness left behind, once
+/// per test process and before this process starts a daemon of its own.
+///
+/// `RealDaemon`'s `Drop` is the ordinary cleanup, and a harness killed outright never
+/// runs it, so the only point that reliably follows such a death is the next start.
+fn sweep_orphans_from_earlier_runs() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        orphan_sweep::sweep(&evidence::runs_root());
+    });
 }
 
 fn subconscious_root() -> PathBuf {
@@ -246,6 +260,7 @@ async fn start_real_daemon_running(
     thalamus_module: PathBuf,
     rig: PathBuf,
 ) -> RealDaemon {
+    sweep_orphans_from_earlier_runs();
     let ck_subc = build_ck_subc();
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
@@ -1842,6 +1857,157 @@ async fn gateway_dies_by_signal_on_sigterm() {
         status,
         Some(128 + 15),
         "gateway pid {gateway_pid} did not die by SIGTERM (None means it is still running)"
+    );
+}
+
+/// Whether `pid` is still a running process. A zombie counts as ended: it has exited and
+/// holds nothing, and one this test process spawned stays in the table as a zombie
+/// because the test deliberately never waits on it.
+fn process_is_running(pid: u32) -> bool {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// The production daemon and gateway in a listing, if they are running: the processes
+/// the sweep must never touch however it is changed.
+fn production_processes(listing: &str) -> Vec<(u32, String)> {
+    let home = std::env::var("HOME").expect("HOME");
+    let daemon = format!("{home}/.local/share/cortexkit/bin/ck-subc");
+    let gateway = format!(
+        "{home}/.local/share/cortexkit/bin/ck-thalamus --subc {home}/.local/share/cortexkit/run/subc-connection.json"
+    );
+    orphan_sweep::parse_listing(listing)
+        .into_iter()
+        .filter(|p| {
+            p.command.split_whitespace().next() == Some(daemon.as_str())
+                || p.command.starts_with(&format!("{gateway} "))
+                || p.command == gateway
+        })
+        .map(|p| (p.pid, p.command))
+        .collect()
+}
+
+/// A daemon whose harness died is reaped by the startup sweep, its gateway goes with
+/// it, and nothing outside this harness's runs root is touched.
+///
+/// The harness's death is staged rather than performed: the run directory names as its
+/// owner a stand-in process rather than this test, the `RealDaemon` is forgotten so its
+/// `Drop` never runs, and the stand-in is then killed, which leaves exactly what a killed
+/// harness leaves. Everything else is the ordinary rig. The stand-in lives until setup is
+/// done because other tests' startup sweeps run concurrently and would, correctly, reap
+/// a daemon whose owner was already dead while this test was still starting it.
+///
+/// A concurrent sweep may also reap the daemon in the moment between the stand-in's
+/// death and this test's own sweep, so what is asserted is that the daemon and gateway
+/// are gone, not which sweep signalled them.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else() {
+    let runs_root = evidence::runs_root();
+    let marker = runs_root.to_str().expect("runs root is UTF-8").to_string();
+    let at_start = orphan_sweep::process_listing(&runs_root).expect("process listing");
+    let production = production_processes(&at_start);
+    eprintln!("production processes at start: {production:?}");
+
+    let mut stand_in = std::process::Command::new("/bin/sleep")
+        .arg("600")
+        .spawn()
+        .expect("spawn the stand-in harness");
+    let dead_owner = stand_in.id();
+    let rig = evidence::new_run_owned_by("orphan", dead_owner);
+    let (upstream_port, _) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon_running(
+        upstream_port,
+        None,
+        PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus")),
+        rig,
+    )
+    .await;
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    drop(consumer);
+
+    let daemon_pid = daemon.process_group;
+    let subc_arg = format!("--subc {}", daemon.connection_file.display());
+    let before_sweep = orphan_sweep::process_listing(&runs_root).expect("process listing");
+    let gateway_pid = orphan_sweep::parse_listing(&before_sweep)
+        .into_iter()
+        .find(|p| {
+            orphan_sweep::gateway_run_owner(&p.command, &marker) == Some(dead_owner)
+                && p.command.contains(&subc_arg)
+        })
+        .map(|p| p.pid)
+        .expect("the registered gateway is in the listing");
+    // Never dropped, so the daemon is left running exactly as a killed harness leaves it.
+    std::mem::forget(daemon);
+    stand_in.kill().expect("kill the stand-in harness");
+    // Reaped so it leaves the process table rather than lingering as a zombie that would
+    // still look like a running owner.
+    stand_in.wait().expect("reap the stand-in harness");
+
+    let reaped = orphan_sweep::sweep(&runs_root);
+    let reaped_pids: Vec<u32> = reaped.iter().map(|r| r.pid).collect();
+    for r in &reaped {
+        assert!(
+            orphan_sweep::daemon_run_owner(&r.line, &marker).is_some()
+                || orphan_sweep::gateway_run_owner(&r.line, &marker).is_some(),
+            "the sweep signalled pid {} which is not under the runs root: {}",
+            r.pid,
+            r.line
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while process_is_running(daemon_pid) || process_is_running(gateway_pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "within 10 s of the sweep: daemon {daemon_pid} running = {}, gateway {gateway_pid} running = {}",
+            process_is_running(daemon_pid),
+            process_is_running(gateway_pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after = orphan_sweep::process_listing(&runs_root).expect("process listing");
+    let still_there: Vec<(u32, String)> = production_processes(&after);
+    for process in &production {
+        assert!(
+            still_there.contains(process),
+            "production process {process:?} changed across the sweep; now {still_there:?}"
+        );
+    }
+    // Processes come and go on a shared machine, so a vanished pid alone proves nothing;
+    // what must hold is that none that vanished from outside the runs root was one the
+    // sweep signalled.
+    let after_pids: std::collections::HashSet<u32> = orphan_sweep::parse_listing(&after)
+        .into_iter()
+        .map(|p| p.pid)
+        .collect();
+    let vanished_outside: Vec<u32> = orphan_sweep::parse_listing(&before_sweep)
+        .into_iter()
+        .filter(|p| !after_pids.contains(&p.pid))
+        .filter(|p| {
+            orphan_sweep::daemon_run_owner(&p.command, &marker).is_none()
+                && orphan_sweep::gateway_run_owner(&p.command, &marker).is_none()
+        })
+        .map(|p| p.pid)
+        .collect();
+    let touched_outside: Vec<&u32> = vanished_outside
+        .iter()
+        .filter(|pid| reaped_pids.contains(pid))
+        .collect();
+    assert!(
+        touched_outside.is_empty(),
+        "the sweep signalled processes outside the runs root: {touched_outside:?}"
+    );
+    eprintln!(
+        "signalled {reaped_pids:?}; {} unrelated processes ended on their own meanwhile",
+        vanished_outside.len()
     );
 }
 
