@@ -5228,7 +5228,7 @@ data: {"type":"message_stop"}
     }
 
     /// The thinking-binding control as the provider receives it, through the real proxy.
-    mod thinking_binding_wire {
+    mod thinking_binding_wire_tests {
         use super::*;
         use crate::thinking_binding::THINKING_BINDING_BETA;
         use hyper::body::Incoming;
