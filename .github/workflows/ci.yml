@@ -50,11 +50,12 @@ jobs:
         with:
           path: thalamus
 
-      # Cargo resolves private Git-revision dependencies from cortexkit/commons and
-      # cortexkit/broca; the subc crates come from crates.io. The real-daemon E2E also
-      # builds subc-core from a sibling cortexkit/subconscious checkout. The
-      # default GITHUB_TOKEN is scoped to this repo, so mint a short-lived token from the
-      # org-installed cortexkit-ci GitHub App (Contents: read) for all three repositories.
+      # Cargo resolves Git-revision dependencies from cortexkit/commons and
+      # cortexkit/broca; the subc crates come from crates.io. commons is public, but
+      # broca is private and the default GITHUB_TOKEN is scoped to this repo, so mint a
+      # short-lived token from the org-installed cortexkit-ci GitHub App (Contents: read)
+      # for broca alone. The rewrite below sends it to every github.com fetch, which is
+      # harmless for the public repositories.
       # Pinned to an immutable commit rather than a moving tag so a compromised or
       # retagged upstream cannot silently change what runs here. The trailing comment
       # is the human-readable version; update both together.
@@ -72,7 +73,7 @@ jobs:
           client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
           owner: cortexkit
-          repositories: subconscious,commons,broca
+          repositories: broca
 
       - name: Authenticate Cargo Git dependencies
         env:
@@ -84,14 +85,14 @@ jobs:
 
       # The E2E harness builds this exact sibling source tree directly. Keep the checkout
       # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], the
-      # commit the workspace's subc crates were published from.
+      # commit the workspace's subc crates were published from. subconscious is public,
+      # so the checkout needs no token.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
           ref: db14cb86e2f6c29f8aaffaa4fb44edbbe39ed517
           path: subconscious
-          token: ${{ steps.app-token.outputs.token }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
