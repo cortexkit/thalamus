@@ -13,7 +13,6 @@ use std::{
     collections::HashSet,
     path::Path,
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -196,6 +195,49 @@ fn run_owner_after(command: &str, marker: &str) -> Option<u32> {
     Some(owner)
 }
 
+/// The process listing with each process's environment, one `pid command environment`
+/// line per process, or `None` if it could not be had.
+///
+/// On Linux it is read from `/proc`: procps `ps` has no `-E` (it refuses the whole
+/// command line as an unsupported SysV option), and `/proc` needs no subprocess at all.
+/// `environ` is readable only for the user's own processes, which are the only ones
+/// this sweep is after, so the rest are left out.
+#[cfg(target_os = "linux")]
+pub fn process_listing(_runs_root: &Path) -> Option<String> {
+    let mut listing = String::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A process can exit between the directory scan and these reads; skip it.
+        let (Ok(cmdline), Ok(environ)) = (
+            std::fs::read(entry.path().join("cmdline")),
+            std::fs::read(entry.path().join("environ")),
+        ) else {
+            continue;
+        };
+        // Both files are NUL-separated. Joined with single spaces, they give the line
+        // `ps -E` prints on macOS: the arguments, then the environment.
+        let words = |raw: &[u8]| {
+            raw.split(|b| *b == 0)
+                .filter(|word| !word.is_empty())
+                .map(|word| String::from_utf8_lossy(word).into_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut fields = words(&cmdline);
+        if fields.is_empty() {
+            continue; // a kernel thread, or a process that has already exited
+        }
+        fields.extend(words(&environ));
+        listing.push_str(&format!("{pid} {}\n", fields.join(" ")));
+    }
+    Some(listing)
+}
+
 /// The process listing with each process's environment, or `None` if it could not be
 /// had within the deadline.
 ///
@@ -204,7 +246,9 @@ fn run_owner_after(command: &str, marker: &str) -> Option<u32> {
 /// written to a file rather than read from a pipe so that a `ps` which never finishes
 /// leaves nothing for this process to block on. The file carries other processes'
 /// environments, so it is readable only by its owner and removed as soon as it is read.
+#[cfg(not(target_os = "linux"))]
 pub fn process_listing(runs_root: &Path) -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static LISTING: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(runs_root).ok()?;
     let out = runs_root.join(format!(
