@@ -201,6 +201,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_rollback_floor_check.py
 
+      # The placement check that refuses a gateway binary without hardened runtime. Like
+      # the rollback floor check it runs only at placement, so its parsing is tested here.
+      - name: Hardened signing check tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_hardened_signing_check.py
+
       - name: Native compaction calibration unit tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest -v e2e/test_native_compaction_calibration.py
