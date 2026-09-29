@@ -1239,6 +1239,16 @@ mod tests {
                 ],
                 "the MID chain must stay at 4 so an older binary can still open the store"
             );
+            // What a deploy is told this build applies must be what it actually applies:
+            // the placement check trusts `migration_chains`, not the store.
+            let reported: Vec<(String, u32)> = crate::migration_chains()
+                .into_iter()
+                .map(|(namespace, version)| (namespace.to_string(), version))
+                .collect();
+            assert_eq!(
+                reported, chains,
+                "migration_chains() must list exactly the chains a fresh store records"
+            );
         }
     }
 

@@ -194,6 +194,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes -p 'test_cache*.py'
 
+      # The deploy check that refuses a build the rollback binary could not follow. It
+      # runs only at placement, against production, so without this step a regression in
+      # it would surface on the one occasion it is needed.
+      - name: Rollback floor check tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_rollback_floor_check.py
+
       - name: Native compaction calibration unit tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest -v e2e/test_native_compaction_calibration.py

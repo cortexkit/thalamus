@@ -12,9 +12,9 @@ pub const MAX_WRAPUP_REQUEST_BUDGET_SECS: u64 = 3800;
 pub const ATTEMPT_LEASE_MS: i64 = MAX_WRAPUP_REQUEST_BUDGET_SECS as i64 * 1000;
 pub const AUTO_DELIVERY_WINDOW_MS: i64 = 7600 * 1000;
 
-const COMMAND_NAMESPACE: &str = "deferred_commands";
+pub(crate) const COMMAND_NAMESPACE: &str = "deferred_commands";
 const COMMAND_KIND_WRAPUP: &str = "wrapup";
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         statements: "

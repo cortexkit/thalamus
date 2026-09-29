@@ -118,6 +118,35 @@ pub use transform::{
 };
 pub use usage_store::{UsageRecordCausality, UsageStore};
 
+/// Every migration chain this build applies to `store.db`, with the highest version of
+/// each, sorted by namespace.
+///
+/// A deploy reads this from the staged binary (`ck-thalamus --migration-chains`) before
+/// placing it, because migrations are a one-way door: the store refuses a namespace
+/// version newer than the running binary knows, so a build that raises a chain the
+/// rollback binary also owns leaves that rollback unable to open the store. Taken from
+/// the same constants the stores migrate with, not written out by hand, so it cannot
+/// report a chain the binary does not apply.
+pub fn migration_chains() -> Vec<(&'static str, u32)> {
+    let highest = |migrations: &[cortexkit_store::Migration]| {
+        migrations.iter().map(|m| m.version).max().unwrap_or(0)
+    };
+    let mut chains = vec![
+        (
+            deferred_command::COMMAND_NAMESPACE,
+            highest(deferred_command::MIGRATIONS),
+        ),
+        (
+            descent_edge::DESCENT_NAMESPACE,
+            highest(descent_edge::MIGRATIONS),
+        ),
+        (hook_cut::HOOK_CUT_NAMESPACE, highest(hook_cut::MIGRATIONS)),
+        (mid::store::MID_NAMESPACE, highest(mid::store::MIGRATIONS)),
+    ];
+    chains.sort();
+    chains
+}
+
 /// A directory for one test's scratch, under a single directory this project owns.
 ///
 /// Tests here leave their scratch behind: most build a store or a capture directory

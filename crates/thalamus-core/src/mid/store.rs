@@ -204,14 +204,14 @@ fn duration_us(duration: std::time::Duration) -> u32 {
     duration.as_micros().min(u32::MAX as u128) as u32
 }
 
-const MID_NAMESPACE: &str = "mid";
+pub(crate) const MID_NAMESPACE: &str = "mid";
 
 // MID high-water marks and lineage epochs are durable identity state. They must not
 // be deleted independently: a missing row defaults to zero, which could reuse an old
 // conversation key or message ordinal. Any future retention policy must retire the
 // complete bare-session group atomically behind a new epoch.
 
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         statements: "

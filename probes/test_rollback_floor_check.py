@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Tests for rollback_floor_check.py against stand-in binaries and a real SQLite store."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rollback_floor_check as probe  # noqa: E402
+
+
+class RollbackFloorCheck(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+
+    def tearDown(self) -> None:
+        self.dir.cleanup()
+
+    def store(self, versions: dict[str, int]) -> str:
+        path = self.root / "store.db"
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER)")
+        for namespace, top in versions.items():
+            for version in range(1, top + 1):
+                conn.execute(
+                    "INSERT INTO cortexkit_schema_version VALUES (?, ?)", (namespace, version)
+                )
+        conn.commit()
+        conn.close()
+        return str(path)
+
+    def binary(self, name: str, chains: dict[str, int] | None) -> str:
+        """A stand-in ck-thalamus. None stands for a build that predates the flag."""
+        path = self.root / name
+        if chains is None:
+            body = 'echo "unrecognised argument --migration-chains" >&2; exit 1'
+        else:
+            body = f"echo '{json.dumps(chains)}'"
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        return str(path)
+
+    def run_probe(self, *argv: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = probe.main(list(argv))
+        return code, out.getvalue()
+
+    PRODUCTION = {"mid": 4, "deferred_commands": 2, "descent_edges": 1, "d5_gateway": 2}
+
+    def test_equal_chains_plus_a_new_one_are_safe(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary(
+            "staged", {"mid": 4, "deferred_commands": 2, "descent_edges": 1, "hook_cut": 1}
+        )
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("hook_cut: staged 1, not in store (new chain", out)
+        self.assertIn("d5_gateway: store 2, not applied by staged (leftover", out)
+
+    def test_raising_a_chain_the_store_holds_is_refused(self) -> None:
+        # A new build that raises the `mid` chain from 4 to 5, which the store's rollback
+        # binary stops short of: the case that once left production refusing every turn.
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("mid: staged build migrates 4 -> 5", out)
+
+    def test_old_rollback_falls_back_to_the_store_and_still_refuses(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
+        rollback = self.binary("rollback", None)
+        code, out = self.run_probe("--staged", staged, "--store", store, "--rollback", rollback)
+        self.assertEqual(code, 1, out)
+        self.assertIn("rollback cannot report its chains", out)
+
+    def test_a_rollback_that_reaches_the_new_version_makes_it_safe(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
+        rollback = self.binary("rollback", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
+        code, out = self.run_probe("--staged", staged, "--store", store, "--rollback", rollback)
+        self.assertEqual(code, 0, out)
+        self.assertIn("rollback applies 5: safe", out)
+
+    def test_a_staged_build_below_the_store_is_refused(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", {"mid": 3, "deferred_commands": 2, "descent_edges": 1})
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("mid: staged build ends at 3 but the store is at 4", out)
+
+    def test_a_staged_build_without_the_flag_cannot_be_measured(self) -> None:
+        store = self.store(self.PRODUCTION)
+        staged = self.binary("staged", None)
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 2, out)
+
+    def test_an_empty_or_missing_store_cannot_be_measured(self) -> None:
+        staged = self.binary("staged", {"mid": 4})
+        code, out = self.run_probe("--staged", staged, "--store", self.store({}))
+        self.assertEqual(code, 2, out)
+        code, out = self.run_probe("--staged", staged, "--store", str(self.root / "absent.db"))
+        self.assertEqual(code, 2, out)
+
+    def test_the_store_is_opened_read_only(self) -> None:
+        path = self.store(self.PRODUCTION)
+        before = os.stat(path).st_mtime_ns
+        self.run_probe("--staged", self.binary("staged", self.PRODUCTION), "--store", path)
+        self.assertEqual(os.stat(path).st_mtime_ns, before)
+        self.assertFalse(Path(path + "-wal").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
