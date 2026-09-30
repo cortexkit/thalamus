@@ -420,6 +420,10 @@ fn stop_data_plane_tasks(
 }
 
 async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
+    // The inherited pipe can be read only once. Use the process-wide cached
+    // accessor shared with the SDK, before any connection can consume the nonce.
+    let launch_nonce =
+        subc_os::launch_nonce().map_err(|e| ModuleError::Message(format!("launch nonce: {e}")))?;
     // Build the shared proxy state (capture + durable failure sink + upstream
     // client) and bind the listener BEFORE registering, so a bind failure is a
     // startup error the daemon sees, not a silent no-listener.
@@ -602,6 +606,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         tx.clone(),
         &mut writer_done_rx,
         &config,
+        launch_nonce.as_ref(),
         Arc::clone(&status),
         &failure,
         &pipeline_slot,
@@ -1083,6 +1088,7 @@ async fn module_loop<R>(
     writer: mpsc::Sender<Frame>,
     writer_done: &mut oneshot::Receiver<Result<(), String>>,
     config: &ModuleConfig,
+    launch_nonce: Option<&subc_os::LaunchNonce>,
     status: Arc<StatusView>,
     failure: &Arc<Mutex<FailureSink>>,
     pipeline_slot: &PipelineSlot,
@@ -1096,7 +1102,7 @@ async fn module_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
-    send_hello(&writer, config)
+    send_hello(&writer, config, launch_nonce)
         .await
         .map_err(|e| record_and_wrap(failure, format!("HELLO send: {e}")))?;
     let ack = expect_hello_ack_bounded(read_half, writer_done, HELLO_ACK_TIMEOUT)
@@ -1676,18 +1682,17 @@ where
 async fn send_hello(
     writer: &mpsc::Sender<Frame>,
     config: &ModuleConfig,
+    launch_nonce: Option<&subc_os::LaunchNonce>,
 ) -> Result<(), ModuleError> {
     let body = serde_json::to_vec(&ModuleHelloBody {
-        manifest: manifest(&config.module_id),
+        manifest: manifest(&config.module_id, launch_nonce.map(|nonce| nonce.source())),
         protocol_ver: PROTOCOL_VERSION,
         // Advertise the health.check op so the daemon supervises this module's
         // liveness; the handler reports durable state health (see StatusView::health).
         control_ops: Some(vec![
             subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.to_string()
         ]),
-        launch_nonce: std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV)
-            .ok()
-            .filter(|value| !value.is_empty()),
+        launch_nonce: launch_nonce.map(|nonce| nonce.value().to_owned()),
     })
     .map_err(ModuleError::Json)?;
     // Channel-0 control frames carry the reserved epoch 0 (wire v2 §3.1).
@@ -2091,7 +2096,7 @@ fn control_flags() -> Flags {
 ///
 /// Scoped per project and session for route identity. Storage `owns_schema: true`
 /// because the module owns its MID and lineage tables in the managed SQLite store.
-fn manifest(module_id: &str) -> ModuleManifest {
+fn manifest(module_id: &str, nonce_source: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .provides(vec![ProviderRole::ManagementSurface {
@@ -2132,7 +2137,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 optional: Vec::new(),
             },
         }))
-        .provenance(Some(manifest_provenance()))
+        .provenance(Some(manifest_provenance(nonce_source)))
         .build()
 }
 
@@ -2143,9 +2148,12 @@ fn manifest(module_id: &str) -> ModuleManifest {
 /// the wire. No build step here records the source commit, so the commit is declared
 /// as never derived rather than left silently absent. With no caller-supplied values
 /// there is nothing to reject, so the error branch is unreachable.
-fn manifest_provenance() -> ManifestProvenance {
+fn manifest_provenance(nonce_source: Option<subc_os::LaunchNonceSource>) -> ManifestProvenance {
     build_provenance_from_source(BuildGitShaSource::NeverDerived, None, None)
         .expect("provenance with no supplied build facts has nothing to reject")
+        .with_launch_nonce_source(nonce_source.map(|source| {
+            subc_protocol::manifest::LaunchNonceSource::from_wire_name(source.as_str())
+        }))
 }
 
 /// The connection file, or an error naming what was wrong with the arguments.
@@ -2376,6 +2384,19 @@ mod tests {
         assert!(version_requested([OsString::from("--version")]));
         assert!(version_requested([OsString::from("-V")]));
         assert!(!version_requested([OsString::from("--subc")]));
+    }
+
+    #[test]
+    fn declared_provenance_carries_launch_nonce_source() {
+        for (source, expected) in [
+            (subc_os::LaunchNonceSource::Fd, "fd"),
+            (subc_os::LaunchNonceSource::Env, "env"),
+        ] {
+            let declared = serde_json::to_value(manifest("thalamus", Some(source))).unwrap();
+            assert_eq!(declared["provenance"]["launch_nonce_source"], expected);
+        }
+        let declared = serde_json::to_value(manifest("thalamus", None)).unwrap();
+        assert!(declared["provenance"].get("launch_nonce_source").is_none());
     }
 
     /// Help is recognised wherever it appears, including after a satisfied argument.

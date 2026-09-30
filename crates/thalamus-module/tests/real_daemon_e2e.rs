@@ -266,6 +266,9 @@ async fn start_real_daemon_running(
         "modules": {
             MODULE_ID: {
                 "program": thalamus_module,
+                // Require nonce admission so a missing HELLO nonce cannot pass
+                // unnoticed while the descriptor-only startup test opens a route.
+                "reserved": true,
                 "args": [],
                 "env": {
                     "AIPROXY_LISTEN": "127.0.0.1:0",
@@ -377,6 +380,46 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
     buf
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "builds ck-subc in the pinned checkout and binds loopback ports"]
+async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = evidence::new_run("descriptor-nonce");
+    let wrapper = rig.join("descriptor-only-gateway.sh");
+    // Remove the transitional environment copy so HELLO must use the cached
+    // reader of the inherited, single-read nonce pipe, not the old env lookup.
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nunset SUBC_LAUNCH_NONCE\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_ck-thalamus").replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (upstream_port, _) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon_running(upstream_port, None, wrapper, rig).await;
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    let response = common::control_rpc(
+        &mut consumer,
+        1,
+        serde_json::json!({ "op": "supervisor.provenance", "module_id": MODULE_ID }),
+    )
+    .await;
+    let provenance: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        provenance["modules"][0]["module_declared"]["build"]["launch_nonce_source"], "fd",
+        "gateway must declare descriptor provenance: {provenance}"
+    );
+    let project_root = unique_temp_dir("descriptor-nonce-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let channel = route_open(&mut consumer, &project_root, "descriptor-nonce", 2).await;
+    let _status = proxy_status(&mut consumer, channel, 3).await;
 }
 
 #[tokio::test]
