@@ -397,13 +397,11 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// The fleet removes the environment copy of the launch nonce at its final rollout
+/// step. Withhold it here so every route the gateway opens must work from the descriptor.
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "builds ck-subc in the pinned checkout and binds loopback ports"]
-async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
+fn descriptor_only_gateway(rig: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-
-    let rig = evidence::new_run("descriptor-nonce");
     let wrapper = rig.join("descriptor-only-gateway.sh");
     // Remove the transitional environment copy so HELLO must use the cached
     // reader of the inherited, single-read nonce pipe, not the old env lookup.
@@ -416,6 +414,15 @@ async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "builds ck-subc in the pinned checkout and binds loopback ports"]
+async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
+    let rig = evidence::new_run("descriptor-nonce");
+    let wrapper = descriptor_only_gateway(&rig);
     let (upstream_port, _) = spawn_mock_upstream().await;
     let daemon = start_real_daemon_running(upstream_port, None, wrapper, rig).await;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -1733,6 +1740,40 @@ async fn wait_installed(consumer: &mut TcpStream, route: common::Route) -> Strin
 #[tokio::test]
 #[ignore = "builds the pinned daemon and binds loopback ports"]
 async fn ordinary_managed_turn_is_transformed_and_forwarded_with_only_the_transform_registered() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    assert_ordinary_managed_turn(&daemon, upstream_record).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn real_daemon_descriptor_nonce_transforms_and_forwards_outbound_turn() {
+    let rig = evidence::new_run("descriptor-outbound");
+    let wrapper = descriptor_only_gateway(&rig);
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon =
+        start_real_daemon_running(upstream_port, Some(MOCK_TRANSFORM_ID), wrapper, rig).await;
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    let response = common::control_rpc(
+        &mut consumer,
+        1,
+        serde_json::json!({ "op": "supervisor.provenance", "module_id": MODULE_ID }),
+    )
+    .await;
+    let provenance: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        provenance["modules"][0]["module_declared"]["build"]["launch_nonce_source"], "fd",
+        "gateway must declare descriptor provenance: {provenance}"
+    );
+    assert_ordinary_managed_turn(&daemon, upstream_record).await;
+}
+
+async fn assert_ordinary_managed_turn(
+    daemon: &RealDaemon,
+    upstream_record: Arc<Mutex<Option<Vec<u8>>>>,
+) {
     let manifest = mock_transform_manifest();
     assert!(
         manifest
@@ -1742,8 +1783,6 @@ async fn ordinary_managed_turn_is_transformed_and_forwarded_with_only_the_transf
         "the peer must register the transform tool and nothing else"
     );
 
-    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
     let (_unavailable, _usage, transform_seen) =
         spawn_mock_transform_capturing(&daemon.connection_file);
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -1775,6 +1814,10 @@ async fn ordinary_managed_turn_is_transformed_and_forwarded_with_only_the_transf
         sent["messages"][0]["content"][0]["text"], "SUMMARY",
         "the provider must receive the transformed array"
     );
+    let status = proxy_status(&mut consumer, route, 2).await;
+    assert_eq!(status["transform"]["turns_observed"], 1);
+    assert_eq!(status["transform"]["rewritten"], 1);
+    assert_eq!(status["transform"]["refusals"], 0);
 }
 
 /// A gateway supervised by a real daemon, with a wrapper shell between them that records
