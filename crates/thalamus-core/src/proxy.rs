@@ -5494,7 +5494,7 @@ data: {"type":"message_stop"}
         }
 
         #[tokio::test]
-        async fn a_thinking_value_the_splice_cannot_take_goes_out_unchanged_and_counted() {
+        async fn thinking_without_a_type_goes_out_unchanged_without_a_control() {
             let raw = body("claude-opus-5-5", Some(r#""adaptive""#), SIGNED_REPLAY);
             let (received, stats) = exchange(managed(raw.clone(), &["claude-code-20250219"])).await;
             let received = received.unwrap();
@@ -5504,7 +5504,7 @@ data: {"type":"message_stop"}
             );
             assert_eq!(received.betas, vec!["claude-code-20250219".to_string()]);
             assert_eq!(stats.turns_observed(), 1);
-            assert_eq!(stats.binding_controls_failed(), 1);
+            assert_eq!(stats.binding_controls_failed(), 0);
             assert_eq!(stats.binding_controls_set(), 0);
         }
 
@@ -5625,7 +5625,14 @@ data: {"type":"message_stop"}
                     ),
                     &["a-1,b-2"],
                 ),
-                managed(body("claude-fable-5-1", Some(r#"{}"#), SIGNED_REPLAY), &[]),
+                managed(
+                    body(
+                        "claude-fable-5-1",
+                        Some(r#"{"type":"enabled","budget_tokens":1024}"#),
+                        SIGNED_REPLAY,
+                    ),
+                    &[],
+                ),
                 managed(
                     body(
                         "claude-sonnet-5",

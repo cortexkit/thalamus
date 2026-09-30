@@ -1,8 +1,9 @@
 //! Anthropic's thinking-binding control for managed turns.
 //!
-//! On Claude Fable 5.1 and Claude Opus 5.5 the provider binds every signed `thinking`
-//! block to everything sent before it. When anything in that prefix has changed since
-//! the block was produced, the provider refuses the request with a 400 -- unless the
+//! On Claude Fable 5.1, Claude Opus 5.5, and Claude Sonnet 5.5 the provider binds every
+//! signed `thinking` block to everything sent before it. When anything in that prefix
+//! has changed since the block was produced, the provider refuses the request with a
+//! 400 -- unless the
 //! request asks it to drop such blocks instead, through
 //! `thinking.block_binding.prefix_mismatch_behavior = "drop_block"`.
 //!
@@ -49,41 +50,57 @@ pub enum BindingControl {
 }
 
 /// Whether `model` names a model whose signed thinking is bound to its prefix: Claude
-/// Fable 5.1 or Claude Opus 5.5.
+/// Fable 5.1, Claude Opus 5.5, or Claude Sonnet 5.5.
 ///
-/// Matches a `fable` or `opus` token followed by the version, with an optional
+/// Matches a `fable`, `opus`, or `sonnet` token followed by the version, with an optional
 /// separator between name and version and a required one between the two version
 /// digits, bounded on both sides by the start or end of the id or one of `-`, `_`, `.`.
 /// So dated and suffixed ids (`claude-opus-5-5-20260901`) match, while
 /// `claude-opus-5` and `claude-sonnet-5` do not. Case is ignored.
 pub fn is_prefix_bound_thinking_model(model: &str) -> bool {
+    prefix_bound_thinking_family(model).is_some()
+}
+
+fn prefix_bound_thinking_family(model: &str) -> Option<&'static str> {
     let id = model.to_ascii_lowercase();
     let bytes = id.as_bytes();
     let is_sep = |b: u8| matches!(b, b'-' | b'_' | b'.');
-    (0..bytes.len()).any(|start| {
+    (0..bytes.len()).find_map(|start| {
         if start > 0 && !is_sep(bytes[start - 1]) {
-            return false;
+            return None;
         }
-        [("fable", b'1'), ("opus", b'5')]
-            .iter()
-            .any(|(name, minor)| {
+        [("fable", b'1'), ("opus", b'5'), ("sonnet", b'5')]
+            .into_iter()
+            .find_map(|(name, minor)| {
                 let rest = &bytes[start..];
-                let Some(mut rest) = rest.strip_prefix(name.as_bytes()) else {
-                    return false;
-                };
+                let mut rest = rest.strip_prefix(name.as_bytes())?;
                 if let Some((&first, tail)) = rest.split_first() {
                     if is_sep(first) {
                         rest = tail;
                     }
                 }
                 match rest {
-                    [b'5', sep, m, tail @ ..] if is_sep(*sep) && m == minor => {
-                        tail.first().is_none_or(|&b| is_sep(b))
+                    [b'5', sep, m, tail @ ..]
+                        if is_sep(*sep)
+                            && *m == minor
+                            && tail.first().is_none_or(|&b| is_sep(b)) =>
+                    {
+                        Some(name)
                     }
-                    _ => false,
+                    _ => None,
                 }
             })
     })
+}
+
+/// Sonnet 5.5 refuses `block_binding` with thinking types other than `adaptive`.
+/// For Fable 5.1 and Opus 5.5, the API only documents `adaptive` and `enabled`.
+/// Unknown or absent types must therefore leave the request unchanged.
+fn may_set_thinking_binding(model: &str, thinking_type: Option<&str>) -> bool {
+    matches!(
+        (prefix_bound_thinking_family(model), thinking_type),
+        (Some("sonnet"), Some("adaptive")) | (Some("fable" | "opus"), Some("adaptive" | "enabled"))
+    )
 }
 
 /// Decide whether `body` needs the drop-block control, and build the body and header
@@ -91,7 +108,7 @@ pub fn is_prefix_bound_thinking_model(model: &str) -> bool {
 ///
 /// `anthropic_beta` holds every `anthropic-beta` header value the request carries, in
 /// order. The control applies only when the body's model is prefix-bound (see
-/// [`is_prefix_bound_thinking_model`]), thinking is present and not disabled, and at
+/// [`is_prefix_bound_thinking_model`]), its thinking type accepts the control, and at
 /// least one assistant message replays a signed `thinking` block or a
 /// `redacted_thinking` block. Without a replayed block there is nothing the provider
 /// could refuse, so the request is left alone.
@@ -103,17 +120,16 @@ pub fn plan_thinking_binding_control(body: &[u8], anthropic_beta: &[&str]) -> Bi
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return BindingControl::NotApplicable;
     };
-    let model_qualifies = value
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(is_prefix_bound_thinking_model);
-    if !model_qualifies {
+    let Some(model) = value.get("model").and_then(serde_json::Value::as_str) else {
         return BindingControl::NotApplicable;
-    }
+    };
     let Some(thinking) = value.get("thinking") else {
         return BindingControl::NotApplicable;
     };
-    if thinking.get("type").and_then(serde_json::Value::as_str) == Some("disabled") {
+    if !may_set_thinking_binding(
+        model,
+        thinking.get("type").and_then(serde_json::Value::as_str),
+    ) {
         return BindingControl::NotApplicable;
     }
     if !replays_signed_thinking(&value) {
@@ -267,6 +283,11 @@ mod tests {
             "claude_fable_5_1",
             "opus-5-5",
             "anthropic.claude-opus-5-5-v1",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5-20260901",
+            "CLAUDE-SONNET-5-5",
+            "claude-sonnet5.5",
+            "claude_sonnet_5_5",
         ] {
             assert!(is_prefix_bound_thinking_model(model), "{model} must match");
         }
@@ -279,7 +300,12 @@ mod tests {
             "claude-fable-5",
             "claude-magnum-opus-5-4",
             "xopus-5-5",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-20260801",
+            "claude-sonnet-4-5",
+            "claude-sonnet-5-50",
+            "claude-sonnet-55",
+            "xsonnet-5-5",
+            "claude-sonnet-5-5x",
             "",
         ] {
             assert!(
@@ -314,6 +340,90 @@ mod tests {
     }
 
     #[test]
+    fn sonnet_5_5_adaptive_replay_gets_the_member_and_the_token() {
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5-20260901",
+            "CLAUDE-SONNET-5-5",
+        ] {
+            let original = body(model, r#"{ "type": "adaptive" }"#, SIGNED_REPLAY);
+            let BindingControl::Set {
+                body: spliced,
+                anthropic_beta,
+            } = plan_thinking_binding_control(&original, &["claude-code-20250219"])
+            else {
+                panic!("{model}: adaptive signed replay must get the control");
+            };
+            assert_only_member_inserted(
+                &original,
+                &spliced,
+                b",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}",
+            );
+            assert_eq!(
+                anthropic_beta.as_deref(),
+                Some("claude-code-20250219,thinking-binding-controls-2026-08-01")
+            );
+        }
+    }
+
+    #[test]
+    fn fable_and_opus_enabled_replay_still_get_the_control() {
+        for model in ["claude-fable-5-1", "claude-opus-5-5"] {
+            let original = body(
+                model,
+                r#"{"type":"enabled","budget_tokens":1024}"#,
+                SIGNED_REPLAY,
+            );
+            let BindingControl::Set {
+                body: spliced,
+                anthropic_beta,
+            } = plan_thinking_binding_control(&original, &[])
+            else {
+                panic!("{model}: enabled signed replay must get the control");
+            };
+            assert_only_member_inserted(
+                &original,
+                &spliced,
+                b",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}",
+            );
+            assert_eq!(anthropic_beta.as_deref(), Some(THINKING_BINDING_BETA));
+        }
+    }
+
+    fn assert_not_applicable(model: &str, thinking: &str) {
+        let original = body(model, thinking, SIGNED_REPLAY);
+        let headers = ["x-1", "y-2"];
+        // NotApplicable carries no body or header replacement, so callers forward both unchanged.
+        assert_eq!(
+            plan_thinking_binding_control(&original, &headers),
+            BindingControl::NotApplicable,
+            "{model} / {thinking}: body and headers must stay untouched"
+        );
+    }
+
+    #[test]
+    fn sonnet_5_5_non_adaptive_types_are_untouched() {
+        for thinking in [
+            r#"{"type":"between_tools"}"#,
+            r#"{"type":"enabled"}"#,
+            r#"{"type":"disabled"}"#,
+            r#"{"type":"unknown"}"#,
+            "{}",
+        ] {
+            assert_not_applicable("claude-sonnet-5-5", thinking);
+        }
+    }
+
+    #[test]
+    fn fable_and_opus_undocumented_types_are_untouched() {
+        for model in ["claude-fable-5-1", "claude-opus-5-5"] {
+            for thinking in [r#"{"type":"between_tools"}"#, r#"{"type":"unknown"}"#, "{}"] {
+                assert_not_applicable(model, thinking);
+            }
+        }
+    }
+
+    #[test]
     fn fable_5_1_with_redacted_thinking_gets_the_member_and_the_token() {
         let messages = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"yo"}]},{"role":"user","content":"next"}]"#;
         let original = body(
@@ -341,13 +451,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_thinking_object_takes_the_member_without_a_comma() {
+    fn an_empty_thinking_object_can_be_spliced_without_a_comma() {
         let original = body("claude-opus-5-5", "{}", SIGNED_REPLAY);
-        let BindingControl::Set { body: spliced, .. } =
-            plan_thinking_binding_control(&original, &[])
-        else {
-            panic!("expected the control to be set");
-        };
+        let spliced = splice_drop_block(&original).expect("an empty object can be spliced");
         assert_only_member_inserted(&original, &spliced, DROP_BLOCK_MEMBER);
     }
 
@@ -376,6 +482,12 @@ mod tests {
     fn nothing_is_applied_outside_the_qualifying_shape() {
         let cases = [
             ("claude-sonnet-5", r#"{"type":"adaptive"}"#, SIGNED_REPLAY),
+            (
+                "claude-sonnet-5-20260801",
+                r#"{"type":"adaptive"}"#,
+                SIGNED_REPLAY,
+            ),
+            ("claude-sonnet-4-5", r#"{"type":"adaptive"}"#, SIGNED_REPLAY),
             ("claude-opus-5", r#"{"type":"adaptive"}"#, SIGNED_REPLAY),
             ("claude-opus-5-5", r#"{"type":"disabled"}"#, SIGNED_REPLAY),
             (
@@ -418,12 +530,12 @@ mod tests {
     }
 
     #[test]
-    fn a_thinking_value_that_is_not_an_object_fails_without_a_half_change() {
+    fn a_thinking_value_that_is_not_an_object_is_not_applicable() {
         let original = body("claude-opus-5-5", r#""adaptive""#, SIGNED_REPLAY);
-        assert!(matches!(
+        assert_eq!(
             plan_thinking_binding_control(&original, &[]),
-            BindingControl::Failed(_)
-        ));
+            BindingControl::NotApplicable
+        );
     }
 
     #[test]
