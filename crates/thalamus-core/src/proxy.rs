@@ -5509,6 +5509,43 @@ data: {"type":"message_stop"}
         }
 
         #[tokio::test]
+        async fn failed_binding_control_forwards_original_bytes_and_headers_and_counts_failure() {
+            let raw = body(
+                "claude-opus-5-5",
+                Some(r#"{"type":"adaptive"}"#),
+                SIGNED_REPLAY,
+            );
+            // Preserve the helper's working-directory system text so the proxy can resolve
+            // project scope. The control is spliced into the first thinking object, but the
+            // JSON parser uses the second thinking object, making the planner return Failed.
+            let raw = String::from_utf8(raw)
+                .unwrap()
+                .replacen(
+                    r#""thinking":{"type":"adaptive"},"#,
+                    r#""thinking":{"type":"adaptive"},"thinking":{"type":"adaptive"},"#,
+                    1,
+                )
+                .into_bytes();
+            assert!(matches!(
+                crate::thinking_binding::plan_thinking_binding_control(
+                    &raw,
+                    &["claude-code-20250219"]
+                ),
+                crate::thinking_binding::BindingControl::Failed(_)
+            ));
+            let (received, stats) = exchange(managed(raw.clone(), &["claude-code-20250219"])).await;
+            let received = received.unwrap();
+            assert_eq!(
+                received.body, raw,
+                "a failed splice must never reach upstream"
+            );
+            assert_eq!(received.betas, vec!["claude-code-20250219".to_string()]);
+            assert_eq!(stats.binding_controls_failed(), 1);
+            assert_eq!(stats.binding_controls_set(), 0);
+            assert_eq!(stats.turns_observed(), 1);
+        }
+
+        #[tokio::test]
         async fn turns_outside_the_qualifying_shape_are_forwarded_untouched() {
             let first_turn =
                 r#"[{"role":"user","content":"hi"},{"role":"user","content":"again"}]"#;
