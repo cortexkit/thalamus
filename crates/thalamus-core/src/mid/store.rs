@@ -186,14 +186,14 @@ fn duration_us(duration: std::time::Duration) -> u32 {
     duration.as_micros().min(u32::MAX as u128) as u32
 }
 
-const MID_NAMESPACE: &str = "mid";
+pub(crate) const MID_NAMESPACE: &str = "mid";
 
 // MID high-water marks and lineage epochs are durable identity state. They must not
 // be deleted independently: a missing row defaults to zero, which could reuse an old
 // conversation key or message ordinal. Any future retention policy must retire the
 // complete bare-session group atomically behind a new epoch.
 
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         statements: "
@@ -905,6 +905,48 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ordinal, 42);
+    }
+
+    /// The migration namespaces this build applies and the highest version of each,
+    /// read back from the store's own schema table after every store has opened.
+    #[test]
+    fn the_build_applies_these_migration_chains() {
+        let shared = temp_store("chains");
+        MidStore::from_shared(Arc::clone(&shared)).unwrap();
+        crate::DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap();
+        crate::descent_edge::DescentEdgeStore::from_shared(Arc::clone(&shared)).unwrap();
+        let chains: Vec<(String, u32)> = shared
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT namespace, MAX(version) FROM cortexkit_schema_version \
+                     GROUP BY namespace ORDER BY namespace",
+                )?;
+                let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                rows.collect()
+            })
+            .unwrap();
+        for (namespace, version) in &chains {
+            println!("migration namespace {namespace}: highest version {version}");
+        }
+        assert_eq!(
+            chains,
+            vec![
+                ("deferred_commands".to_string(), chains[0].1),
+                ("descent_edges".to_string(), chains[1].1),
+                ("mid".to_string(), 4),
+            ],
+            "the MID chain must stay at 4 so an older binary can still open the store"
+        );
+        // What a deploy is told this build applies must be what it actually applies:
+        // the placement check trusts `migration_chains`, not the store.
+        let reported: Vec<(String, u32)> = crate::migration_chains()
+            .into_iter()
+            .map(|(namespace, version)| (namespace.to_string(), version))
+            .collect();
+        assert_eq!(
+            reported, chains,
+            "migration_chains() must list exactly the chains a fresh store records"
+        );
     }
 
     #[test]

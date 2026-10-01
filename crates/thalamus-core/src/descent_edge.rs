@@ -41,7 +41,7 @@ pub const DESCENT_NAMESPACE: &str = "descent_edges";
 /// never lost work.
 pub const MAX_CONSTITUENTS: usize = 5;
 
-const MIGRATIONS: &[Migration] = &[Migration {
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "
         CREATE TABLE lineage_descent_seq (

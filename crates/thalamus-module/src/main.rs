@@ -134,6 +134,12 @@ async fn main() -> Result<(), ModuleError> {
         println!("ck-thalamus {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Read by the deploy check before this binary is placed, so it must answer without
+    // touching the store it describes.
+    if migration_chains_requested(std::env::args_os().skip(1)) {
+        println!("{}", migration_chains_json());
+        return Ok(());
+    }
     let config = ModuleConfig::from_env()?;
     // Held for the whole process: dropping this handle stops the segment writer while the
     // gateway keeps serving, which produces an empty log file rather than an error -- and
@@ -285,6 +291,8 @@ ck-thalamus - the context gateway, supervised by the ck-subc daemon.
 Usage:
   ck-thalamus --subc <connection-file>    start the gateway (normally the daemon does this)
   ck-thalamus --version | -V              print the version
+  ck-thalamus --migration-chains          print the store migration chains this build
+                                          applies, as JSON, and exit
   ck-thalamus --help | -h                 print this
 
 Configuration is read from the environment, not from flags. The names live in
@@ -298,6 +306,20 @@ fn help_requested(args: impl IntoIterator<Item = OsString>) -> bool {
 fn version_requested(args: impl IntoIterator<Item = OsString>) -> bool {
     args.into_iter()
         .any(|arg| arg == "--version" || arg == "-V")
+}
+
+fn migration_chains_requested(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == "--migration-chains")
+}
+
+/// `{"<namespace>": <highest version>, ...}`, the form `probes/rollback_floor_check.py`
+/// reads.
+fn migration_chains_json() -> String {
+    let chains: serde_json::Map<String, serde_json::Value> = thalamus_core::migration_chains()
+        .into_iter()
+        .map(|(namespace, version)| (namespace.to_string(), version.into()))
+        .collect();
+    serde_json::Value::Object(chains).to_string()
 }
 
 /// Where durable diagnostics live when `AIPROXY_STATE_DIR` is unset.
@@ -2384,6 +2406,25 @@ mod tests {
         assert!(version_requested([OsString::from("--version")]));
         assert!(version_requested([OsString::from("-V")]));
         assert!(!version_requested([OsString::from("--subc")]));
+    }
+
+    /// The deploy check parses this output, so its shape is the contract: one JSON object
+    /// of namespace to highest version, holding every chain the build applies.
+    #[test]
+    fn migration_chains_flag_prints_every_chain_as_json() {
+        assert!(migration_chains_requested([OsString::from(
+            "--migration-chains"
+        )]));
+        assert!(!migration_chains_requested([OsString::from("--subc")]));
+
+        let printed: serde_json::Value = serde_json::from_str(&migration_chains_json()).unwrap();
+        let object = printed.as_object().expect("a JSON object");
+        let expected = thalamus_core::migration_chains();
+        assert_eq!(object.len(), expected.len());
+        for (namespace, version) in expected {
+            assert_eq!(object[namespace], serde_json::json!(version), "{namespace}");
+        }
+        assert_eq!(object["mid"], serde_json::json!(4));
     }
 
     #[test]
