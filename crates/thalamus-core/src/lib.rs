@@ -251,7 +251,10 @@ mod atomic_try_update_tests {
                     })
                 })
                 .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
         });
         seen.sort_unstable();
         assert_eq!(counter.load(Ordering::Relaxed), THREADS * EACH);
