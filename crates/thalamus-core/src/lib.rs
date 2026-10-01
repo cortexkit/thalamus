@@ -147,6 +147,29 @@ pub fn migration_chains() -> Vec<(&'static str, u32)> {
     chains
 }
 
+/// Apply `update` to `atomic` until it sticks, with the semantics of the standard
+/// `fetch_update`: `Ok(previous)` once a new value is stored, or `Err(current)` as soon as
+/// `update` returns `None`.
+///
+/// Rust 1.99 deprecates `fetch_update` in favour of `try_update`, which 1.98 does not
+/// have, so neither can be called by code that has to build on both. This loop is what
+/// `fetch_update` does, written out.
+pub fn atomic_try_update(
+    atomic: &std::sync::atomic::AtomicU64,
+    set_order: std::sync::atomic::Ordering,
+    fetch_order: std::sync::atomic::Ordering,
+    mut update: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64> {
+    let mut previous = atomic.load(fetch_order);
+    while let Some(next) = update(previous) {
+        match atomic.compare_exchange_weak(previous, next, set_order, fetch_order) {
+            Ok(stored_over) => return Ok(stored_over),
+            Err(current) => previous = current,
+        }
+    }
+    Err(previous)
+}
+
 /// A directory for one test's scratch, under a single directory this project owns.
 ///
 /// Tests here leave their scratch behind: most build a store or a capture directory
@@ -185,4 +208,60 @@ pub fn test_scratch_dir(label: &str) -> std::path::PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     root.join(format!("{label}-{}-{unique}-{seq}", std::process::id()))
+}
+
+#[cfg(test)]
+mod atomic_try_update_tests {
+    use super::atomic_try_update;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn returns_the_value_it_replaced_and_refuses_without_writing() {
+        let counter = AtomicU64::new(7);
+        let take = |v: u64| v.checked_add(1);
+        assert_eq!(
+            atomic_try_update(&counter, Ordering::SeqCst, Ordering::SeqCst, take),
+            Ok(7)
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 8);
+
+        let full = AtomicU64::new(u64::MAX);
+        assert_eq!(
+            atomic_try_update(&full, Ordering::SeqCst, Ordering::SeqCst, take),
+            Err(u64::MAX)
+        );
+        assert_eq!(full.load(Ordering::SeqCst), u64::MAX);
+    }
+
+    /// Every caller gets a distinct previous value and none is lost, which is what the
+    /// identifier allocators built on it depend on.
+    #[test]
+    fn concurrent_increments_are_neither_lost_nor_repeated() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 5_000;
+        let counter = AtomicU64::new(0);
+        let mut seen: Vec<u64> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..EACH)
+                            .map(|_| {
+                                atomic_try_update(
+                                    &counter,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |v| v.checked_add(1),
+                                )
+                                .unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        seen.sort_unstable();
+        assert_eq!(counter.load(Ordering::Relaxed), THREADS * EACH);
+        assert_eq!(seen, (0..THREADS * EACH).collect::<Vec<_>>());
+    }
 }
