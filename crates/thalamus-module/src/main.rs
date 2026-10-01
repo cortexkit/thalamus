@@ -1901,15 +1901,16 @@ fn enqueue_session_command(
     let requested_keep = params.keep.unwrap_or(20);
     let keep = requested_keep.clamp(5, 100);
     let clamped = keep != requested_keep;
-    let counter = status
-        .command_id_counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-            value.checked_add(1)
-        })
-        .map_err(|_| ManagementError {
-            code: "store_unavailable",
-            message: "command identifier space exhausted".into(),
-        })?;
+    let counter = thalamus_core::atomic_try_update(
+        &status.command_id_counter,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+        |value| value.checked_add(1),
+    )
+    .map_err(|_| ManagementError {
+        code: "store_unavailable",
+        message: "command identifier space exhausted".into(),
+    })?;
     let command_id = format!("cmd-{}-{counter}", status.ingress_allocator.boot_id());
     debug_assert!(thalamus_core::is_valid_instance_token(&command_id));
 

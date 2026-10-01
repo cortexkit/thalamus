@@ -49,13 +49,12 @@ impl IngressAllocator {
 
     /// Allocate a nonzero request sequence without wrapping. Exhaustion returns `None`.
     pub fn allocate(&self) -> Option<RequestStamp> {
-        let request_sequence = self
-            .issued
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |issued| {
+        let request_sequence =
+            crate::atomic_try_update(&self.issued, Ordering::SeqCst, Ordering::SeqCst, |issued| {
                 (issued < MAX_REQUEST_SEQUENCE).then_some(issued + 1)
             })
             .ok()?
-            + 1;
+                + 1;
         Some(RequestStamp {
             boot_id: Arc::clone(&self.boot_id),
             request_sequence,

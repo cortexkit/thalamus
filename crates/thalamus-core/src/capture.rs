@@ -131,13 +131,13 @@ impl CaptureSink {
     /// Allocate the next exchange id (monotonic across concurrent exchanges).
     /// Returns `None` when disabled or exhausted; exhaustion never wraps.
     pub fn next_exchange(&self) -> Option<u64> {
-        self.inner
-            .as_ref()?
-            .counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .ok()
+        crate::atomic_try_update(
+            &self.inner.as_ref()?.counter,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |next| next.checked_add(1),
+        )
+        .ok()
     }
 
     /// Persist a request's metadata + verbatim body bytes.
