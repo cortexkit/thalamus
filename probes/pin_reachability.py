@@ -119,7 +119,14 @@ def daemon_crate_versions(
             capture_output=True, text=True, timeout=600,
         )
         if shown.returncode != 0:
-            print(f"    cannot read crates/{name}/Cargo.toml at {rev[:8]}")
+            # The clone is partial, so this read fetches the blob over the network, and a
+            # transient fetch failure looks the same as a missing file unless git's own
+            # error is shown.
+            reason = shown.stderr.strip().splitlines()[-1:] or ["no error output"]
+            print(
+                f"    cannot read crates/{name}/Cargo.toml at {rev[:8]}: "
+                f"git exited {shown.returncode}: {reason[0]}"
+            )
             return None
         version = PACKAGE_VERSION.search(shown.stdout)
         if not version:
