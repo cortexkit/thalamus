@@ -2424,35 +2424,11 @@ mod tests {
         });
 
         let capture_dir = temp_capture_dir("auth-redact");
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
-        tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let mut state = test_proxy_state(upstream_port);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.usage_store = None;
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let secret = "Bearer sk-ant-test-credential";
         let body = br#"{"model":"x","messages":[]}"#;
@@ -2486,6 +2462,7 @@ mod tests {
             Some(secret),
             "upstream must receive the real Authorization value"
         );
+        proxy_task.abort();
         let _ = fs::remove_dir_all(capture_dir);
     }
 
@@ -2544,35 +2521,12 @@ mod tests {
         *pipeline_slot.write().unwrap() = Some(pipeline);
 
         let capture_dir = temp_capture_dir("upstream-timeout");
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
-        tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let mut state = test_proxy_state(upstream_port);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.usage_store = None;
+        let (_proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
         let started = std::time::Instant::now();
@@ -2717,37 +2671,12 @@ mod tests {
             Some(Arc::new(CountingGuidance(Arc::clone(&guidance_calls))));
 
         let failure_dir = temp_capture_dir("count-tokens-passthrough");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: guidance_slot,
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.guidance = guidance_slot;
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
@@ -2889,11 +2818,7 @@ mod tests {
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
         };
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
@@ -3383,7 +3308,8 @@ mod tests {
         (record, task, port)
     }
 
-    fn compaction_test_state(upstream_port: u16) -> ProxyState {
+    /// Builds a plain-forwarding state with isolated test sinks and fresh counters.
+    fn test_proxy_state(upstream_port: u16) -> ProxyState {
         let upstream = Upstream::http_loopback(upstream_port);
         ProxyState {
             transform_required: false,
@@ -3411,6 +3337,10 @@ mod tests {
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
         }
+    }
+
+    fn compaction_test_state(upstream_port: u16) -> ProxyState {
+        test_proxy_state(upstream_port)
     }
 
     async fn spawn_proxy(state: ProxyState) -> (tokio::task::JoinHandle<()>, u16) {
@@ -3516,11 +3446,7 @@ mod tests {
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
         };
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         // A compacted conversation whose newest exchange reads the transcript the harness
         // named, plus an ordinary file read that must not be counted.
@@ -3615,11 +3541,7 @@ mod tests {
         state.transform_required = true;
         *state.pipeline.write().unwrap() = None;
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         async fn send(port: u16, body: &[u8]) -> String {
             let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -3969,37 +3891,12 @@ mod tests {
         let compaction_seen = Arc::new(AtomicU64::new(0));
         let state_observations = crate::compaction_observation::CompactionObservations::new();
         let failure_dir = temp_capture_dir("compaction-bypass");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::clone(&compaction_seen),
-            compaction_observations: state_observations.clone(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
-
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.compaction_seen = Arc::clone(&compaction_seen);
+        state.compaction_observations = state_observations.clone();
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         // The instruction appended to a message that already held a tool result, which is
         // where it arrives: as a later part, never the first.
@@ -4248,11 +4145,7 @@ data: {"type":"message_stop"}
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
         };
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (_proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
@@ -4630,11 +4523,7 @@ data: {"type":"message_stop"}
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
         };
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         // The agreed schema with one field loosened: it now permits arguments beyond the
         // single one this build knows how to act on.
