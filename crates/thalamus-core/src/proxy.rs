@@ -2385,7 +2385,6 @@ mod tests {
 
     #[tokio::test]
     async fn capture_redacts_authorization_while_upstream_receives_real_value() {
-        use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2393,14 +2392,9 @@ mod tests {
         struct UpstreamAuth(Arc<StdMutex<Option<String>>>);
         let auth_sink = UpstreamAuth::default();
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let auth_for_server = auth_sink.clone();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let auth = auth_for_server.clone();
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let auth = auth_sink.clone();
+        let (upstream_port, _upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let auth = auth.clone();
                 async move {
                     let token = req
@@ -2417,11 +2411,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         let capture_dir = temp_capture_dir("auth-redact");
         let mut state = test_proxy_state(upstream_port);
@@ -2468,7 +2459,6 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_header_timeout_returns_gateway_timeout_not_hang() {
-        use hyper::body::Incoming;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         struct TrackingTransform(crate::ResponseObservationStore);
@@ -2498,20 +2488,13 @@ mod tests {
 
         let _timeout_setting = EnvSetting::set(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(|_req: Request<Incoming>| async {
+        let (upstream_port, _upstream_task, _requests) =
+            mock_upstream(false, |_req: Request<Full<Bytes>>| async {
                 std::future::pending::<()>().await;
                 #[allow(unreachable_code)]
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         let observations = crate::ResponseObservationStore::new();
         let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(TrackingTransform(
@@ -2577,7 +2560,6 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2589,13 +2571,9 @@ mod tests {
         struct UpstreamRecord(RecordedExchange);
 
         let upstream_record = UpstreamRecord::default();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let record_for_server = upstream_record.clone();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let record = record_for_server.clone();
                 async move {
                     let path = req
@@ -2613,11 +2591,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         struct CountingRewrite(Arc<AtomicUsize>);
         #[async_trait]
@@ -2730,18 +2705,13 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let upstream_record: Arc<StdMutex<Option<Vec<u8>>>> = Arc::new(StdMutex::new(None));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let record_for_server = Arc::clone(&upstream_record);
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let record = Arc::clone(&record_for_server);
                 async move {
                     let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -2753,11 +2723,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         /// Produces a body the provider rejects: an in-array system message followed by a
         /// user message, which its placement rule forbids.
@@ -2792,31 +2759,9 @@ mod tests {
         ))));
 
         let failure_dir = temp_capture_dir("invalid-rewrite-withheld");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
 
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
@@ -2885,6 +2830,7 @@ mod tests {
     /// carries this is on the upstream socket: not one connection is opened to it.
     #[tokio::test]
     async fn a_summary_request_is_refused_and_the_provider_receives_nothing() {
+        // Raw TCP counts connections and bytes even when no complete HTTP request arrives.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let upstream_bytes = Arc::new(AtomicU64::new(0));
@@ -2948,6 +2894,7 @@ mod tests {
     #[tokio::test]
     async fn the_compaction_cut_endpoint_is_answered_locally_and_never_forwarded() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Count TCP accepts, including connections that close without sending HTTP.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let upstream_connections = Arc::new(AtomicU64::new(0));
@@ -3272,39 +3219,88 @@ mod tests {
         std::env::remove_var(NAME);
     }
 
+    type UpstreamRequests = Arc<Mutex<Vec<Request<Bytes>>>>;
+
+    /// Records complete HTTP requests and delegates responses to the test's async handler.
+    /// The handler can return any status, headers and body, or delay indefinitely before
+    /// headers. One-shot servers finish after their connection; repeating servers accept
+    /// concurrent connections until aborted, including retries on a new connection.
+    async fn mock_upstream<F, Fut>(
+        repeat: bool,
+        respond: F,
+    ) -> (u16, tokio::task::JoinHandle<()>, UpstreamRequests)
+    where
+        F: Fn(Request<Full<Bytes>>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, Infallible>>
+            + Send
+            + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let respond = Arc::new(respond);
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let respond = Arc::clone(&respond);
+                let recorded = Arc::clone(&recorded);
+                let connection = async move {
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let respond = Arc::clone(&respond);
+                        let recorded = Arc::clone(&recorded);
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let bytes = body.collect().await.unwrap().to_bytes();
+                            let mut request = Request::new(bytes.clone());
+                            *request.method_mut() = parts.method.clone();
+                            *request.uri_mut() = parts.uri.clone();
+                            *request.headers_mut() = parts.headers.clone();
+                            *request.version_mut() = parts.version;
+                            recorded.lock().unwrap().push(request);
+                            respond(Request::from_parts(parts, Full::new(bytes))).await
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                };
+                if !repeat {
+                    connection.await;
+                    return;
+                }
+                connections.spawn(connection);
+                while connections.try_join_next().is_some() {}
+            }
+        });
+        (port, task, requests)
+    }
+
     /// An upstream that records whether it was called at all.
     async fn recording_upstream() -> (
         Arc<Mutex<Option<Vec<u8>>>>,
         tokio::task::JoinHandle<()>,
         u16,
     ) {
-        use hyper::body::Incoming;
         let record: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let for_server = Arc::clone(&record);
-        let task = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let record = Arc::clone(&for_server);
-                async move {
-                    let body = req.into_body().collect().await.unwrap().to_bytes();
-                    *record.lock().unwrap() = Some(body.to_vec());
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(200)
-                            .body(Full::new(Bytes::from_static(b"data: {}\n\n")))
-                            .unwrap(),
-                    )
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+        let (port, task, _requests) = mock_upstream(false, move |req: Request<Full<Bytes>>| {
+            let record = Arc::clone(&for_server);
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                *record.lock().unwrap() = Some(body.to_vec());
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"data: {}\n\n")))
+                        .unwrap(),
+                )
+            }
+        })
+        .await;
         (record, task, port)
     }
 
@@ -3318,7 +3314,7 @@ mod tests {
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
             failure: Arc::new(Mutex::new(FailureSink::open(
-                temp_capture_dir("compaction-answer").join("f.json"),
+                temp_capture_dir("proxy-state").join("f.json"),
             ))),
             pipeline: empty_pipeline_slot(),
             usage_store: Some(UsageStore::new()),
@@ -3397,54 +3393,25 @@ mod tests {
     async fn a_read_of_the_conversation_transcript_is_counted_on_the_request_path() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service =
-                hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
-                    let _ = req.into_body().collect().await;
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(200)
-                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                            .unwrap(),
-                    )
-                });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| async move {
+                let _ = req.into_body().collect().await;
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                        .unwrap(),
+                )
+            })
+            .await;
 
         let before = Arc::new(AtomicU64::new(0));
         let after = Arc::new(AtomicU64::new(0));
         let failure_dir = temp_capture_dir("transcript-read-count");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::clone(&before),
-            transcript_reads_after_compaction: Arc::clone(&after),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.transcript_reads_before_compaction = Arc::clone(&before);
+        state.transcript_reads_after_compaction = Arc::clone(&after);
 
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
@@ -3499,41 +3466,26 @@ mod tests {
     /// Thalamus hook and a summary would drop what Magic Context has not folded.
     #[tokio::test]
     async fn a_configured_gateway_with_nothing_installed_refuses_turns_and_summaries() {
-        use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let seen: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::new(StdMutex::new(Vec::new()));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let seen_for_server = Arc::clone(&seen);
-        let upstream_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(true, move |req: Request<Full<Bytes>>| {
                 let seen = Arc::clone(&seen_for_server);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let seen = Arc::clone(&seen);
-                        async move {
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            seen.lock().unwrap().push(body.to_vec());
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(200)
-                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service)
-                        .await;
-                });
-            }
-        });
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    seen.lock().unwrap().push(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
 
         // Configured to manage context, and nothing installed to do it: the state a
         // failed attach leaves behind.
@@ -3705,7 +3657,6 @@ mod tests {
     #[tokio::test]
     async fn managed_scope_miss_sends_zero_upstream_bytes_while_side_requests_bypass() {
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3719,35 +3670,22 @@ mod tests {
         }
 
         let seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let seen_for_server = Arc::clone(&seen);
-        let upstream_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(true, move |req: Request<Full<Bytes>>| {
                 let seen = Arc::clone(&seen_for_server);
-                tokio::spawn(async move {
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let seen = Arc::clone(&seen);
-                        async move {
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            seen.lock().unwrap().push(body.to_vec());
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(200)
-                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    seen.lock().unwrap().push(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let state = compaction_test_state(upstream_port);
@@ -3831,22 +3769,15 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         type RecordedExchange = Arc<StdMutex<Option<Vec<u8>>>>;
 
         let upstream_record: RecordedExchange = Arc::new(StdMutex::new(None));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let record_for_server = Arc::clone(&upstream_record);
-        let upstream_task = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let record = Arc::clone(&record_for_server);
                 async move {
                     let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -3858,11 +3789,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         struct CountingTransform(Arc<AtomicUsize>);
         #[async_trait]
@@ -3974,7 +3902,6 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3987,45 +3914,33 @@ mod tests {
         );
         let row_versions = crate::RowVersionTracker::default();
         let gate_was_held = Arc::new(StdMutex::new(Vec::new()));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let calls_server = calls.clone();
-        let rows_server = row_versions.clone();
-        let gate_checks_server = Arc::clone(&gate_was_held);
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let calls = calls_server.clone();
-                let rows = rows_server.clone();
-                let gate_checks = Arc::clone(&gate_checks_server);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let calls = calls.clone();
-                        let rows = rows.clone();
-                        let gate_checks = Arc::clone(&gate_checks);
-                        async move {
-                            let n = calls.0.fetch_add(1, Ordering::Relaxed);
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            calls.1.lock().unwrap().push(body.to_vec());
-                            gate_checks
-                                .lock()
-                                .unwrap()
-                                .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
-                            let (status, content_type, response_body) = if n == 0 {
-                                (
-                                    rejected_status,
-                                    "text/plain",
-                                    Bytes::from_static(b"rejected"),
-                                )
-                            } else {
-                                (
-                                    200,
-                                    "text/event-stream",
-                                    Bytes::from_static(
-                                        br#"data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":22000,"cache_creation_input_tokens":9}}}
+        let rows = row_versions.clone();
+        let gate_checks = Arc::clone(&gate_was_held);
+        let (upstream_port, _upstream_task, _requests) = mock_upstream(true, move |req: Request<Full<Bytes>>| {
+            let calls = calls_server.clone();
+            let rows = rows.clone();
+            let gate_checks = Arc::clone(&gate_checks);
+            async move {
+                let n = calls.0.fetch_add(1, Ordering::Relaxed);
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                calls.1.lock().unwrap().push(body.to_vec());
+                gate_checks
+                    .lock()
+                    .unwrap()
+                    .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
+                let (status, content_type, response_body) = if n == 0 {
+                    (
+                        rejected_status,
+                        "text/plain",
+                        Bytes::from_static(b"rejected"),
+                    )
+                } else {
+                    (
+                        200,
+                        "text/event-stream",
+                        Bytes::from_static(
+                            br#"data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":22000,"cache_creation_input_tokens":9}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_retry_reduce","name":"mcp__subc__magic-context_ctx_reduce"}}
 
@@ -4036,24 +3951,18 @@ data: {"type":"content_block_stop","index":0}
 data: {"type":"message_stop"}
 
 "#,
-                                    ),
-                                )
-                            };
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(status)
-                                    .header("content-type", content_type)
-                                    .body(Full::new(response_body))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service)
-                        .await;
-                });
+                        ),
+                    )
+                };
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", content_type)
+                        .body(Full::new(response_body))
+                        .unwrap(),
+                )
             }
-        });
+        }).await;
 
         struct FixedGuidance;
         #[async_trait]
@@ -4120,30 +4029,14 @@ data: {"type":"message_stop"}
         let reduce_stats = Arc::new(ReduceStats::default());
         let guidance = empty_guidance_slot();
         *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: slot,
-            usage_store: Some(usage_store.clone()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance,
-            reduce_sink: reduce_sink_slot,
-            reduce_stats: Arc::clone(&reduce_stats),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.pipeline = slot;
+        state.usage_store = Some(usage_store.clone());
+        state.guidance = guidance;
+        state.reduce_sink = reduce_sink_slot;
+        state.reduce_stats = Arc::clone(&reduce_stats);
 
         let (_proxy_task, proxy_port) = spawn_proxy(state).await;
 
@@ -4294,6 +4187,7 @@ data: {"type":"message_stop"}
             }
         }
 
+        // A custom accept loop injects the transient error that a real listener cannot supply.
         let inner = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = inner.local_addr().unwrap().port();
         let flaky = Arc::new(FlakyListener {
@@ -4301,30 +4195,10 @@ data: {"type":"message_stop"}
             inner,
         });
         let capture_dir = temp_capture_dir("accept-retry");
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(1),
-            client: build_upstream_client(&Upstream::http_loopback(1)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(1);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.usage_store = None;
         let flaky_run = Arc::clone(&flaky);
         let state_run = state.clone();
         let serve = tokio::spawn(async move {
@@ -4420,15 +4294,10 @@ data: {"type":"message_stop"}
     /// that nothing was queued.
     #[tokio::test]
     async fn a_declaration_this_build_refuses_cannot_arm_the_destructive_path() {
-        use hyper::body::Incoming;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| async move {
                 let _ = req.into_body().collect().await;
                 Ok::<_, Infallible>(
                     Response::builder()
@@ -4437,11 +4306,8 @@ data: {"type":"message_stop"}
                         .body(Full::new(Bytes::from(reduce_sse())))
                         .unwrap(),
                 )
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         let sink = Arc::new(RecordingReduceSink::default());
         let sink_slot = empty_reduce_sink_slot();
@@ -4497,31 +4363,12 @@ data: {"type":"message_stop"}
         *guidance_slot.write().unwrap() = Some(Arc::new(UsableGuidance));
 
         let failure_dir = temp_capture_dir("unauthorized-cannot-arm");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: guidance_slot,
-            reduce_sink: sink_slot,
-            reduce_stats: Arc::clone(&stats),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.guidance = guidance_slot;
+        state.reduce_sink = sink_slot;
+        state.reduce_stats = Arc::clone(&stats);
 
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
@@ -5120,7 +4967,6 @@ data: {"type":"message_stop"}
     mod thinking_binding_wire_tests {
         use super::*;
         use crate::thinking_binding::THINKING_BINDING_BETA;
-        use hyper::body::Incoming;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const MEMBER: &str = r#""block_binding":{"prefix_mismatch_behavior":"drop_block"}"#;
@@ -5198,14 +5044,9 @@ data: {"type":"message_stop"}
             request: Request1<'_>,
         ) -> (Option<Received>, Arc<crate::pipeline::TransformStats>) {
             let record: Arc<Mutex<Option<Received>>> = Arc::new(Mutex::new(None));
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let upstream_port = listener.local_addr().unwrap().port();
             let for_server = Arc::clone(&record);
-            let upstream_task = tokio::spawn(async move {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+            let (upstream_port, upstream_task, _requests) =
+                mock_upstream(false, move |req: Request<Full<Bytes>>| {
                     let record = Arc::clone(&for_server);
                     async move {
                         let path = req.uri().path_and_query().unwrap().as_str().to_string();
@@ -5228,11 +5069,8 @@ data: {"type":"message_stop"}
                                 .unwrap(),
                         )
                     }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
+                })
+                .await;
 
             let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(RewriteVerbatim)));
             let stats = pipeline.stats();
