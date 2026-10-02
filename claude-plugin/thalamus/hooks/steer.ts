@@ -386,7 +386,23 @@ export const register: Register = (on) => {
     const started = await next(e)
     state.turnRunning = false
     await bounded(state, $ as unknown as Host, { kind: 'reconcile' })
-    startIdlePolling(state, $ as unknown as Host, next.signal)
+    // A session that has never had a turn does not poll yet. Claude Code sends that
+    // session's first plugin-submitted turn without the working-directory line the
+    // gateway resolves the project from, so the gateway refuses it, while the send was
+    // already reported delivered. A resumed session has history and its submitted turns
+    // carry the line. A fresh one starts polling at its first turn's end, and sends that
+    // arrive before then stay waiting in the ledger.
+    let hasHistory = false
+    try {
+      hasHistory = (await $.session.messages()).length > 0
+    } catch {
+      // Unknown: wait for the first turn's end, as for a fresh session.
+    }
+    if (hasHistory) {
+      startIdlePolling(state, $ as unknown as Host, next.signal)
+    } else {
+      stopIdlePolling(state)
+    }
     return started
   })
 

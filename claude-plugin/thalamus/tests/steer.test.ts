@@ -117,9 +117,11 @@ type Engine = {
 const TOOL_RESULT = { stdout: 'tool output\n', stderr: '', interrupted: false }
 
 // Claude Code beneath the plugin in the test host: the tool itself, the prompt queue,
+// the conversation so far (`history`, empty for a session that has never had a turn),
 // and the ends of the events the plugin hooks.
-function engine(on: any): Engine {
+function engine(on: any, history: unknown[] = []): Engine {
   const eng: Engine = { log: [], appended: [], submitted: [] }
+  on('session.messages', async () => ({ value: history }))
   on('tool.call', async () => {
     eng.log.push('tool')
     return { result: TOOL_RESULT }
@@ -376,10 +378,35 @@ test('a subagent turn ending leaves its sends for its next tool call', async ($,
   expect(g.sends[0]?.state).toBe('accepted')
 })
 
-test('while no turn runs, a send that arrives is submitted on the idle timer', async ($, on) => {
+const PRIOR_TURN = [
+  { role: 'user', text: 'earlier question', toolUses: [] },
+  { role: 'assistant', text: 'earlier answer', toolUses: [] },
+]
+
+test('a fresh session does not poll before its first turn, then polls once that turn ends', async ($, on) => {
   const clock = mock.clock(on)
   const g = gateway(on)
   const eng = engine(on)
+  await sessionStart($)
+  g.accept('q1', 'queue', 'arrived before any turn')
+  await clock.advance(IDLE_POLL_MS * 3)
+  // Nothing is submitted: the send waits in the ledger, untaken.
+  expect(eng.submitted).toEqual([])
+  expect(g.calls.map((c) => c.path)).toEqual(['/thalamus/v1/steers/unreported'])
+  expect(g.sends[0]?.state).toBe('accepted')
+  // The first turn's end delivers it, and from then on the idle timer runs.
+  await $.turn.start({ text: 'hello', turnId: 'turn-1' })
+  await turnComplete($)
+  expect(eng.submitted.map((e) => e.text)).toEqual(['arrived before any turn'])
+  g.accept('q2', 'queue', 'arrived while idle')
+  await clock.advance(IDLE_POLL_MS)
+  expect(eng.submitted.map((e) => e.text)).toEqual(['arrived before any turn', 'arrived while idle'])
+})
+
+test('in a resumed session with history, a send that arrives while no turn runs is submitted on the idle timer', async ($, on) => {
+  const clock = mock.clock(on)
+  const g = gateway(on)
+  const eng = engine(on, PRIOR_TURN)
   await sessionStart($)
   g.accept('q1', 'queue', 'arrived while idle')
   await clock.advance(IDLE_POLL_MS)
