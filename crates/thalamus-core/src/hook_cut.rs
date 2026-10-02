@@ -1216,6 +1216,7 @@ mod tests {
             let (shared, _mids) = open(&descriptor("chains"));
             crate::DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap();
             crate::descent_edge::DescentEdgeStore::from_shared(Arc::clone(&shared)).unwrap();
+            crate::SteerLedger::from_shared(Arc::clone(&shared)).unwrap();
             let chains: Vec<(String, u32)> = shared
                 .with_conn(|conn| {
                     let mut statement = conn.prepare(
@@ -1236,6 +1237,10 @@ mod tests {
                     ("descent_edges".to_string(), chains[1].1),
                     (HOOK_CUT_NAMESPACE.to_string(), highest_migration_version()),
                     ("mid".to_string(), 4),
+                    (
+                        crate::steer_ledger::STEER_NAMESPACE.to_string(),
+                        crate::steer_ledger::highest_migration_version(),
+                    ),
                 ],
                 "the MID chain must stay at 4 so an older binary can still open the store"
             );

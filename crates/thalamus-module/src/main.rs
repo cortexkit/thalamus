@@ -1527,6 +1527,20 @@ async fn install_pipeline(
         )),
         alignments.clone(),
     ));
+    // Messages sent into running Claude Code conversations wait in the same leased store,
+    // and the plugin collects them through the pipeline the cut endpoint is served from. A
+    // ledger that will not open leaves steering off: the steer endpoints then answer that
+    // it is not installed, and the transform runs as before.
+    let steer_ledger = match thalamus_core::SteerLedger::from_shared(mids.shared_store()) {
+        Ok(ledger) => Some(Arc::new(ledger)),
+        Err(error) => {
+            tracing::warn!(
+                target: "transform",
+                "steer ledger unavailable (steering OFF, value leg intact): {error:?}"
+            );
+            None
+        }
+    };
     let mut transform = SubcTransform::new(
         Arc::clone(&consumer),
         target.to_string(),
@@ -1553,8 +1567,12 @@ async fn install_pipeline(
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
     let deadline_stats = transform.deadline_stats();
     let ttl_stats = transform.ttl_stats();
+    let mut pipeline = TransformPipeline::new(Box::new(transform)).with_cut_service(cut_service);
+    if let Some(ledger) = steer_ledger {
+        pipeline = pipeline.with_steer_ledger(ledger);
+    }
     Ok((
-        TransformPipeline::new(Box::new(transform)).with_cut_service(cut_service),
+        pipeline,
         deadline_stats,
         ttl_stats,
         guidance,

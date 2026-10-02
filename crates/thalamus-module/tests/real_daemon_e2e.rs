@@ -2135,6 +2135,90 @@ async fn post_compaction_cut(proxy_addr: &str, body: &serde_json::Value) -> serd
     serde_json::from_str(&text[text.find('{').unwrap()..=text.rfind('}').unwrap()]).unwrap()
 }
 
+/// POST a JSON body to one of the gateway's own endpoints and return the response's
+/// status code and decoded JSON body.
+async fn post_gateway_json(
+    proxy_addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::to_vec(body).unwrap();
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut buf))
+        .await
+        .expect("the gateway must answer its own endpoint")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status: u16 = text[9..12].parse().unwrap();
+    let json =
+        serde_json::from_str(&text[text.find('{').unwrap()..=text.rfind('}').unwrap()]).unwrap();
+    (status, json)
+}
+
+/// The gateway the module installs answers the plugin's steer endpoints from a real steer
+/// ledger in its own store, not with the answer a gateway without one gives. The take
+/// finds nothing and a report for a send the ledger does not hold is refused by the
+/// ledger itself, and neither reaches the provider.
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    spawn_mock_transform_handler(
+        &daemon.connection_file,
+        MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            usage_seen: Arc::new(Mutex::new(Vec::new())),
+            reduce_seen: Arc::new(Mutex::new(Vec::new())),
+            transform_seen: Arc::new(Mutex::new(Vec::new())),
+            fold_boundary: Arc::new(Mutex::new((None, Vec::new()))),
+        },
+    );
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, &daemon.rig, "steers", 1).await;
+    let bound = wait_installed(&mut consumer, route).await;
+
+    let (status, take) = post_gateway_json(
+        &bound,
+        "/thalamus/v1/steers/take",
+        &serde_json::json!({ "session_id": "steer-e2e", "agent_id": null }),
+    )
+    .await;
+    assert_eq!(
+        (status, take.clone()),
+        (200, serde_json::json!({ "steers": [] })),
+        "the installed gateway must have a steer ledger: {take}"
+    );
+    let (status, report) = post_gateway_json(
+        &bound,
+        "/thalamus/v1/steers/report",
+        &serde_json::json!({
+            "session_id": "steer-e2e",
+            "agent_id": null,
+            "send_id": "never-accepted",
+            "outcome": { "as": "turn" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 409, "{report}");
+    assert_eq!(report["ok"], serde_json::json!(false));
+    assert!(
+        upstream_record.lock().unwrap().is_none(),
+        "the steer endpoints must never reach the provider"
+    );
+}
+
 /// A compaction cut through the real daemon: a turn, a cut the hook asks the gateway for
 /// (Magic Context's mock serving `session.fold_boundary` over the transform route), and a
 /// post-cut turn whose transform request carries the kept messages under their MIDs,

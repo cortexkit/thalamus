@@ -1,1 +1,1 @@
-{ "modules": ["./compaction-cut.ts"] }
+{ "modules": ["./thalamus.ts"] }

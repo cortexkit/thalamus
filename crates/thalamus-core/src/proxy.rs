@@ -16,9 +16,11 @@
 //! and both happen before the point where an outcome could be recorded, so neither leaves
 //! a row in [`crate::decision_log::DecisionLog`].
 //!
-//! One path is answered by the gateway itself and never forwarded:
+//! A few paths are answered by the gateway itself and never forwarded:
 //! `POST /thalamus/v1/compaction-cut`, the loopback endpoint the compaction hook calls
-//! (see [`crate::hook_cut`]).
+//! (see [`crate::hook_cut`]), and `POST /thalamus/v1/steers/take`, `.../report` and
+//! `.../unreported`, through which the Thalamus plugin collects and reports messages
+//! sent into a running conversation (see [`crate::steer_ledger`]).
 //!
 //! Byte-honesty rules:
 //!   - The request body is forwarded verbatim; only hop-by-hop headers and the
@@ -594,6 +596,11 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
     if req.method() == hyper::Method::POST && req.uri().path() == COMPACTION_CUT_PATH {
         return compaction_cut(req, &state).await;
     }
+    if req.method() == hyper::Method::POST {
+        if let Some(endpoint) = SteerEndpoint::for_path(req.uri().path()) {
+            return steers(endpoint, req, &state).await;
+        }
+    }
     match forward(req, &state).await {
         Ok(resp) => resp,
         Err(ForwardError::Local(resp)) => *resp,
@@ -660,6 +667,226 @@ async fn compaction_cut(req: Request<Incoming>, state: &ProxyState) -> Response<
             answer.to_json().to_string(),
         ))))
         .expect("static compaction-cut response is always valid")
+}
+
+/// The loopback endpoint the Thalamus plugin calls to collect the sends waiting for a
+/// conversation. See [`crate::steer_ledger`].
+pub const STEERS_TAKE_PATH: &str = "/thalamus/v1/steers/take";
+/// The loopback endpoint the plugin reports a collected send's outcome to.
+pub const STEERS_REPORT_PATH: &str = "/thalamus/v1/steers/report";
+/// The loopback endpoint the plugin asks, after a restart, for the sends it collected and
+/// never reported.
+pub const STEERS_UNREPORTED_PATH: &str = "/thalamus/v1/steers/unreported";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerEndpoint {
+    Take,
+    Report,
+    Unreported,
+}
+
+impl SteerEndpoint {
+    fn for_path(path: &str) -> Option<Self> {
+        match path {
+            STEERS_TAKE_PATH => Some(SteerEndpoint::Take),
+            STEERS_REPORT_PATH => Some(SteerEndpoint::Report),
+            STEERS_UNREPORTED_PATH => Some(SteerEndpoint::Unreported),
+            _ => None,
+        }
+    }
+}
+
+/// The conversation a take or an unreported query is about. `agent_id` null or absent is
+/// the main conversation. `delivery` limits a take to one mode, so a step boundary can
+/// take steers and leave queued sends for the end of the turn; absent takes both.
+#[derive(Debug, serde::Deserialize)]
+struct SteerConversationRequest {
+    session_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    delivery: Option<crate::steer_ledger::SendDelivery>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SteerReportRequest {
+    session_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    send_id: String,
+    outcome: serde_json::Value,
+}
+
+/// What the plugin says happened to a send it collected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SteerOutcome {
+    /// `{as: "step" | "turn", ref?}`: it reached the conversation.
+    Delivered(crate::steer_ledger::DeliveredAs, Option<String>),
+    /// `{as: "unknown"}`: the plugin cannot tell whether it did.
+    Unknown,
+    /// `{release: true}`: Claude Code refused it and stored nothing; hand it out again.
+    Release,
+}
+
+fn parse_steer_outcome(outcome: &serde_json::Value) -> Result<SteerOutcome, String> {
+    let unreadable = || format!("unreadable outcome {outcome}");
+    let object = outcome.as_object().ok_or_else(unreadable)?;
+    if object.get("release").is_some() {
+        return if object.len() == 1 && object["release"] == serde_json::Value::Bool(true) {
+            Ok(SteerOutcome::Release)
+        } else {
+            Err(unreadable())
+        };
+    }
+    let row_ref = match object.get("ref") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(row_ref)) => Some(row_ref.clone()),
+        Some(_) => return Err(unreadable()),
+    };
+    match object.get("as").and_then(serde_json::Value::as_str) {
+        Some("step") => Ok(SteerOutcome::Delivered(
+            crate::steer_ledger::DeliveredAs::Step,
+            row_ref,
+        )),
+        Some("turn") => Ok(SteerOutcome::Delivered(
+            crate::steer_ledger::DeliveredAs::Turn,
+            row_ref,
+        )),
+        Some("unknown") if row_ref.is_none() => Ok(SteerOutcome::Unknown),
+        _ => Err(unreadable()),
+    }
+}
+
+fn json_response(status: StatusCode, body: serde_json::Value) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(HeaderName::from_static("content-type"), "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body.to_string()))))
+        .expect("static steer response is always valid")
+}
+
+fn steer_bad_request(reason: String) -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header(HeaderName::from_static("content-type"), "text/plain")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(format!(
+            "thalamus could not read the steer request: {reason}"
+        )))))
+        .expect("static bad-request response is always valid")
+}
+
+/// The work one steer request asks of the ledger, read from its body before the ledger is
+/// looked up so an unreadable body is a 400 whether or not steering is installed.
+enum SteerCall {
+    Take(SteerConversationRequest),
+    Unreported(SteerConversationRequest),
+    Report(SteerReportRequest, SteerOutcome),
+}
+
+/// Answer the Thalamus plugin's steer endpoints from the steer ledger.
+///
+/// Served here and never forwarded, like the compaction-cut endpoint. A take or an
+/// unreported query answers `{steers: [{send_id, delivery, text}]}`; a report answers
+/// `{ok: true}`, or a 409 with the reason when the ledger refuses it (which changes
+/// nothing, so the plugin stops retrying it). A body the gateway cannot read is a 400, and
+/// a gateway with no ledger installed answers 503 so the plugin keeps what it holds and
+/// tries again later.
+async fn steers(
+    endpoint: SteerEndpoint,
+    req: Request<Incoming>,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    use crate::steer_ledger::SteerLedgerError;
+    let body = match collect_request_body_with_limits(
+        req.into_body(),
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(err) => return rejected_request(err),
+    };
+    let call = match endpoint {
+        SteerEndpoint::Take => serde_json::from_slice(&body)
+            .map(SteerCall::Take)
+            .map_err(|e| e.to_string()),
+        SteerEndpoint::Unreported => serde_json::from_slice(&body)
+            .map(SteerCall::Unreported)
+            .map_err(|e| e.to_string()),
+        SteerEndpoint::Report => serde_json::from_slice::<SteerReportRequest>(&body)
+            .map_err(|e| e.to_string())
+            .and_then(|report| {
+                let outcome = parse_steer_outcome(&report.outcome)?;
+                Ok(SteerCall::Report(report, outcome))
+            }),
+    };
+    let call = match call {
+        Ok(call) => call,
+        Err(reason) => return steer_bad_request(reason),
+    };
+    let ledger = state
+        .pipeline
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .and_then(|pipeline| pipeline.steer_ledger());
+    let Some(ledger) = ledger else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "steering is not installed on this gateway" }),
+        );
+    };
+    // The ledger is a SQLite store behind a mutex; its calls block, so they run off the
+    // threads serving connections.
+    let answer = tokio::task::spawn_blocking(move || match call {
+        SteerCall::Take(request) => ledger
+            .take(
+                &request.session_id,
+                request.agent_id.as_deref(),
+                request.delivery,
+            )
+            .map(|steers| serde_json::json!({ "steers": steers })),
+        SteerCall::Unreported(request) => ledger
+            .unreported(&request.session_id, request.agent_id.as_deref())
+            .map(|steers| serde_json::json!({ "steers": steers }))
+            .map_err(SteerLedgerError::Store),
+        SteerCall::Report(report, outcome) => {
+            let (session, agent, send_id) = (
+                report.session_id.as_str(),
+                report.agent_id.as_deref(),
+                report.send_id.as_str(),
+            );
+            match outcome {
+                SteerOutcome::Delivered(delivered_as, row_ref) => ledger.report_delivered(
+                    session,
+                    agent,
+                    send_id,
+                    delivered_as,
+                    row_ref.as_deref(),
+                ),
+                SteerOutcome::Unknown => ledger.report_unknown(session, agent, send_id),
+                SteerOutcome::Release => ledger.release(session, agent, send_id),
+            }
+            .map(|()| serde_json::json!({ "ok": true }))
+        }
+    })
+    .await;
+    match answer {
+        Ok(Ok(body)) => json_response(StatusCode::OK, body),
+        Ok(Err(SteerLedgerError::Refused(refusal))) => json_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "ok": false, "reason": refusal.to_string() }),
+        ),
+        Ok(Err(SteerLedgerError::Store(error))) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("steer ledger store: {error:?}") }),
+        ),
+        Err(join) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("steer ledger call failed: {join}") }),
+        ),
+    }
 }
 
 enum ForwardError {
@@ -2942,6 +3169,294 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(upstream_connections.load(Ordering::SeqCst), 0);
 
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    /// POST `body` to one of the gateway's own endpoints and return the status code and
+    /// the JSON body, or `Value::Null` when the body is not JSON.
+    async fn post_local(port: u16, path: &str, body: &str) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status: u16 = text[9..12].parse().unwrap();
+        let json = match (text.find('{'), text.rfind('}')) {
+            (Some(start), Some(end)) => {
+                serde_json::from_str(&text[start..=end]).unwrap_or(serde_json::Value::Null)
+            }
+            _ => serde_json::Value::Null,
+        };
+        (status, json)
+    }
+
+    fn steer_test_ledger(label: &str) -> Arc<crate::steer_ledger::SteerLedger> {
+        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+        let dir = crate::test_scratch_dir(&format!("proxy-steers-{label}"));
+        fs::create_dir_all(&dir).unwrap();
+        let descriptor = StorageDescriptor {
+            module_id: "thalamus".to_string(),
+            storage_namespace: "thalamus".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let store = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
+        Arc::new(crate::steer_ledger::SteerLedger::from_shared(store).unwrap())
+    }
+
+    /// An upstream that answers anything, so a request that leaked to it would be
+    /// recorded rather than fail before the count is read.
+    async fn steer_test_upstream() -> (u16, tokio::task::JoinHandle<()>, UpstreamRequests) {
+        mock_upstream(true, |_req: Request<Full<Bytes>>| async {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+            )
+        })
+        .await
+    }
+
+    /// The plugin's whole conversation with the steer endpoints, through the real
+    /// listener: take (steers alone, then the rest), unreported, the three report
+    /// outcomes, a repeated and a conflicting report. None of it reaches the provider.
+    #[tokio::test]
+    async fn the_steer_endpoints_round_trip_through_the_listener_and_are_never_forwarded() {
+        use crate::steer_ledger::{DeliveredAs, SendDelivery, SendStatus};
+        use serde_json::json;
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let ledger = steer_test_ledger("round-trip");
+        let session = "sess-steer";
+        ledger
+            .accept(session, None, "q1", SendDelivery::Queue, "queued words")
+            .unwrap();
+        ledger
+            .accept(session, None, "s1", SendDelivery::Steer, "steer words")
+            .unwrap();
+        ledger
+            .accept(
+                session,
+                Some("agent-1"),
+                "a1",
+                SendDelivery::Steer,
+                "for the agent",
+            )
+            .unwrap();
+        let state = test_proxy_state(upstream_port);
+        *state.pipeline.write().unwrap() = Some(Arc::new(
+            TransformPipeline::new(Box::new(crate::transform::IdentityTransform))
+                .with_steer_ledger(Arc::clone(&ledger)),
+        ));
+        let (proxy_task, port) = spawn_proxy(state).await;
+        let main = |extra: serde_json::Value| {
+            let mut body = json!({ "session_id": session, "agent_id": null });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body.to_string()
+        };
+
+        // A step boundary takes the steer and leaves the queued send for the turn's end.
+        let steers = post_local(
+            port,
+            STEERS_TAKE_PATH,
+            &main(json!({ "delivery": "steer" })),
+        )
+        .await;
+        assert_eq!(
+            steers,
+            (
+                200,
+                json!({ "steers": [{ "send_id": "s1", "delivery": "steer", "text": "steer words" }] })
+            )
+        );
+        let rest = post_local(port, STEERS_TAKE_PATH, &main(json!({}))).await;
+        assert_eq!(
+            rest,
+            (
+                200,
+                json!({ "steers": [{ "send_id": "q1", "delivery": "queue", "text": "queued words" }] })
+            )
+        );
+        assert_eq!(
+            post_local(port, STEERS_TAKE_PATH, &main(json!({}))).await,
+            (200, json!({ "steers": [] }))
+        );
+        let unreported = post_local(port, STEERS_UNREPORTED_PATH, &main(json!({}))).await;
+        assert_eq!(unreported.0, 200);
+        let unreported_ids: Vec<&str> = unreported.1["steers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["send_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(unreported_ids, vec!["q1", "s1"]);
+
+        let step = main(json!({ "send_id": "s1", "outcome": { "as": "step", "ref": "row-1" } }));
+        assert_eq!(
+            post_local(port, STEERS_REPORT_PATH, &step).await,
+            (200, json!({ "ok": true }))
+        );
+        assert_eq!(
+            post_local(port, STEERS_REPORT_PATH, &step).await,
+            (200, json!({ "ok": true })),
+            "a repeated report is a no-op success"
+        );
+        let conflicting = post_local(
+            port,
+            STEERS_REPORT_PATH,
+            &main(json!({ "send_id": "s1", "outcome": { "as": "unknown" } })),
+        )
+        .await;
+        assert_eq!(conflicting.0, 409);
+        assert_eq!(conflicting.1["ok"], json!(false));
+        assert!(
+            conflicting.1["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("delivered as step")),
+            "{conflicting:?}"
+        );
+        assert_eq!(
+            post_local(
+                port,
+                STEERS_REPORT_PATH,
+                &main(json!({ "send_id": "q1", "outcome": { "as": "turn" } })),
+            )
+            .await,
+            (200, json!({ "ok": true }))
+        );
+        assert_eq!(
+            post_local(port, STEERS_UNREPORTED_PATH, &main(json!({}))).await,
+            (200, json!({ "steers": [] }))
+        );
+
+        // A subagent's conversation: a refused append is released and handed out again,
+        // and then reported unknown.
+        let agent = |extra: serde_json::Value| {
+            let mut body = json!({ "session_id": session, "agent_id": "agent-1" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body.to_string()
+        };
+        let taken = post_local(port, STEERS_TAKE_PATH, &agent(json!({}))).await;
+        assert_eq!(taken.1["steers"][0]["send_id"], json!("a1"));
+        assert_eq!(
+            post_local(
+                port,
+                STEERS_REPORT_PATH,
+                &agent(json!({ "send_id": "a1", "outcome": { "release": true } })),
+            )
+            .await,
+            (200, json!({ "ok": true }))
+        );
+        let again = post_local(port, STEERS_TAKE_PATH, &agent(json!({}))).await;
+        assert_eq!(again.1["steers"][0]["text"], json!("for the agent"));
+        assert_eq!(
+            post_local(
+                port,
+                STEERS_REPORT_PATH,
+                &agent(json!({ "send_id": "a1", "outcome": { "as": "unknown" } })),
+            )
+            .await,
+            (200, json!({ "ok": true }))
+        );
+
+        // A report for a send the ledger does not hold is refused, not accepted silently.
+        let missing = post_local(
+            port,
+            STEERS_REPORT_PATH,
+            &main(json!({ "send_id": "nope", "outcome": { "as": "turn" } })),
+        )
+        .await;
+        assert_eq!(missing.0, 409);
+        // Bodies the gateway cannot read are 400s.
+        for (path, body) in [
+            (STEERS_TAKE_PATH, "not json".to_string()),
+            (STEERS_UNREPORTED_PATH, "{}".to_string()),
+            (
+                STEERS_REPORT_PATH,
+                main(json!({ "send_id": "s1", "outcome": { "as": "sideways" } })),
+            ),
+            (
+                STEERS_REPORT_PATH,
+                main(json!({ "send_id": "s1", "outcome": { "release": false } })),
+            ),
+        ] {
+            assert_eq!(post_local(port, path, &body).await.0, 400, "{path} {body}");
+        }
+
+        assert_eq!(
+            ledger.status(session, None, "s1").unwrap(),
+            Some(SendStatus::Delivered {
+                delivered_as: DeliveredAs::Step,
+                row_ref: Some("row-1".to_string())
+            })
+        );
+        assert_eq!(
+            ledger.status(session, None, "q1").unwrap(),
+            Some(SendStatus::Delivered {
+                delivered_as: DeliveredAs::Turn,
+                row_ref: None
+            })
+        );
+        assert_eq!(
+            ledger.status(session, Some("agent-1"), "a1").unwrap(),
+            Some(SendStatus::Unknown)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            upstream_requests.lock().unwrap().len(),
+            0,
+            "the steer endpoints must never reach the provider"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    /// A gateway with no ledger installed says so with a 503 the plugin retries later,
+    /// and still forwards nothing.
+    #[tokio::test]
+    async fn the_steer_endpoints_answer_unavailable_without_a_ledger() {
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let mut state = test_proxy_state(upstream_port);
+        install_passthrough_transform(&mut state);
+        let (proxy_task, port) = spawn_proxy(state).await;
+        for path in [STEERS_TAKE_PATH, STEERS_UNREPORTED_PATH] {
+            let (status, body) =
+                post_local(port, path, r#"{"session_id":"s","agent_id":null}"#).await;
+            assert_eq!(status, 503, "{path}");
+            assert_eq!(
+                body["error"],
+                serde_json::json!("steering is not installed on this gateway")
+            );
+        }
+        let (status, _) = post_local(
+            port,
+            STEERS_REPORT_PATH,
+            r#"{"session_id":"s","agent_id":null,"send_id":"x","outcome":{"as":"turn"}}"#,
+        )
+        .await;
+        assert_eq!(status, 503);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(upstream_requests.lock().unwrap().len(), 0);
         proxy_task.abort();
         let _ = proxy_task.await;
         upstream_task.abort();

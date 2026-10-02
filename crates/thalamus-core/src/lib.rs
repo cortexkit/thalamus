@@ -46,6 +46,7 @@ pub mod proxy;
 pub mod reduce_intercept;
 pub mod response_observation;
 pub mod row_version;
+pub mod steer_ledger;
 pub mod thinking_binding;
 pub mod tool_surface;
 pub mod transcript_read;
@@ -109,6 +110,10 @@ pub use reduce_intercept::{
 };
 pub use response_observation::ResponseObservationStore;
 pub use row_version::{LineageSendPermit, RowVersionObservation, RowVersionTracker};
+pub use steer_ledger::{
+    AcceptedSend, DeliveredAs, PendingSend, ReuseField, SendDelivery, SendStatus, SteerLedger,
+    SteerLedgerError, SteerRecord, SteerRefusal, SteerState,
+};
 pub use tool_surface::{
     authorized_ctx_reduce_tool, classify_ctx_reduce_tool, ReduceToolSurface, CTX_REDUCE_TOOL_NAME,
 };
@@ -142,6 +147,10 @@ pub fn migration_chains() -> Vec<(&'static str, u32)> {
         ),
         (hook_cut::HOOK_CUT_NAMESPACE, highest(hook_cut::MIGRATIONS)),
         (mid::store::MID_NAMESPACE, highest(mid::store::MIGRATIONS)),
+        (
+            steer_ledger::STEER_NAMESPACE,
+            highest(steer_ledger::MIGRATIONS),
+        ),
     ];
     chains.sort();
     chains

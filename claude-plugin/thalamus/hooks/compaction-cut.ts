@@ -30,15 +30,20 @@ const CUT_PATH = '/thalamus/v1/compaction-cut'
 // The gateway's address comes from the variable the launcher points Claude Code at it
 // with. The hook sends the whole transcript, so it refuses to send it anywhere but a
 // plain-HTTP loopback listener: an unset or remote base URL means this session is not
-// running through a local gateway, and the compaction is declined.
+// running through a local gateway, and the compaction is declined. The steer hook
+// sends conversation text too and holds to the same rule through `loopbackUrl`.
 const LOOPBACK_BASE = /^http:\/\/(localhost|127(?:\.\d{1,3}){3}|\[::1\])(:\d{1,5})?\/?$/
 
-export function cutUrl(base: string | undefined): string {
+export function loopbackUrl(base: string | undefined, path: string): string {
   const match = base === undefined ? null : LOOPBACK_BASE.exec(base.trim())
   if (match === null) {
     throw new Error(`ANTHROPIC_BASE_URL ${JSON.stringify(base ?? null)} is not a loopback gateway`)
   }
-  return `http://${match[1]}${match[2] ?? ''}${CUT_PATH}`
+  return `http://${match[1]}${match[2] ?? ''}${path}`
+}
+
+export function cutUrl(base: string | undefined): string {
+  return loopbackUrl(base, CUT_PATH)
 }
 
 // What the gateway needs to align Claude Code's transcript with the requests it has

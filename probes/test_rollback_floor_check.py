@@ -67,6 +67,25 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertIn("hook_cut: staged 1, not in store (new chain", out)
         self.assertIn("d5_gateway: store 2, not applied by staged (leftover", out)
 
+    def test_the_steer_ledger_chain_is_new_and_safe_beside_the_applied_chains(self) -> None:
+        # The build that adds the steer ledger leaves every chain the store holds where it
+        # is and adds one of its own, which a rollback binary ignores.
+        store = self.store({"mid": 4, "deferred_commands": 2, "descent_edges": 1, "hook_cut": 1})
+        staged = self.binary(
+            "staged",
+            {
+                "mid": 4,
+                "deferred_commands": 2,
+                "descent_edges": 1,
+                "hook_cut": 1,
+                "steer_ledger": 1,
+            },
+        )
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("steer_ledger: staged 1, not in store (new chain", out)
+        self.assertIn("hook_cut: staged 1 = store 1", out)
+
     def test_raising_a_chain_the_store_holds_is_refused(self) -> None:
         # A new build that raises the `mid` chain from 4 to 5, which the store's rollback
         # binary stops short of: the case that once left production refusing every turn.
