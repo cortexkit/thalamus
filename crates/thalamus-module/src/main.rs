@@ -1862,8 +1862,32 @@ async fn handle_control_request(
     writer: &mpsc::Sender<Frame>,
     status: &Arc<StatusView>,
 ) -> Result<(), ModuleError> {
-    let request =
-        serde_json::from_slice::<ModuleControlRequest>(&frame.body).map_err(ModuleError::Json)?;
+    let request = serde_json::from_slice::<serde_json::Value>(&frame.body).and_then(|mut body| {
+        if body.get("op").and_then(serde_json::Value::as_str) == Some("route.bind") {
+            // This machine-global surface grants no authority from a scope stamp.
+            // Ignore only that opaque metadata so newer scope attributes cannot
+            // reject a bind; all other bind fields retain protocol validation.
+            if let Some(object) = body.as_object_mut() {
+                object.remove("scope");
+            }
+        }
+        serde_json::from_value::<ModuleControlRequest>(body)
+    });
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            return send_route_error(
+                writer,
+                frame.header.ver,
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                "invalid_request",
+                &format!("cannot decode control request: {error}"),
+            )
+            .await;
+        }
+    };
     let body = match request {
         ModuleControlRequest::RouteBind { .. } => {
             // The proxy status surface is machine-global: accept every bind.
@@ -2460,6 +2484,86 @@ mod tests {
             command_id_counter: AtomicU64::new(0),
             command_store: Mutex::new(None),
         }
+    }
+
+    async fn control_reply(body: Vec<u8>) -> Frame {
+        let status = Arc::new(status_with_storage(None));
+        let (writer, mut replies) = mpsc::channel(4);
+        let frame = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            control_flags(),
+            0,
+            17,
+            123,
+            body,
+        )
+        .unwrap();
+        assert!(handle_frame(frame, &writer, &status).await.unwrap());
+        let reply = replies
+            .try_recv()
+            .expect("control request must receive a reply");
+        assert_eq!(reply.header.channel, 0);
+        assert_eq!(reply.header.corr, 123);
+        assert_eq!(reply.header.epoch, 17);
+        assert_eq!(reply.header.ver, PROTOCOL_VERSION);
+        reply
+    }
+
+    #[tokio::test]
+    async fn control_bind_with_unknown_scope_attribute_is_acked() {
+        let body = json!({
+            "op": "route.bind", "route_channel": 3, "epoch": 17,
+            "target": {"kind": "management_surface", "module_id": "thalamus"},
+            "identity": {"project_root": "/tmp/project", "harness": "test", "session": "test"},
+            "scope": {
+                "owner": {"kind": "reserved", "module_id": "prefrontal"},
+                "ref": "scope-test", "scope_epoch": 1, "kind": "head",
+                "owner_authorized": true,
+                "attributes": {"flow_id": "flow-test", "future_attribute": "opaque"}
+            }
+        });
+        let mut known_scope = body.clone();
+        known_scope["scope"]["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("future_attribute");
+        assert!(serde_json::from_value::<ModuleControlRequest>(known_scope.clone()).is_ok());
+        assert!(serde_json::from_value::<ModuleControlRequest>(body.clone()).is_err());
+        for bind in [known_scope, body] {
+            let reply = control_reply(serde_json::to_vec(&bind).unwrap()).await;
+            assert_eq!(reply.header.ty, FrameType::Response);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap(),
+                json!({"op": "route.bind"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn control_invalid_json_returns_correlated_error_and_continues() {
+        let reply = control_reply(b"not JSON".to_vec()).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "invalid_request");
+        assert!(error.message.starts_with("cannot decode control request:"));
+    }
+
+    #[tokio::test]
+    async fn control_bind_invalid_checked_field_is_refused() {
+        let reply = control_reply(
+            serde_json::to_vec(&json!({
+                "op": "route.bind", "route_channel": "not a channel", "epoch": 17,
+                "target": {"kind": "management_surface", "module_id": "thalamus"},
+                "identity": {"project_root": "/tmp/project", "harness": "test", "session": "test"},
+                "scope": {"attributes": {"future_attribute": "opaque"}}
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "invalid_request");
     }
 
     fn test_config(label: &str) -> ModuleConfig {
