@@ -132,7 +132,14 @@ async fn main() -> Result<(), ModuleError> {
         return Ok(());
     }
     if version_requested(std::env::args_os().skip(1)) {
-        println!("ck-thalamus {}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "{}",
+            version_line(
+                env!("CARGO_PKG_VERSION"),
+                env!("CK_THALAMUS_BUILD_GIT_SHA"),
+                env!("CK_THALAMUS_BUILD_TREE_STATE")
+            )
+        );
         return Ok(());
     }
     // Read by the deploy check before this binary is placed, so it must answer without
@@ -2200,19 +2207,61 @@ fn manifest(module_id: &str, nonce_source: Option<subc_os::LaunchNonceSource>) -
         .build()
 }
 
+/// The provenance source for the tree state `build.rs` recorded. A state this code
+/// does not know maps to an absent commit, never to a claimed one, and never fails
+/// startup.
+fn build_git_sha_source(revision: &'static str, state: &str) -> BuildGitShaSource<'static> {
+    match state {
+        "clean" => BuildGitShaSource::Git {
+            revision,
+            tree_state: subc_protocol::manifest::GitTreeState::Clean,
+        },
+        "dirty" => BuildGitShaSource::Git {
+            revision,
+            tree_state: subc_protocol::manifest::GitTreeState::Dirty,
+        },
+        "no_git_dir" => BuildGitShaSource::NoGitDir,
+        _ => BuildGitShaSource::NeverDerived,
+    }
+}
+
+/// The single `--version` line. Only a clean tree names a commit; a dirty one says so
+/// instead, because its bytes match no commit.
+fn version_line(version: &str, revision: &str, state: &str) -> String {
+    match state {
+        "clean" if revision.len() == 40 => format!("ck-thalamus {version} (commit {revision})"),
+        "dirty" => format!("ck-thalamus {version} (dirty)"),
+        _ => format!("ck-thalamus {version} (commit unknown)"),
+    }
+}
+
 /// Build facts this binary declares in its manifest.
 ///
 /// The helper fills `wire_crate_version` from the subc-protocol crate actually linked
 /// in, so the version the daemon's census reads cannot drift from the code that speaks
-/// the wire. No build step here records the source commit, so the commit is declared
-/// as never derived rather than left silently absent. With no caller-supplied values
-/// there is nothing to reject, so the error branch is unreachable.
+/// the wire. The commit comes from `build.rs`: a clean tree declares it; a dirty tree
+/// omits it with the absence reason `declined_dirty`; and when git could not report the
+/// tree state, it is omitted with the reason `tree_state_unknown`, because the commit was
+/// read but whether the bytes match it was not established.
 fn manifest_provenance(nonce_source: Option<subc_os::LaunchNonceSource>) -> ManifestProvenance {
-    build_provenance_from_source(BuildGitShaSource::NeverDerived, None, None)
-        .expect("provenance with no supplied build facts has nothing to reject")
-        .with_launch_nonce_source(nonce_source.map(|source| {
+    let source = build_git_sha_source(
+        env!("CK_THALAMUS_BUILD_GIT_SHA"),
+        env!("CK_THALAMUS_BUILD_TREE_STATE"),
+    );
+    let mut provenance = build_provenance_from_source(source, None, None)
+        .expect("build script emits a valid revision");
+    if env!("CK_THALAMUS_BUILD_TREE_STATE") == "unknown" {
+        provenance.build_git_sha_absence_reason = Some(
+            subc_protocol::manifest::BuildGitShaAbsenceReason::ForwardCompatibleUnknown(
+                "tree_state_unknown".to_string(),
+            ),
+        );
+    }
+    provenance.with_launch_nonce_source(
+        nonce_source.map(|source| {
             subc_protocol::manifest::LaunchNonceSource::from_wire_name(source.as_str())
-        }))
+        }),
+    )
 }
 
 /// The connection file, or an error naming what was wrong with the arguments.
@@ -2273,6 +2322,49 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_git_source_and_version_line_cover_all_recorded_states() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        assert!(matches!(
+            build_git_sha_source(SHA, "clean"),
+            BuildGitShaSource::Git {
+                tree_state: subc_protocol::manifest::GitTreeState::Clean,
+                ..
+            }
+        ));
+        assert!(matches!(
+            build_git_sha_source(SHA, "dirty"),
+            BuildGitShaSource::Git {
+                tree_state: subc_protocol::manifest::GitTreeState::Dirty,
+                ..
+            }
+        ));
+        assert_eq!(
+            build_git_sha_source("", "no_git_dir"),
+            BuildGitShaSource::NoGitDir
+        );
+        assert_eq!(
+            build_git_sha_source("", "unknown"),
+            BuildGitShaSource::NeverDerived
+        );
+        assert_eq!(
+            version_line("0.1.0", SHA, "clean"),
+            format!("ck-thalamus 0.1.0 (commit {SHA})")
+        );
+        assert_eq!(
+            version_line("0.1.0", SHA, "dirty"),
+            "ck-thalamus 0.1.0 (dirty)"
+        );
+        assert_eq!(
+            version_line("0.1.0", "", "no_git_dir"),
+            "ck-thalamus 0.1.0 (commit unknown)"
+        );
+        assert_eq!(
+            version_line("0.1.0", "", "unknown"),
+            "ck-thalamus 0.1.0 (commit unknown)"
+        );
+    }
 
     /// One raw wire frame: the 21-byte header written out byte by byte, then the body.
     ///
