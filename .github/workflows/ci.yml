@@ -89,7 +89,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: 1c473474a08e32cb1893bd5aa28c7de7949c4aa3
+          ref: 887e6f6340edacc496eb305ae960dcf02e6550b4
           path: subconscious
           token: ${{ steps.app-token.outputs.token }}
 
