@@ -11,6 +11,7 @@
 //! Degrade never fails the turn and feeds `thalamus-core`'s forwarding decision:
 //!   - Decode errors and transport failures → Unavailable.
 //!   - Module code `store_unavailable` → Unavailable.
+//!   - A paged reply that cannot be fetched, joined and verified → Unavailable.
 //!   - `transform_failed`, unknown module codes, malformed response envelopes,
 //!     encode failures, and provider-invalid output → RawOnlyFence.
 //!   - `need_full_sync` → RawOnlyFence.
@@ -34,6 +35,10 @@ use thalamus_core::{
     Transform, TransformInput, TransformOutcome, TransformResult, TransformUsage, UsageStore,
     WireAlignments,
 };
+
+mod reply_pages;
+
+use reply_pages::ReplyShape;
 
 use crate::ck_map::{
     apply_cc_cache_markers, content_fingerprint_ck, decide_ttl, identity_fingerprint_ck,
@@ -145,6 +150,10 @@ struct TransformRequest<'a> {
     /// Explicit native assistant-turn continuation hint; never inferred from rewritten history.
     mid_turn: bool,
     kind: &'static str,
+    /// Always true: lets Magic Context send a large reply as pages this gateway pulls
+    /// one at a time, instead of one frame big enough to get the shared consumer
+    /// connection closed. See `reply_pages` for how the pages are joined.
+    accept_reply_pages: bool,
     v: u32,
     serializer_profile: &'static str,
     session_id: &'a str,
@@ -1099,6 +1108,7 @@ impl Transform for SubcTransform {
             let request = TransformRequest {
                 mid_turn: input.mid_turn,
                 kind: "transform",
+                accept_reply_pages: true,
                 v: 2,
                 serializer_profile: SERIALIZER_PROFILE,
                 session_id: &key,
@@ -1215,6 +1225,59 @@ impl Transform for SubcTransform {
             if remaining_budget(attempt_deadline).is_none() {
                 return absolute_timeout("response decode");
             }
+            // A reply too large for one frame arrives as page 0 of a series; pull the rest
+            // on the same route before anything reads it. The pages share this attempt's
+            // deadline rather than getting one each, so paging cannot stretch a pass.
+            let resp_bytes = match reply_pages::classify(resp_bytes) {
+                Ok(ReplyShape::Whole(bytes)) => Ok(bytes),
+                Ok(ReplyShape::Paged(first)) => {
+                    let Some(remaining) = remaining_budget(attempt_deadline) else {
+                        return absolute_timeout("reply page assembly");
+                    };
+                    let target = self.target();
+                    let bind = self.bind_identity(&key, input);
+                    let assembly = reply_pages::assemble(first, |body| {
+                        // The same target, bind identity and options as the transform
+                        // call select the same cached route, which is the only route
+                        // Magic Context will serve these pages on.
+                        let options = CallOptions {
+                            timeout: remaining_budget(attempt_deadline).unwrap_or_default(),
+                            ..self.call_opts.clone()
+                        };
+                        let call = self
+                            .consumer
+                            .call(target.clone(), bind.clone(), body, options);
+                        async move { call.await.map_err(|error| error.to_string()) }
+                    });
+                    match tokio::time::timeout(remaining, assembly).await {
+                        Ok(assembled) => assembled,
+                        Err(_) => return absolute_timeout("reply page assembly"),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let resp_bytes = match resp_bytes {
+                Ok(bytes) => bytes,
+                Err(_) if remaining_budget(attempt_deadline).is_none() => {
+                    return absolute_timeout("reply page assembly");
+                }
+                // Unavailable rather than RawOnlyFence: a series that could not be joined
+                // means the reply never arrived intact, not that Magic Context answered wrong.
+                Err(error) => {
+                    return TransformResult {
+                        channel2_directive: None,
+                        outcome: TransformOutcome::Unavailable(format!(
+                            "transform reply pages: {error}"
+                        )),
+                        conversation_key: Some(key.clone()),
+                        resolved_conversation_key: Some(key),
+                        surface_state: thalamus_core::TransformSurfaceState::Inactive,
+                        row_version: None,
+                        send_permit: None,
+                        lineage_request: None,
+                    }
+                }
+            };
             // Capture the raw Magic Context response, including coverage_ordinal, so
             // diagnostics show what the transform returned rather than only forwarded bytes.
             self.dump_response(&key, &fingerprint, &resp_bytes);
@@ -2426,6 +2489,181 @@ mod tests {
         body_with_model(n, "claude-sonnet-5")
     }
 
+    /// A transform over fresh stores that sends every call to `consumer`.
+    fn transform_over(label: &str, consumer: Arc<dyn TransformConsumer>) -> SubcTransform {
+        let (mids, commands, _shared) = command_test_stores(label);
+        SubcTransform {
+            consumer,
+            module_id: "mock-transform".into(),
+            call_opts: CallOptions::default(),
+            mids,
+            usage_store: UsageStore::new(),
+            row_versions: RowVersionTracker::default(),
+            deadline_stats: Arc::new(DeadlineStats::default()),
+            ttl_stats: Arc::new(TtlStats::default()),
+            commands,
+            command_wake: Arc::new(RecordingCommandWake::default()),
+            response_observations: ResponseObservationStore::new(),
+            response_dump_dir: None,
+            compaction_observations: None,
+            descent_edges: None,
+            alignments: None,
+            test_budget: None,
+        }
+    }
+
+    /// Answers a transform with the healthy mock reply cut into pages, and serves the
+    /// later pages to `reply.page`, the way Magic Context does for a large reply.
+    ///
+    /// It pages whether or not the request asked for it. These tests are about what the
+    /// gateway does with pages once they come; whether it asks for them is pinned on its
+    /// own by `a_transform_request_opts_into_reply_pages`.
+    struct PagingConsumer {
+        inner: MockTransformConsumer,
+        chunk: usize,
+        /// A page index answered with Magic Context's error for an expired page.
+        missing_page: Option<u64>,
+        pages: Mutex<Vec<Vec<u8>>>,
+        page_requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl PagingConsumer {
+        fn new(chunk: usize, missing_page: Option<u64>) -> Self {
+            Self {
+                inner: MockTransformConsumer {
+                    mode: Mutex::new(Some(MockTransformMode::Healthy { row_version: 1 })),
+                    seen: Mutex::new(Vec::new()),
+                },
+                chunk,
+                missing_page,
+                pages: Mutex::new(Vec::new()),
+                page_requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TransformConsumer for PagingConsumer {
+        async fn call(
+            &self,
+            target: RouteTarget,
+            bind: BindIdentity,
+            body: Vec<u8>,
+            options: CallOptions,
+        ) -> Result<Vec<u8>, CallError> {
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if request["method"] == "reply.page" {
+                let index = request["reply_page_index"].as_u64().unwrap();
+                self.page_requests.lock().unwrap().push(request);
+                if self.missing_page == Some(index) {
+                    return Err(CallError::Module(subc_protocol::ErrorBody {
+                        code: "reply_page_missing".into(),
+                        message: "Reply unavailable".into(),
+                        detail: None,
+                    }));
+                }
+                return Ok(self.pages.lock().unwrap()[index as usize].clone());
+            }
+            let reply = self.inner.call(target, bind, body, options).await?;
+            let pages = reply_pages::page_frames(std::str::from_utf8(&reply).unwrap(), self.chunk);
+            let first = pages[0].clone();
+            *self.pages.lock().unwrap() = pages;
+            Ok(first)
+        }
+    }
+
+    /// Without the field Magic Context keeps sending large replies as one frame, which
+    /// is what gets the shared connection closed. Read from what crossed the wire.
+    #[tokio::test]
+    async fn a_transform_request_opts_into_reply_pages() {
+        let consumer = Arc::new(MockTransformConsumer {
+            mode: Mutex::new(Some(MockTransformMode::Healthy { row_version: 1 })),
+            seen: Mutex::new(Vec::new()),
+        });
+        let transform = transform_over(
+            "reply-pages-opt-in",
+            Arc::clone(&consumer) as Arc<dyn TransformConsumer>,
+        );
+        let _ = transform
+            .apply(&transform_input("session-opt-in", "tok-opt-in".into()))
+            .await;
+
+        let sent = consumer.seen.lock().unwrap();
+        let request = sent.first().expect("the consumer was never called");
+        assert_eq!(
+            request.get("accept_reply_pages"),
+            Some(&serde_json::Value::Bool(true)),
+            "the transform request must opt into paged replies with a JSON true"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paged_reply_is_applied_exactly_like_the_same_reply_whole() {
+        let whole = transform_over(
+            "reply-pages-whole",
+            Arc::new(MockTransformConsumer {
+                mode: Mutex::new(Some(MockTransformMode::Healthy { row_version: 1 })),
+                seen: Mutex::new(Vec::new()),
+            }),
+        );
+        let consumer = Arc::new(PagingConsumer::new(64, None));
+        let paged = transform_over(
+            "reply-pages-paged",
+            Arc::clone(&consumer) as Arc<dyn TransformConsumer>,
+        );
+        let input = transform_input("session-pages", "tok-pages".into());
+
+        let TransformOutcome::Rewritten(expected) = whole.apply(&input).await.outcome else {
+            panic!("the whole reply did not rewrite, so there is nothing to compare against");
+        };
+        let outcome = paged.apply(&input).await.outcome;
+
+        let pages = consumer.pages.lock().unwrap().len();
+        assert!(pages > 2, "the reply was not paged: {pages} page(s)");
+        assert_eq!(
+            consumer.page_requests.lock().unwrap().len(),
+            pages - 1,
+            "every page after the first must be fetched exactly once"
+        );
+        match outcome {
+            TransformOutcome::Rewritten(bytes) => assert_eq!(bytes, expected),
+            other => panic!("a paged reply did not rewrite: {other:?}"),
+        }
+    }
+
+    /// A page that is gone fails the pass as an outage; it is never retried by sending
+    /// the transform again, and nothing assembled so far is used.
+    #[tokio::test]
+    async fn a_missing_reply_page_refuses_the_pass_as_unavailable() {
+        let consumer = Arc::new(PagingConsumer::new(64, Some(2)));
+        let transform = transform_over(
+            "reply-pages-missing",
+            Arc::clone(&consumer) as Arc<dyn TransformConsumer>,
+        );
+
+        let result = transform
+            .apply(&transform_input("session-missing", "tok-missing".into()))
+            .await;
+
+        match &result.outcome {
+            TransformOutcome::Unavailable(reason) => assert!(
+                reason.contains("reply page 2") && reason.contains("reply_page_missing"),
+                "the refusal does not say which page was lost: {reason}"
+            ),
+            other => panic!("a lost page did not refuse the pass: {other:?}"),
+        }
+        assert_eq!(
+            consumer.inner.seen.lock().unwrap().len(),
+            1,
+            "the transform was sent again to recover a lost page"
+        );
+        assert_eq!(
+            consumer.page_requests.lock().unwrap().len(),
+            2,
+            "pages were fetched after one was lost"
+        );
+    }
+
     /// A body shaped like the harness's: a `system` ARRAY whose blocks carry the two
     /// markers it places, rather than the marker-free scalar the other fixtures use.
     ///
@@ -2548,6 +2786,7 @@ mod tests {
             mid_turn: false,
             channel2_delivered_id: None,
             kind: "transform",
+            accept_reply_pages: true,
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
             session_id: "s1",
@@ -2605,6 +2844,7 @@ mod tests {
             mid_turn: false,
             channel2_delivered_id: None,
             kind: "transform",
+            accept_reply_pages: true,
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
             session_id: "s1",
@@ -2980,6 +3220,7 @@ mod tests {
             mid_turn: false,
             channel2_delivered_id: None,
             kind: "transform",
+            accept_reply_pages: true,
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
             session_id: "s1",

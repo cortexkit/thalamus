@@ -654,6 +654,114 @@ struct MockTransform {
     transform_seen: TransformCapture,
     /// The answer to `session.fold_boundary` and every such request received.
     fold_boundary: FoldBoundaryMock,
+    /// Whether and how large transform replies are sent as pages.
+    reply_pages: Arc<MockReplyPages>,
+}
+
+/// Magic Context's paged replies, reproduced for the gateway to receive.
+///
+/// When enabled, a transform reply larger than Magic Context's 512 KiB frame target, to
+/// a request carrying `accept_reply_pages: true`, is cut into slices of at most 64 KiB
+/// that each end on a character boundary. The transform call is answered with page 0
+/// and `reply.page` serves the rest, only on the route and epoch the reply was sent on.
+/// Those are the rules of `reply_pages.rs` in Magic Context's module crate.
+#[derive(Default)]
+struct MockReplyPages {
+    enabled: AtomicBool,
+    /// Change one character of page 1 before serving it, keeping its length and the
+    /// reply valid JSON, so only the reply's digest can show it is not the original.
+    corrupt: AtomicBool,
+    state: Mutex<MockReplyPagesState>,
+}
+
+/// A route as Magic Context keys its pages: `(channel, epoch)`.
+type MockRoute = (u16, u32);
+
+#[derive(Default)]
+struct MockReplyPagesState {
+    /// Page frames by owning route and reply id.
+    replies: std::collections::HashMap<(MockRoute, String), Vec<Vec<u8>>>,
+    /// Replies sent as pages: each complete reply's size and its number of pages.
+    paged_replies: Vec<(usize, usize)>,
+    /// `reply.page` requests answered with a page.
+    pages_served: usize,
+}
+
+const MOCK_PAGE_FRAME_TARGET: usize = 512 * 1024;
+const MOCK_PAGE_CHUNK: usize = 64 * 1024;
+
+impl MockReplyPages {
+    /// The transform's reply as it goes on the wire: whole, or page 0 of a series.
+    fn send(&self, route: MockRoute, req: &serde_json::Value, reply: Vec<u8>) -> HandlerOutcome {
+        if !self.enabled.load(Ordering::SeqCst)
+            || req.get("accept_reply_pages") != Some(&serde_json::Value::Bool(true))
+            || reply.len() <= MOCK_PAGE_FRAME_TARGET
+        {
+            return HandlerOutcome::Response(reply);
+        }
+        use sha2::{Digest, Sha256};
+        let text = String::from_utf8(reply).expect("transform replies are UTF-8 JSON");
+        let id = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let mut bounds = vec![0];
+        while *bounds.last().unwrap() < text.len() {
+            let mut end = (bounds.last().unwrap() + MOCK_PAGE_CHUNK).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            bounds.push(end);
+        }
+        let total = bounds.len() - 1;
+        let mut frames: Vec<Vec<u8>> = (0..total)
+            .map(|index| {
+                serde_json::to_vec(&serde_json::json!({"reply_page": {
+                    "id": id,
+                    "index": index,
+                    "total": total,
+                    "bytes": text.len(),
+                    "data": &text[bounds[index]..bounds[index + 1]],
+                }}))
+                .unwrap()
+            })
+            .collect();
+        if self.corrupt.load(Ordering::SeqCst) {
+            let mut page: serde_json::Value = serde_json::from_slice(&frames[1]).unwrap();
+            let data = page["reply_page"]["data"].as_str().unwrap();
+            let corrupted = data.replacen('x', "y", 1);
+            assert_ne!(corrupted, data, "page 1 holds no character to corrupt");
+            page["reply_page"]["data"] = corrupted.into();
+            frames[1] = serde_json::to_vec(&page).unwrap();
+        }
+        let first = frames[0].clone();
+        let mut state = self.state.lock().unwrap();
+        state.paged_replies.push((text.len(), total));
+        state.replies.insert((route, id), frames);
+        HandlerOutcome::Response(first)
+    }
+
+    fn page(&self, route: MockRoute, req: &serde_json::Value) -> HandlerOutcome {
+        let id = req["reply_page_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let index = req["reply_page_index"].as_u64().unwrap_or(u64::MAX);
+        let mut state = self.state.lock().unwrap();
+        let frame = state
+            .replies
+            .get(&(route, id))
+            .and_then(|frames| frames.get(index as usize))
+            .cloned();
+        match frame {
+            Some(frame) => {
+                state.pages_served += 1;
+                HandlerOutcome::Response(frame)
+            }
+            None => HandlerOutcome::Error {
+                code: "reply_page_missing".into(),
+                message: "Reply unavailable; abandon this pass rather than resending the transform"
+                    .into(),
+            },
+        }
+    }
 }
 
 /// What the mock answers to `session.fold_boundary` (none set: `unknown_session`), and
@@ -662,7 +770,8 @@ type FoldBoundaryMock = Arc<Mutex<(Option<serde_json::Value>, Vec<serde_json::Va
 
 #[async_trait]
 impl ModuleHandler for MockTransform {
-    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let route = (ctx.route_handle().channel, ctx.route_handle().epoch);
         if self.unavailable.load(Ordering::SeqCst) {
             // `store_unavailable` is Magic Context's outage-class code. Required
             // transforms must refuse the turn rather than forward raw history.
@@ -680,6 +789,9 @@ impl ModuleHandler for MockTransform {
                 }
             }
         };
+        if req.get("method").and_then(|method| method.as_str()) == Some("reply.page") {
+            return self.reply_pages.page(route, &req);
+        }
         if req.get("method").and_then(|method| method.as_str()) == Some("session.wrapup") {
             self.reduce_seen.lock().unwrap().push(req);
             return HandlerOutcome::Response(
@@ -785,7 +897,9 @@ impl ModuleHandler for MockTransform {
         // tags and queued reductions can change bytes without a new fold.
         if msgs.len() < 2 {
             let ck_out = msgs.iter().map(|message| message["ck"].clone()).collect();
-            return HandlerOutcome::Response(
+            return self.reply_pages.send(
+                route,
+                &req,
                 serde_json::to_vec(&transform_response(
                     echo,
                     None,
@@ -801,7 +915,9 @@ impl ModuleHandler for MockTransform {
         for m in &msgs[1..] {
             ck_out.push(m["ck"].clone());
         }
-        HandlerOutcome::Response(
+        self.reply_pages.send(
+            route,
+            &req,
             serde_json::to_vec(&transform_response(
                 echo,
                 coverage,
@@ -946,6 +1062,7 @@ fn spawn_mock_transform_full(
             reduce_seen: Arc::clone(&reduce_seen),
             transform_seen: Arc::clone(&transform_seen),
             fold_boundary: Arc::new(Mutex::new((None, Vec::new()))),
+            reply_pages: Arc::default(),
         },
     );
     (unavailable, usage_seen, reduce_seen, transform_seen)
@@ -2181,6 +2298,7 @@ async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
             reduce_seen: Arc::new(Mutex::new(Vec::new())),
             transform_seen: Arc::new(Mutex::new(Vec::new())),
             fold_boundary: Arc::new(Mutex::new((None, Vec::new()))),
+            reply_pages: Arc::default(),
         },
     );
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -2238,6 +2356,7 @@ async fn a_hook_cut_reaches_magic_context_as_kept_mids_and_folded_through() {
             reduce_seen: Arc::new(Mutex::new(Vec::new())),
             transform_seen: Arc::clone(&transform_seen),
             fold_boundary: Arc::clone(&fold_boundary),
+            reply_pages: Arc::default(),
         },
     );
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -2372,5 +2491,263 @@ async fn a_hook_cut_reaches_magic_context_as_kept_mids_and_folded_through() {
     assert!(
         !String::from_utf8_lossy(&sent).contains(&boundary_text),
         "the boundary must never reach the provider"
+    );
+}
+
+/// A two-message turn whose second message is about 800 KiB of text, so the transform's
+/// reply (which carries that message back) is well past the size Magic Context pages.
+/// The text mixes one-, two-, three- and four-byte characters so that page cuts land
+/// next to multi-byte characters and have to move back to a boundary.
+fn cc_request_body_large(project_root: &str, marker: &str) -> Vec<u8> {
+    let mut large = String::with_capacity(820 * 1024);
+    let mut line = 0;
+    while large.len() < 800 * 1024 {
+        large.push_str(&format!("{marker} line {line}: xxxxxxxx é 日本語 🦀\n"));
+        line += 1;
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "model": "claude-haiku-4-5",
+        "tools": [],
+        "system": [
+            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
+        ],
+        "messages": [
+            { "role": "user", "content": format!("first-{marker}") },
+            { "role": "user", "content": large }
+        ],
+        "stream": true
+    }))
+    .unwrap()
+}
+
+/// A running gateway whose transform's reply paging the test controls.
+struct PagingRig {
+    daemon: RealDaemon,
+    upstream_record: Arc<Mutex<Option<Vec<u8>>>>,
+    reply_pages: Arc<MockReplyPages>,
+    consumer: TcpStream,
+    route: common::Route,
+    /// The gateway's HTTP listener.
+    bound: String,
+}
+
+/// Starts a daemon, the gateway and a mock transform whose reply paging the test
+/// controls, and returns them once the gateway's pipeline is installed.
+async fn start_paging_rig(label: &str) -> PagingRig {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let reply_pages: Arc<MockReplyPages> = Arc::default();
+    spawn_mock_transform_handler(
+        &daemon.connection_file,
+        MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            usage_seen: Arc::new(Mutex::new(Vec::new())),
+            reduce_seen: Arc::new(Mutex::new(Vec::new())),
+            transform_seen: Arc::new(Mutex::new(Vec::new())),
+            fold_boundary: Arc::new(Mutex::new((None, Vec::new()))),
+            reply_pages: Arc::clone(&reply_pages),
+        },
+    );
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, &daemon.rig, label, 1).await;
+    let bound = wait_installed(&mut consumer, route).await;
+    PagingRig {
+        daemon,
+        upstream_record,
+        reply_pages,
+        consumer,
+        route,
+        bound,
+    }
+}
+
+/// Drive `body` on `session` until the provider receives the transformed array, with
+/// the reply sent whole. The transform's route opens lazily, so the first turns of a
+/// fresh gateway can be refused before it exists.
+async fn drive_until_transformed(
+    bound: &str,
+    session: &str,
+    body: &[u8],
+    upstream_record: &Arc<Mutex<Option<Vec<u8>>>>,
+) -> Vec<u8> {
+    for _ in 0..40 {
+        *upstream_record.lock().unwrap() = None;
+        let _ = drive_cc_request(bound, session, body).await;
+        if let Some(got) = upstream_record.lock().unwrap().clone() {
+            let value: serde_json::Value = serde_json::from_slice(&got).unwrap();
+            if value["messages"][0]["content"][0]["text"] == "SUMMARY" {
+                return got;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the transformed array never reached the provider");
+}
+
+/// A transform reply too large for one frame reaches the provider exactly as the same
+/// reply sent whole does: the gateway asks for pages, pulls every one on its route, and
+/// applies the joined reply.
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn a_paged_transform_reply_reaches_the_provider_byte_identical_to_a_whole_one() {
+    let PagingRig {
+        daemon,
+        upstream_record,
+        reply_pages,
+        mut consumer,
+        route,
+        bound,
+    } = start_paging_rig("reply-pages").await;
+    let root = daemon.rig.to_str().unwrap().to_string();
+    let body = cc_request_body_large(&root, "paged");
+
+    // The reference: the same turn, with every reply sent whole.
+    let whole = drive_until_transformed(&bound, "pages-whole", &body, &upstream_record).await;
+    assert!(
+        reply_pages.state.lock().unwrap().paged_replies.is_empty(),
+        "the reference turn was paged, so it is not a reference"
+    );
+
+    let before = proxy_status(&mut consumer, route, 1000).await;
+
+    // The same turn on a session of its own, with large replies paged.
+    reply_pages.enabled.store(true, Ordering::SeqCst);
+    *upstream_record.lock().unwrap() = None;
+    let response = drive_cc_request(&bound, "pages-paged", &body).await;
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "the paged turn was not served: {}",
+        response.lines().next().unwrap_or("")
+    );
+    let paged = upstream_record
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the paged turn never reached the provider");
+
+    {
+        let state = reply_pages.state.lock().unwrap();
+        assert_eq!(
+            state.paged_replies.len(),
+            1,
+            "the transform reply was not sent as pages; was the request opted in?"
+        );
+        let (reply_bytes, pages) = state.paged_replies[0];
+        assert!(
+            reply_bytes > MOCK_PAGE_FRAME_TARGET,
+            "the paged reply is only {reply_bytes} bytes"
+        );
+        assert_eq!(
+            state.pages_served,
+            pages - 1,
+            "every page after the first must be fetched once"
+        );
+    }
+    assert!(
+        paged == whole,
+        "the provider received different bytes from a paged reply ({} bytes) than from \
+         the same reply sent whole ({} bytes)",
+        paged.len(),
+        whole.len()
+    );
+
+    let status = proxy_status(&mut consumer, route, 1001).await;
+    let counter = |status: &serde_json::Value, name: &str| {
+        status["transform"][name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("proxy.status must publish transform.{name}"))
+    };
+    assert_eq!(
+        counter(&status, "rewritten"),
+        counter(&before, "rewritten") + 1,
+        "{}",
+        status["transform"]
+    );
+    assert_eq!(
+        counter(&status, "unavailable"),
+        counter(&before, "unavailable"),
+        "{}",
+        status["transform"]
+    );
+    assert_eq!(
+        status["attach_epoch_check"]["status"], "ok",
+        "the mock's epochs must match this build's attach pins: {}",
+        status["attach_epoch_check"]
+    );
+}
+
+/// A page that does not hash back to the reply it belongs to refuses the turn: the
+/// harness gets a 503 and the provider receives nothing, neither the corrupt reply nor
+/// the harness's own array.
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn a_corrupt_transform_reply_page_refuses_the_turn() {
+    let PagingRig {
+        daemon,
+        upstream_record,
+        reply_pages,
+        mut consumer,
+        route,
+        bound,
+    } = start_paging_rig("reply-pages-corrupt").await;
+    let root = daemon.rig.to_str().unwrap().to_string();
+    let body = cc_request_body_large(&root, "corrupt");
+
+    // A healthy turn first, so the refusal below cannot be the route not existing yet.
+    let _ = drive_until_transformed(&bound, "pages-healthy", &body, &upstream_record).await;
+    let before = proxy_status(&mut consumer, route, 1000).await;
+
+    reply_pages.enabled.store(true, Ordering::SeqCst);
+    reply_pages.corrupt.store(true, Ordering::SeqCst);
+    *upstream_record.lock().unwrap() = None;
+    let refused = drive_cc_request(&bound, "pages-corrupt", &body).await;
+    let refused = String::from_utf8_lossy(&refused);
+    assert!(
+        refused.starts_with("HTTP/1.1 503"),
+        "a corrupt reply page must refuse the turn: {}",
+        refused.lines().next().unwrap_or("")
+    );
+    assert!(
+        upstream_record.lock().unwrap().is_none(),
+        "the provider received a request although the transform reply was corrupt"
+    );
+    assert_eq!(
+        reply_pages.state.lock().unwrap().paged_replies.len(),
+        1,
+        "the corrupt turn's reply was not sent as pages"
+    );
+
+    let status = proxy_status(&mut consumer, route, 1001).await;
+    let counter = |status: &serde_json::Value, name: &str| {
+        status["transform"][name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("proxy.status must publish transform.{name}"))
+    };
+    assert_eq!(
+        counter(&status, "unavailable"),
+        counter(&before, "unavailable") + 1,
+        "{}",
+        status["transform"]
+    );
+    assert_eq!(
+        counter(&status, "refusals"),
+        counter(&before, "refusals") + 1,
+        "{}",
+        status["transform"]
+    );
+    let reason = status["transform"]["last_unavailable_reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        reason.contains("transform reply pages") && reason.contains("digest"),
+        "the refusal must be the reply failing its digest: {reason}"
+    );
+    assert_eq!(
+        status["attach_epoch_check"]["status"], "ok",
+        "the mock's epochs must match this build's attach pins: {}",
+        status["attach_epoch_check"]
     );
 }

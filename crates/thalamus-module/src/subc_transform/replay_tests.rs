@@ -354,6 +354,7 @@ fn replay_real_captures_emit_module_reqs_and_verify_u0_determinism() {
         let request = TransformRequest {
             mid_turn: false,
             kind: "transform",
+            accept_reply_pages: true,
             v: 2,
             serializer_profile: SERIALIZER_PROFILE,
             session_id: &resolved.conversation_key,
