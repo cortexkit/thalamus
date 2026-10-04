@@ -8,9 +8,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-/// Idle lineages are forgotten after the same 30-minute horizon used by the other
-/// process-local conversation maps.
-pub const LINEAGE_COHORT_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
+/// Idle lineages are forgotten after 2 hours.
+///
+/// The last clean completion recorded here is what Magic Context reads to decide
+/// that a session's provider cache has expired, and the fold it runs then costs
+/// nothing because the cache is already cold. The gateway's cache markers live an
+/// hour, so the record has to outlast the longest cache TTL: forgetting it sooner
+/// would make every long idle gap look like a first request and skip that fold.
+pub const LINEAGE_COHORT_IDLE_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 
 /// An abandoned active entry is reaped after 30 minutes so a leaked request cannot
 /// suppress freshness forever. Response bodies have no hard lifetime bound, so a
@@ -269,6 +274,18 @@ mod tests {
         let before_reap = LINEAGE_COHORT_REAP_TTL_MS - 1;
         assert_eq!(cohort.sweep(before_reap), (0, 0));
         assert_eq!(cohort.len(), 1);
+    }
+
+    #[test]
+    fn clean_completion_survives_an_idle_gap_longer_than_the_one_hour_cache() {
+        let cohort = LineageCohort::new();
+        cohort.begin("long-idle", 1, 0);
+        cohort.finish("long-idle", 1, true, 1_000);
+        let after_61_minutes = 1_000 + 61 * 60 * 1000;
+        assert_eq!(cohort.sweep(after_61_minutes), (0, 0));
+        let next = cohort.begin("long-idle", 2, after_61_minutes);
+        assert!(next.idle_at_begin);
+        assert_eq!(next.prev_clean_completed_at_ms, Some(1_000));
     }
 
     #[test]
