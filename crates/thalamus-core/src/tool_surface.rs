@@ -107,7 +107,18 @@ fn canonical_ctx_reduce_schema(schema: &Value) -> bool {
     let Some(drop_schema) = properties.get("drop").and_then(Value::as_object) else {
         return false;
     };
-    drop_schema.len() == 1 && drop_schema.get("type").and_then(Value::as_str) == Some("string")
+    if drop_schema.get("type").and_then(Value::as_str) != Some("string") {
+        return false;
+    }
+    // `drop` may carry a string `description` and nothing else. Magic Context documents
+    // the tag syntax there, and a description changes what the model reads, never what
+    // the schema accepts. Every other key could constrain or widen the argument, so it
+    // stays refused.
+    drop_schema.iter().all(|(key, value)| match key.as_str() {
+        "type" => true,
+        "description" => value.is_string(),
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -348,6 +359,52 @@ mod tests {
                 authorized_ctx_reduce_tool(&json!({"tools": [tool]})),
                 None,
                 "authorized a non-canonical schema: {schema}"
+            );
+        }
+    }
+
+    /// The definition Magic Context's bridge has advertised since 2026-09-25 (exchange
+    /// 13645 onwards): `drop` documents the tag syntax in a description. Refusing it
+    /// switched reduction off on every Claude Code session.
+    #[test]
+    fn the_documented_drop_schema_the_bridge_advertises_authorizes() {
+        let mut tool = canonical_tool();
+        tool["input_schema"] = json!({
+            "type": "object",
+            "properties": {"drop": {
+                "description": "Tag IDs to drop: \"3-5\", \"1,2,9\", \"1-5,8,12-15\".",
+                "type": "string"
+            }},
+            "required": ["drop"],
+            "additionalProperties": false
+        });
+        assert_eq!(
+            classify_ctx_reduce_tool(&json!({"tools": [tool]})),
+            ReduceToolSurface::Authorized(CTX_REDUCE_TOOL_NAME)
+        );
+    }
+
+    /// A description is the only key `drop` may add, and it has to be text. Anything that
+    /// constrains or widens the argument, or a description that isn't a string, still
+    /// fails closed.
+    #[test]
+    fn drop_accepts_only_a_string_description_beside_its_type() {
+        let refused = [
+            json!({"type": "string", "description": 7}),
+            json!({"type": "string", "description": null}),
+            json!({"type": "string", "description": "tags", "pattern": "^[0-9]+$"}),
+            json!({"type": "string", "description": "tags", "enum": ["1"]}),
+            json!({"type": "string", "title": "Drop"}),
+            json!({"description": "tags"}),
+            json!({"type": "integer", "description": "tags"}),
+        ];
+        for drop in refused {
+            let mut tool = canonical_tool();
+            tool["input_schema"]["properties"]["drop"] = drop.clone();
+            assert_eq!(
+                classify_ctx_reduce_tool(&json!({"tools": [tool]})),
+                ReduceToolSurface::Unauthorized,
+                "authorized a drop schema it must refuse: {drop}"
             );
         }
     }
