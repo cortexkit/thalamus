@@ -166,6 +166,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/pin_reachability.py
 
+      # A dependency taken by path from a sibling checkout builds from whatever that
+      # checkout holds, so a new release there leaves this Cargo.lock stale and every
+      # --locked gate fails until someone refreshes it. The fleet rule is crates.io for
+      # published crates and a full-commit git pin for the rest. The probe asks Cargo
+      # which packages it took from a path and refuses any outside this repository,
+      # after first proving it refuses a planted one.
+      - name: No path dependency outside the repository
+        if: ${{ !cancelled() }}
+        run: python3 probes/no_external_path_deps.py
+
       # A slot written once and read forever turns a temporary failure into a permanent
       # one, but only when it holds a verdict about whether something works. The probe
       # sorts every such slot into verdict, diagnostic and publication shapes and fails
