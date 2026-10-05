@@ -862,12 +862,29 @@ async fn forward(
                 }
             } else if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
-                // A refused definition is correct but otherwise silent: the tool is
-                // advertised to the model, reduction never arms, and nothing surfaces.
-                // Counting it separates "the harness is not offering the tool" from
-                // "the harness and this build disagree about its shape".
-                if matches!(reduce_surface, ReduceToolSurface::Unauthorized) {
-                    state.reduce_stats.record_tool_unauthorized();
+                if state.reduce_stats.record_tool_surface(reduce_surface) {
+                    // Inspect every matching declaration, including duplicates, but never
+                    // log schema values: descriptions may contain private context.
+                    let schema_keys: Vec<_> = body_json["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|tool| {
+                            tool["name"].as_str() == Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+                        })
+                        .map(|tool| {
+                            let schema = &tool["input_schema"];
+                            let keys = |value: &serde_json::Value| -> Vec<String> {
+                                value
+                                    .as_object()
+                                    .map(|obj| obj.keys().cloned().collect())
+                                    .unwrap_or_default()
+                            };
+                            (keys(schema), keys(&schema["properties"]["drop"]))
+                        })
+                        .collect();
+                    tracing::warn!(target: "thalamus.reduce", ?schema_keys,
+                        "reduce tool refused: schema top-level and drop keys; context reduction is off");
                 }
                 let request_reduce_tool_name = match reduce_surface {
                     ReduceToolSurface::Authorized(name) => Some(name),
@@ -4428,6 +4445,11 @@ data: {"type":"message_stop"}
             0,
             "no pass may report itself watched when the declaration was refused"
         );
+
+        // A refused declaration also raises the health signal. Recovery on a later
+        // canonical declaration is covered by the reduce_intercept unit tests: this
+        // test's upstream accepts a single connection.
+        assert!(stats.snapshot().tool_refused_now);
 
         proxy_task.abort();
         let _ = proxy_task.await;

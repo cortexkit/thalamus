@@ -23,7 +23,7 @@
 
 use serde::Deserialize;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
 
@@ -94,6 +94,8 @@ pub struct ReduceStats {
     enqueue_failed: AtomicU64,
     resolved: AtomicU64,
     tool_unauthorized: AtomicU64,
+    // Cleared by the next authorized declaration; tool-less requests carry no verdict.
+    last_tool_refused: AtomicBool,
 }
 
 /// A point-in-time `proxy.status` view of [`ReduceStats`].
@@ -137,6 +139,8 @@ pub struct ReduceStatsSnapshot {
     /// value here means the two sides disagree about the tool's shape, which is
     /// indistinguishable from the tool simply being absent without this counter.
     pub tool_unauthorized: u64,
+    /// Whether the latest request carrying the authorized tool name was refused.
+    pub tool_refused_now: bool,
 }
 
 impl ReduceStats {
@@ -194,8 +198,23 @@ impl ReduceStats {
         self.resolved.fetch_add(count as u64, Ordering::Relaxed);
     }
 
-    pub fn record_tool_unauthorized(&self) {
+    /// Returns true only on entry into the refused state, for transition-only logging.
+    pub fn record_tool_unauthorized(&self) -> bool {
         self.tool_unauthorized.fetch_add(1, Ordering::Relaxed);
+        !self.last_tool_refused.swap(true, Ordering::Relaxed)
+    }
+
+    /// Tool-less requests cannot establish whether the advertised schema has recovered.
+    pub fn record_tool_surface(&self, surface: crate::tool_surface::ReduceToolSurface) -> bool {
+        use crate::tool_surface::ReduceToolSurface;
+        match surface {
+            ReduceToolSurface::Unauthorized => self.record_tool_unauthorized(),
+            ReduceToolSurface::Authorized(_) => {
+                self.last_tool_refused.store(false, Ordering::Relaxed);
+                false
+            }
+            ReduceToolSurface::Absent => false,
+        }
     }
 
     pub fn record_armed(&self) {
@@ -215,6 +234,7 @@ impl ReduceStats {
             enqueue_failed: self.enqueue_failed.load(Ordering::Relaxed),
             resolved: self.resolved.load(Ordering::Relaxed),
             tool_unauthorized: self.tool_unauthorized.load(Ordering::Relaxed),
+            tool_refused_now: self.last_tool_refused.load(Ordering::Relaxed),
         }
     }
 }
@@ -430,6 +450,33 @@ pub fn parse_reduce_calls(sse: &str, expected_tool_name: &str) -> Result<Vec<Red
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_verdict_refusal_and_authorization_track_transitions() {
+        use crate::tool_surface::{ReduceToolSurface, CTX_REDUCE_TOOL_NAME};
+        let stats = ReduceStats::default();
+        assert!(!stats.snapshot().tool_refused_now);
+        assert!(stats.record_tool_surface(ReduceToolSurface::Unauthorized));
+        assert!(stats.snapshot().tool_refused_now);
+        assert!(!stats.record_tool_surface(ReduceToolSurface::Unauthorized));
+        assert_eq!(stats.snapshot().tool_unauthorized, 2);
+        assert!(!stats.record_tool_surface(ReduceToolSurface::Authorized(CTX_REDUCE_TOOL_NAME)));
+        assert!(!stats.snapshot().tool_refused_now);
+        assert!(stats.record_tool_surface(ReduceToolSurface::Unauthorized));
+        assert_eq!(stats.snapshot().tool_unauthorized, 3);
+    }
+
+    #[test]
+    fn tool_verdict_absent_preserves_latest_refusal() {
+        use crate::tool_surface::ReduceToolSurface;
+        let stats = ReduceStats::default();
+        assert!(!stats.record_tool_surface(ReduceToolSurface::Absent));
+        assert!(!stats.snapshot().tool_refused_now);
+        stats.record_tool_surface(ReduceToolSurface::Unauthorized);
+        assert!(!stats.record_tool_surface(ReduceToolSurface::Absent));
+        assert!(stats.snapshot().tool_refused_now);
+        assert_eq!(stats.snapshot().tool_unauthorized, 1);
+    }
 
     #[test]
     fn enqueue_stats_distinguish_durable_duplicates_from_noops() {
