@@ -52,7 +52,7 @@ impl CaptureInner {
     /// The error is deliberately not propagated: a capture failure must never affect
     /// the request being served. The count is what makes it observable anyway.
     fn write(&self, path: &Path, bytes: &[u8]) {
-        if std::fs::write(path, bytes).is_err() {
+        if crate::private_fs::write_private(path, bytes).is_err() {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -98,7 +98,7 @@ impl CaptureSink {
     /// restart mid-incident must not erase the evidence.
     pub fn to_dir(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        if std::fs::create_dir_all(&dir).is_err() {
+        if crate::private_fs::create_private_dir_all(&dir).is_err() {
             return Self::disabled();
         }
         let Some(start) = next_id_after_existing(&dir) else {
@@ -420,6 +420,22 @@ mod tests {
 
         assert_eq!(std::fs::read(dir.join("000-req-body")).unwrap(), b"body");
         assert_eq!(std::fs::read(dir.join("000-resp-body")).unwrap(), b"sse");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(dir.join("000-req-body"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         let meta = std::fs::read_to_string(dir.join("000-req-meta.json")).unwrap();
         assert!(meta.contains("/v1/messages?beta=true"));
         let _ = std::fs::remove_dir_all(&dir);
