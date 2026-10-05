@@ -35,6 +35,7 @@
 //! (thalamus-core::failure).
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     ffi::OsString,
     fmt,
@@ -81,7 +82,7 @@ use subc_protocol::{
         ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
     },
     session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
-    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Principal, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -618,6 +619,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         ingress_allocator: Arc::clone(&ingress_allocator),
         command_id_counter: AtomicU64::new(0),
         command_store: Mutex::new(None),
+        management: Mutex::new(ManagementCallers::default()),
     });
 
     let stream = connect_to_subc(&config.connection_file_path).await?;
@@ -729,6 +731,43 @@ impl ValueLeg {
     }
 }
 
+#[derive(Default)]
+struct ManagementCallers {
+    // The u16 channel key bounds this map to 65,536 entries even if GOODBYE is lost.
+    routes: BTreeMap<u16, String>,
+    requests: u64,
+    callers: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+fn principal_label(principal: Option<&Principal>) -> String {
+    match principal {
+        Some(Principal::Reserved { module_id }) => format!("reserved:{module_id}"),
+        Some(Principal::Direct) => "direct".into(),
+        Some(Principal::Unverified) => "unverified".into(),
+        None => "unattested".into(),
+    }
+}
+
+impl ManagementCallers {
+    fn record(&mut self, channel: u16, method: Option<&str>) {
+        // Count even undecodable requests, which cannot be classified by operation.
+        self.requests += 1;
+        if let Some(method) = method {
+            let label = self
+                .routes
+                .get(&channel)
+                .map(String::as_str)
+                .unwrap_or("unbound");
+            *self
+                .callers
+                .entry(method.into())
+                .or_default()
+                .entry(label.into())
+                .or_default() += 1;
+        }
+    }
+}
+
 struct StatusView {
     listen: String,
     bound_addr: String,
@@ -813,6 +852,7 @@ struct StatusView {
     ingress_allocator: Arc<IngressAllocator>,
     command_id_counter: AtomicU64,
     command_store: Mutex<Option<Arc<DeferredCommandStore>>>,
+    management: Mutex<ManagementCallers>,
 }
 
 impl StatusView {
@@ -982,7 +1022,10 @@ impl StatusView {
                     "observed_at_ms": observed_at_ms,
                 })
             });
+        let management = self.management.lock().unwrap();
         json!({
+            "management_requests": management.requests,
+            "management_callers": management.callers,
             "listen": self.listen,
             "bound_addr": self.bound_addr,
             "capture_dir": self.capture_dir,
@@ -1856,12 +1899,31 @@ async fn handle_frame(
             Ok(true)
         }
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
-        FrameType::Goodbye => Ok(true), // route goodbye: no per-route state to tear down.
+        FrameType::Goodbye => {
+            status
+                .management
+                .lock()
+                .unwrap()
+                .routes
+                .remove(&frame.header.channel);
+            Ok(true)
+        }
         FrameType::Request if frame.header.channel == 0 => {
             handle_control_request(frame, writer, status).await?;
             Ok(true)
         }
         FrameType::Request => {
+            // Attribute before spawning so a later rebind or GOODBYE cannot relabel it.
+            let body = serde_json::from_slice::<serde_json::Value>(&frame.body).ok();
+            let method = body
+                .as_ref()
+                .and_then(|body| body.get("method"))
+                .and_then(serde_json::Value::as_str);
+            status
+                .management
+                .lock()
+                .unwrap()
+                .record(frame.header.channel, method);
             let writer = writer.clone();
             let status = Arc::clone(status);
             tokio::spawn(async move {
@@ -1905,7 +1967,17 @@ async fn handle_control_request(
         }
     };
     let body = match request {
-        ModuleControlRequest::RouteBind { .. } => {
+        ModuleControlRequest::RouteBind {
+            route_channel,
+            principal,
+            ..
+        } => {
+            status
+                .management
+                .lock()
+                .unwrap()
+                .routes
+                .insert(route_channel, principal_label(principal.as_ref()));
             // The proxy status surface is machine-global: accept every bind.
             serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
                 .map_err(ModuleError::Json)?
@@ -2499,7 +2571,111 @@ mod tests {
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
             command_id_counter: AtomicU64::new(0),
             command_store: Mutex::new(None),
+            management: Mutex::new(ManagementCallers::default()),
         }
+    }
+
+    #[test]
+    fn management_principal_labels() {
+        assert_eq!(
+            principal_label(Some(&Principal::Reserved {
+                module_id: "magic-context".into()
+            })),
+            "reserved:magic-context"
+        );
+        assert_eq!(
+            principal_label(Some(&Principal::Reserved {
+                module_id: "prefrontal".into()
+            })),
+            "reserved:prefrontal"
+        );
+        assert_eq!(principal_label(Some(&Principal::Direct)), "direct");
+        assert_eq!(principal_label(Some(&Principal::Unverified)), "unverified");
+        assert_eq!(principal_label(None), "unattested");
+    }
+
+    async fn management_frame(
+        status: &Arc<StatusView>,
+        channel: u16,
+        body: serde_json::Value,
+    ) -> Frame {
+        let (writer, mut replies) = mpsc::channel(4);
+        let frame = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            control_flags(),
+            channel,
+            17,
+            123,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        assert!(handle_frame(frame, &writer, status).await.unwrap());
+        replies.recv().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn management_counts_bound_unbound_and_unknown_operations() {
+        let status = Arc::new(status_with_storage(None));
+        for (channel, principal) in [
+            (3, json!({"kind": "reserved", "module_id": "magic-context"})),
+            (4, json!({"kind": "direct"})),
+        ] {
+            let reply = management_frame(&status, 0, json!({
+                "op": "route.bind", "route_channel": channel, "epoch": 17,
+                "target": {"kind": "management_surface", "module_id": "thalamus"},
+                "identity": {"project_root": "/tmp/project", "harness": "spoofed", "session": "test"},
+                "principal": principal
+            })).await;
+            assert_eq!(reply.header.ty, FrameType::Response);
+        }
+        for channel in [3, 3, 4, 5] {
+            management_frame(&status, channel, json!({"method": "proxy.status"})).await;
+        }
+        management_frame(&status, 4, json!({"method": "future.op"})).await;
+        let snapshot = status.snapshot();
+        assert_eq!(
+            snapshot["management_callers"],
+            json!({
+                "proxy.status": {"reserved:magic-context": 2, "direct": 1, "unbound": 1},
+                "future.op": {"direct": 1}
+            })
+        );
+        let sum: u64 = snapshot["management_callers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|counts| counts.as_object().unwrap().values())
+            .map(|count| count.as_u64().unwrap())
+            .sum();
+        assert_eq!(snapshot["management_requests"], sum);
+        assert_eq!(sum, 5);
+        let (writer, _) = mpsc::channel(4);
+        let goodbye = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Goodbye,
+            control_flags(),
+            3,
+            17,
+            124,
+            vec![],
+        )
+        .unwrap();
+        assert!(handle_frame(goodbye, &writer, &status).await.unwrap());
+        management_frame(&status, 3, json!({"method": "proxy.status"})).await;
+        assert_eq!(
+            status.snapshot()["management_callers"]["proxy.status"]["unbound"],
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn management_denominator_includes_unclassifiable_requests() {
+        let status = Arc::new(status_with_storage(None));
+        let reply = management_frame(&status, 7, json!({"params": {}})).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        assert_eq!(status.snapshot()["management_requests"], 1);
+        assert_eq!(status.snapshot()["management_callers"], json!({}));
     }
 
     async fn control_reply(body: Vec<u8>) -> Frame {
