@@ -42,6 +42,7 @@ pub mod message_array;
 pub mod mid;
 pub mod outbound;
 pub mod pipeline;
+pub mod private_fs;
 pub mod proxy;
 pub mod reduce_intercept;
 pub mod response_observation;

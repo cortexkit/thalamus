@@ -157,10 +157,10 @@ impl FailureSink {
 /// never a partial one.
 fn write_atomic(path: &Path, bytes: &[u8]) -> bool {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::private_fs::create_private_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, bytes).is_err() {
+    if crate::private_fs::write_private(&tmp, bytes).is_err() {
         return false;
     }
     std::fs::rename(&tmp, path).is_ok()
@@ -197,6 +197,22 @@ mod tests {
             Some("upstream connect refused")
         );
         assert!(reopened.state().last_failure_at_ms.is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 

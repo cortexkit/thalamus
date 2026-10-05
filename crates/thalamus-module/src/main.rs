@@ -451,6 +451,15 @@ fn stop_data_plane_tasks(
 }
 
 async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
+    // Restrict existing gateway-owned data directories before opening any sinks.
+    let _ = thalamus_core::private_fs::create_private_dir_all(&config.state_dir);
+    let _ = thalamus_core::private_fs::create_private_dir_all(config.state_dir.join("decisions"));
+    if let Some(dir) = &config.capture_dir {
+        let _ = thalamus_core::private_fs::create_private_dir_all(dir);
+    }
+    if let Some(parent) = config.failure_state_path().parent() {
+        let _ = thalamus_core::private_fs::create_private_dir_all(parent);
+    }
     // The inherited pipe can be read only once. Use the process-wide cached
     // accessor shared with the SDK, before any connection can consume the nonce.
     let launch_nonce =

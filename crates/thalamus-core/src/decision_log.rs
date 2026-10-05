@@ -135,7 +135,7 @@ impl DecisionLog {
     /// (diagnostics must never crash the proxy).
     pub fn to_dir(dir: impl Into<PathBuf>, launch_id: &str) -> Self {
         let dir = dir.into();
-        if std::fs::create_dir_all(&dir).is_err() {
+        if crate::private_fs::create_private_dir_all(&dir).is_err() {
             return Self::disabled();
         }
         let path = dir.join(format!("decisions-{launch_id}.jsonl"));
@@ -226,13 +226,28 @@ impl DecisionLog {
     }
 }
 
+fn private_log_open(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    }
+}
+
 /// Drain rows to the append file, rotating at the size cap (one prior segment kept).
 fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>, failures: Arc<AtomicU64>) {
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let mut file = match private_log_open(&path) {
         Ok(f) => f,
         Err(_) => {
             // The file could not be opened at all, so every row this launch produces is
@@ -254,11 +269,7 @@ fn writer_loop(path: PathBuf, rx: mpsc::Receiver<DecisionRow>, failures: Arc<Ato
             // Rotate: current -> .1 (overwriting an older .1), then reopen fresh.
             let rotated = path.with_extension("jsonl.1");
             let _ = std::fs::rename(&path, &rotated);
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            match private_log_open(&path) {
                 Ok(f) => {
                     file = f;
                     written = 0;
@@ -413,6 +424,18 @@ mod tests {
         let content = std::fs::read_to_string(&path).expect("log file exists");
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 5, "one JSONL row per record");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         for line in lines {
             let v: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
             assert!(v.get("outcome").is_some());
