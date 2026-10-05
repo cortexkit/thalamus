@@ -856,7 +856,7 @@ impl StatusView {
         // class token FIRST so fleet tooling keys on it without parsing prose.
         if self.transform_configured {
             match self.value_leg.lock().ok().and_then(|g| *g) {
-                Some(ValueLeg::Installed) => return (HealthStatus::Ok, None),
+                Some(ValueLeg::Installed) => {}
                 Some(off) => {
                     let detail = self
                         .value_leg_detail
@@ -884,7 +884,22 @@ impl StatusView {
                         .unwrap_or_else(|| "state store unhealthy".into()),
                 ),
             ),
-            _ => (HealthStatus::Ok, None),
+            _ => {
+                let reduce = self.reduce_stats.snapshot();
+                if self.transform_configured
+                    && self.value_leg.lock().ok().and_then(|g| *g) == Some(ValueLeg::Installed)
+                    && reduce.tool_refused_now
+                {
+                    return (
+                        HealthStatus::Degraded,
+                        Some(format!(
+                            "reduce tool refused: the advertised ctx_reduce schema doesn't match the pinned shape; context reduction is off ({} refused turns)",
+                            reduce.tool_unauthorized
+                        )),
+                    );
+                }
+                (HealthStatus::Ok, None)
+            }
         }
     }
 
@@ -1086,6 +1101,7 @@ impl StatusView {
                 "enqueue_failed": reduce.enqueue_failed,
                 "resolved": reduce.resolved,
                 "tool_unauthorized": reduce.tool_unauthorized,
+                "tool_refused_now": reduce.tool_refused_now,
             },
         })
     }
@@ -2888,6 +2904,48 @@ mod tests {
                 "class token first, got {d:?}"
             );
         }
+    }
+
+    #[test]
+    fn health_degraded_when_reduce_tool_refused_and_recovers() {
+        use thalamus_core::tool_surface::{ReduceToolSurface, CTX_REDUCE_TOOL_NAME};
+        let mut s = status_with_storage(Some(boot(true, None)));
+        s.transform_configured = true;
+        s.set_value_leg(ValueLeg::Installed, None);
+        s.reduce_stats.record_tool_unauthorized();
+        let (status, detail) = s.health();
+        assert_eq!(status, HealthStatus::Degraded);
+        let detail = detail.unwrap();
+        assert!(detail.starts_with("reduce tool refused:"));
+        assert!(detail.contains("1 refused turns"));
+        assert_eq!(s.snapshot()["ctx_reduce"]["tool_refused_now"], true);
+        s.reduce_stats
+            .record_tool_surface(ReduceToolSurface::Authorized(CTX_REDUCE_TOOL_NAME));
+        assert_eq!(s.health(), (HealthStatus::Ok, None));
+        assert_eq!(s.snapshot()["ctx_reduce"]["tool_refused_now"], false);
+    }
+
+    #[test]
+    fn health_value_leg_off_wins_over_reduce_refusal() {
+        let mut s = status_with_storage(Some(boot(true, None)));
+        s.transform_configured = true;
+        s.set_value_leg(ValueLeg::ConsumerConnectFailed, None);
+        s.reduce_stats.record_tool_unauthorized();
+        let (status, detail) = s.health();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert!(detail.unwrap().starts_with("value leg off:"));
+    }
+
+    #[test]
+    fn health_store_down_wins_over_reduce_refusal() {
+        let mut s = status_with_storage(Some(boot(false, Some("lease contended"))));
+        s.transform_configured = true;
+        s.set_value_leg(ValueLeg::Installed, None);
+        s.reduce_stats.record_tool_unauthorized();
+        assert_eq!(
+            s.health(),
+            (HealthStatus::Degraded, Some("lease contended".into()))
+        );
     }
 
     #[test]

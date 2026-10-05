@@ -1135,12 +1135,29 @@ async fn forward(
             // behind would misdescribe a later `/clear` as a compaction.
             if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
-                // A refused definition is correct but otherwise silent: the tool is
-                // advertised to the model, reduction never arms, and nothing surfaces.
-                // Counting it separates "the harness is not offering the tool" from
-                // "the harness and this build disagree about its shape".
-                if matches!(reduce_surface, ReduceToolSurface::Unauthorized) {
-                    state.reduce_stats.record_tool_unauthorized();
+                if state.reduce_stats.record_tool_surface(reduce_surface) {
+                    // Inspect every matching declaration, including duplicates, but never
+                    // log schema values: descriptions may contain private context.
+                    let schema_keys: Vec<_> = body_json["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|tool| {
+                            tool["name"].as_str() == Some(crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+                        })
+                        .map(|tool| {
+                            let schema = &tool["input_schema"];
+                            let keys = |value: &serde_json::Value| -> Vec<String> {
+                                value
+                                    .as_object()
+                                    .map(|obj| obj.keys().cloned().collect())
+                                    .unwrap_or_default()
+                            };
+                            (keys(schema), keys(&schema["properties"]["drop"]))
+                        })
+                        .collect();
+                    tracing::warn!(target: "thalamus.reduce", ?schema_keys,
+                        "reduce tool refused: schema top-level and drop keys; context reduction is off");
                 }
                 let request_reduce_tool_name = match reduce_surface {
                     ReduceToolSurface::Authorized(name) => Some(name),
@@ -4812,7 +4829,7 @@ data: {"type":"message_stop"}
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (upstream_port, upstream_task, _requests) =
-            mock_upstream(false, move |req: Request<Full<Bytes>>| async move {
+            mock_upstream(true, move |req: Request<Full<Bytes>>| async move {
                 let _ = req.into_body().collect().await;
                 Ok::<_, Infallible>(
                     Response::builder()
@@ -4936,8 +4953,34 @@ data: {"type":"message_stop"}
             "no pass may report itself watched when the declaration was refused"
         );
 
+        assert!(stats.snapshot().tool_refused_now);
+
+        // A tool-less turn gives no evidence of recovery; the canonical declaration does.
+        let mut canonical: serde_json::Value = serde_json::from_slice(drifted).unwrap();
+        canonical["tools"][0]["input_schema"]["additionalProperties"] = false.into();
+        let mut absent = canonical.clone();
+        absent.as_object_mut().unwrap().remove("tools");
+        for (body, expected_refused) in [(absent, true), (canonical, false)] {
+            let body = serde_json::to_vec(&body).unwrap();
+            let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let request = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+                 X-Claude-Code-Session-Id: sess-drift\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.write_all(&body).await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(stats.snapshot().tool_refused_now, expected_refused);
+            assert_eq!(stats.snapshot().tool_unauthorized, 1);
+        }
+
         proxy_task.abort();
         let _ = proxy_task.await;
+        upstream_task.abort();
         let _ = upstream_task.await;
         let _ = fs::remove_dir_all(failure_dir);
     }
