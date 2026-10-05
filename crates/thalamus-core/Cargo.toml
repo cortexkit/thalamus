@@ -6,6 +6,7 @@ publish = false
 description = "Byte-honest local gateway spine (capture + forward + SSE tee) plus pure session-mapping / failure-state logic for the thalamus subc module: conversation-context and prompt-cache management on the provider wire. Wire-agnostic: no subc dependency."
 
 [dependencies]
+tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true }
