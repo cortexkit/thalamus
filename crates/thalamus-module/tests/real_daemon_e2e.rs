@@ -445,6 +445,13 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     std::fs::create_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-e2e", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
+    // This key-authenticated client presents no consumer identity to the daemon.
+    assert!(
+        status["management_callers"]["proxy.status"]["direct"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "proxy.status must count the direct caller: {status}"
+    );
     let bound_addr = status["bound_addr"]
         .as_str()
         .expect("proxy.status must report the bound listener address")
