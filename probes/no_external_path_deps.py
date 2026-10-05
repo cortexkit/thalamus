@@ -34,8 +34,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def external_path_packages(workspace: Path) -> list[tuple[str, Path]]:
-    """Packages Cargo resolves from a path outside `workspace`, as (name, manifest)."""
+def path_packages(workspace: Path) -> tuple[int, list[tuple[str, Path]]]:
+    """Count Cargo's path packages, and list those outside `workspace` as (name, manifest).
+
+    Workspace members are path packages too, so a run that read the metadata at all
+    counts at least one. The count is what tells an empty answer from a blind one.
+    """
     result = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked"],
         cwd=workspace,
@@ -47,14 +51,16 @@ def external_path_packages(workspace: Path) -> list[tuple[str, Path]]:
         raise RuntimeError(f"cargo metadata failed in {workspace}:\n{result.stderr.strip()}")
     metadata = json.loads(result.stdout)
     root = workspace.resolve()
+    checked = 0
     outside = []
     for package in metadata["packages"]:
         if package.get("source") is not None:
             continue
+        checked += 1
         manifest = Path(package["manifest_path"]).resolve()
         if root not in manifest.parents:
             outside.append((package["name"], manifest))
-    return outside
+    return checked, outside
 
 
 def planted_violation_is_refused() -> bool:
@@ -82,8 +88,8 @@ def planted_violation_is_refused() -> bool:
             capture_output=True,
             check=True,
         )
-        names = [name for name, _ in external_path_packages(repo)]
-        return names == ["sibling"]
+        _, outside = path_packages(repo)
+        return [name for name, _ in outside] == ["sibling"]
 
 
 def main() -> int:
@@ -91,16 +97,19 @@ def main() -> int:
         if not planted_violation_is_refused():
             print("could not refuse a planted path dependency outside the repository", file=sys.stderr)
             return 2
-        outside = external_path_packages(ROOT)
+        checked, outside = path_packages(ROOT)
     except (RuntimeError, subprocess.CalledProcessError, OSError, json.JSONDecodeError) as error:
         print(f"could not check path dependencies: {error}", file=sys.stderr)
+        return 2
+    if checked == 0:
+        print("cargo metadata reported no path packages, not even the workspace members", file=sys.stderr)
         return 2
     if outside:
         for name, manifest in outside:
             print(f"refused: {name} resolves from {manifest}, outside {ROOT}")
         print("Take published crates from crates.io and unpublished ones as a git dependency pinned to a full commit.")
         return 1
-    print("planted control refused; every path dependency resolves inside the repository")
+    print(f"planted control refused; all {checked} path packages resolve inside the repository")
     return 0
 
 
