@@ -856,6 +856,15 @@ struct StatusView {
 }
 
 impl StatusView {
+    /// The management caller counters. These are diagnostic counts, so a guard poisoned
+    /// by a panic elsewhere is recovered rather than allowed to take the frame loop down
+    /// with it.
+    fn management_callers(&self) -> std::sync::MutexGuard<'_, ManagementCallers> {
+        self.management
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Health verdict for the daemon's `health.check` supervision poll.
     ///
     /// Reported as `Degraded` rather than `Failing` because the process is healthy and
@@ -1022,7 +1031,7 @@ impl StatusView {
                     "observed_at_ms": observed_at_ms,
                 })
             });
-        let management = self.management.lock().unwrap();
+        let management = self.management_callers();
         json!({
             "management_requests": management.requests,
             "management_callers": management.callers,
@@ -1901,9 +1910,7 @@ async fn handle_frame(
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
         FrameType::Goodbye => {
             status
-                .management
-                .lock()
-                .unwrap()
+                .management_callers()
                 .routes
                 .remove(&frame.header.channel);
             Ok(true)
@@ -1920,9 +1927,7 @@ async fn handle_frame(
                 .and_then(|body| body.get("method"))
                 .and_then(serde_json::Value::as_str);
             status
-                .management
-                .lock()
-                .unwrap()
+                .management_callers()
                 .record(frame.header.channel, method);
             let writer = writer.clone();
             let status = Arc::clone(status);
@@ -1973,9 +1978,7 @@ async fn handle_control_request(
             ..
         } => {
             status
-                .management
-                .lock()
-                .unwrap()
+                .management_callers()
                 .routes
                 .insert(route_channel, principal_label(principal.as_ref()));
             // The proxy status surface is machine-global: accept every bind.
