@@ -50,11 +50,11 @@ jobs:
         with:
           path: thalamus
 
-      # Cargo resolves private Git-revision dependencies from cortexkit/commons and
-      # cortexkit/broca; the subc crates come from crates.io. The real-daemon E2E also
-      # builds subc-core from a sibling cortexkit/subconscious checkout. The
-      # default GITHUB_TOKEN is scoped to this repo, so mint a short-lived token from the
-      # org-installed cortexkit-ci GitHub App (Contents: read) for all three repositories.
+      # Cargo resolves Git-revision dependencies from cortexkit/broca; the commons and
+      # subc crates come from crates.io. The real-daemon E2E also builds subc-core from
+      # a sibling cortexkit/subconscious checkout. The default GITHUB_TOKEN is scoped to
+      # this repo, so mint a short-lived token from the org-installed cortexkit-ci GitHub
+      # App (Contents: read) for the repositories this job fetches.
       # Pinned to an immutable commit rather than a moving tag so a compromised or
       # retagged upstream cannot silently change what runs here. The trailing comment
       # is the human-readable version; update both together.
