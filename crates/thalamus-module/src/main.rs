@@ -366,6 +366,7 @@ struct ModuleConfig {
     module_id: String,
     listen: String,
     capture_dir: Option<PathBuf>,
+    response_dump_dir: Option<PathBuf>,
     state_dir: PathBuf,
     upstream_override: Option<String>,
     /// The module id of the compaction transform to route to (a ToolProvider,
@@ -391,6 +392,9 @@ impl ModuleConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
         let capture_dir = std::env::var_os("AIPROXY_CAPTURE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let response_dump_dir = std::env::var_os("AIPROXY_RESPONSE_DUMP_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let state_dir = std::env::var_os("AIPROXY_STATE_DIR")
@@ -420,6 +424,7 @@ impl ModuleConfig {
             module_id,
             listen,
             capture_dir,
+            response_dump_dir,
             state_dir,
             upstream_override,
             transform_target,
@@ -455,6 +460,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let _ = thalamus_core::private_fs::create_private_dir_all(&config.state_dir);
     let _ = thalamus_core::private_fs::create_private_dir_all(config.state_dir.join("decisions"));
     if let Some(dir) = &config.capture_dir {
+        let _ = thalamus_core::private_fs::create_private_dir_all(dir);
+    }
+    if let Some(dir) = &config.response_dump_dir {
         let _ = thalamus_core::private_fs::create_private_dir_all(dir);
     }
     if let Some(parent) = config.failure_state_path().parent() {
@@ -1644,8 +1652,8 @@ async fn install_pipeline(
     // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
     // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
     // diagnostic drive can capture responses without turning on full wire capture.
-    if let Some(dir) = std::env::var_os("AIPROXY_RESPONSE_DUMP_DIR") {
-        transform = transform.with_response_dump(std::path::PathBuf::from(dir));
+    if let Some(dir) = &config.response_dump_dir {
+        transform = transform.with_response_dump(dir.clone());
     }
     // Capture the deadline-trip counters before boxing the transform behind
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
@@ -2777,6 +2785,7 @@ mod tests {
             module_id: "thalamus".into(),
             listen: "127.0.0.1:0".into(),
             capture_dir: None,
+            response_dump_dir: None,
             state_dir,
             upstream_override: None,
             transform_target: None,

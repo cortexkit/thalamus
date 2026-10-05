@@ -787,7 +787,7 @@ impl SubcTransform {
     /// (diagnostics must never fail the transform).
     pub fn with_response_dump(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         let dir = dir.into();
-        if std::fs::create_dir_all(&dir).is_ok() {
+        if thalamus_core::private_fs::create_private_dir_all(&dir).is_ok() {
             self.response_dump_dir = Some(dir);
         }
         self
@@ -809,7 +809,7 @@ impl SubcTransform {
         // Deliberately NOT timestamped like the response: a request and its response share
         // the fingerprint, and a second timestamp would make the pair hard to find.
         let path = dir.join(format!("{fp16}.request.json"));
-        let _ = std::fs::write(&path, req_bytes);
+        let _ = thalamus_core::private_fs::write_private(&path, req_bytes);
         let _ = key;
     }
 
@@ -837,10 +837,13 @@ impl SubcTransform {
             "response_len": resp_bytes.len(),
         });
         let base = dir.join(format!("{ts}-{fp16}"));
-        let _ = std::fs::write(base.with_extension("response.json"), resp_bytes);
-        let _ = std::fs::write(
+        let _ = thalamus_core::private_fs::write_private(
+            base.with_extension("response.json"),
+            resp_bytes,
+        );
+        let _ = thalamus_core::private_fs::write_private(
             base.with_extension("meta.json"),
-            serde_json::to_vec_pretty(&sidecar).unwrap_or_default(),
+            &serde_json::to_vec_pretty(&sidecar).unwrap_or_default(),
         );
     }
 
@@ -2119,6 +2122,39 @@ mod tests {
             atomic_command_bind(&absolute, 2).unwrap().project_root,
             "/absolute/project"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn response_dump_files_and_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = thalamus_core::test_scratch_dir("response-dump-private");
+        let (transform, commands, _wake) = transform_for_apply_test(
+            "response-dump-private",
+            MockTransformMode::Healthy { row_version: 1 },
+            RowVersionTracker::default(),
+            None,
+        );
+        let (token, _) = enqueue_apply_command(&commands, "response-dump-private");
+        let transform = transform.with_response_dump(&dir);
+        let result = transform
+            .apply(&transform_input("session-response-dump-private", token))
+            .await;
+        let _ = result;
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(files.len(), 3, "one request, response, and metadata file");
+        for file in files {
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     /// A damaged lineage row degrades the request, and does not bring down the gateway.
