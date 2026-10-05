@@ -50,9 +50,9 @@ jobs:
         with:
           path: thalamus
 
-      # Cargo resolves Git-revision dependencies from cortexkit/commons and
-      # cortexkit/broca; the subc crates come from crates.io. commons is public, but
-      # broca is private and the default GITHUB_TOKEN is scoped to this repo, so mint a
+      # Cargo resolves Git-revision dependencies from cortexkit/broca; the commons
+      # and subc crates come from crates.io. broca is private and the default
+      # GITHUB_TOKEN is scoped to this repo, so mint a
       # short-lived token from the org-installed cortexkit-ci GitHub App (Contents: read)
       # for broca alone. The rewrite below sends it to every github.com fetch, which is
       # harmless for the public repositories.

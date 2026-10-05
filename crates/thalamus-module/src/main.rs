@@ -2964,6 +2964,50 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hello_ack_store_open_narrows_existing_directory_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = test_config("store-directory-permissions");
+        let store_dir = config.state_dir.join("daemon-store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let descriptor = StorageDescriptor {
+            module_id: config.module_id.clone(),
+            storage_namespace: "thalamus".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: store_dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let ack = ack_with_storage(Some(serde_json::to_value(descriptor).unwrap()));
+
+        // The gateway normally tightens its local state directory before boot.
+        // Skip that preparation here: the store opener must change the daemon's
+        // store directory permissions from 0755 to 0700 without that assistance.
+        let stores = boot_mid_store(&ack, &config);
+        assert!(
+            stores.report.ok,
+            "store boot failed: {:?}",
+            stores.report.error
+        );
+        assert_eq!(stores.report.descriptor_source, "daemon");
+        assert!(stores.mids.is_some());
+        assert!(stores.commands.is_some());
+        assert_eq!(
+            std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "opening the daemon's store must make its directory private"
+        );
+        drop(stores);
+        std::fs::remove_dir_all(&config.state_dir).unwrap();
+    }
+
     #[test]
     fn malformed_storage_descriptor_does_not_fallback_to_dev() {
         let config = test_config("malformed-storage");
