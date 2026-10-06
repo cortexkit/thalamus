@@ -1516,19 +1516,19 @@ async fn install_pipeline(
         target.to_string(),
         Arc::clone(&commands),
     );
-    // Attach-time compatibility belt: read magic-context's `status` epochs and
+    // Attach-time compatibility check: read magic-context's `status` epochs and
     // classify them against this build's pins. A STRUCTURAL response (an absent or
     // unparseable required epoch) means the two binaries disagree on the render format,
     // so the transform is not installed. A pure VALUE skew is surfaced but the transform
     // still installs because magic-context self-folds the content transition. An
-    // UNREACHABLE status op proceeds with the belt deferred: required transform calls
+    // UNREACHABLE status op proceeds with the check deferred: required transform calls
     // refuse turns until the target becomes reachable, and the background recheck
-    // completes the belt without requiring a gateway restart.
+    // completes the check without requiring a gateway restart.
     // The attach probe + guidance smoke bind throwaway sessions on the transform route.
     // magic-context's route.open REJECTS a nonexistent project_root, so the probes bind
     // to the module's state_dir (always present) rather than an empty path — an empty
     // project_root makes route.open fail `invalid_project_root`, which would silently
-    // leave the epoch belt deferred and guidance OFF. The real per-session guidance
+    // leave the epoch check deferred and guidance OFF. The real per-session guidance
     // freeze uses the actual request's project_root and is unaffected.
     let probe_root = config.state_dir.clone();
     let attach = fetch_and_classify_status(&consumer, target, &probe_root).await;
@@ -1548,7 +1548,7 @@ async fn install_pipeline(
         AttachCheck::Unreachable(reason) => {
             tracing::info!(
                 target: "attach",
-                "status unreachable at boot (transform ENABLED, status belt unavailable): {reason}"
+                "status unreachable at boot (transform ENABLED, epoch check deferred): {reason}"
             );
         }
         AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
@@ -1838,7 +1838,7 @@ fn structural_attach_call_error(error: &CallError) -> Option<String> {
 /// epochs against this build's pins. A transport failure (magic-context not up yet) is
 /// UNREACHABLE (proceed, don't disable — the normal boot condition), distinct from a
 /// STRUCTURAL answer (magic-context replied with a format we cannot parse → disable).
-/// The probe is retried a bounded number of times so the epoch belt still fires when
+/// The probe is retried a bounded number of times so the epoch check still runs when
 /// magic-context is reachable-but-slow at boot, without blocking startup indefinitely.
 /// The bind identity is a compatibility probe, not a real conversation, so it uses a
 /// fixed sentinel session — the status op does not consult the binding.
