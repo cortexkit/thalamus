@@ -7,8 +7,9 @@
 //!
 //!   - STRUCTURAL incompatibility — the status op is unreadable, or a required epoch
 //!     field is ABSENT or unparseable — means the two binaries cannot even agree on the
-//!     format vocabulary. The transform is DISABLED (raw passthrough) so it can never
-//!     mis-render a fold. Fail-closed.
+//!     format vocabulary. The transform is DISABLED so it can never mis-render a fold.
+//!     A configured gateway refuses subsequent managed turns rather than forwarding
+//!     the harness's raw history. Fail-closed.
 //!   - Pure VALUE skew — every field present and parseable, but a value differs from
 //!     the pin — is OBSERVED loudly (returned for the decision log + status surface)
 //!     but does NOT disable. magic-context self-coordinates a content-only fold for
@@ -54,15 +55,14 @@ pub enum AttachCheck {
     /// magic-context ANSWERED the status op but with a format this build cannot reason
     /// about — the response is unparseable, or a required epoch field is absent /
     /// unparseable. The two binaries disagree on the vocabulary → disable the transform
-    /// (raw passthrough). Carries the reason.
+    /// (subsequent managed turns are refused). Carries the reason.
     Structural(String),
     /// The status op could not be READ at all (magic-context not up yet / transport
     /// down). This is the NORMAL boot condition under lazy route binding + supervision
     /// start-order skew, NOT an incompatibility — so PROCEED (install the transform),
-    /// logged. Correctness is unaffected: an unreachable magic-context makes the
-    /// transform's own calls fail → raw passthrough (nothing to mis-render), and if it
-    /// comes up incompatible, `validate_rewritten` fences any bad wire to raw. Carries
-    /// the reason. Never disables.
+    /// logged and rechecked in the background until the first answer. An unreachable
+    /// magic-context makes required transform calls refuse turns; a later structural
+    /// answer disables the pipeline. Carries the reason. Never disables by itself.
     Unreachable(String),
 }
 

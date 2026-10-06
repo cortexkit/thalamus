@@ -34,10 +34,11 @@ SLOT = re.compile(
 # A slot listed here still appears in the output; the reason is printed beside it so a
 # reader checks the justification rather than trusting the absence of a warning.
 KNOWN_VERDICT_LATCHES = {
-    "value_leg": "decided once at attach; a failed install cannot repair itself in-process",
-    "value_leg_detail": "carries the value_leg reason, same lifetime",
-    "attach_epoch_check": "module_loop runs once per process, so the classification "
-    "is derived exactly once (correct by scope, not by permanence)",
+    "value_leg": "set at install, revoked by a deferred structural epoch answer; "
+    "a failed install or structural mismatch cannot repair itself in-process",
+    "value_leg_detail": "carries the value_leg reason, including deferred epoch revocation",
+    "attach_epoch_check": "unreachable is re-derived by one owned task until the first "
+    "answered verdict; that verdict describes this attach, not continuous peer health",
 }
 
 
