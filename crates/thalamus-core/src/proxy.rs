@@ -1310,6 +1310,12 @@ async fn forward(
                         });
                     }
 
+                    // A user configuration refusal is logged and counted, but does not
+                    // change gateway health or the failure sink: the peer answered correctly.
+                    if let Some((_, message)) = &plan.peer_refusal {
+                        return Ok(peer_refused_response(message));
+                    }
+
                     // A degrade means no folded array was produced for a turn that needs
                     // one. Forwarding the harness's own array here is what this refuses:
                     // it is a different conversation, not a larger one.
@@ -1856,6 +1862,20 @@ fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
          Retry later. ({detail})"
     );
     overloaded_response(message)
+}
+
+/// Serve a terminal configuration refusal without changing the peer's message.
+fn peer_refused_response(message: &str) -> Response<ProxyBody> {
+    let body = serde_json::json!({
+        "type": "error",
+        "error": { "type": "invalid_request_error", "message": message },
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header(HeaderName::from_static("content-type"), "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static peer-refusal response is always valid")
 }
 
 /// Refuse a request in which Claude Code asks the provider to summarise the conversation.
@@ -4426,6 +4446,111 @@ mod tests {
     #[tokio::test]
     async fn rewritten_upstream_422_refuses_rather_than_resending_the_harness_array() {
         assert_rewritten_rejection(422).await;
+    }
+
+    #[tokio::test]
+    async fn peer_refusal_returns_verbatim_400_without_upstream_or_failure() {
+        let message = "The tool results kept by protected_tools are larger than this model's context window, so this turn was not sent. Lower the protected_tools counts.";
+        assert_transform_refusal(
+            crate::TransformOutcome::PeerRefused {
+                code: "protected_tool_results_over_limit".into(),
+                message: message.into(),
+            },
+            400,
+            serde_json::json!({
+                "type": "error",
+                "error": { "type": "invalid_request_error", "message": message },
+            }),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unknown_peer_error_returns_503_without_upstream() {
+        assert_transform_refusal(
+            crate::TransformOutcome::RawOnlyFence("transform error: some_new_code — unknown".into()),
+            503,
+            serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "message": "Context management is unavailable, so this turn was not sent. Retry later. (raw_only_fence)",
+                },
+            }),
+            false,
+        ).await;
+    }
+
+    async fn assert_transform_refusal(
+        outcome: crate::TransformOutcome,
+        status: u16,
+        expected_body: serde_json::Value,
+        peer_refused: bool,
+    ) {
+        use async_trait::async_trait;
+
+        struct Refuse(crate::TransformOutcome);
+        #[async_trait]
+        impl crate::Transform for Refuse {
+            async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
+                let mut result = crate::IdentityTransform.apply(input).await;
+                result.outcome = self.0.clone();
+                result
+            }
+        }
+
+        let (upstream_port, upstream_task, requests) = mock_upstream(true, |_| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"unexpected"))))
+        })
+        .await;
+        let state = test_proxy_state(upstream_port);
+        let failure = Arc::clone(&state.failure);
+        let before = failure.lock().unwrap().state().clone();
+        let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(Refuse(outcome))));
+        let stats = pipeline.stats();
+        *state.pipeline.write().unwrap() = Some(pipeline);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+        let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]}"#;
+        let client = build_upstream_client(&Upstream::http_loopback(proxy_port));
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{proxy_port}/v1/messages"))
+            .header("x-claude-code-session-id", "refusal-session")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::copy_from_slice(body)))
+            .unwrap();
+        let response = client.request(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            expected_body
+        );
+        assert_eq!(requests.lock().unwrap().len(), 0);
+        assert_eq!(stats.turns_observed(), 1);
+        assert_eq!(
+            stats.peer_refused.load(Ordering::Relaxed),
+            u64::from(peer_refused)
+        );
+        assert_eq!(
+            stats.raw_only_fence.load(Ordering::Relaxed),
+            u64::from(!peer_refused)
+        );
+        assert_eq!(stats.unavailable.load(Ordering::Relaxed), 0);
+        let after = failure.lock().unwrap().state().clone();
+        if peer_refused {
+            assert_eq!(after.failure_count, before.failure_count);
+            assert_eq!(after.last_error, before.last_error);
+            assert_eq!(after.last_failure_at_ms, before.last_failure_at_ms);
+            assert_eq!(after.last_ok_at_ms, before.last_ok_at_ms);
+        } else {
+            assert_eq!(after.failure_count, before.failure_count + 1);
+        }
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
     }
 
     async fn assert_rewritten_rejection(rejected_status: u16) {

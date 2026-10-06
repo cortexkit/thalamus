@@ -1104,6 +1104,7 @@ impl StatusView {
                     "passthrough": passthrough,
                     "unavailable": unavailable,
                     "raw_only_fence": raw_only_fence,
+                    "peer_refused": s.peer_refused.load(Ordering::Relaxed),
                     "last_unavailable_reason": s.last_unavailable_reason(),
                     "last_raw_only_fence_reason": s.last_raw_only_fence_reason(),
                     "slow_passes": s.slow_passes(),

@@ -1,8 +1,8 @@
 //! The transport-neutral boundary for an external context transform.
 //!
-//! The gateway forwards either the transform's complete output or the current raw
-//! request. Keeping this trait in the core crate makes transform outages and integrity
-//! fences testable without any daemon or wire dependency.
+//! The gateway forwards healthy output or refuses the turn before provider dispatch.
+//! Keeping this trait in the core crate makes transform outages, integrity fences, and
+//! peer refusals testable without any daemon or wire dependency.
 
 use async_trait::async_trait;
 
@@ -153,11 +153,15 @@ pub enum TransformOutcome {
     /// The transform is healthy but declined to change this request; forward it verbatim.
     Passthrough,
     /// The transform is unavailable (route down / errored). Carries a readable reason
-    /// for diagnostics. The gateway forwards the current raw request.
+    /// for diagnostics. The gateway refuses the turn with a retryable overload response.
     Unavailable(String),
     /// The transform service answered, but its response failed a structural, encoding,
-    /// or response-integrity fence. The only safe answer is the current raw request.
+    /// or response-integrity fence. The gateway refuses the turn rather than forwarding
+    /// untrusted output or silently substituting the raw request.
     RawOnlyFence(String),
+    /// The peer rejected a user configuration that retrying cannot fix. The gateway
+    /// refuses the turn before dispatch and serves the message unchanged to the user.
+    PeerRefused { code: String, message: String },
 }
 
 impl TransformOutcome {
@@ -173,16 +177,18 @@ impl TransformOutcome {
             Self::Passthrough => "passthrough",
             Self::Unavailable(_) => "unavailable",
             Self::RawOnlyFence(_) => "raw_only_fence",
+            Self::PeerRefused { .. } => "peer_refused",
         }
     }
 
-    /// The degrade reason string, when the outcome carries one (the step reached is
-    /// encoded in the reason, e.g. `decode:` / `lineage:` / `deadline exceeded`).
+    /// The refusal or degrade reason, when the outcome carries one. Peer refusal
+    /// messages are kept verbatim; degrade reasons may include the step reached.
     /// `None` for a healthy outcome.
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Rewritten(_) | Self::Passthrough => None,
             Self::Unavailable(reason) | Self::RawOnlyFence(reason) => Some(reason),
+            Self::PeerRefused { message, .. } => Some(message),
         }
     }
 }

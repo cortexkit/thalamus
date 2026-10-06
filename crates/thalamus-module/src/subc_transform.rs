@@ -482,9 +482,11 @@ where
     let started = Instant::now();
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(bytes)) => Ok(bytes),
-        // A module Error frame can mean either a handler-signaled outage or a
-        // correctness rejection. Both refuse the turn, so the choice here decides which
-        // counter moves rather than what the caller is served, and the two counters are
+        // A module Error frame can mean an outage, a correctness rejection, or a
+        // terminal peer refusal. All refuse the turn before dispatch. A peer refusal
+        // describes a configuration the user must fix, not a retryable gateway failure:
+        // its message must reach the user unchanged. For the other two classes, the
+        // choice here decides which counter moves, and the two counters are
         // read for different questions: `raw_only_fence` means the payload was wrong,
         // `unavailable` means the peer could not answer. Filing an outage under the
         // correctness counter costs nothing today and costs a diagnosis later, when it
@@ -513,6 +515,10 @@ where
             match err.code.as_str() {
                 "store_unavailable" | "store_opening" | "store_lease_wait"
                 | "store_open_failed" => Err(TransformOutcome::Unavailable(reason)),
+                "protected_tool_results_over_limit" => Err(TransformOutcome::PeerRefused {
+                    code: err.code,
+                    message: err.message,
+                }),
                 "transform_failed" => Err(TransformOutcome::RawOnlyFence(reason)),
                 _ => Err(TransformOutcome::RawOnlyFence(reason)),
             }
@@ -3772,6 +3778,26 @@ mod tests {
             TransformOutcome::RawOnlyFence(_) => {}
             other => panic!("an unknown code must not be classified by shape, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn protected_tool_results_over_limit_is_verbatim_peer_refusal() {
+        let message = "The tool results kept by protected_tools are larger than this model's context window, so this turn was not sent. Lower the protected_tools counts.";
+        assert_eq!(
+            module_error_outcome("protected_tool_results_over_limit", message).await,
+            TransformOutcome::PeerRefused {
+                code: "protected_tool_results_over_limit".into(),
+                message: message.into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_tool_results_over_limit_near_miss_is_raw_only_fence() {
+        assert!(matches!(
+            module_error_outcome("protected_tool_results_over_limit_v2", "unknown").await,
+            TransformOutcome::RawOnlyFence(_)
+        ));
     }
 
     #[tokio::test]

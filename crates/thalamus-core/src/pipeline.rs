@@ -1,7 +1,7 @@
 //! Transport-neutral transform planning.
 //!
 //! A healthy transform may supply complete provider-bound message bytes. Every unavailable
-//! or correctness-fenced outcome forwards the current raw request. There is deliberately no
+//! or correctness-fenced outcome is refused by the proxy before dispatch. There is no
 //! replay cache: transform output depends on durable Magic Context state that is not encoded
 //! in the raw request body, so replaying previously transformed bytes can resurrect content.
 
@@ -29,12 +29,14 @@ pub struct ForwardPlan {
     /// Exact lineage resolved by this request. Effects that mutate conversation state
     /// must skip when this is absent.
     pub resolved_scope_key: Option<String>,
-    /// True when transform unavailability or a correctness fence forced raw forwarding.
+    /// True when transform unavailability or a correctness fence requires refusal.
     pub degraded: bool,
     /// Stable outcome label for diagnostics.
     pub outcome_label: &'static str,
     /// Latest outcome reason, absent for healthy outcomes.
     pub outcome_reason: Option<String>,
+    /// Terminal peer refusal code and verbatim user-facing message, never forwarded.
+    pub peer_refusal: Option<(String, String)>,
     /// Exact provider-visible tool name authorized by this request, if any.
     pub authorized_reduce_tool_name: Option<String>,
     /// Transform-reported request-local output state.
@@ -116,6 +118,7 @@ pub struct TransformStats {
     pub passthrough: AtomicU64,
     pub unavailable: AtomicU64,
     pub raw_only_fence: AtomicU64,
+    pub peer_refused: AtomicU64,
     last_raw_only_fence_reason: Mutex<Option<String>>,
     last_unavailable_reason: Mutex<Option<String>>,
     /// Passes that completed successfully but took longer than [`SLOW_PASS_MS`].
@@ -196,6 +199,7 @@ impl TransformStats {
         let counter = match plan.outcome_label {
             "rewritten" => &self.rewritten,
             "passthrough" => &self.passthrough,
+            "peer_refused" => &self.peer_refused,
             "unavailable" => {
                 if let Ok(mut slot) = self.last_unavailable_reason.lock() {
                     *slot = plan.outcome_reason.clone();
@@ -448,7 +452,12 @@ impl TransformPipeline {
         );
         let outcome_label = outcome.label();
         let outcome_reason = outcome.reason().map(str::to_string);
+        let mut peer_refusal = None;
         let bytes = match outcome {
+            TransformOutcome::PeerRefused { code, message } => {
+                peer_refusal = Some((code, message));
+                Vec::new()
+            }
             TransformOutcome::Rewritten(bytes) => bytes,
             TransformOutcome::Passthrough
             | TransformOutcome::Unavailable(_)
@@ -463,6 +472,7 @@ impl TransformPipeline {
             degraded,
             outcome_label,
             outcome_reason,
+            peer_refusal,
             authorized_reduce_tool_name: authorized_reduce_tool_name.map(str::to_string),
             surface_state,
             row_version,
@@ -503,6 +513,7 @@ mod tests {
             degraded: false,
             outcome_label: "rewritten",
             outcome_reason: None,
+            peer_refusal: None,
             authorized_reduce_tool_name: None,
             surface_state: TransformSurfaceState::Inactive,
             row_version: None,
@@ -548,7 +559,13 @@ mod tests {
             "a fresh boot has measured nothing, and must say so"
         );
 
-        for label in ["rewritten", "passthrough", "unavailable", "raw_only_fence"] {
+        for label in [
+            "rewritten",
+            "passthrough",
+            "unavailable",
+            "raw_only_fence",
+            "peer_refused",
+        ] {
             stats.record_plan(&ForwardPlan {
                 channel2_directive: None,
                 bytes: Vec::new(),
@@ -557,6 +574,7 @@ mod tests {
                 degraded: false,
                 outcome_label: label,
                 outcome_reason: None,
+                peer_refusal: None,
                 authorized_reduce_tool_name: None,
                 surface_state: TransformSurfaceState::Inactive,
                 row_version: None,
@@ -567,7 +585,7 @@ mod tests {
 
         assert_eq!(
             stats.turns_observed(),
-            4,
+            5,
             "every classified turn counts, whatever its outcome"
         );
         // The sum is the same number by a different route. Asserting both is what proves
@@ -576,7 +594,8 @@ mod tests {
             stats.rewritten.load(Ordering::Relaxed)
                 + stats.passthrough.load(Ordering::Relaxed)
                 + stats.unavailable.load(Ordering::Relaxed)
-                + stats.raw_only_fence.load(Ordering::Relaxed),
+                + stats.raw_only_fence.load(Ordering::Relaxed)
+                + stats.peer_refused.load(Ordering::Relaxed),
             stats.turns_observed(),
             "the outcome counters must account for every observed turn"
         );
