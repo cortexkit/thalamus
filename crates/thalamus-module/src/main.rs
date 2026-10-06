@@ -3649,16 +3649,6 @@ mod tests {
         tokio::time::resume();
         let snapshot = status.snapshot();
         assert_eq!(snapshot["attach_epoch_check"]["status"], "structural");
-        assert_eq!(snapshot["failure_count"], 1);
-        assert!(snapshot["last_error"]
-            .as_str()
-            .unwrap()
-            .contains("transform install failed: attach epoch check structural mismatch"));
-        assert_eq!(
-            *status.value_leg.lock().unwrap(),
-            Some(ValueLeg::AttachEpochMismatch)
-        );
-        assert_eq!(status.health().0, HealthStatus::Degraded);
 
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = Upstream::http_loopback(upstream_listener.local_addr().unwrap().port());
@@ -3726,6 +3716,16 @@ mod tests {
             "refused turn sent bytes upstream"
         );
         assert!(pipeline.read().unwrap().is_none());
+        assert_eq!(snapshot["failure_count"], 1);
+        assert!(snapshot["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("transform install failed: attach epoch check structural mismatch"));
+        assert_eq!(
+            *status.value_leg.lock().unwrap(),
+            Some(ValueLeg::AttachEpochMismatch)
+        );
+        assert_eq!(status.health().0, HealthStatus::Degraded);
         assert_eq!(status.snapshot()["failure_count"], 2);
         assert!(status.snapshot()["last_error"]
             .as_str()
