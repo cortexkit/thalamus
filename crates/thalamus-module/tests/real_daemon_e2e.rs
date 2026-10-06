@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -639,6 +639,8 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 /// and return a TransformResponse. An `unavailable` flag flips it to an Error frame.
 struct MockTransform {
     unavailable: Arc<AtomicBool>,
+    /// Startup status probes that mimic Magic Context opening its store after boot.
+    status_failures_remaining: Arc<AtomicU64>,
     /// Every request's `usage` field, in call order, so a test can assert the usage
     /// values the proxy actually sends to the transform across turns.
     usage_seen: UsageCapture,
@@ -688,6 +690,19 @@ impl ModuleHandler for MockTransform {
         // variant, for the freeze + deploy-gate smoke), and the `transform` itself.
         match req.get("kind").and_then(|k| k.as_str()) {
             Some("status") => {
+                if thalamus_core::atomic_try_update(
+                    &self.status_failures_remaining,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+                {
+                    return HandlerOutcome::Error {
+                        code: "store_opening".into(),
+                        message: "storage open is still in flight (retryable)".into(),
+                    };
+                }
                 // Report the complete epoch vocabulary matching this build's attach pins.
                 //
                 // thalamus-module is a binary with no library target, so these cannot be
@@ -916,17 +931,96 @@ fn spawn_mock_transform_full(
     let usage_seen = Arc::new(Mutex::new(Vec::new()));
     let reduce_seen = Arc::new(Mutex::new(Vec::new()));
     let transform_seen = Arc::new(Mutex::new(Vec::new()));
-    let handler = MockTransform {
-        unavailable: Arc::clone(&unavailable),
-        usage_seen: Arc::clone(&usage_seen),
-        reduce_seen: Arc::clone(&reduce_seen),
-        transform_seen: Arc::clone(&transform_seen),
-    };
+    spawn_mock_transform_handler(
+        connection_file,
+        MockTransform {
+            unavailable: Arc::clone(&unavailable),
+            status_failures_remaining: Arc::default(),
+            usage_seen: Arc::clone(&usage_seen),
+            reduce_seen: Arc::clone(&reduce_seen),
+            transform_seen: Arc::clone(&transform_seen),
+        },
+    );
+    (unavailable, usage_seen, reduce_seen, transform_seen)
+}
+
+fn spawn_mock_transform_handler(connection_file: &Path, handler: MockTransform) {
     let conn = connection_file.to_path_buf();
     tokio::spawn(async move {
         let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
     });
-    (unavailable, usage_seen, reduce_seen, transform_seen)
+}
+
+/// A real supervised gateway must finish its epoch check without a restart when
+/// Magic Context's status op spends the entire startup budget opening its store.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
+    let (upstream_port, _) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let refusals = Arc::new(AtomicU64::new(5));
+    spawn_mock_transform_handler(
+        &daemon.connection_file,
+        MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            status_failures_remaining: Arc::clone(&refusals),
+            usage_seen: Arc::default(),
+            reduce_seen: Arc::default(),
+            transform_seen: Arc::default(),
+        },
+    );
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let project_root = unique_temp_dir("thalamus-epoch-recheck");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route = route_open(&mut consumer, &project_root, "sess-epoch-recheck", 1).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut corr = 2;
+    let startup = loop {
+        let status = proxy_status(&mut consumer, route, corr).await;
+        corr += 1;
+        if status["transform_installed"] == true {
+            assert_eq!(
+                status["attach_epoch_check"]["status"], "unreachable",
+                "{status}"
+            );
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pipeline never installed: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let recovered = loop {
+        let status = proxy_status(&mut consumer, route, corr).await;
+        corr += 1;
+        if status["attach_epoch_check"]["status"] == "ok" {
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "epoch check never recovered: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(refusals.load(Ordering::SeqCst), 0);
+    assert!(
+        recovered["attach_epoch_check"]["rechecks"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        recovered["attach_epoch_check"]["observed_at_ms"]
+            .as_u64()
+            .unwrap()
+            > startup["attach_epoch_check"]["observed_at_ms"]
+                .as_u64()
+                .unwrap()
+    );
+    assert_eq!(recovered["transform_installed"], true);
 }
 
 /// A CC-shaped request body: the transform-relevant fields, a system block with

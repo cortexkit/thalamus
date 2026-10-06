@@ -726,6 +726,18 @@ struct InstallFailure {
     attach_check: Option<AttachCheck>,
 }
 
+impl InstallFailure {
+    fn structural_attach(reason: &str, check: AttachCheck) -> Self {
+        Self {
+            leg: ValueLeg::AttachEpochMismatch,
+            message: format!(
+                "attach epoch check structural mismatch (transform disabled): {reason}"
+            ),
+            attach_check: Some(check),
+        }
+    }
+}
+
 /// The per-request state the transform shares with the request path: what has been
 /// observed about requests already in flight, and what is queued against their
 /// conversations.
@@ -814,7 +826,8 @@ struct StatusView {
     /// there is no value leg to be off — raw passthrough is the whole contract, so a
     /// missing pipeline is NOT degraded.
     transform_configured: bool,
-    /// The value-leg (transform plane) liveness, set once the install path resolves.
+    /// The value-leg (transform plane) liveness, set when the install path resolves
+    /// and disabled if a deferred epoch check later finds structural incompatibility.
     /// `Installed` when the pipeline is live; a non-`Installed` value (with a transform
     /// configured) is a DEGRADED condition surfaced with its class token, so a silently
     /// off value leg (store boot fail, consumer connect fail, structural attach mismatch)
@@ -825,15 +838,11 @@ struct StatusView {
     /// underlying error message), or empty. Kept separate from the token so the token
     /// stays a clean machine-keyable class.
     value_leg_detail: Mutex<Option<String>>,
-    /// Result of the attach-time epoch probe for an installed pipeline. This makes a
-    /// clean match distinguishable from a value skew without scraping supervised stderr.
-    /// The attach-time epoch verdict, paired with the moment it was reached.
-    ///
-    /// The verdict is recorded once when the transform plane attaches and is never
-    /// re-derived, so it describes the peer as it was then rather than as it is now.
-    /// The timestamp travels with it so a reader can tell how old that observation is
-    /// instead of reading a stale verdict as a current one.
-    attach_epoch_check: Mutex<Option<(AttachCheck, u64)>>,
+    /// Latest attach-epoch verdict, observation time, and background recheck count.
+    /// An unreachable startup probe is temporary: Magic Context may still be opening
+    /// its store after a reboot. Rechecks replace it until the first answered verdict;
+    /// after that this is a past observation, not continuous peer-health monitoring.
+    attach_epoch_check: Mutex<Option<(AttachCheck, u64, u64)>>,
     /// Filled after HELLO_ACK when the MID state store boot completes.
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
@@ -909,8 +918,27 @@ impl StatusView {
 
     fn set_attach_epoch_check(&self, check: AttachCheck) {
         if let Ok(mut slot) = self.attach_epoch_check.lock() {
-            *slot = Some((check, now_ms_i64().max(0) as u64));
+            let rechecks = slot.as_ref().map_or(0, |(_, _, rechecks)| *rechecks);
+            *slot = Some((check, now_ms_i64().max(0) as u64, rechecks));
         }
+    }
+
+    fn count_attach_recheck(&self) {
+        if let Ok(mut slot) = self.attach_epoch_check.lock() {
+            if let Some((_, _, rechecks)) = slot.as_mut() {
+                *rechecks += 1;
+            }
+        }
+    }
+
+    fn record_install_failure(&self, failure: InstallFailure) {
+        if let Some(check) = failure.attach_check {
+            self.set_attach_epoch_check(check);
+        }
+        if let Ok(mut sink) = self.failure.lock() {
+            sink.fail(format!("transform install failed: {}", failure.message));
+        }
+        self.set_value_leg(failure.leg, Some(failure.message));
     }
 
     fn health(&self) -> (HealthStatus, Option<String>) {
@@ -1017,24 +1045,15 @@ impl StatusView {
                     }),
                 }
             });
-        // The epoch comparison runs once, when the transform plane attaches, and the
-        // decision it drives is deliberately fixed for that connection: a transform must
-        // not switch itself on or off mid-session because a peer's reported epochs moved.
-        // The classification is therefore a record of one past observation rather than a
-        // statement about the peer now. Should that peer restart onto a different build,
-        // this keeps reporting the earlier verdict, phrased identically, with nothing to
-        // suggest it has gone stale.
-        //
-        // Reporting when the observation was taken makes that visible to a reader who
-        // would otherwise need to know the mechanism to suspect it. Anyone relying on
-        // this field can weigh that moment against the peer's uptime, and where the
-        // answer matters, ask the peer directly instead.
+        // The first answered verdict ends probing. The timestamp therefore describes
+        // an observation, while rechecks distinguishes an immediate answer from a
+        // startup race that was resolved later (or is still being retried).
         let attach_epoch_check = self
             .attach_epoch_check
             .lock()
             .ok()
             .and_then(|check| check.clone())
-            .map(|(check, observed_at_ms)| {
+            .map(|(check, observed_at_ms, rechecks)| {
                 let (status, detail) = match check {
                     AttachCheck::Ok => ("ok", None),
                     AttachCheck::ValueSkew(detail) => ("value_skew", Some(detail)),
@@ -1045,6 +1064,7 @@ impl StatusView {
                     "status": status,
                     "detail": detail,
                     "observed_at_ms": observed_at_ms,
+                    "rechecks": rechecks,
                 })
             });
         let management = self.management_callers();
@@ -1254,6 +1274,8 @@ where
     if let Ok(mut slot) = status.command_store.lock() {
         *slot = command_store.clone();
     }
+    // Owned by this single module loop, so shutdown also cancels a deferred probe.
+    let mut _attach_recheck = AttachRecheckTask(None);
     if let (Some(mids), Some(commands), Some(target)) =
         (mid_store, command_store, config.transform_target.as_deref())
     {
@@ -1273,7 +1295,7 @@ where
         )
         .await
         {
-            Ok((pipeline, deadline_stats, ttl_stats, guidance, reduce_sink, attach)) => {
+            Ok((pipeline, deadline_stats, ttl_stats, guidance, reduce_sink, attach, consumer)) => {
                 status.set_attach_epoch_check(attach.clone());
                 // Record every attach-epoch result, including a clean match, so that empty
                 // output means the check did not run rather than the check agreeing.
@@ -1283,21 +1305,7 @@ where
                 // is exactly what it exists to make meaningful.
                 // `Structural` cannot reach this point: install_pipeline records it as a
                 // failure and returns. `Unreachable` has already reported there.
-                match &attach {
-                    AttachCheck::ValueSkew(diffs) => tracing::warn!(
-                        target: "attach",
-                        "epoch value-skew (transform ENABLED, rebuild due): {diffs}"
-                    ),
-                    AttachCheck::Ok => tracing::info!(
-                        target: "attach",
-                        "epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
-                        subc_transform::PROFILE_EPOCH,
-                        subc_transform::EXPECTED_TAGGER_EPOCH,
-                        subc_transform::MEMORY_RENDER_EPOCH,
-                        subc_transform::COMPARTMENT_RENDER_EPOCH,
-                    ),
-                    AttachCheck::Unreachable(_) | AttachCheck::Structural(_) => {}
-                }
+                log_attach_check(&attach);
                 if let Ok(mut slot) = status.transform_stats.lock() {
                     *slot = Some(pipeline.stats());
                 }
@@ -1321,20 +1329,21 @@ where
                     *slot = Some(Arc::new(pipeline));
                 }
                 status.set_value_leg(ValueLeg::Installed, None);
+                let target = target.to_string();
+                let probe_root = config.state_dir.clone();
+                _attach_recheck = spawn_attach_recheck(
+                    &attach,
+                    Arc::clone(&status),
+                    Arc::clone(pipeline_slot),
+                    move || {
+                        let consumer = Arc::clone(&consumer);
+                        let target = target.clone();
+                        let probe_root = probe_root.clone();
+                        async move { fetch_and_classify_status(&consumer, &target, &probe_root).await }
+                    },
+                );
             }
-            Err(InstallFailure {
-                leg,
-                message,
-                attach_check,
-            }) => {
-                if let Some(check) = attach_check {
-                    status.set_attach_epoch_check(check);
-                }
-                if let Ok(mut sink) = failure.lock() {
-                    sink.fail(format!("transform install failed: {message}"));
-                }
-                status.set_value_leg(leg, Some(message));
-            }
+            Err(failure) => status.record_install_failure(failure),
         }
     }
 
@@ -1480,6 +1489,7 @@ async fn install_pipeline(
         Option<Arc<GuidanceCache>>,
         Arc<ReduceEnqueueSink>,
         AttachCheck,
+        Arc<SubcConsumer>,
     ),
     InstallFailure,
 > {
@@ -1507,9 +1517,9 @@ async fn install_pipeline(
     // unparseable required epoch) means the two binaries disagree on the render format,
     // so the transform is not installed. A pure VALUE skew is surfaced but the transform
     // still installs because magic-context self-folds the content transition. An
-    // UNREACHABLE status op proceeds with the belt deferred: transform calls remain
-    // fail-open to raw until the target becomes reachable, and final validation still
-    // fences invalid provider bytes.
+    // UNREACHABLE status op proceeds with the belt deferred: required transform calls
+    // refuse turns until the target becomes reachable, and the background recheck
+    // completes the belt without requiring a gateway restart.
     // The attach probe + guidance smoke bind throwaway sessions on the transform route.
     // magic-context's route.open REJECTS a nonexistent project_root, so the probes bind
     // to the module's state_dir (always present) rather than an empty path — an empty
@@ -1521,22 +1531,16 @@ async fn install_pipeline(
     match &attach {
         // STRUCTURAL: magic-context answered but with a format this build cannot reason
         // about (unparseable / incomplete epochs) — the binaries disagree on the
-        // vocabulary. Disable the transform (raw passthrough) rather than risk a
-        // mis-rendered fold.
+        // vocabulary. Do not install the transform: transform_required refuses turns
+        // rather than forwarding unmanaged history.
         AttachCheck::Structural(reason) => {
-            return Err(InstallFailure {
-                leg: ValueLeg::AttachEpochMismatch,
-                message: format!(
-                    "attach epoch check structural mismatch (transform disabled): {reason}"
-                ),
-                attach_check: Some(attach.clone()),
-            });
+            return Err(InstallFailure::structural_attach(reason, attach.clone()));
         }
         // UNREACHABLE: no terminal response was observed (magic-context not up yet /
         // transport down) — the NORMAL boot condition under lazy route binding +
         // supervision start-order skew, NOT an incompatibility. PROCEED (install the
-        // transform); if magic-context never comes up the transform's own calls degrade
-        // to raw, and if it comes up incompatible `validate_rewritten` fences bad wire.
+        // transform); if magic-context never comes up the transform's own calls refuse
+        // turns, and the deferred check disables the pipeline on incompatibility.
         AttachCheck::Unreachable(reason) => {
             tracing::info!(
                 target: "attach",
@@ -1635,7 +1639,91 @@ async fn install_pipeline(
         guidance,
         reduce_sink,
         attach,
+        consumer,
     ))
+}
+
+fn log_attach_check(check: &AttachCheck) {
+    match check {
+        AttachCheck::ValueSkew(diffs) => tracing::warn!(
+            target: "attach",
+            "epoch value-skew (transform ENABLED, rebuild due): {diffs}"
+        ),
+        AttachCheck::Ok => tracing::info!(
+            target: "attach",
+            "epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
+            subc_transform::PROFILE_EPOCH,
+            subc_transform::EXPECTED_TAGGER_EPOCH,
+            subc_transform::MEMORY_RENDER_EPOCH,
+            subc_transform::COMPARTMENT_RENDER_EPOCH,
+        ),
+        AttachCheck::Unreachable(_) | AttachCheck::Structural(_) => {}
+    }
+}
+
+/// Owns the one deferred epoch probe; dropping the module loop cancels it even
+/// while a status call is in flight. This is a task handle, not a health latch.
+struct AttachRecheckTask(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AttachRecheckTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// Finish the compatibility check when Magic Context outlives the startup retry
+/// budget (notably while opening its store after a reboot). Only an unreachable
+/// startup result spawns a task, and that single task retries sequentially until
+/// the first answer; an outage must not become an unchecked process-lifetime verdict.
+/// `rechecks` counts these probe batches, not the bounded RPC retries inside each.
+/// A late structural answer revokes the shared pipeline before publishing the
+/// verdict. Already-admitted requests own an Arc and may finish, but subsequent
+/// turns see no pipeline and transform_required refuses them without raw forwarding.
+fn spawn_attach_recheck<F, Fut>(
+    initial: &AttachCheck,
+    status: Arc<StatusView>,
+    pipeline_slot: PipelineSlot,
+    mut fetch: F,
+) -> AttachRecheckTask
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = AttachCheck> + Send,
+{
+    if !matches!(initial, AttachCheck::Unreachable(_)) {
+        return AttachRecheckTask(None);
+    }
+    AttachRecheckTask(Some(tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        loop {
+            let delay = if started.elapsed() < std::time::Duration::from_secs(60) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_secs(30)
+            };
+            tokio::time::sleep(delay).await;
+            status.count_attach_recheck();
+            let check = fetch().await;
+            if let AttachCheck::Structural(reason) = &check {
+                // Readers only clone the Arc under this lock; removing the published
+                // handle does not destroy a pipeline still owned by an in-flight turn.
+                *pipeline_slot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                status.record_install_failure(InstallFailure::structural_attach(
+                    reason,
+                    check.clone(),
+                ));
+            } else {
+                status.set_attach_epoch_check(check.clone());
+                log_attach_check(&check);
+            }
+            if !matches!(check, AttachCheck::Unreachable(_)) {
+                break;
+            }
+        }
+    })))
 }
 
 /// Run the deploy-gate guidance smoke: fetch BOTH the `full` and `no_reduce` variants
@@ -3321,7 +3409,7 @@ mod tests {
         );
     }
 
-    /// The verdict is recorded once at attach and never re-derived, so a reader needs to
+    /// The first answered verdict ends probing, so a reader needs to
     /// know when it was taken to judge whether it still describes the peer. Without the
     /// timestamp the field reads as a present-tense claim about state nobody is currently
     /// observing.
@@ -3351,6 +3439,264 @@ mod tests {
             second > observed,
             "re-observation kept the earlier timestamp ({second} <= {observed})"
         );
+    }
+
+    fn recheck_fixture() -> (Arc<StatusView>, PipelineSlot) {
+        let mut status = status_with_storage(Some(boot(true, None)));
+        status.transform_configured = true;
+        status.set_value_leg(ValueLeg::Installed, None);
+        status.set_attach_epoch_check(AttachCheck::Unreachable("store_opening".into()));
+        let pipeline = empty_pipeline_slot();
+        *pipeline.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(
+            thalamus_core::IdentityTransform,
+        ))));
+        (Arc::new(status), pipeline)
+    }
+
+    /// A fake status endpoint fails N probe batches, then answers actual status bytes.
+    fn flaky_status(
+        failures: u64,
+        response: Vec<u8>,
+        calls: Arc<AtomicU64>,
+    ) -> impl FnMut() -> std::future::Ready<AttachCheck> + Send + 'static {
+        move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(if call < failures {
+                AttachCheck::Unreachable("module error store_opening: still opening".into())
+            } else {
+                attach_check::classify_status(&response)
+            })
+        }
+    }
+
+    fn matching_status() -> Vec<u8> {
+        serde_json::to_vec(&json!({"epochs": {
+            "profile_epoch": subc_transform::PROFILE_EPOCH,
+            "tagger_epoch": subc_transform::EXPECTED_TAGGER_EPOCH,
+            "memory_render_epoch": subc_transform::MEMORY_RENDER_EPOCH,
+            "compartment_render_epoch": subc_transform::COMPARTMENT_RENDER_EPOCH,
+        }}))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_epoch_recheck_recovers_after_multiple_unreachable_probes() {
+        let (status, pipeline) = recheck_fixture();
+        let first = status.snapshot()["attach_epoch_check"]["observed_at_ms"]
+            .as_u64()
+            .unwrap();
+        // Paused Tokio time does not advance SystemTime, used by the status surface.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut task = spawn_attach_recheck(
+            &AttachCheck::Unreachable("store_opening".into()),
+            Arc::clone(&status),
+            Arc::clone(&pipeline),
+            flaky_status(2, matching_status(), Arc::clone(&calls)),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            task.0.take().expect("must start one recheck task"),
+        )
+        .await
+        .expect("rechecks must stop after the answer")
+        .unwrap();
+        let check = status.snapshot()["attach_epoch_check"].clone();
+        assert_eq!(check["status"], "ok");
+        assert!(check["observed_at_ms"].as_u64().unwrap() > first);
+        assert_eq!(check["rechecks"], 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(pipeline.read().unwrap().is_some());
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "first answer must end probing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_epoch_value_skew_keeps_pipeline_installed() {
+        let (status, pipeline) = recheck_fixture();
+        let mut response: serde_json::Value = serde_json::from_slice(&matching_status()).unwrap();
+        response["epochs"]["profile_epoch"] = json!(subc_transform::PROFILE_EPOCH + 1);
+        let mut task = spawn_attach_recheck(
+            &AttachCheck::Unreachable("store_opening".into()),
+            Arc::clone(&status),
+            Arc::clone(&pipeline),
+            flaky_status(
+                0,
+                serde_json::to_vec(&response).unwrap(),
+                Arc::new(AtomicU64::new(0)),
+            ),
+        );
+        task.0.take().unwrap().await.unwrap();
+        assert_eq!(
+            status.snapshot()["attach_epoch_check"]["status"],
+            "value_skew"
+        );
+        assert_eq!(status.snapshot()["attach_epoch_check"]["rechecks"], 1);
+        assert!(pipeline.read().unwrap().is_some());
+        assert_eq!(*status.value_leg.lock().unwrap(), Some(ValueLeg::Installed));
+        assert_eq!(status.snapshot()["failure_count"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answered_startup_epoch_check_starts_no_recheck_task() {
+        for initial in [
+            AttachCheck::Ok,
+            AttachCheck::ValueSkew("skew".into()),
+            AttachCheck::Structural("missing".into()),
+        ] {
+            let (status, pipeline) = recheck_fixture();
+            status.set_attach_epoch_check(initial.clone());
+            let calls = Arc::new(AtomicU64::new(0));
+            let task = spawn_attach_recheck(
+                &initial,
+                Arc::clone(&status),
+                pipeline,
+                flaky_status(0, matching_status(), Arc::clone(&calls)),
+            );
+            assert!(task.0.is_none());
+            tokio::time::advance(std::time::Duration::from_secs(120)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(status.snapshot()["attach_epoch_check"]["rechecks"], 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_epoch_recheck_backs_off_and_cancels_with_owner() {
+        let (status, pipeline) = recheck_fixture();
+        let calls = Arc::new(AtomicU64::new(0));
+        let task = spawn_attach_recheck(
+            &AttachCheck::Unreachable("store_opening".into()),
+            status,
+            pipeline,
+            flaky_status(u64::MAX, matching_status(), Arc::clone(&calls)),
+        );
+        tokio::task::yield_now().await;
+        for n in 1..=12 {
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(calls.load(Ordering::SeqCst), n);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 13);
+        drop(task);
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            13,
+            "owner drop must cancel retries"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_epoch_structural_refuses_subsequent_turn_without_upstream_bytes() {
+        use tokio::io::AsyncReadExt;
+        let (status, pipeline) = recheck_fixture();
+        // Only the timer-driven probe runs under virtual time; the HTTP proof below
+        // uses real loopback IO so a paused clock cannot race socket readiness.
+        tokio::time::pause();
+        let mut task = spawn_attach_recheck(
+            &AttachCheck::Unreachable("store_opening".into()),
+            Arc::clone(&status),
+            Arc::clone(&pipeline),
+            flaky_status(0, b"{}".to_vec(), Arc::new(AtomicU64::new(0))),
+        );
+        task.0.take().unwrap().await.unwrap();
+        tokio::time::resume();
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot["attach_epoch_check"]["status"], "structural");
+        assert_eq!(snapshot["failure_count"], 1);
+        assert!(snapshot["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("transform install failed: attach epoch check structural mismatch"));
+        assert_eq!(
+            *status.value_leg.lock().unwrap(),
+            Some(ValueLeg::AttachEpochMismatch)
+        );
+        assert_eq!(status.health().0, HealthStatus::Degraded);
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Upstream::http_loopback(upstream_listener.local_addr().unwrap().port());
+        let bytes_seen = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&bytes_seen);
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            seen.fetch_add(n as u64, Ordering::SeqCst);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(run_listener(
+            listener,
+            ProxyState {
+                client: build_upstream_client(&upstream),
+                upstream,
+                capture: CaptureSink::disabled(),
+                failure: Arc::clone(&status.failure),
+                pipeline: Arc::clone(&pipeline),
+                transform_required: true,
+                usage_store: None,
+                instance_map: None,
+                channel2_ledger: Default::default(),
+                context_limit_tokens: 200_000,
+                subagent_parse_miss: Arc::new(AtomicU64::new(0)),
+                compaction_seen: Arc::new(AtomicU64::new(0)),
+                compaction_observations: CompactionObservations::new(),
+                transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
+                transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
+                decision_log: DecisionLog::disabled(),
+                context_1m_seen: Arc::new(AtomicU64::new(0)),
+                connection_semaphore: thalamus_core::default_connection_semaphore(),
+                guidance: empty_guidance_slot(),
+                reduce_sink: empty_reduce_sink_slot(),
+                reduce_stats: Arc::new(ReduceStats::default()),
+                ingress_allocator: Arc::new(IngressAllocator::new()),
+            },
+        ));
+        let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hello"}]}"#;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Claude-Code-Session-Id: sess-late\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 503"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(
+            bytes_seen.load(Ordering::SeqCst),
+            0,
+            "refused turn sent bytes upstream"
+        );
+        assert!(pipeline.read().unwrap().is_none());
+        assert_eq!(status.snapshot()["failure_count"], 2);
+        assert!(status.snapshot()["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("context management is configured but not installed"));
+        proxy_task.abort();
+        upstream_task.abort();
     }
 
     fn status_with_instances(map: Option<InstanceMap>) -> StatusView {
