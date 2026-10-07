@@ -24,7 +24,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
-  CK_MUTATE_REV: 7d08e73722fa3e79bbcc2607753978ab768f1c6b
+  CK_MUTATE_REV: 672c2be89b1f0569c5842fee96854c70efcd188c
 
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
@@ -267,6 +267,13 @@ jobs:
       - name: Install reviewed mutation runner
         if: steps.mutate-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+      # One catalogue row runs under nextest rather than plain cargo test, and `check`
+      # resolves that row's expected test name from nextest's own test listing. Without
+      # nextest installed the listing cannot run and `check` fails for a missing tool,
+      # not for a stale catalogue. Listing only compiles the tests; it starts no daemon,
+      # so this job needs nothing else the real-daemon tests use.
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
       - run: ck-mutate --version
       - run: ck-mutate check
       - name: Verify planted scan controls
@@ -282,10 +289,30 @@ jobs:
       github.event_name == 'schedule'
     needs: mutation-check
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # The daemon-close row's guarding test starts a real subconscious daemon, which it
+    # builds from the checkout this names (the same value the real-daemon step in the
+    # test job passes). Set for the whole job because every replay step below can select
+    # that row, and a test that cannot find the checkout fails at baseline, which the
+    # runner grades ERROR rather than a catch.
+    env:
+      THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      # The daemon the real-daemon tests start is built from this source tree, pinned to
+      # the revision in Cargo.toml's [workspace.metadata.subc-test-daemon] exactly as in
+      # the test job. This job checks thalamus out at the workspace root, so the
+      # subconscious tree lands inside it as an untracked directory; that is harmless
+      # because its own Cargo workspace stops Cargo walking up, and the restoration
+      # check at the end of the job ignores untracked files. It must come after the
+      # thalamus checkout, whose clean step would otherwise delete it.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          ref: 887e6f6340edacc496eb305ae960dcf02e6550b4
+          path: subconscious
       - uses: dtolnay/rust-toolchain@stable
       - name: Mint dependency read token
         id: app-token
@@ -318,7 +345,23 @@ jobs:
       - name: Install reviewed mutation runner
         if: steps.mutate-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+      # The daemon-close row replays its guarding test through nextest, so the runner
+      # needs it installed here as well as in the check job.
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
       - run: ck-mutate --version
+      # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
+      # above. On a cold cache that compiles the daemon's whole dependency tree inside the
+      # test, and the tests running beside it queue on Cargo's lock, so a test can spend
+      # its time budget waiting rather than testing. Building once here, with the same
+      # command the tests run, turns every in-test build into a cache hit. It is a
+      # workflow step rather than a catalogue prebuild because a catalogue prebuild runs
+      # for every replay session and again after every mutant build: every row and every
+      # local `ck-mutate check` would then need the subconscious checkout, for an
+      # artifact no thalamus mutation can change.
+      - name: Pre-build the supervisor the daemon tests spawn
+        run: cargo build --locked --bin ck-subc
+        working-directory: subconscious
       - name: Prepare mutation report directory
         run: mkdir -p target/mutations
       - name: Replay touched rows on train pushes

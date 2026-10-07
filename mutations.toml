@@ -1,5 +1,5 @@
 # Replay with cortexkit-mutate from cortexkit/commons at
-# 7d08e73722fa3e79bbcc2607753978ab768f1c6b. Reports belong in target/mutations/.
+# 672c2be89b1f0569c5842fee96854c70efcd188c. Reports belong in target/mutations/.
 # Each edit is an independent NON-VACUITY BREAK, never a production change.
 # Default runner build/test deadlines are retained; no loaded-host timings set budgets.
 # Cargo rows observe their selected target; the nightly broad audit observes the package.
@@ -550,3 +550,17 @@ package = "thalamus-core"
 target = "--lib"
 expect_red = ["thinking_binding::tests::nothing_is_applied_outside_the_qualifying_shape"]
 expect_message = "NotApplicable"
+
+[[control]]
+id = "daemon-close-exits-gateway"
+guards = "A gateway whose daemon closes its control connection exits 0 instead of keeping the loopback port and store lease its replacement needs"
+file = "crates/thalamus-module/src/main.rs"
+old = "    stop_data_plane_tasks(proxy_task, sweep_task);"
+new = "    if loop_result.is_ok() { let _ = proxy_task.await; sweep_task.abort(); } else { stop_data_plane_tasks(proxy_task, sweep_task); } // NON-VACUITY BREAK: keep serving after a clean EOF"
+test_file = "crates/thalamus-module/tests/real_daemon_e2e.rs"
+runner = "nextest"
+package = "thalamus-module"
+target = "--test real_daemon_e2e"
+ignored = "only"
+expect_red = ["gateway_exits_cleanly_when_its_daemon_connection_closes"]
+expect_message = "did not exit cleanly within 10 s of its daemon connection"
