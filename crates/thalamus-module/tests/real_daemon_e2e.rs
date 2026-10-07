@@ -248,7 +248,7 @@ async fn mock_respond(
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
     let rig = evidence::new_run("http");
-    let thalamus_module = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &rig);
+    let thalamus_module = dev_binary::thalamus(&rig);
     start_real_daemon_running(upstream_port, transform_target, thalamus_module, rig).await
 }
 
@@ -403,7 +403,7 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
 #[cfg(unix)]
 fn descriptor_only_gateway(rig: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let gateway = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), rig);
+    let gateway = dev_binary::thalamus(rig);
     let wrapper = rig.join("descriptor-only-gateway.sh");
     // Remove the transitional environment copy so HELLO must use the cached
     // reader of the inherited, single-read nonce pipe, not the old env lookup.
@@ -2051,7 +2051,7 @@ async fn start_witnessed_gateway() -> WitnessedGateway {
     let pid_file = rig.join("gateway.pid");
     let exit_file = rig.join("gateway.exit");
     let wrapper = rig.join("gateway-wrapper.sh");
-    let gateway = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &rig);
+    let gateway = dev_binary::thalamus(&rig);
     // Backgrounded then waited on, so `$!` names the gateway itself rather than a
     // subshell, and `$?` after `wait` is its exit status: its own code for an exit,
     // 128 plus the signal number for a death by signal.
@@ -2223,7 +2223,7 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
     let dead_owner = stand_in.id();
     let rig = evidence::new_run_owned_by("orphan", dead_owner);
     let (upstream_port, _) = spawn_mock_upstream().await;
-    let gateway = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &rig);
+    let gateway = dev_binary::thalamus(&rig);
     let daemon = start_real_daemon_running(upstream_port, None, gateway, rig).await;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;

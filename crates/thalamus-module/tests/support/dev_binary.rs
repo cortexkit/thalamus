@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+/// Stage Cargo's gateway binary under a development-only name for integration tests.
+pub fn thalamus(scratch: &Path) -> PathBuf {
+    stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), scratch)
+}
+
 /// Give a built binary a development-only process name inside an owned test directory.
 /// The caller keeps the directory alive for as long as any child can execute the binary.
 pub fn stage(binary: &Path, scratch: &Path) -> PathBuf {

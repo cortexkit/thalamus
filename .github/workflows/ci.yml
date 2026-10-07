@@ -206,6 +206,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/ignored_unit_tests.py
 
+      # Keep integration tests from launching production-named binaries beside the gateway.
+      - name: Test binaries use development names
+        if: ${{ !cancelled() }}
+        run: python3 probes/ckdev_test_names.py
+
       - name: Cache retention watcher tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes -p 'test_cache*.py'

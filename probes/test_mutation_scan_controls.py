@@ -5,7 +5,7 @@ import io
 import unittest
 from unittest.mock import patch
 
-from probes import ignored_unit_tests, latch_audit, no_external_path_deps
+from probes import ckdev_test_names, ignored_unit_tests, latch_audit, no_external_path_deps
 
 
 class ScanControls(unittest.TestCase):
@@ -29,3 +29,9 @@ class ScanControls(unittest.TestCase):
                 code = ignored_unit_tests.main()
         self.assertEqual(code, 1, "planted ignored unit test was not refused")
         self.assertIn(f"RUNS NOWHERE  {planted}", output.getvalue())
+
+    def test_ckdev_name_probe_refuses_production_named_test_binaries(self):
+        self.assertTrue(
+            ckdev_test_names.planted_controls_are_refused(),
+            "planted production-named test binaries were not refused",
+        )

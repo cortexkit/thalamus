@@ -492,6 +492,22 @@ expect_red = ["probes.test_mutation_scan_controls.ScanControls.test_ignored_unit
 expect_message = "planted ignored unit test was not refused"
 
 [[control]]
+id = "scan-ckdev-test-names"
+guards = "Rust tests cannot execute production-named ck- binaries outside the staging helper"
+file = "probes/ckdev_test_names.py"
+old = '''FORBIDDEN_PATTERNS = (
+    re.compile(r"CARGO_BIN_EXE_ck-"),
+    re.compile(r"target/(?:debug|release)/ck-"),
+)'''
+new = "FORBIDDEN_PATTERNS = () # NON-VACUITY BREAK"
+test_file = "probes/test_mutation_scan_controls.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_mutation_scan_controls.ScanControls.test_ckdev_name_probe_refuses_production_named_test_binaries"]
+expect_message = "planted production-named test binaries were not refused"
+
+[[control]]
 id = "outbound-messages-array-required"
 guards = "A rebuilt provider body cannot silently omit the messages array"
 file = "crates/thalamus-core/src/outbound.rs"
