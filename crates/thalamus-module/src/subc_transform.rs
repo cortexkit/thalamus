@@ -3173,6 +3173,21 @@ mod tests {
         .is_err());
     }
 
+    /// Magic Context adds response fields for its other adapters without a gateway release
+    /// (`prefix_bust_permitted`, read by its OpenCode adapter, is one). That works only
+    /// while this decoder ignores fields it doesn't know, so a `deny_unknown_fields` here
+    /// would refuse every turn once Magic Context deployed. The extra field must decode,
+    /// and must leave every field the gateway does read unchanged.
+    #[test]
+    fn magic_context_response_fields_unknown_to_the_gateway_are_ignored() {
+        let known = r#"{"status":"ok","surface_state":"inactive","row_version":7}"#;
+        let extended = r#"{"status":"ok","surface_state":"inactive","row_version":7,"prefix_bust_permitted":true}"#;
+        let baseline: TransformResponse = serde_json::from_slice(known.as_bytes()).unwrap();
+        let with_field: TransformResponse = serde_json::from_slice(extended.as_bytes())
+            .expect("a response carrying prefix_bust_permitted must decode");
+        assert_eq!(format!("{with_field:?}"), format!("{baseline:?}"));
+    }
+
     #[test]
     fn full_array_fingerprint_tracks_render_provenance_not_request_annotations() {
         let plain = text(Role::System, "same", false);
