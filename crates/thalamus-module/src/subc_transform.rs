@@ -2492,22 +2492,27 @@ mod tests {
             Some(Duration::from_millis(15)),
         );
         let (token, command_id) = enqueue_apply_command(&commands, "row-timeout");
-        let started = Instant::now();
-        let result = transform
-            .apply(&transform_input("session-row-timeout", token))
-            .await;
-        assert!(matches!(
-            &result.outcome,
-            TransformOutcome::Unavailable(reason)
-                if reason.contains("row-version admission")
-        ));
         // The permit above is held for the whole test, so an admission wait that ignored
-        // its budget would never return at all. What this bound actually separates is the
-        // 15ms budget being honoured from one of the real tiers being used instead -- 120s
-        // ordinary, 1500s emergency. Those candidates are four orders of magnitude apart,
-        // so the bound only has to sit between them, and a bound close to either end buys
-        // no discrimination while inheriting every scheduler delay on a shared host.
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // its budget would never return. This deadline only stops that hang so the test
+        // fails by name; which budget applied is read from the outcome below, not from
+        // the clock, so a loaded host can't change the verdict.
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            transform.apply(&transform_input("session-row-timeout", token)),
+        )
+        .await
+        .expect("row-version admission ignored its budget and never returned");
+        // The reason names the budget that expired, which separates the configured 15ms
+        // from the real tiers (120s ordinary, 1500s emergency).
+        assert!(
+            matches!(
+                &result.outcome,
+                TransformOutcome::Unavailable(reason)
+                    if reason.contains("during row-version admission after 15ms")
+            ),
+            "{:?}",
+            result.outcome
+        );
         let snapshot = commands.snapshot(now_ms()).unwrap();
         assert_eq!(snapshot.retry_pending.count, 1);
         assert_eq!(snapshot.bound_waiting_current.count, 0);

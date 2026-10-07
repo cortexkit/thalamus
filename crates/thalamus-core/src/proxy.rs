@@ -2776,7 +2776,6 @@ mod tests {
         let (_proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
-        let started = std::time::Instant::now();
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
             "POST /v1/messages HTTP/1.1\r\n\
@@ -2790,20 +2789,21 @@ mod tests {
         );
         client.write_all(request.as_bytes()).await.unwrap();
         client.write_all(body).await.unwrap();
+        // The upstream never answers, so only the header timeout can end this exchange.
+        // The deadline below just stops a hang so the test fails by name; the 504 is what
+        // proves the timeout fired, which a loaded host can't change.
         let mut buf = Vec::new();
-        let mut tmp = [0u8; 512];
-        while let Ok(n) = client.read(&mut tmp).await {
-            if n == 0 {
-                break;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut tmp = [0u8; 512];
+            while let Ok(n) = client.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
             }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "handler hung instead of timing out: {:?}",
-            elapsed
-        );
+        })
+        .await
+        .expect("handler hung instead of timing out");
         let head = String::from_utf8_lossy(&buf);
         assert!(
             head.contains("504") || head.to_lowercase().contains("gateway timeout"),
