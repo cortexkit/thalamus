@@ -24,7 +24,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
-  CK_MUTATE_REV: 672c2be89b1f0569c5842fee96854c70efcd188c
+  CK_MUTATE_REV: 46cc166b0df2edcfd14b3eb54ed6eeac588fed69
 
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
@@ -262,8 +262,8 @@ jobs:
       - uses: actions/cache@v4
         id: mutate-cache
         with:
-          path: ~/.cargo/bin/ck-mutate
-          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+          path: ~/.cargo/bin/ckdev-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
       - name: Install reviewed mutation runner
         if: steps.mutate-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
@@ -274,8 +274,8 @@ jobs:
       # so this job needs nothing else the real-daemon tests use.
       - name: Install nextest
         uses: taiki-e/install-action@nextest
-      - run: ck-mutate --version
-      - run: ck-mutate check
+      - run: ckdev-mutate --version
+      - run: ckdev-mutate check
       - name: Verify planted scan controls
         run: python3 -m unittest -v probes.test_mutation_scan_controls
 
@@ -340,8 +340,8 @@ jobs:
       - uses: actions/cache@v4
         id: mutate-cache
         with:
-          path: ~/.cargo/bin/ck-mutate
-          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+          path: ~/.cargo/bin/ckdev-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
       - name: Install reviewed mutation runner
         if: steps.mutate-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
@@ -349,7 +349,7 @@ jobs:
       # needs it installed here as well as in the check job.
       - name: Install nextest
         uses: taiki-e/install-action@nextest
-      - run: ck-mutate --version
+      - run: ckdev-mutate --version
       # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
       # above. On a cold cache that compiles the daemon's whole dependency tree inside the
       # test, and the tests running beside it queue on Cargo's lock, so a test can spend
@@ -357,7 +357,7 @@ jobs:
       # command the tests run, turns every in-test build into a cache hit. It is a
       # workflow step rather than a catalogue prebuild because a catalogue prebuild runs
       # for every replay session and again after every mutant build: every row and every
-      # local `ck-mutate check` would then need the subconscious checkout, for an
+      # local `ckdev-mutate check` would then need the subconscious checkout, for an
       # artifact no thalamus mutation can change.
       - name: Pre-build the supervisor the daemon tests spawn
         run: cargo build --locked --bin ck-subc
@@ -366,13 +366,13 @@ jobs:
         run: mkdir -p target/mutations
       - name: Replay touched rows on train pushes
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/')
-        run: ck-mutate run --diff origin/master --report target/mutations/diff.json
+        run: ckdev-mutate run --diff origin/master --report target/mutations/diff.json
       - name: Replay the full catalogue on master
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        run: ck-mutate run --all --report target/mutations/all.json
+        run: ckdev-mutate run --all --report target/mutations/all.json
       - name: Audit package-wide catch breadth nightly
         if: github.event_name == 'schedule'
-        run: ck-mutate run --all --broad --report target/mutations/broad.json
+        run: ckdev-mutate run --all --broad --report target/mutations/broad.json
       - name: Source restoration is complete
         if: always()
         run: git diff --exit-code && test -z "$(git status --porcelain --untracked-files=no)"
