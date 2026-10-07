@@ -11,14 +11,20 @@ on:
   # so the code that was never checked stays unchecked until something unrelated
   # happens to follow it.
   workflow_dispatch:
+  # Audit the full catalogue against every package test target, not just each
+  # row's selected target, to reveal newly broad or unrelated catches.
+  schedule:
+    - cron: '23 3 * * *'
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A master push must not cancel the nightly breadth audit.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
+  CK_MUTATE_REV: 7d08e73722fa3e79bbcc2607753978ab768f1c6b
 
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
@@ -220,3 +226,115 @@ jobs:
       - name: Native compaction calibration unit tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest -v e2e/test_native_compaction_calibration.py
+
+  # Always validate anchors and exact guarding test names. A stale catalogue
+  # must fail even on a change that selects no rows for the diff replay.
+  mutation-check:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Mint dependency read token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
+          owner: cortexkit
+          repositories: broca
+      - name: Authenticate Cargo Git dependencies
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          git config --global
+          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
+          "https://github.com/"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-
+      - uses: actions/cache@v4
+        id: mutate-cache
+        with:
+          path: ~/.cargo/bin/ck-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+      - name: Install reviewed mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+      - run: ck-mutate --version
+      - run: ck-mutate check
+      - name: Verify planted scan controls
+        run: python3 -m unittest -v probes.test_mutation_scan_controls
+
+  # Train pushes replay only touched proofs against origin/master. Master
+  # pushes replay every row, and nightly runs widen each row to the package.
+  # Every replay owns its checkout; it never shares a mutable tree with checks.
+  mutation-replay:
+    if: >-
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
+      github.event_name == 'schedule'
+    needs: mutation-check
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Mint dependency read token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
+          owner: cortexkit
+          repositories: broca
+      - name: Authenticate Cargo Git dependencies
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          git config --global
+          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
+          "https://github.com/"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-
+      - uses: actions/cache@v4
+        id: mutate-cache
+        with:
+          path: ~/.cargo/bin/ck-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+      - name: Install reviewed mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+      - run: ck-mutate --version
+      - name: Prepare mutation report directory
+        run: mkdir -p target/mutations
+      - name: Replay touched rows on train pushes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/')
+        run: ck-mutate run --diff origin/master --report target/mutations/diff.json
+      - name: Replay the full catalogue on master
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: ck-mutate run --all --report target/mutations/all.json
+      - name: Audit package-wide catch breadth nightly
+        if: github.event_name == 'schedule'
+        run: ck-mutate run --all --broad --report target/mutations/broad.json
+      - name: Source restoration is complete
+        if: always()
+        run: git diff --exit-code && test -z "$(git status --porcelain --untracked-files=no)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-${{ github.event_name }}-${{ github.sha }}
+          path: target/mutations/*.json

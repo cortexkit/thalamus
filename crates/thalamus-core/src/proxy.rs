@@ -4482,6 +4482,19 @@ mod tests {
         ).await;
     }
 
+    #[tokio::test]
+    async fn unavailable_transform_returns_503_without_upstream() {
+        assert_transform_refusal(
+            crate::TransformOutcome::Unavailable("peer is down".into()),
+            503,
+            serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "message": "Context management is unavailable, so this turn was not sent. Retry later. (unavailable)" },
+            }),
+            false,
+        ).await;
+    }
+
     async fn assert_transform_refusal(
         outcome: crate::TransformOutcome,
         status: u16,
@@ -4507,6 +4520,7 @@ mod tests {
         let state = test_proxy_state(upstream_port);
         let failure = Arc::clone(&state.failure);
         let before = failure.lock().unwrap().state().clone();
+        let unavailable = matches!(outcome, crate::TransformOutcome::Unavailable(_));
         let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(Refuse(outcome))));
         let stats = pipeline.stats();
         *state.pipeline.write().unwrap() = Some(pipeline);
@@ -4520,12 +4534,20 @@ mod tests {
             .header("content-type", "application/json")
             .body(Full::new(Bytes::copy_from_slice(body)))
             .unwrap();
-        let response = client.request(request).await.unwrap();
-        assert_eq!(response.status().as_u16(), status);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let response = tokio::time::timeout(Duration::from_secs(5), client.request(request))
+            .await
+            .expect("refusal request did not complete")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "refusal HTTP status");
+        let body = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+            .await
+            .expect("refusal body did not complete")
+            .unwrap()
+            .to_bytes();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            expected_body
+            expected_body,
+            "refusal body must preserve the peer message or name the outage"
         );
         assert_eq!(requests.lock().unwrap().len(), 0);
         assert_eq!(stats.turns_observed(), 1);
@@ -4535,9 +4557,12 @@ mod tests {
         );
         assert_eq!(
             stats.raw_only_fence.load(Ordering::Relaxed),
-            u64::from(!peer_refused)
+            u64::from(!peer_refused && !unavailable)
         );
-        assert_eq!(stats.unavailable.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stats.unavailable.load(Ordering::Relaxed),
+            u64::from(unavailable)
+        );
         let after = failure.lock().unwrap().state().clone();
         if peer_refused {
             assert_eq!(after.failure_count, before.failure_count);
@@ -5234,6 +5259,46 @@ data: {"type":"message_stop"}
         );
         assert!(tee.collect().await.is_err());
         assert!(sink.0.lock().unwrap().is_empty());
+        assert_eq!(stats.snapshot().intercepted, 0);
+    }
+
+    /// Dropping the runtime joins the finite side-copy parser tasks, so absence of a
+    /// queued call is observed after processing, not before a background task gets CPU.
+    #[test]
+    fn non_200_response_never_queues_reduce_after_processing_finishes() {
+        let sink = Arc::new(RecordingReduceSink::default());
+        let stats = Arc::new(ReduceStats::default());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+                Bytes::from(reduce_sse()),
+            ))]));
+            TeeBody::new(
+                upstream,
+                CaptureSink::disabled(),
+                None,
+                503,
+                Vec::new(),
+                ResponseRecords {
+                    usage: None,
+                    reduce: Some((
+                        sink.clone(),
+                        Arc::clone(&stats),
+                        "scope".into(),
+                        crate::tool_surface::CTX_REDUCE_TOOL_NAME.into(),
+                    )),
+                    lineage: None,
+                },
+            )
+            .collect()
+            .await
+            .unwrap();
+        });
+        drop(runtime);
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "non-200 response enqueued a destructive call"
+        );
         assert_eq!(stats.snapshot().intercepted, 0);
     }
 

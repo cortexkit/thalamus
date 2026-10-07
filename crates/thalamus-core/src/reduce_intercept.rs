@@ -760,4 +760,23 @@ mod tests {
 
         assert!(parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME).is_err());
     }
+
+    /// A complete tool block without the terminal event violates only this gate.
+    /// Adding malformed JSON or another unfinished block would let an earlier
+    /// parser refusal mask the missing message_stop check.
+    #[test]
+    fn completed_call_without_message_stop_is_refused_by_name() {
+        let mut sse = stream_tool_use(
+            1,
+            "toolu_done",
+            crate::tool_surface::CTX_REDUCE_TOOL_NAME,
+            &["{\"drop\":\"7\"}"],
+        );
+        let terminal = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let position = sse.rfind(terminal).expect("helper has terminal event");
+        sse.truncate(position);
+        let error = parse_reduce_calls(&sse, crate::tool_surface::CTX_REDUCE_TOOL_NAME)
+            .expect_err("a clipped stream must not return completed destructive calls");
+        assert_eq!(error, "Anthropic SSE ended without message_stop");
+    }
 }

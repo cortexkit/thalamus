@@ -1,0 +1,552 @@
+# Replay with cortexkit-mutate from cortexkit/commons at
+# 7d08e73722fa3e79bbcc2607753978ab768f1c6b. Reports belong in target/mutations/.
+# Each edit is an independent NON-VACUITY BREAK, never a production change.
+# Default runner build/test deadlines are retained; no loaded-host timings set budgets.
+# Cargo rows observe their selected target; the nightly broad audit observes the package.
+
+[[control]]
+id = "transform-fence-never-forwards-raw"
+guards = "A degraded transform refuses the turn with 503 before any provider dispatch"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if plan.degraded {"
+new = "if false && plan.degraded { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::unknown_peer_error_returns_503_without_upstream"]
+expect_message = "refusal HTTP status"
+
+[[control]]
+id = "transform-unavailable-never-forwards-raw"
+guards = "An unavailable transform refuses the turn with 503 before any provider dispatch"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if plan.degraded {"
+new = "if false && plan.degraded { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::unavailable_transform_returns_503_without_upstream"]
+expect_message = "refusal HTTP status"
+
+[[control]]
+id = "configured-transform-must-be-installed"
+guards = "A configured gateway with no pipeline never silently forwards the harness conversation"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if pipeline.is_none() && state.transform_required && messages_body.is_some() {"
+new = "if false && pipeline.is_none() && state.transform_required && messages_body.is_some() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::a_configured_gateway_with_nothing_installed_refuses_turns_and_summaries"]
+expect_message = "a turn must be refused"
+
+[[control]]
+id = "peer-refusal-code-is-exact"
+guards = "Only the exact protected_tool_results_over_limit code is a terminal peer refusal"
+file = "crates/thalamus-module/src/subc_transform.rs"
+old = '"protected_tool_results_over_limit" => Err(TransformOutcome::PeerRefused {'
+new = '_ if err.code.starts_with("protected_tool_results_over_limit") => Err(TransformOutcome::PeerRefused { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/subc_transform.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["subc_transform::tests::protected_tool_results_over_limit_near_miss_is_raw_only_fence"]
+expect_message = "RawOnlyFence"
+
+[[control]]
+id = "peer-refusal-is-http-400"
+guards = "A protected tool configuration refusal is HTTP 400, not a retryable outage"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''.status(StatusCode::BAD_REQUEST)
+        .header(HeaderName::from_static("content-type"), "application/json")'''
+new = '''.status(StatusCode::SERVICE_UNAVAILABLE) // NON-VACUITY BREAK
+        .header(HeaderName::from_static("content-type"), "application/json")'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::peer_refusal_returns_verbatim_400_without_upstream_or_failure"]
+expect_message = "refusal HTTP status"
+
+[[control]]
+id = "peer-refusal-message-is-verbatim"
+guards = "The gateway preserves Magic Context's configuration refusal message verbatim"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''    let body = serde_json::json!({
+        "type": "error",
+        "error": { "type": "invalid_request_error", "message": message },'''
+new = '''    let body = serde_json::json!({
+        "type": "error",
+        "error": { "type": "invalid_request_error", "message": format!("Wrapped: {message}") }, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::peer_refusal_returns_verbatim_400_without_upstream_or_failure"]
+expect_message = "refusal body must preserve the peer message"
+
+[[control]]
+id = "reduce-drop-keys-are-closed"
+guards = "Unknown drop schema keys cannot grant destructive ctx_reduce authority"
+file = "crates/thalamus-core/src/tool_surface.rs"
+old = '''"description" => value.is_string(),
+        _ => false,'''
+new = '''"description" => value.is_string(),
+        _ => true, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/tool_surface.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["tool_surface::tests::drop_accepts_only_a_string_description_beside_its_type"]
+expect_message = "authorized a drop schema it must refuse"
+
+[[control]]
+id = "reduce-drop-must-be-required"
+guards = "A ctx_reduce schema without the exact required drop list is unauthorized"
+file = "crates/thalamus-core/src/tool_surface.rs"
+old = '''    let Some(required) = schema.get("required").and_then(Value::as_array) else {
+        return false;
+    };
+    if required.len() != 1 || required[0].as_str() != Some("drop") {
+        return false;
+    }'''
+new = '// NON-VACUITY BREAK: do not check the required list'
+test_file = "crates/thalamus-core/src/tool_surface.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["tool_surface::tests::schema_additions_and_loosenings_fail_closed"]
+expect_message = "authorized a non-canonical schema"
+
+[[control]]
+id = "reduce-description-must-be-text"
+guards = "Non-string drop descriptions cannot authorize the destructive tool surface"
+file = "crates/thalamus-core/src/tool_surface.rs"
+old = '"description" => value.is_string(),'
+new = '"description" => { let _ = value; true }, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/tool_surface.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["tool_surface::tests::drop_accepts_only_a_string_description_beside_its_type"]
+expect_message = "authorized a drop schema it must refuse"
+
+[[control]]
+id = "reduce-requires-message-stop"
+guards = "A clipped SSE stream cannot enqueue completed destructive calls without message_stop"
+file = "crates/thalamus-core/src/reduce_intercept.rs"
+old = "if !message_stopped {"
+new = "if false && !message_stopped { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/reduce_intercept.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["reduce_intercept::tests::completed_call_without_message_stop_is_refused_by_name"]
+expect_message = "a clipped stream must not return completed destructive calls"
+
+[[control]]
+id = "reduce-requires-http-200"
+guards = "Even a complete SSE drop in an HTTP error response cannot enqueue a destructive call"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "let clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);"
+new = "let clean = matches!(outcome, StreamOutcome::CleanEof); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::non_200_response_never_queues_reduce_after_processing_finishes"]
+expect_message = "non-200 response enqueued a destructive call"
+
+[[control]]
+id = "outbound-marker-cap"
+guards = "The final provider request never exceeds four cache_control markers"
+file = "crates/thalamus-core/src/outbound.rs"
+old = "if markers > 4 {"
+new = "if false && markers > 4 { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming cache_control markers exceed the cap"
+
+[[control]]
+id = "outbound-tool-result-has-invocation"
+hub = "Both synthetic unit vectors and captured provider-refused requests reject a tool_result whose invocation was folded out of the same request."
+hub_targets = ["outbound_shapes"]
+guards = "A rebuilt array cannot strand a tool_result whose invocation was folded away"
+file = "crates/thalamus-core/src/outbound.rs"
+old = "if !invoked.contains(&id) {"
+new = "if false && !invoked.contains(&id) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming tool_use"
+
+[[control]]
+id = "outbound-tool-invocation-has-adjacent-answer"
+guards = "Every tool invocation is answered by the next message, not merely somewhere in the array"
+file = "crates/thalamus-core/src/outbound.rs"
+old = "if let Some(missing) = called.iter().find(|id| !answered.contains(*id)) {"
+new = "if let Some(missing) = called.iter().find(|id| false && !answered.contains(*id)) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::refuses_an_answer_that_does_not_immediately_follow"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "outbound-merged-reasoning"
+hub = "Both synthetic unit vectors and captured provider-refused requests reject adjacent assistant messages that the provider merges into a turn with multiple reasoning blocks."
+hub_targets = ["outbound_shapes"]
+guards = "Adjacent assistants cannot merge signed reasoning into a provider-invalid turn"
+file = "crates/thalamus-core/src/outbound.rs"
+old = "if run_reasoning > 1 && index > run_start {"
+new = "if false && run_reasoning > 1 && index > run_start { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming reasoning"
+
+[[control]]
+id = "outbound-system-placement"
+guards = "An in-array system message can precede only an assistant or the array end"
+file = "crates/thalamus-core/src/outbound.rs"
+old = "None | Some(\"assistant\") => {}"
+new = "None | Some(_) => {} // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming messages[1] system is followed by 'user'"
+
+[[control]]
+id = "outbound-leading-system"
+guards = "A rebuilt array never begins with an in-array system message"
+file = "crates/thalamus-core/src/outbound.rs"
+old = 'if role_at(first) == Some("system") {'
+new = 'if false && role_at(first) == Some("system") { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming messages[0].role == system"
+
+[[control]]
+id = "outbound-role-is-known"
+guards = "Unsupported roles in a rebuilt provider array are refused by name"
+file = "crates/thalamus-core/src/outbound.rs"
+old = 'if !matches!(role, "user" | "assistant" | "system") {'
+new = 'if false && !matches!(role, "user" | "assistant" | "system") { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming messages[1] has unsupported role 'tool'"
+
+[[control]]
+id = "row-version-strictly-lower-is-stale"
+guards = "A lower durable row_version cannot overtake an already observed newer generation"
+file = "crates/thalamus-core/src/row_version.rs"
+old = "Some(max_seen) if version < *max_seen => RowVersionObservation::Stale {"
+new = "Some(max_seen) if false && version < *max_seen => RowVersionObservation::Stale { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/row_version.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["row_version::tests::accepts_first_equal_and_newer_but_rejects_older"]
+expect_message = "Stale"
+
+[[control]]
+id = "truncated-stream-records-no-fill"
+guards = "A truncated response cannot become the pressure reading that schedules a fold"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if clean {"
+new = "if true { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::truncated_200_stream_records_no_transform_pressure"]
+expect_message = "a truncated stream must not become the fill reading"
+
+[[control]]
+id = "undecodable-control-does-not-exit"
+guards = "An undecodable channel-zero request receives a correlated error without terminating supervision"
+file = "crates/thalamus-module/src/main.rs"
+old = "Err(error) => {\n            return send_route_error("
+new = "Err(error) => {\n            return Err(ModuleError::Message(error.to_string())); // NON-VACUITY BREAK\n            #[allow(unreachable_code)]\n            return send_route_error("
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::control_invalid_json_returns_correlated_error_and_continues"]
+expect_message = "Message"
+
+[[control]]
+id = "late-structural-revokes-pipeline"
+guards = "A deferred Structural epoch answer revokes the pipeline before subsequent provider turns"
+file = "crates/thalamus-module/src/main.rs"
+old = '''                *pipeline_slot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;'''
+new = '// NON-VACUITY BREAK: leave the incompatible pipeline published'
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::deferred_epoch_structural_refuses_subsequent_turn_without_upstream_bytes"]
+expect_message = "HTTP/1.1 200"
+
+[[control]]
+id = "epoch-recheck-only-unreachable"
+guards = "Answered startup epoch checks do not spawn a second compatibility authority"
+file = "crates/thalamus-module/src/main.rs"
+old = "if !matches!(initial, AttachCheck::Unreachable(_)) {"
+new = "if false && !matches!(initial, AttachCheck::Unreachable(_)) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::answered_startup_epoch_check_starts_no_recheck_task"]
+expect_message = "task.0.is_none()"
+
+[[control]]
+id = "thinking-binding-supported-pairs-only"
+guards = "Sonnet accepts block_binding only with adaptive thinking, not enabled or unknown types"
+file = "crates/thalamus-core/src/thinking_binding.rs"
+old = '(Some("sonnet"), Some("adaptive")) | (Some("fable" | "opus"), Some("adaptive" | "enabled"))'
+new = '(Some("sonnet"), Some("adaptive" | "enabled")) | (Some("fable" | "opus"), Some("adaptive" | "enabled")) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/thinking_binding.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["thinking_binding::tests::sonnet_5_5_non_adaptive_types_are_untouched"]
+expect_message = "NotApplicable"
+
+[[control]]
+id = "paged-reply-digest"
+guards = "A same-length corrupted MC reply page cannot enter the rendered conversation"
+file = "crates/thalamus-module/src/subc_transform/reply_pages.rs"
+old = "if actual != first.id {"
+new = "if false && actual != first.id { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/subc_transform/reply_pages.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["subc_transform::reply_pages::tests::a_page_whose_bytes_do_not_match_the_digest_is_refused"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "paged-reply-short-length"
+guards = "An MC reply shorter than its announced byte length is refused even with a matching digest"
+file = "crates/thalamus-module/src/subc_transform/reply_pages.rs"
+old = "if joined.len() as u64 != declared {"
+new = "if false && joined.len() as u64 != declared { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/subc_transform/reply_pages.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["subc_transform::reply_pages::tests::pages_shorter_than_the_announced_length_are_refused"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "steer-send-id-payload-conflict"
+guards = "A reused send_id with a different payload or delivery cannot silently become a redelivery"
+file = "crates/thalamus-core/src/steer_ledger.rs"
+old = "if recorded_digest == digest {"
+new = "if true || recorded_digest == digest { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/steer_ledger.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["steer_ledger::tests::a_reused_send_id_is_refused_naming_the_field_that_differs"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "steer-take-exactly-once-through-listener"
+guards = "A steer handed out by the real HTTP endpoint cannot be handed out again before release"
+file = "crates/thalamus-core/src/steer_ledger.rs"
+old = "UPDATE steer_send SET state = 'taken', updated_at_ms = ?4"
+new = "UPDATE steer_send SET state = 'accepted', updated_at_ms = ?4 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::the_steer_endpoints_round_trip_through_the_listener_and_are_never_forwarded"]
+expect_message = "steers"
+
+[[control]]
+id = "steer-receipt-never-moves-backward"
+guards = "Releasing a delivered or unknown steer cannot erase its final receipt"
+file = "crates/thalamus-core/src/steer_ledger.rs"
+old = '''                SteerState::Accepted => Ok(Ok(())),
+                SteerState::Delivered | SteerState::Unknown => {
+                    Ok(Err(SteerRefusal::ConflictingReport {'''
+new = '''                SteerState::Accepted => Ok(Ok(())),
+                SteerState::Delivered | SteerState::Unknown => {
+                    tx.execute("UPDATE steer_send SET state = 'accepted' WHERE session_id = ?1 AND agent_id = ?2 AND send_id = ?3", params![session_id, agent, send_id])?; // NON-VACUITY BREAK
+                    Ok(Err(SteerRefusal::ConflictingReport {'''
+test_file = "crates/thalamus-core/src/steer_ledger.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["steer_ledger::tests::a_repeated_report_succeeds_and_a_conflicting_one_changes_nothing"]
+expect_message = "Accepted"
+
+[[control]]
+id = "owner-only-created-directories"
+guards = "Created gateway data directories are 0700 rather than readable by other users"
+edits = [
+  { file = "crates/thalamus-core/src/private_fs.rs", old = "builder.recursive(true).mode(0o700).create(path)", new = "builder.recursive(true).mode(0o755).create(path) // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-core/src/private_fs.rs", old = "std::fs::Permissions::from_mode(0o700)", new = "std::fs::Permissions::from_mode(0o755) /* NON-VACUITY BREAK */" },
+  { file = "crates/thalamus-core/src/private_fs.rs", old = "metadata.permissions().mode() & 0o077 != 0", new = "true /* NON-VACUITY BREAK: independent of umask */" },
+]
+test_file = "crates/thalamus-core/src/private_fs.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+platforms = ["macos", "linux"]
+expect_red = ["private_fs::tests::creates_private_directory_and_file"]
+expect_message = "448"
+
+[[control]]
+id = "owner-only-created-files"
+guards = "Created gateway conversation files remain 0600 independently of the process umask"
+file = "crates/thalamus-core/src/private_fs.rs"
+old = "file.write_all(bytes)"
+new = '''#[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?; // NON-VACUITY BREAK
+    }
+    file.write_all(bytes)'''
+test_file = "crates/thalamus-core/src/private_fs.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+platforms = ["macos", "linux"]
+expect_red = ["private_fs::tests::creates_private_directory_and_file"]
+expect_message = "384"
+
+[[control]]
+id = "scan-latch-unknown-slot"
+guards = "The one-shot latch scan cannot silently classify an unknown verdict slot as a publication"
+file = "probes/latch_audit.py"
+old = 'return "UNCLASSIFIED", "no rule matches: decide whether it holds a verdict"'
+new = 'return "publication", "NON-VACUITY BREAK"'
+test_file = "probes/test_mutation_scan_controls.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_mutation_scan_controls.ScanControls.test_latch_audit_reads_its_planted_unknown_slot"]
+expect_message = "planted latch controls misread"
+
+[[control]]
+id = "scan-external-path-dependency"
+guards = "The Cargo path scan must detect a dependency resolving outside the repository"
+file = "probes/no_external_path_deps.py"
+old = "if root not in manifest.parents:"
+new = "if False: # NON-VACUITY BREAK"
+test_file = "probes/test_mutation_scan_controls.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_mutation_scan_controls.ScanControls.test_external_path_probe_refuses_its_planted_sibling"]
+expect_message = "planted external path dependency was not refused"
+
+[[control]]
+id = "scan-rollback-floor"
+guards = "Placement refuses migration beyond what the rollback binary can read"
+file = "probes/rollback_floor_check.py"
+old = "elif s > f:"
+new = "elif False: # NON-VACUITY BREAK"
+test_file = "probes/test_rollback_floor_check.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_rollback_floor_check.RollbackFloorCheck.test_raising_a_chain_the_store_holds_is_refused"]
+expect_message = "0 != 1"
+
+[[control]]
+id = "scan-ignored-unit-tests"
+guards = "An ordinary ignored unit test cannot silently disappear between CI's two test slices"
+file = "probes/ignored_unit_tests.py"
+old = "unlisted = sorted(ignored - CORPUS_REPLAYS)"
+new = "unlisted = [] # NON-VACUITY BREAK"
+test_file = "probes/test_mutation_scan_controls.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_mutation_scan_controls.ScanControls.test_ignored_unit_probe_refuses_a_planted_unlisted_test"]
+expect_message = "planted ignored unit test was not refused"
+
+[[control]]
+id = "outbound-messages-array-required"
+guards = "A rebuilt provider body cannot silently omit the messages array"
+file = "crates/thalamus-core/src/outbound.rs"
+old = '''    let messages = value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("outbound body has no messages array")?;'''
+new = '''    let fallback = vec![serde_json::json!({"role":"user","content":"lost"})];
+    let messages = value.get("messages").and_then(serde_json::Value::as_array)
+        .unwrap_or(&fallback); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming no messages array"
+
+[[control]]
+id = "outbound-messages-nonempty"
+guards = "An empty rebuilt conversation cannot pass the final outbound validator"
+file = "crates/thalamus-core/src/outbound.rs"
+old = '''    let first = messages
+        .first()
+        .ok_or("outbound body has an empty messages array")?;'''
+new = '''    let fallback = serde_json::json!({"role":"user"});
+    let first = messages.first().unwrap_or(&fallback); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming empty messages array"
+
+[[control]]
+id = "outbound-role-must-be-string"
+guards = "A rebuilt message cannot silently acquire a default role when its role is absent or non-string"
+file = "crates/thalamus-core/src/outbound.rs"
+old = 'role_at(message).ok_or_else(|| format!("messages[{index}] has no string role"))?;'
+new = 'role_at(message).unwrap_or("user"); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/outbound.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["outbound::tests::each_check_is_reachable_by_a_body_that_breaks_only_it"]
+expect_message = "expected a refusal naming messages[1] has no string role"
+
+[[control]]
+id = "thinking-binding-model-must-be-supported"
+guards = "Unknown model families cannot receive undocumented block_binding controls"
+file = "crates/thalamus-core/src/thinking_binding.rs"
+old = "(prefix_bound_thinking_family(model), thinking_type),"
+new = '(prefix_bound_thinking_family(model).or(Some("opus")), thinking_type), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/thinking_binding.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["thinking_binding::tests::nothing_is_applied_outside_the_qualifying_shape"]
+expect_message = "NotApplicable"
