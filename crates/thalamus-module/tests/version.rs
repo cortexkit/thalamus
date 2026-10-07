@@ -3,6 +3,9 @@
 //! binary was built from.
 use std::{fs, path::Path, process::Command};
 
+#[path = "support/dev_binary.rs"]
+mod dev_binary;
+
 fn files_below(path: &Path) -> Vec<std::path::PathBuf> {
     if !path.exists() {
         return Vec::new();
@@ -26,7 +29,8 @@ fn version_is_side_effect_free_and_reports_the_build_commit_state() {
     let data = scratch.join("data");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&data).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ck-thalamus"))
+    let binary = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &scratch);
+    let output = Command::new(binary)
         .arg("--version")
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)

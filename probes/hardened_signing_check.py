@@ -11,11 +11,13 @@ The check reads the binary that will actually run, not the staged copy. Any step
 with `codesign --force` and no `-o runtime` strips the flag silently, so a staging-time check
 proves nothing about the placed file.
 
-Checks, all on the given path:
+Signature checks read the given path; the smoke executes a temporary hard link:
   - `codesign --verify --strict` passes;
   - the code directory's flags include `runtime`;
   - the entitlements don't grant `com.apple.security.get-task-allow`;
-  - with --smoke, the binary starts: `--help` exits 0 within 30 s. A hardened build can be
+  - with --smoke, a `ckdev-thalamus` hard link starts: `--help` exits 0 within 30 s.
+    Only production binaries in the fleet bin directory may run with a `ck-` name.
+    A hardened build can be
     killed at launch or at first use of something the runtime forbids, and a flags check
     can't see that. The gateway links only system libraries and uses no JIT or unsigned code,
     so starting is its whole exception path; the live check before placement is still a real
@@ -29,10 +31,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
+from pathlib import Path
 import plistlib
 import re
 import subprocess
 import sys
+import tempfile
 
 GET_TASK_ALLOW = "com.apple.security.get-task-allow"
 
@@ -77,6 +82,21 @@ def grants_get_task_allow(entitlements_xml: bytes) -> bool:
     return entitlements.get(GET_TASK_ALLOW) is True
 
 
+def smoke_binary(binary: str) -> subprocess.CompletedProcess:
+    """Run with a development name without changing the signature being measured."""
+    try:
+        scratch = Path(tempfile.gettempdir()) / "thalamus-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="signing-smoke-", dir=scratch) as directory:
+            executable = Path(directory) / "ckdev-thalamus"
+            # A hard link preserves the exact staged signature. If linking is impossible,
+            # refuse measurement rather than re-signing a copy and testing another signature.
+            os.link(binary, executable)
+            return run([str(executable), "--help"])
+    except OSError as err:
+        raise CannotMeasure(f"cannot stage development-named smoke binary: {err}") from err
+
+
 def check(binary: str, smoke: bool) -> list[str]:
     """The reasons to refuse placement; empty when the binary is safe to place."""
     refusals: list[str] = []
@@ -100,7 +120,7 @@ def check(binary: str, smoke: bool) -> list[str]:
         refusals.append(f"entitlements grant {GET_TASK_ALLOW}, which re-opens debugger attach")
 
     if smoke:
-        started = run([binary, "--help"])
+        started = smoke_binary(binary)
         print(f"smoke: --help exited {started.returncode}")
         if started.returncode != 0:
             refusals.append(f"binary did not start cleanly: --help exited {started.returncode}")

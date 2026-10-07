@@ -143,18 +143,18 @@ pub fn parse_listing(listing: &str) -> Vec<Listed> {
         .collect()
 }
 
-/// The test process a `ck-subc` daemon belongs to, if it is a daemon of this harness.
+/// The test process a `ckdev-subc` daemon belongs to, if it is a daemon of this harness.
 ///
 /// A daemon's command line carries no path, so it is recognised by its environment:
 /// the harness points `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` into the run directory. The
 /// production daemon's data home is `~/.local/share/cortexkit` and its runtime directory
 /// `~/.local/share/cortexkit/run`, neither under the runs root. The binary path decides
-/// nothing: another repository's tests run a `ck-subc` built from the same sources.
+/// nothing: another repository's tests can run a `ckdev-subc` built from the same sources.
 ///
 /// This predicate and [`gateway_run_owner`] are the safety boundary: everything they
 /// accept is killed unless its owner is still alive above it.
 pub fn daemon_run_owner(command: &str, runs_root: &str) -> Option<u32> {
-    if program_name(command) != Some("ck-subc") {
+    if program_name(command) != Some("ckdev-subc") {
         return None;
     }
     ["XDG_DATA_HOME", "XDG_RUNTIME_DIR"]
@@ -162,13 +162,13 @@ pub fn daemon_run_owner(command: &str, runs_root: &str) -> Option<u32> {
         .find_map(|key| run_owner_after(command, &format!(" {key}={runs_root}/")))
 }
 
-/// The test process a `ck-thalamus` gateway belongs to, if it is a gateway of this
+/// The test process a `ckdev-thalamus` gateway belongs to, if it is a gateway of this
 /// harness.
 ///
-/// Matched by the `--subc` path, which names one connection file, rather than by the
-/// binary name the production gateway also answers to.
+/// Matched by both the development binary name and the `--subc` path, which names
+/// one connection file inside this harness's run directory.
 pub fn gateway_run_owner(command: &str, runs_root: &str) -> Option<u32> {
-    if program_name(command) != Some("ck-thalamus") {
+    if program_name(command) != Some("ckdev-thalamus") {
         return None;
     }
     run_owner_after(command, &format!(" --subc {runs_root}/"))
@@ -328,18 +328,19 @@ mod sweep_tests {
     // `ps -A -E -ww -o pid=,ppid=,command=` rows, captured on macOS 27.0 from the daemon
     // and gateway started by
     // `startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else`. The home
-    // directory is redacted to /Users/someone, the run directory is a parameter, and the
+    // directory is redacted to /Users/someone, the run directory is a parameter, the
+    // executables are the ckdev- names staged in the run directory, and the
     // environment is cut down to the variables that matter here plus a neighbour or two,
     // kept in the order `ps` printed them: after the arguments, one space apart.
     fn our_daemon(run_dir: &str) -> String {
         format!(
-            "/private/tmp/subc-db14cb86/target/debug/ck-subc AFT_GIT_CO_AUTHOR=auto HOME={HOME} SUBC_PORT=0 XDG_CONFIG_HOME={run_dir}/config XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
+            "{run_dir}/bin/ckdev-subc AFT_GIT_CO_AUTHOR=auto HOME={HOME} SUBC_PORT=0 XDG_CONFIG_HOME={run_dir}/config XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
         )
     }
 
     fn our_gateway(run_dir: &str) -> String {
         format!(
-            "/Users/someone/.local/share/cortexkit/alfonso/worktrees/cf59575c7ffe72b4/pool-70/target/debug/ck-thalamus --subc {run_dir}/runtime/subc-connection.json AIPROXY_LISTEN=127.0.0.1:0 HOME={HOME} SUBC_MODULE_ID=thalamus SUBC_PORT=0 XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
+            "{run_dir}/bin/ckdev-thalamus --subc {run_dir}/runtime/subc-connection.json AIPROXY_LISTEN=127.0.0.1:0 HOME={HOME} SUBC_MODULE_ID=thalamus SUBC_PORT=0 XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
         )
     }
 
@@ -357,7 +358,7 @@ mod sweep_tests {
     ///
     /// The dangerous direction is not failing to reap an orphan, which costs a stale
     /// process; it is matching a daemon or gateway serving live traffic, which runs a
-    /// binary of the same name. Both directions are asserted, because a predicate that has
+    /// production binary. Both directions are asserted, because a predicate that has
     /// only ever seen what it should accept cannot show that it rejects anything.
     #[test]
     fn daemon_predicate_accepts_ours_and_rejects_production_and_other_roots() {
@@ -411,7 +412,7 @@ mod sweep_tests {
         assert_eq!(
             gateway_run_owner(PRODUCTION_GATEWAY, RUNS_ROOT),
             None,
-            "the production gateway shares the binary name and must never match"
+            "the production gateway must never match"
         );
         let other = our_gateway(
             "/Users/someone/.local/share/cortexkit/thalamus/verification/d5-lineage-client/orphan-1-2-0",

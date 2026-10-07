@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end supervision + forwarding proof: a real ck-subc daemon supervises
+//! End-to-end supervision + forwarding proof: a real ckdev-subc daemon supervises
 //! the thalamus module, and real HTTP traffic flows THROUGH the proxy
 //! byte-verbatim to a mock upstream, captured to disk.
 //!
 //! What this proves:
-//!   - the standalone `ck-subc` binary reads a `subc.jsonc`, spawns + supervises
-//!     `ck-thalamus` as a child it owns, and the module HELLO-registers;
+//!   - the standalone `ck-subc` binary, staged as `ckdev-subc`, reads a `subc.jsonc`,
+//!     spawns + supervises `ckdev-thalamus`, and the module HELLO-registers;
 //!   - `proxy.status` routes end-to-end (real spawn + route), reporting the
 //!     module's live bound listener address;
 //!   - a real HTTP request sent to that listener is forwarded VERBATIM to the
@@ -20,6 +20,8 @@
 //! and binds loopback ports.
 
 mod common;
+#[path = "support/dev_binary.rs"]
+mod dev_binary;
 #[path = "support/evidence.rs"]
 mod evidence;
 #[path = "support/orphan_sweep.rs"]
@@ -66,7 +68,7 @@ const MOCK_TRANSFORM_ID: &str = "mock-transform";
 
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 
-/// A real `ck-subc` daemon process plus its isolated rig dir; killed on drop.
+/// A real `ckdev-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
     child: Child,
     process_group: u32,
@@ -239,15 +241,14 @@ async fn mock_respond(
     builder.body(StreamBody::new(stream).boxed()).unwrap()
 }
 
-/// Launch a real ck-subc daemon whose subc.jsonc supervises our freshly-built
-/// ck-thalamus, configured to bind an ephemeral proxy port, capture to a dump
+/// Launch a real ckdev-subc daemon whose subc.jsonc supervises our freshly-built
+/// ckdev-thalamus, configured to bind an ephemeral proxy port, capture to a dump
 /// dir, and forward to the mock upstream. `transform_target` sets
 /// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
-    let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
-    assert!(thalamus_module.exists());
     let rig = evidence::new_run("http");
+    let thalamus_module = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &rig);
     start_real_daemon_running(upstream_port, transform_target, thalamus_module, rig).await
 }
 
@@ -261,7 +262,7 @@ async fn start_real_daemon_running(
     rig: PathBuf,
 ) -> RealDaemon {
     sweep_orphans_from_earlier_runs();
-    let ck_subc = build_ck_subc();
+    let ck_subc = dev_binary::stage(&build_ck_subc(), &rig);
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
@@ -321,7 +322,7 @@ async fn start_real_daemon_running(
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .expect("spawn real ck-subc daemon");
+        .expect("spawn real ckdev-subc daemon");
 
     let process_group = child.id().expect("spawned daemon must have a process id");
     let connection_file = runtime_dir.join("subc-connection.json");
@@ -402,6 +403,7 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
 #[cfg(unix)]
 fn descriptor_only_gateway(rig: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
+    let gateway = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), rig);
     let wrapper = rig.join("descriptor-only-gateway.sh");
     // Remove the transitional environment copy so HELLO must use the cached
     // reader of the inherited, single-read nonce pipe, not the old env lookup.
@@ -409,7 +411,7 @@ fn descriptor_only_gateway(rig: &Path) -> PathBuf {
         &wrapper,
         format!(
             "#!/bin/sh\nunset SUBC_LAUNCH_NONCE\nexec '{}' \"$@\"\n",
-            env!("CARGO_BIN_EXE_ck-thalamus").replace('\'', "'\\''")
+            gateway.to_str().unwrap().replace('\'', "'\\''")
         ),
     )
     .unwrap();
@@ -2049,7 +2051,7 @@ async fn start_witnessed_gateway() -> WitnessedGateway {
     let pid_file = rig.join("gateway.pid");
     let exit_file = rig.join("gateway.exit");
     let wrapper = rig.join("gateway-wrapper.sh");
-    let gateway = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
+    let gateway = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &rig);
     // Backgrounded then waited on, so `$!` names the gateway itself rather than a
     // subshell, and `$?` after `wait` is its exit status: its own code for an exit,
     // 128 plus the signal number for a death by signal.
@@ -2221,13 +2223,8 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
     let dead_owner = stand_in.id();
     let rig = evidence::new_run_owned_by("orphan", dead_owner);
     let (upstream_port, _) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon_running(
-        upstream_port,
-        None,
-        PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus")),
-        rig,
-    )
-    .await;
+    let gateway = dev_binary::stage(Path::new(env!("CARGO_BIN_EXE_ck-thalamus")), &rig);
+    let daemon = start_real_daemon_running(upstream_port, None, gateway, rig).await;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     drop(consumer);

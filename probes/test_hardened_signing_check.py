@@ -5,8 +5,12 @@ covers the decision logic even though `codesign` itself exists only on macOS. Th
 copied from real `codesign` output on this project's binaries.
 """
 import os
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -72,6 +76,57 @@ class EntitlementParsing(unittest.TestCase):
     def test_garbled_entitlements_cannot_be_measured(self):
         with self.assertRaises(h.CannotMeasure):
             h.grants_get_task_allow(b"<plist><dict><key>unterminated")
+
+
+class Smoke(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(tempfile.gettempdir()) / "thalamus-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(prefix="signing-test-", dir=scratch)
+        self.addCleanup(self.directory.cleanup)
+        self.binary = Path(self.directory.name) / "ck-thalamus.staged-sha"
+        self.binary.write_bytes(b"staged binary")
+
+    def test_smoke_runs_ckdev_named_hard_link_and_checks_the_staged_signature(self):
+        smoke_paths = []
+        signature_paths = []
+
+        def run(cmd):
+            if cmd[0] == "codesign":
+                signature_paths.append(cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0, b"", HARDENED.encode())
+            executable = Path(cmd[0])
+            smoke_paths.append(executable)
+            self.assertEqual(executable.name, "ckdev-thalamus")
+            self.assertEqual(cmd[1:], ["--help"])
+            self.assertTrue(os.path.samefile(executable, self.binary))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with patch.object(h, "run", side_effect=run):
+            self.assertEqual(h.check(str(self.binary), smoke=True), [])
+        self.assertEqual(signature_paths, [str(self.binary)] * 3)
+        self.assertEqual(len(smoke_paths), 1)
+        self.assertFalse(smoke_paths[0].parent.exists())
+        self.assertEqual(self.binary.read_bytes(), b"staged binary")
+
+    def test_smoke_cleans_up_when_execution_cannot_be_measured(self):
+        smoke_paths = []
+
+        def run(cmd):
+            smoke_paths.append(Path(cmd[0]))
+            raise h.CannotMeasure("execution timed out")
+
+        with patch.object(h, "run", side_effect=run):
+            with self.assertRaisesRegex(h.CannotMeasure, "execution timed out"):
+                h.smoke_binary(str(self.binary))
+        self.assertFalse(smoke_paths[0].parent.exists())
+
+    def test_link_failure_refuses_smoke_without_running_a_resigned_copy(self):
+        with patch.object(h.os, "link", side_effect=OSError("different volume")), \
+                patch.object(h, "run") as run:
+            with self.assertRaisesRegex(h.CannotMeasure, "different volume"):
+                h.smoke_binary(str(self.binary))
+        run.assert_not_called()
 
 
 if __name__ == "__main__":
