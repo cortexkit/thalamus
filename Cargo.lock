@@ -189,6 +189,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-test-support"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e62f7642eb194655979868dc48755a2474225c58f229427d99fb64b05d28eddb"
+dependencies = [
+ "rustix",
+ "sha2",
+ "subc-os",
+ "tokio",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1072,6 +1084,7 @@ dependencies = [
  "cortexkit-log",
  "cortexkit-store",
  "cortexkit-store-types",
+ "cortexkit-test-support",
  "flate2",
  "http-body-util",
  "hyper",

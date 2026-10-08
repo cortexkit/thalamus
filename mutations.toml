@@ -480,7 +480,7 @@ expect_message = "planted ignored unit test was not refused"
 
 [[control]]
 id = "scan-ckdev-test-names"
-guards = "Rust tests cannot execute production-named ck- binaries outside the staging helper"
+guards = "Rust test binaries must stage Cargo paths under a ckdev- name before execution"
 file = "probes/ckdev_test_names.py"
 old = '''FORBIDDEN_PATTERNS = (
     re.compile(r"CARGO_BIN_EXE_ck-"),

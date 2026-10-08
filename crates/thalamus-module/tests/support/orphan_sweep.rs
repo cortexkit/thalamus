@@ -476,23 +476,22 @@ mod sweep_tests {
     const RUNS_ROOT: &str =
         "/Users/someone/.local/share/cortexkit/thalamus/verification/real-daemon";
 
-    // The daemon and gateway lines below are the command column of real
-    // `ps -A -E -ww -o pid=,ppid=,command=` rows, captured on macOS 27.0 from the daemon
-    // and gateway started by
-    // `startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else`. The home
-    // directory is redacted to /Users/someone, the run directory is a parameter, the
-    // executables are the ckdev- names staged in the run directory, and the
-    // environment is cut down to the variables that matter here plus a neighbour or two,
-    // kept in the order `ps` printed them: after the arguments, one space apart.
+    // These fixtures preserve the fields that determine ownership from real
+    // `ps -A -E -ww -o pid=,ppid=,command=` rows captured on macOS 27.0. Shared test
+    // binaries live under /tmp, outside each run directory, so the sample executable
+    // path is representative rather than matched. The process name and the XDG/--subc
+    // paths still identify which test owns a daemon. The home directory is redacted,
+    // the run directory is a parameter, and the environment is cut down to the
+    // variables that matter here plus a neighbour or two, kept in ps order.
     fn our_daemon(run_dir: &str) -> String {
         format!(
-            "{run_dir}/bin/ckdev-subc AFT_GIT_CO_AUTHOR=auto HOME={HOME} SUBC_PORT=0 XDG_CONFIG_HOME={run_dir}/config XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
+            "/tmp/ckdev-subc AFT_GIT_CO_AUTHOR=auto HOME={HOME} SUBC_PORT=0 XDG_CONFIG_HOME={run_dir}/config XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
         )
     }
 
     fn our_gateway(run_dir: &str) -> String {
         format!(
-            "{run_dir}/bin/ckdev-thalamus --subc {run_dir}/runtime/subc-connection.json AIPROXY_LISTEN=127.0.0.1:0 HOME={HOME} SUBC_MODULE_ID=thalamus SUBC_PORT=0 XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
+            "/tmp/ckdev-thalamus --subc {run_dir}/runtime/subc-connection.json AIPROXY_LISTEN=127.0.0.1:0 HOME={HOME} SUBC_MODULE_ID=thalamus SUBC_PORT=0 XDG_DATA_HOME={run_dir}/data XDG_RUNTIME_DIR={run_dir}/runtime"
         )
     }
 

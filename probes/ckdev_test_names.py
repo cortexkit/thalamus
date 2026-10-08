@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Refuse test and source code that runs a production-named ck- binary.
 
-The only Cargo path permitted is in tests/support/dev_binary.rs, where the binary is
-staged under a ckdev- name before execution. The scan includes comments as well as
-code so that a production path cannot be reintroduced as an example or workaround.
+Cargo-provided test binary paths are permitted only at the integration-test call sites
+that pass them directly to `ckdev_binary`. The scan includes comments as well as code
+so that a production path cannot be reintroduced as an example or workaround.
 
 Exit 0 when every inspected Rust source is safe.
-Exit 1 when a production-named binary path appears outside the staging helper.
+Exit 1 when a production-named binary path appears outside an approved ckdev_binary call.
 Exit 2 when the probe cannot refuse its planted controls or has nothing to inspect.
 """
 
@@ -18,7 +18,13 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HELPER = Path("crates/thalamus-module/tests/support/dev_binary.rs")
+CARGO_BINARY_CALLERS = {
+    Path("crates/thalamus-module/tests/real_daemon_e2e.rs"),
+    Path("crates/thalamus-module/tests/version.rs"),
+}
+CARGO_BINARY_STAGING = re.compile(
+    r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus"\)\);?\s*'
+)
 FORBIDDEN_PATTERNS = (
     re.compile(r"CARGO_BIN_EXE_ck-"),
     re.compile(r"target/(?:debug|release)/ck-"),
@@ -37,10 +43,12 @@ def scan_tree(root: Path) -> tuple[int, list[tuple[Path, int, str]]]:
     files = rust_sources(root)
     violations = []
     for path in files:
-        if path.relative_to(root) == HELPER:
-            continue
+        relative = path.relative_to(root)
         for line_number, line in enumerate(path.read_text().splitlines(), start=1):
-            if any(pattern.search(line) for pattern in FORBIDDEN_PATTERNS):
+            cargo_path_is_staged = (
+                relative in CARGO_BINARY_CALLERS and CARGO_BINARY_STAGING.fullmatch(line)
+            )
+            if any(pattern.search(line) for pattern in FORBIDDEN_PATTERNS) and not cargo_path_is_staged:
                 violations.append((path, line_number, line.strip()))
     return len(files), violations
 
@@ -62,17 +70,21 @@ def planted_controls_are_refused() -> bool:
         written.parent.mkdir(parents=True)
         written.write_text('const BINARY: &str = "target/debug/ck-subc";\n')
 
-        helper = root / HELPER
-        helper.parent.mkdir(parents=True)
-        helper.write_text('env!("CARGO_BIN_EXE_ck-thalamus");\n')
+        staged = root / "crates/thalamus-module/tests/version.rs"
+        staged.parent.mkdir(parents=True)
+        staged.write_text(
+            'let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));\n'
+            'let unwrapped = env!("CARGO_BIN_EXE_ck-thalamus");\n'
+        )
 
         checked, violations = scan_tree(root)
         names = {path.relative_to(root).as_posix() for path, _, _ in violations}
         expected = {
             "crates/sample/tests/direct.rs",
             "crates/sample/src/written_path.rs",
+            "crates/thalamus-module/tests/version.rs",
         }
-        return checked == 3 and names == expected and len(violations) == 2
+        return checked == 3 and names == expected and len(violations) == 3
 
 
 def main() -> int:
@@ -94,7 +106,7 @@ def main() -> int:
         for path, line_number, line in violations:
             print(f"refused: {path.relative_to(ROOT)}:{line_number}: {line}")
         return 1
-    print("no production-named ck- binary paths found outside the staging helper")
+    print("no production-named ck- binary paths found outside approved ckdev_binary call sites")
     return 0
 
 

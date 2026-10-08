@@ -3,8 +3,7 @@
 //! binary was built from.
 use std::{fs, path::Path, process::Command};
 
-#[path = "support/dev_binary.rs"]
-mod dev_binary;
+use cortexkit_test_support::ckdev_binary;
 
 fn files_below(path: &Path) -> Vec<std::path::PathBuf> {
     if !path.exists() {
@@ -29,7 +28,7 @@ fn version_is_side_effect_free_and_reports_the_build_commit_state() {
     let data = scratch.join("data");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&data).unwrap();
-    let binary = dev_binary::thalamus(&scratch);
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
     let output = Command::new(binary)
         .arg("--version")
         .env("HOME", &home)
