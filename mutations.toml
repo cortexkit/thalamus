@@ -1,5 +1,5 @@
 # Replay with cortexkit-mutate from cortexkit/commons at
-# 46cc166b0df2edcfd14b3eb54ed6eeac588fed69. Reports belong in target/mutations/.
+# 73c7e66145e131eadffdd874c82d93548868b668. Reports belong in target/mutations/.
 # Each edit is an independent NON-VACUITY BREAK, never a production change.
 # Default runner build/test deadlines are retained; no loaded-host timings set budgets.
 # Cargo rows observe their selected target; the nightly broad audit observes the package.
