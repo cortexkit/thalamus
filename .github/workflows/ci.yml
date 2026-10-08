@@ -31,15 +31,9 @@ jobs:
   # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
   # (needs a real Claude Code binary + credentials, not CI). macOS stays the
   # development platform (local cargo test + clippy).
-  #
-  # Runners are Blacksmith, not GitHub-hosted: these repos are owned by a free-plan
-  # organization where GitHub bills private-repo Actions minutes and blocks jobs once
-  # the (zero) spending limit is hit. Blacksmith third-party runners do not consume
-  # GitHub's included minutes. Revert `runner` to GitHub-hosted `ubuntu-latest` if the
-  # repo becomes public (public-repo Actions minutes are free).
   test:
     name: Test (ubuntu)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     # A stalled step otherwise runs until the platform's own six-hour default, burning
     # runner time and leaving a red mark that says nothing about what stopped. The
     # integration slice carries its own per-test cap, but the unit and binary tests run
@@ -235,7 +229,7 @@ jobs:
   # Always validate anchors and exact guarding test names. A stale catalogue
   # must fail even on a change that selects no rows for the diff replay.
   mutation-check:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
@@ -293,7 +287,7 @@ jobs:
        (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: mutation-check
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     # The daemon-close row's guarding test starts a real subconscious daemon, which it
     # builds from the checkout this names (the same value the real-daemon step in the
     # test job passes). Set for the whole job because every replay step below can select
