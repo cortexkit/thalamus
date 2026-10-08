@@ -291,7 +291,7 @@ jobs:
     if: >-
       (github.event_name == 'push' &&
        (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
-      github.event_name == 'schedule'
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: mutation-check
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # The daemon-close row's guarding test starts a real subconscious daemon, which it
@@ -375,8 +375,10 @@ jobs:
       - name: Replay the full catalogue on master
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: ckdev-mutate run --all --report target/mutations/all.json
+      # A manual dispatch runs the same audit, so it can be checked without waiting
+      # for the schedule, which GitHub may delay or skip on a busy night.
       - name: Audit package-wide catch breadth nightly
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: ckdev-mutate run --all --broad --report target/mutations/broad.json
       - name: Source restoration is complete
         if: always()
