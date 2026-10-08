@@ -35,10 +35,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", dir.join("HEAD").display());
         println!("cargo:rerun-if-changed={}", dir.join("index").display());
         if let Some(common) = common_git_dir(dir) {
-            println!(
-                "cargo:rerun-if-changed={}",
-                common.join("packed-refs").display()
-            );
+            let packed_refs = common.join("packed-refs");
+            // Cargo treats a missing watched file as always dirty. Do not watch the
+            // common directory instead: Cargo would recursively scan Git's objects,
+            // logs and other worktrees. If pack-refs later removes the active loose
+            // ref, its existing watch below reruns us and resolves the packed ref.
+            // Keeping the loose ref (or a detached HEAD) leaves provenance unchanged.
+            if packed_refs.exists() {
+                println!("cargo:rerun-if-changed={}", packed_refs.display());
+            }
         }
     }
     if let Some(reference) = head.as_ref().and_then(|h| h.ref_path.as_ref()) {

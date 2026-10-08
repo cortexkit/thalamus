@@ -320,15 +320,8 @@ mod tests {
         for _ in 0..8 {
             log.record(row("k", "rewritten", 0));
         }
-        for _ in 0..50 {
-            if log.write_failures() > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
         assert!(
-            log.write_failures() > 0,
+            finish_writer(log) > 0,
             "a writer that cannot open its file must count the loss, not swallow it"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -344,15 +337,8 @@ mod tests {
         for _ in 0..8 {
             log.record(row("k", "rewritten", 0));
         }
-        for _ in 0..50 {
-            if log.path().is_some_and(|p| p.exists()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
         assert_eq!(
-            log.write_failures(),
+            finish_writer(log),
             0,
             "a healthy log must report no failures"
         );
@@ -360,6 +346,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// Close the channel and await the writer before observing rows or counters.
+    /// The deadline only stops a hung writer; file creation alone does not prove
+    /// queued writes have completed, and dropping a JoinHandle does not join it.
+    fn finish_writer(log: DecisionLog) -> u64 {
+        let inner = log.inner.expect("the test log must be enabled");
+        let inner = Arc::try_unwrap(inner)
+            .unwrap_or_else(|_| panic!("the test must own the only log handle"));
+        let DecisionInner {
+            tx,
+            _writer: writer,
+            write_failures,
+            ..
+        } = inner;
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !writer.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "decision log writer did not finish after its channel closed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        writer.join().expect("decision log writer must not panic");
+        write_failures.load(Ordering::Relaxed)
+    }
 
     fn tmp_dir(label: &str) -> PathBuf {
         crate::test_scratch_dir(&format!("declog-{label}"))
@@ -416,10 +428,7 @@ mod tests {
             r.exchange_id = i as u64;
             log.record(r);
         }
-        // Drop the log so the writer thread's channel closes and it flushes/exits.
-        drop(log);
-        // Give the writer a moment (it exits when the sender is dropped).
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(finish_writer(log), 0, "all queued rows must be written");
         let path = dir.join("decisions-launchX.jsonl");
         let content = std::fs::read_to_string(&path).expect("log file exists");
         let lines: Vec<&str> = content.lines().collect();
@@ -463,8 +472,7 @@ mod tests {
             r.reason = Some(format!("because {outcome}"));
             log.record(r);
         }
-        drop(log);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(finish_writer(log), 0, "all queued rows must be written");
 
         let content =
             std::fs::read_to_string(dir.join("decisions-launchY.jsonl")).expect("log file exists");

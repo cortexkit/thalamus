@@ -5,8 +5,8 @@
 # Cargo rows observe their selected target; the nightly broad audit observes the package.
 
 [[control]]
-id = "transform-fence-never-forwards-raw"
-guards = "A degraded transform refuses the turn with 503 before any provider dispatch"
+id = "transform-degraded-never-forwards-raw"
+guards = "Both a raw-only fence and an unavailable transform refuse the turn with 503 before any provider dispatch"
 file = "crates/thalamus-core/src/proxy.rs"
 old = "if plan.degraded {"
 new = "if false && plan.degraded { // NON-VACUITY BREAK"
@@ -14,20 +14,7 @@ test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
 target = "--lib"
-expect_red = ["proxy::tests::unknown_peer_error_returns_503_without_upstream"]
-expect_message = "refusal HTTP status"
-
-[[control]]
-id = "transform-unavailable-never-forwards-raw"
-guards = "An unavailable transform refuses the turn with 503 before any provider dispatch"
-file = "crates/thalamus-core/src/proxy.rs"
-old = "if plan.degraded {"
-new = "if false && plan.degraded { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-core/src/proxy.rs"
-runner = "cargo"
-package = "thalamus-core"
-target = "--lib"
-expect_red = ["proxy::tests::unavailable_transform_returns_503_without_upstream"]
+expect_red = ["proxy::tests::unknown_peer_error_returns_503_without_upstream", "proxy::tests::unavailable_transform_returns_503_without_upstream"]
 expect_message = "refusal HTTP status"
 
 [[control]]
