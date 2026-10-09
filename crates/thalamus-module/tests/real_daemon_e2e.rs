@@ -658,6 +658,8 @@ struct MockTransform {
     unavailable: Arc<AtomicBool>,
     /// Startup status probes that mimic Magic Context opening its store after boot.
     status_failures_remaining: Arc<AtomicU64>,
+    /// Script retryable guidance failures independently of the epoch probe.
+    guidance_failures_remaining: Arc<AtomicU64>,
     /// Every request's `usage` field, in call order, so a test can assert the usage
     /// values the proxy actually sends to the transform across turns.
     usage_seen: UsageCapture,
@@ -871,6 +873,19 @@ impl ModuleHandler for MockTransform {
                 );
             }
             Some("guidance.get") => {
+                if thalamus_core::atomic_try_update(
+                    &self.guidance_failures_remaining,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+                {
+                    return HandlerOutcome::Error {
+                        code: "store_opening".into(),
+                        message: "storage open is still in flight (retryable)".into(),
+                    };
+                }
                 // Return distinct content per variant so the guidance smoke passes: the
                 // variants must differ, and the `no_reduce` response must contain neither
                 // `ctx_reduce` nor the section-sign (`§`) marker.
@@ -1083,6 +1098,7 @@ fn spawn_mock_transform_full(
         MockTransform {
             unavailable: Arc::clone(&unavailable),
             status_failures_remaining: Arc::default(),
+            guidance_failures_remaining: Arc::default(),
             usage_seen: Arc::clone(&usage_seen),
             reduce_seen: Arc::clone(&reduce_seen),
             transform_seen: Arc::clone(&transform_seen),
@@ -1237,6 +1253,7 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
         MockTransform {
             unavailable: Arc::new(AtomicBool::new(false)),
             status_failures_remaining: Arc::clone(&refusals),
+            guidance_failures_remaining: Arc::default(),
             usage_seen: Arc::default(),
             reduce_seen: Arc::default(),
             transform_seen: Arc::default(),
@@ -1296,6 +1313,91 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
                 .unwrap()
     );
     assert_eq!(recovered["transform_installed"], true);
+}
+
+/// A startup guidance outage must recover in the same gateway process. Until it
+/// recovers, the advertised reduce surface cannot be forwarded without guidance.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn guidance_recheck_recovers_from_store_opening_and_transforms_later_turn() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    let failures = Arc::new(AtomicU64::new(4));
+    let transforms: TransformCapture = Arc::default();
+    spawn_mock_transform_handler(
+        &daemon.connection_file,
+        MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            status_failures_remaining: Arc::default(),
+            guidance_failures_remaining: Arc::clone(&failures),
+            usage_seen: Arc::default(),
+            reduce_seen: Arc::default(),
+            transform_seen: Arc::clone(&transforms),
+            fold_boundary: Arc::new(Mutex::new((None, Vec::new()))),
+            reply_pages: Arc::default(),
+        },
+    );
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let project_root = unique_temp_dir("thalamus-guidance-recheck");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let route = route_open(&mut consumer, &project_root, "sess-guidance-recheck", 1).await;
+    wait_installed(&mut consumer, route).await;
+    let startup = proxy_status(&mut consumer, route, 100).await;
+    assert_eq!(startup["guidance_smoke"]["enabled"], false, "{startup}");
+    let addr = startup["bound_addr"].as_str().unwrap();
+    let body = cc_request_body_with_reduce(&project_root.to_string_lossy(), "guidance-recovery");
+    let refused = drive_cc_request(addr, "sess-guidance-recheck", &body).await;
+    assert!(
+        refused.starts_with(b"HTTP/1.1 503"),
+        "{}",
+        String::from_utf8_lossy(&refused)
+    );
+    assert!(
+        upstream_record.lock().unwrap().is_none(),
+        "guidance-off turn reached upstream"
+    );
+    assert!(
+        transforms.lock().unwrap().is_empty(),
+        "mismatched surface reached transform"
+    );
+    let counted = proxy_status(&mut consumer, route, 101).await;
+    assert_eq!(counted["transform"]["turns_observed"], 1);
+    assert_eq!(counted["transform"]["unavailable"], 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let mut corr = 102;
+    let recovered = loop {
+        let status = proxy_status(&mut consumer, route, corr).await;
+        corr += 1;
+        if status["guidance_smoke"]["enabled"] == true {
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "guidance never recovered: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert_eq!(recovered["guidance_smoke"]["retries"], 2);
+    let response = drive_cc_request(addr, "sess-guidance-recheck", &body).await;
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    assert_eq!(transforms.lock().unwrap().len(), 1);
+    let sent: serde_json::Value =
+        serde_json::from_slice(upstream_record.lock().unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(sent["messages"][0]["content"][0]["text"], "SUMMARY");
+    assert!(sent["system"].as_array().unwrap().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .contains("FULL GUIDANCE"));
+    let final_status = proxy_status(&mut consumer, route, corr).await;
+    assert_eq!(final_status["transform"]["rewritten"], 1);
+    assert_eq!(final_status["transform"]["turns_observed"], 2);
 }
 
 /// The module's consumer routes to a real transform over subc. Healthy output is
@@ -2389,6 +2491,7 @@ async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
         MockTransform {
             unavailable: Arc::new(AtomicBool::new(false)),
             status_failures_remaining: Arc::default(),
+            guidance_failures_remaining: Arc::default(),
             usage_seen: Arc::new(Mutex::new(Vec::new())),
             reduce_seen: Arc::new(Mutex::new(Vec::new())),
             transform_seen: Arc::new(Mutex::new(Vec::new())),
@@ -2448,6 +2551,7 @@ async fn a_hook_cut_reaches_magic_context_as_kept_mids_and_folded_through() {
         MockTransform {
             unavailable: Arc::new(AtomicBool::new(false)),
             status_failures_remaining: Arc::default(),
+            guidance_failures_remaining: Arc::default(),
             usage_seen: Arc::new(Mutex::new(Vec::new())),
             reduce_seen: Arc::new(Mutex::new(Vec::new())),
             transform_seen: Arc::clone(&transform_seen),
@@ -2638,6 +2742,7 @@ async fn start_paging_rig(label: &str) -> PagingRig {
         MockTransform {
             unavailable: Arc::new(AtomicBool::new(false)),
             status_failures_remaining: Arc::default(),
+            guidance_failures_remaining: Arc::default(),
             usage_seen: Arc::new(Mutex::new(Vec::new())),
             reduce_seen: Arc::new(Mutex::new(Vec::new())),
             transform_seen: Arc::new(Mutex::new(Vec::new())),

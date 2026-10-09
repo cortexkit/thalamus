@@ -37,6 +37,8 @@ KNOWN_VERDICT_LATCHES = {
     "value_leg": "set at install, revoked by a deferred structural epoch answer; "
     "a failed install or structural mismatch cannot repair itself in-process",
     "value_leg_detail": "carries the value_leg reason, including deferred epoch revocation",
+    "guidance_smoke": "failed deploy smoke is re-derived by one owned task until success; "
+    "the passing verdict publishes the shared guidance provider",
     "attach_epoch_check": "unreachable is re-derived by one owned task until the first "
     "answered verdict; that verdict describes this attach, not continuous peer health",
 }

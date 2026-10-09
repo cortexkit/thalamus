@@ -620,6 +620,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         value_leg: Mutex::new(None),
         value_leg_detail: Mutex::new(None),
         attach_epoch_check: Mutex::new(None),
+        guidance_smoke: Mutex::new(None),
         storage: Mutex::new(None),
         store_guard: Mutex::new(None),
         mid_latency_stats: Mutex::new(None),
@@ -844,6 +845,9 @@ struct StatusView {
     /// its store after a reboot. Rechecks replace it until the first answered verdict;
     /// after that this is a past observation, not continuous peer-health monitoring.
     attach_epoch_check: Mutex<Option<(AttachCheck, u64, u64)>>,
+    /// Latest two-variant guidance check, observation time, and retry count.
+    /// A failed check disables guidance append until a later check passes.
+    guidance_smoke: Mutex<Option<(GuidanceSmoke, u64, u64)>>,
     /// Filled after HELLO_ACK when the MID state store boot completes.
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
@@ -932,6 +936,34 @@ impl StatusView {
         }
     }
 
+    fn set_guidance_smoke(&self, check: GuidanceSmoke) {
+        let mut slot = self
+            .guidance_smoke
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let enabled = matches!(check, GuidanceSmoke::Pass);
+        let was_enabled = slot
+            .as_ref()
+            .map(|(check, _, _)| matches!(check, GuidanceSmoke::Pass));
+        let retries = slot.as_ref().map_or(0, |(_, _, retries)| *retries);
+        if was_enabled != Some(enabled) {
+            tracing::warn!(target: "thalamus.guidance", enabled, ?check,
+                "guidance append state changed; unavailable reduce surfaces are refused");
+        }
+        *slot = Some((check, now_ms_i64().max(0) as u64, retries));
+    }
+
+    fn count_guidance_retry(&self) {
+        if let Some((_, _, retries)) = self
+            .guidance_smoke
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            *retries += 1;
+        }
+    }
+
     fn record_install_failure(&self, failure: InstallFailure) {
         if let Some(check) = failure.attach_check {
             self.set_attach_epoch_check(check);
@@ -966,6 +998,19 @@ impl StatusView {
                 // Pre-install window (or a lock error): fall through to the store check.
                 None => {}
             }
+        }
+        if self.transform_configured
+            && self
+                .guidance_smoke
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|(check, _, _)| matches!(check, GuidanceSmoke::Fail(_)))
+        {
+            return (
+                HealthStatus::Degraded,
+                Some("guidance off: smoke pending recovery".into()),
+            );
         }
         // No transform configured (raw passthrough is the whole contract), or the value
         // leg is not yet resolved: a dead managed state store is still Degraded.
@@ -1068,6 +1113,14 @@ impl StatusView {
                     "rechecks": rechecks,
                 })
             });
+        let guidance_smoke = self.guidance_smoke.lock().ok().and_then(|g| g.clone())
+            .map(|(check, observed_at_ms, retries)| {
+                let (enabled, detail) = match check {
+                    GuidanceSmoke::Pass => (true, None),
+                    GuidanceSmoke::Fail(reason) => (false, Some(reason)),
+                };
+                json!({"enabled": enabled, "detail": detail, "observed_at_ms": observed_at_ms, "retries": retries})
+            });
         let management = self.management_callers();
         json!({
             "management_requests": management.requests,
@@ -1117,6 +1170,7 @@ impl StatusView {
                 .map(|v| v == ValueLeg::Installed),
             "value_leg": self.value_leg.lock().ok().and_then(|g| *g).map(|v| v.token()),
             "attach_epoch_check": attach_epoch_check,
+            "guidance_smoke": guidance_smoke,
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
                 let (rewritten, passthrough, unavailable, raw_only_fence) = s.snapshot();
                 json!({
@@ -1280,6 +1334,7 @@ where
     }
     // Owned by this single module loop, so shutdown also cancels a deferred probe.
     let mut _attach_recheck = AttachRecheckTask(None);
+    let mut _guidance_recheck = AttachRecheckTask(None);
     if let (Some(mids), Some(commands), Some(target)) =
         (mid_store, command_store, config.transform_target.as_deref())
     {
@@ -1299,7 +1354,16 @@ where
         )
         .await
         {
-            Ok((pipeline, deadline_stats, ttl_stats, guidance, reduce_sink, attach, consumer)) => {
+            Ok((
+                pipeline,
+                deadline_stats,
+                ttl_stats,
+                guidance,
+                smoke,
+                reduce_sink,
+                attach,
+                consumer,
+            )) => {
                 status.set_attach_epoch_check(attach.clone());
                 // Record every attach-epoch result, including a clean match, so that empty
                 // output means the check did not run rather than the check agreeing.
@@ -1321,11 +1385,24 @@ where
                 }
                 // Guidance and the response-effect sink are published before the pipeline.
                 // The pipeline slot is the activation commit for request handling.
-                if let Some(guidance) = guidance {
-                    if let Ok(mut slot) = guidance_slot.write() {
-                        *slot = Some(guidance as Arc<dyn GuidanceProvider>);
-                    }
+                if matches!(smoke, GuidanceSmoke::Pass) {
+                    *guidance_slot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::clone(&guidance) as Arc<dyn GuidanceProvider>);
                 }
+                status.set_guidance_smoke(smoke.clone());
+                let retry_cache = Arc::clone(&guidance);
+                _guidance_recheck = spawn_guidance_recheck(
+                    &smoke,
+                    Arc::clone(&status),
+                    Arc::clone(guidance_slot),
+                    guidance as Arc<dyn GuidanceProvider>,
+                    move || {
+                        let cache = Arc::clone(&retry_cache);
+                        async move { run_guidance_smoke(&cache).await }
+                    },
+                );
                 if let Ok(mut slot) = reduce_sink_slot.write() {
                     *slot = Some(reduce_sink as Arc<dyn ReduceSink>);
                 }
@@ -1490,7 +1567,8 @@ async fn install_pipeline(
         TransformPipeline,
         Arc<DeadlineStats>,
         Arc<crate::subc_transform::TtlStats>,
-        Option<Arc<GuidanceCache>>,
+        Arc<GuidanceCache>,
+        GuidanceSmoke,
         Arc<ReduceEnqueueSink>,
         AttachCheck,
         Arc<SubcConsumer>,
@@ -1571,20 +1649,10 @@ async fn install_pipeline(
     // Deploy-gate smoke: guidance append activates only when magic-context honors the
     // `variant` field (the two variants differ) AND the reduce-less variant is coherent
     // (contains neither `ctx_reduce` nor the section-sign `§` marker). On a smoke
-    // failure, guidance stays OFF — both the render_config `g` member (frozen `"0"`)
-    // and the wire append together, so the two never disagree. The transform itself
-    // still runs because guidance is additive and its absence is safe.
-    // A smoke that cannot fetch is treated as fail-safe OFF.
-    let guidance = match run_guidance_smoke(&guidance_cache).await {
-        GuidanceSmoke::Pass => Some(Arc::clone(&guidance_cache)),
-        GuidanceSmoke::Fail(reason) => {
-            tracing::warn!(
-                target: "guidance",
-                "smoke FAILED (guidance append OFF, value leg intact): {reason}"
-            );
-            None
-        }
-    };
+    // failure, neither the transform's guidance hash nor the provider-bound request
+    // may claim to carry guidance. The module loop retries the smoke; configured
+    // turns advertising ctx_reduce are refused until full guidance is usable.
+    let smoke = run_guidance_smoke(&guidance_cache).await;
     let reduce_sink = spawn_reduce_sink(
         Arc::clone(&consumer),
         target.to_string(),
@@ -1672,7 +1740,8 @@ async fn install_pipeline(
         pipeline,
         deadline_stats,
         ttl_stats,
-        guidance,
+        guidance_cache,
+        smoke,
         reduce_sink,
         attach,
         consumer,
@@ -1697,7 +1766,7 @@ fn log_attach_check(check: &AttachCheck) {
     }
 }
 
-/// Owns the one deferred epoch probe; dropping the module loop cancels it even
+/// Owns a deferred startup probe; dropping the module loop cancels it even
 /// while a status call is in flight. This is a task handle, not a health latch.
 struct AttachRecheckTask(Option<tokio::task::JoinHandle<()>>);
 
@@ -1733,12 +1802,7 @@ where
     AttachRecheckTask(Some(tokio::spawn(async move {
         let started = tokio::time::Instant::now();
         loop {
-            let delay = if started.elapsed() < std::time::Duration::from_secs(60) {
-                std::time::Duration::from_secs(5)
-            } else {
-                std::time::Duration::from_secs(30)
-            };
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(startup_recheck_delay(started)).await;
             status.count_attach_recheck();
             let check = fetch().await;
             if let AttachCheck::Structural(reason) = &check {
@@ -1762,11 +1826,55 @@ where
     })))
 }
 
+fn startup_recheck_delay(started: tokio::time::Instant) -> std::time::Duration {
+    if started.elapsed() < std::time::Duration::from_secs(60) {
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::from_secs(30)
+    }
+}
+
+/// Retry the two-variant guidance check every 5 seconds for the first minute, then
+/// every 30 seconds, like the epoch check. The module loop owns and cancels the task.
+/// The smoke exposes no explicit terminal error code, so every failure is retried.
+/// Turns advertising ctx_reduce remain refused until usable guidance is published.
+fn spawn_guidance_recheck<F, Fut>(
+    initial: &GuidanceSmoke,
+    status: Arc<StatusView>,
+    guidance_slot: GuidanceSlot,
+    provider: Arc<dyn GuidanceProvider>,
+    mut fetch: F,
+) -> AttachRecheckTask
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = GuidanceSmoke> + Send,
+{
+    if matches!(initial, GuidanceSmoke::Pass) {
+        return AttachRecheckTask(None);
+    }
+    AttachRecheckTask(Some(tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(startup_recheck_delay(started)).await;
+            status.count_guidance_retry();
+            let check = fetch().await;
+            if matches!(check, GuidanceSmoke::Pass) {
+                *guidance_slot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+                status.set_guidance_smoke(check);
+                break;
+            }
+            status.set_guidance_smoke(check);
+        }
+    })))
+}
+
 /// Run the deploy-gate guidance smoke: fetch BOTH the `full` and `no_reduce` variants
 /// and classify them (the variants must differ; the reduce-less variant must contain
 /// neither `ctx_reduce` nor the section-sign `§` marker). A fetch failure on either
-/// variant is a fail-safe smoke FAIL (guidance stays off; the transform still runs
-/// without it). Uses a fixed probe session — the guidance content is profile-level, not
+/// variant keeps guidance off until a retry passes. Configured turns needing full
+/// guidance are refused meanwhile. Uses a fixed probe session — the content is profile-level, not
 /// session-specific.
 async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
     // The smoke uses a fixed probe session and the cache's own stable bind_root (set at
@@ -2664,6 +2772,7 @@ mod tests {
             value_leg: Mutex::new(None),
             value_leg_detail: Mutex::new(None),
             attach_epoch_check: Mutex::new(None),
+            guidance_smoke: Mutex::new(None),
             storage: Mutex::new(storage),
             store_guard: Mutex::new(None),
             mid_latency_stats: Mutex::new(None),
@@ -3513,6 +3622,106 @@ mod tests {
             "compartment_render_epoch": subc_transform::COMPARTMENT_RENDER_EPOCH,
         }}))
         .unwrap()
+    }
+
+    struct TestGuidance;
+    #[async_trait::async_trait]
+    impl GuidanceProvider for TestGuidance {
+        async fn resolve_guidance(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: thalamus_core::GuidanceVariant,
+        ) -> thalamus_core::GuidanceMaterial {
+            thalamus_core::GuidanceMaterial::none()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guidance_smoke_retries_until_success_and_publishes_without_restart() {
+        let (status, _) = recheck_fixture();
+        let initial = GuidanceSmoke::Fail("store_opening".into());
+        status.set_guidance_smoke(initial.clone());
+        assert_eq!(status.health().0, HealthStatus::Degraded);
+        let slot = empty_guidance_slot();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&calls);
+        let mut task = spawn_guidance_recheck(
+            &initial,
+            Arc::clone(&status),
+            Arc::clone(&slot),
+            Arc::new(TestGuidance),
+            move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(if n < 2 {
+                    GuidanceSmoke::Fail("store_opening".into())
+                } else {
+                    GuidanceSmoke::Pass
+                })
+            },
+        );
+        assert!(task.0.is_some(), "failed guidance smoke must start retries");
+        tokio::time::timeout(std::time::Duration::from_secs(120), task.0.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            slot.read().unwrap().is_some(),
+            "passing retry must publish guidance"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(status.snapshot()["guidance_smoke"]["enabled"], true);
+        assert_eq!(status.snapshot()["guidance_smoke"]["retries"], 3);
+        assert_eq!(status.health().0, HealthStatus::Ok);
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "passing smoke must end retries"
+        );
+        let task = spawn_guidance_recheck(
+            &GuidanceSmoke::Pass,
+            status,
+            slot,
+            Arc::new(TestGuidance),
+            || std::future::ready(GuidanceSmoke::Pass),
+        );
+        assert!(task.0.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guidance_recheck_backs_off_and_cancels_with_owner() {
+        let (status, _) = recheck_fixture();
+        let initial = GuidanceSmoke::Fail("transport down".into());
+        status.set_guidance_smoke(initial.clone());
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&calls);
+        let task = spawn_guidance_recheck(
+            &initial,
+            status,
+            empty_guidance_slot(),
+            Arc::new(TestGuidance),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(GuidanceSmoke::Fail("transport down".into()))
+            },
+        );
+        tokio::task::yield_now().await;
+        for n in 1..=12 {
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(calls.load(Ordering::SeqCst), n);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 13);
+        drop(task);
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 13);
     }
 
     #[tokio::test(start_paused = true)]

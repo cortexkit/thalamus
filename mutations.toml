@@ -567,3 +567,42 @@ target = "--test real_daemon_e2e"
 ignored = "only"
 expect_red = ["gateway_exits_cleanly_when_its_daemon_connection_closes"]
 expect_message = "did not exit cleanly within 10 s of its daemon connection"
+
+[[control]]
+id = "guidance-off-never-forwards-raw"
+guards = "A configured scoped turn with ctx_reduce and no full guidance is refused before upstream dispatch"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if state.transform_required\n                    && identity.project_root.is_some()\n                    && identity.agent.is_compactable()\n                    && !transform_surface_ready"
+new = "if false && state.transform_required // NON-VACUITY BREAK\n                    && identity.project_root.is_some()\n                    && identity.agent.is_compactable()\n                    && !transform_surface_ready"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::configured_guidance_unavailable_refuses_without_upstream_and_counts_turn"]
+expect_message = "guidance unavailable must refuse"
+
+[[control]]
+id = "guidance-smoke-must-retry"
+guards = "A failed guidance smoke starts retries and publishes guidance without a gateway restart"
+file = "crates/thalamus-module/src/main.rs"
+old = "if matches!(initial, GuidanceSmoke::Pass) {"
+new = "if true { // NON-VACUITY BREAK: latch failed smoke off"
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::guidance_smoke_retries_until_success_and_publishes_without_restart"]
+expect_message = "failed guidance smoke must start retries"
+
+[[control]]
+id = "guidance-refused-turn-must-count"
+guards = "Guidance refusals count as observed unavailable turns instead of disappearing from telemetry"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "pipeline.stats().record_guidance_unavailable(reason);"
+new = "// NON-VACUITY BREAK: omit the refused turn from telemetry"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::configured_guidance_unavailable_refuses_without_upstream_and_counts_turn"]
+expect_message = "guidance refusal must count an observed turn"

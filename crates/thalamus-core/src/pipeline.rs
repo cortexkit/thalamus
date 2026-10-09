@@ -220,6 +220,17 @@ impl TransformStats {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A surface refusal happens before planning, but is still an observed unavailable
+    /// turn. Keep it in the same outcome and refusal counters as a failed transform.
+    pub fn record_guidance_unavailable(&self, reason: &str) {
+        self.turns_observed.fetch_add(1, Ordering::Relaxed);
+        self.unavailable.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.last_unavailable_reason.lock() {
+            *slot = Some(reason.to_string());
+        }
+        self.record_refusal();
+    }
+
     /// Record how long a completed pass took, so an unusually slow one is visible.
     ///
     /// Deliberately separate from the outcome counters: the duration is only known once

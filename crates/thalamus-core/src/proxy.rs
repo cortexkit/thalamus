@@ -1175,9 +1175,10 @@ async fn forward(
                 {
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
                 }
-                // Tool presence is immutable wire evidence. If this request exposes the
-                // canonical tool but cannot carry usable full guidance, it must bypass
-                // the transform rather than report a contradictory inactive state.
+                // Advertising ctx_reduce promises a usable reduction tool. Without
+                // full guidance, the transform would call that tool inactive even
+                // though the request still exposes it to the model. Configured
+                // gateways refuse rather than send that inconsistent request raw.
                 let can_append_guidance = crate::guidance::has_appendable_system(&body_bytes);
                 let guidance = state.guidance.read().ok().and_then(|slot| slot.clone());
                 if let Some(provider) = guidance {
@@ -1204,6 +1205,18 @@ async fn forward(
                     can_append_guidance,
                     &requested_full_guidance,
                 );
+                if state.transform_required
+                    && identity.project_root.is_some()
+                    && identity.agent.is_compactable()
+                    && !transform_surface_ready
+                {
+                    let reason = "guidance unavailable for the advertised ctx_reduce surface";
+                    pipeline.stats().record_guidance_unavailable(reason);
+                    if let Ok(mut sink) = state.failure.lock() {
+                        sink.fail(format!("refused turn: {reason}"));
+                    }
+                    return Ok(transform_unavailable(reason));
+                }
                 let requested_guidance = if request_reduce_tool_name.is_some() {
                     &requested_full_guidance
                 } else {
@@ -4002,6 +4015,124 @@ mod tests {
         let _ = proxy_task.await;
         let _ = upstream_task.await;
         let _ = fs::remove_dir_all(failure_dir);
+    }
+
+    #[tokio::test]
+    async fn configured_guidance_unavailable_refuses_without_upstream_and_counts_turn() {
+        use crate::transform::{Transform, TransformInput, TransformOutcome, TransformResult};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Rewrite;
+        #[async_trait::async_trait]
+        impl Transform for Rewrite {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(
+                        String::from_utf8(input.body.clone())
+                            .unwrap()
+                            .replace("first-original", "first-transformed")
+                            .into_bytes(),
+                    ),
+                    conversation_key: Some("sess-guidance".into()),
+                    resolved_conversation_key: Some("sess-guidance".into()),
+                    surface_state: crate::transform::TransformSurfaceState::Active,
+                    channel2_directive: None,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                }
+            }
+        }
+        struct Guidance;
+        #[async_trait::async_trait]
+        impl GuidanceProvider for Guidance {
+            async fn resolve_guidance(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: crate::GuidanceVariant,
+            ) -> GuidanceMaterial {
+                GuidanceMaterial {
+                    hash16: "0123456789abcdef".into(),
+                    block: Some(br#"{"type":"text","text":"guidance"}"#.to_vec()),
+                }
+            }
+        }
+        let (port, upstream_task, requests) = mock_upstream(true, |_| async {
+            Ok(Response::new(Full::new(Bytes::from_static(b"{}"))))
+        })
+        .await;
+        let mut state = test_proxy_state(port);
+        state.transform_required = true;
+        let pipeline = Arc::new(TransformPipeline::new(Box::new(Rewrite)));
+        let stats = pipeline.stats();
+        *state.pipeline.write().unwrap() = Some(pipeline);
+        let guidance = Arc::clone(&state.guidance);
+        let failure = Arc::clone(&state.failure);
+        let (proxy_task, port) = spawn_proxy(state).await;
+        let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"tools":[{"name":"mcp__subc__magic-context_ctx_reduce","input_schema":{"type":"object","properties":{"drop":{"type":"string"}},"required":["drop"],"additionalProperties":false}}],"messages":[{"role":"user","content":"first-original"},{"role":"user","content":"second"}]}"#;
+        for available in [false, true] {
+            if available {
+                *guidance.write().unwrap() = Some(Arc::new(Guidance));
+            }
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            client.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Claude-Code-Session-Id: sess-guidance\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            client.write_all(body).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            if !available {
+                assert!(
+                    response.starts_with(b"HTTP/1.1 503"),
+                    "guidance unavailable must refuse: {}",
+                    String::from_utf8_lossy(&response)
+                );
+                assert!(
+                    requests.lock().unwrap().is_empty(),
+                    "refused guidance turn reached upstream"
+                );
+                assert_eq!(
+                    stats.turns_observed(),
+                    1,
+                    "guidance refusal must count an observed turn"
+                );
+                assert_eq!(
+                    stats.snapshot().2,
+                    1,
+                    "guidance refusal must count unavailable"
+                );
+                assert_eq!(stats.refusals(), 1);
+                assert!(stats
+                    .last_unavailable_reason()
+                    .unwrap()
+                    .contains("guidance"));
+                assert!(failure
+                    .lock()
+                    .unwrap()
+                    .state()
+                    .last_error
+                    .as_ref()
+                    .unwrap()
+                    .contains("guidance"));
+            } else {
+                assert!(
+                    response.starts_with(b"HTTP/1.1 200"),
+                    "{}",
+                    String::from_utf8_lossy(&response)
+                );
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                let sent: serde_json::Value = serde_json::from_slice(requests[0].body()).unwrap();
+                assert_eq!(sent["messages"][0]["content"], "first-transformed");
+                assert_eq!(sent["system"].as_array().unwrap().len(), 2);
+                assert_eq!(stats.turns_observed(), 2);
+                assert_eq!(stats.snapshot().0, 1);
+            }
+        }
+        proxy_task.abort();
+        upstream_task.abort();
     }
 
     /// A gateway configured to manage context, with nothing installed to do it, refuses
