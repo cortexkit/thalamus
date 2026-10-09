@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! End-to-end supervision + forwarding proof: a real ckdev-subc daemon supervises
 //! the thalamus module, and real HTTP traffic flows THROUGH the proxy

@@ -12,7 +12,6 @@
 use std::{
     collections::HashSet,
     path::Path,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -90,12 +89,16 @@ pub fn sweep(runs_root: &Path) -> Vec<Reaped> {
     reaped
 }
 
+// Signals the process directly. Spawning `/bin/kill` would put a subprocess launch in
+// front of the first test, and on macOS a launch can stall for tens of seconds.
+#[allow(unsafe_code)]
 fn kill(process: &Listed, reaped: &mut Vec<Reaped>) {
-    // Bounded for the same reason as the listing: this runs before any test does.
-    let _ = run_bounded(
-        Command::new("/bin/kill").args(["-KILL", &process.pid.to_string()]),
-        None,
-    );
+    let Ok(pid) = libc::pid_t::try_from(process.pid) else {
+        return;
+    };
+    // SAFETY: kill(2) takes plain integers and touches no memory of this process. A pid
+    // that has already exited fails with ESRCH, which leaves nothing to reap.
+    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
     reaped.push(Reaped {
         pid: process.pid,
         line: process.command.clone(),
@@ -238,87 +241,236 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
     Some(listing)
 }
 
-/// The process listing with each process's environment, or `None` if it could not be
-/// had within the deadline.
+/// The process listing with each process's environment, or `None` if the kernel
+/// cannot supply the pid list or argument-buffer size.
 ///
-/// `ps -E` appends the environment to the command line, which on macOS it can show only
-/// for the user's own processes -- the only ones this sweep is after. The listing is
-/// written to a file rather than read from a pipe so that a `ps` which never finishes
-/// leaves nothing for this process to block on. The file carries other processes'
-/// environments, so it is readable only by its owner and removed as soon as it is read.
-#[cfg(not(target_os = "linux"))]
-pub fn process_listing(runs_root: &Path) -> Option<String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LISTING: AtomicU64 = AtomicU64::new(0);
-    std::fs::create_dir_all(runs_root).ok()?;
-    let out = runs_root.join(format!(
-        "ps-{}-{}.txt",
-        std::process::id(),
-        LISTING.fetch_add(1, Ordering::Relaxed)
-    ));
-    let handle = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&out)
-            .ok()?
-    };
-    let ok = run_bounded(
-        Command::new("/bin/ps")
-            .args(["-A", "-E", "-ww", "-o", "pid=,command="])
-            .stdout(handle),
-        Some(&out),
-    );
-    let listing = std::fs::read_to_string(&out).ok();
-    let _ = std::fs::remove_file(&out);
-    if ok {
-        listing
-    } else {
-        None
+/// Querying in-process avoids macOS subprocess-launch stalls before the first test.
+/// KERN_PROCARGS2 is readable only for accessible processes; permission failures and
+/// processes that exit during the scan are skipped, not failures of the whole listing.
+#[cfg(target_os = "macos")]
+// The test crate denies unsafe code; only the Darwin kernel-query boundary needs FFI.
+#[allow(unsafe_code)]
+pub fn process_listing(_runs_root: &Path) -> Option<String> {
+    let mut arg_max: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&arg_max);
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: the MIB and output pointers reference live, correctly sized storage;
+    // a null new-value pointer makes this a read-only kernel query.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            (&mut arg_max as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size != std::mem::size_of_val(&arg_max)
+        || arg_max <= 0
+    {
+        return None;
     }
+
+    // SAFETY: a null buffer with zero size asks libproc for the current pid count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // libproc maps enumeration errors to zero; a successful scan includes our own pid.
+    if count <= 0 {
+        return None;
+    }
+    // Leave room for processes born between the size query and the actual scan.
+    let mut pids = vec![0 as libc::pid_t; count as usize + 256];
+    loop {
+        let bytes = pids
+            .len()
+            .checked_mul(std::mem::size_of::<libc::pid_t>())?
+            .try_into()
+            .ok()?;
+        // SAFETY: the initialized pid buffer is writable for exactly `bytes` bytes.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if count <= 0 {
+            return None;
+        }
+        if (count as usize) < pids.len() {
+            pids.truncate(count as usize);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+
+    let mut listing = String::new();
+    let mut buffer = vec![0_u8; arg_max as usize];
+    for pid in pids.into_iter().filter(|pid| *pid > 0) {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size = buffer.len();
+        // SAFETY: sysctl receives a live MIB and a writable buffer of `size` bytes.
+        // It reports the initialized output length through `size`; no pointers escape.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as _,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            continue;
+        }
+        let Some(command) = buffer.get(..size).and_then(parse_procargs) else {
+            continue;
+        };
+        listing.push_str(&format!("{pid} {command}\n"));
+    }
+    Some(listing)
 }
 
-/// Run a command to completion within a deadline, or kill it and give up.
-///
-/// `Command::output()` and `status()` are unbounded waits on something this process
-/// does not control. That is ordinarily fine and is not fine here: the sweep runs
-/// BEFORE the first daemon starts, so a process table that does not answer does not
-/// fail one test, it stops the file. macOS makes that reachable -- a path under the
-/// per-user temp directory can block any process touching it while the system's policy
-/// daemon evaluates it, and a wait on the blocked process inherits the block.
-///
-/// An expired child is killed and then ABANDONED rather than waited on, because a
-/// process stuck in the kernel does not necessarily answer a signal either, and
-/// reaping it would restore exactly the wait this deadline exists to bound.
-fn run_bounded(command: &mut Command, on_giving_up: Option<&Path>) -> bool {
-    const DEADLINE: Duration = Duration::from_secs(10);
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {}
-            Err(_) => return false,
-        }
-        if started.elapsed() >= DEADLINE {
-            let _ = child.kill();
-            if let Some(path) = on_giving_up {
-                let _ = std::fs::remove_file(path);
-            }
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+/// Decode KERN_PROCARGS2 without treating the exec path or its padding as argv.
+#[cfg(target_os = "macos")]
+fn parse_procargs(buffer: &[u8]) -> Option<String> {
+    fn word<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        let value = &rest[..end];
+        *rest = &rest[end + 1..];
+        Some(value)
     }
+
+    let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut rest = &buffer[4..];
+    word(&mut rest)?; // The executable path precedes the NUL-padded argv block.
+    let start = rest.iter().position(|byte| *byte != 0)?;
+    rest = &rest[start..];
+    let mut fields = Vec::new();
+    for _ in 0..argc {
+        let argument = word(&mut rest)?;
+        if !argument.is_empty() {
+            fields.push(String::from_utf8_lossy(argument).into_owned());
+        }
+    }
+    // Environment strings follow exactly argc arguments; an empty string ends them.
+    while !rest.is_empty() {
+        let variable = word(&mut rest)?;
+        if variable.is_empty() {
+            break;
+        }
+        fields.push(String::from_utf8_lossy(variable).into_owned());
+    }
+    Some(fields.join(" "))
 }
 
 #[cfg(test)]
 mod sweep_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_listing_includes_child_arguments_then_environment() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        const ENV_KEY: &str = "THALAMUS_ORPHAN_SWEEP_LISTING";
+        const ENV_VALUE: &str = "distinctive-child-env";
+        const TEST_NAME: &str =
+            "orphan_sweep::sweep_tests::process_listing_includes_child_arguments_then_environment";
+        if std::env::var(ENV_KEY).as_deref() == Ok(ENV_VALUE) {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        // Platform-protected binaries such as /bin/sleep may hide their environment
+        // from KERN_PROCARGS2. Use this test executable as a sleeping child instead.
+        let child = ChildGuard(
+            Command::new(std::env::current_exe().expect("test executable"))
+                .arg0("orphan-sweep-listing-child")
+                .args(["--exact", TEST_NAME])
+                .env_clear()
+                .env(ENV_KEY, ENV_VALUE)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the listing child"),
+        );
+        let listing = process_listing(Path::new("/unused")).expect("kernel process listing");
+        let row = parse_listing(&listing)
+            .into_iter()
+            .find(|row| row.pid == child.0.id())
+            .expect("the listing contains the child pid");
+        let args = format!("orphan-sweep-listing-child --exact {TEST_NAME}");
+        let env = format!("{ENV_KEY}={ENV_VALUE}");
+        assert!(
+            row.command.starts_with(&args),
+            "child arguments missing: {}",
+            row.command
+        );
+        let env_at = row.command.find(&env).unwrap_or_else(|| {
+            panic!(
+                "child environment missing from process listing: expected {env}, got {}",
+                row.command
+            )
+        });
+        assert!(
+            env_at > args.len(),
+            "environment must follow the child's arguments: {}",
+            row.command
+        );
+        assert_eq!(
+            row.command,
+            format!("{args} {env}"),
+            "fields must be separated by single spaces"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_listing_completes_twenty_scans_within_two_seconds_each() {
+        let mut slowest = Duration::ZERO;
+        for scan in 1..=20 {
+            let started = Instant::now();
+            assert!(
+                process_listing(Path::new("/unused")).is_some(),
+                "kernel process listing failed on scan {scan}"
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "process listing scan {scan} took {elapsed:?}, exceeding 2 s"
+            );
+            slowest = slowest.max(elapsed);
+        }
+        eprintln!("20 kernel process listings; slowest scan: {slowest:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn procargs_parser_checks_bounds_and_preserves_argument_environment_order() {
+        let mut valid = 3_i32.to_ne_bytes().to_vec();
+        valid.extend_from_slice(b"/bin/sleep\0\0\0sleep\0\0 30\0MARKER=value\0SECOND=two\0\0");
+        assert_eq!(
+            parse_procargs(&valid).as_deref(),
+            Some("sleep  30 MARKER=value SECOND=two")
+        );
+        assert_eq!(parse_procargs(&[]), None);
+        assert_eq!(parse_procargs(&valid[..3]), None);
+        assert_eq!(parse_procargs(&valid[..10]), None);
+        assert_eq!(parse_procargs(&valid[..23]), None);
+        assert_eq!(parse_procargs(&valid[..valid.len() - 3]), None);
+        valid[..4].copy_from_slice(&(-1_i32).to_ne_bytes());
+        assert_eq!(parse_procargs(&valid), None);
+        valid[..4].copy_from_slice(&i32::MAX.to_ne_bytes());
+        assert_eq!(parse_procargs(&valid), None);
+    }
 
     const HOME: &str = "/Users/someone";
     const RUNS_ROOT: &str =
