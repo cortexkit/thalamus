@@ -50,13 +50,13 @@ pub enum BindingControl {
 }
 
 /// Whether `model` names a model whose signed thinking is bound to its prefix: Claude
-/// Fable 5.1, Claude Opus 5.5, or Claude Sonnet 5.5.
+/// Fable 5.1, Claude Opus 5.5, Claude Sonnet 5.5, or Claude Haiku 5.5.
 ///
-/// Matches a `fable`, `opus`, or `sonnet` token followed by the version, with an optional
+/// Matches a `fable`, `opus`, `sonnet`, or `haiku` token followed by the version, with an optional
 /// separator between name and version and a required one between the two version
 /// digits, bounded on both sides by the start or end of the id or one of `-`, `_`, `.`.
 /// So dated and suffixed ids (`claude-opus-5-5-20260901`) match, while
-/// `claude-opus-5` and `claude-sonnet-5` do not. Case is ignored.
+/// `claude-opus-5`, `claude-sonnet-5` and `claude-haiku-5` do not. Case is ignored.
 pub fn is_prefix_bound_thinking_model(model: &str) -> bool {
     prefix_bound_thinking_family(model).is_some()
 }
@@ -69,37 +69,42 @@ fn prefix_bound_thinking_family(model: &str) -> Option<&'static str> {
         if start > 0 && !is_sep(bytes[start - 1]) {
             return None;
         }
-        [("fable", b'1'), ("opus", b'5'), ("sonnet", b'5')]
-            .into_iter()
-            .find_map(|(name, minor)| {
-                let rest = &bytes[start..];
-                let mut rest = rest.strip_prefix(name.as_bytes())?;
-                if let Some((&first, tail)) = rest.split_first() {
-                    if is_sep(first) {
-                        rest = tail;
-                    }
+        [
+            ("fable", b'1'),
+            ("opus", b'5'),
+            ("sonnet", b'5'),
+            ("haiku", b'5'),
+        ]
+        .into_iter()
+        .find_map(|(name, minor)| {
+            let rest = &bytes[start..];
+            let mut rest = rest.strip_prefix(name.as_bytes())?;
+            if let Some((&first, tail)) = rest.split_first() {
+                if is_sep(first) {
+                    rest = tail;
                 }
-                match rest {
-                    [b'5', sep, m, tail @ ..]
-                        if is_sep(*sep)
-                            && *m == minor
-                            && tail.first().is_none_or(|&b| is_sep(b)) =>
-                    {
-                        Some(name)
-                    }
-                    _ => None,
+            }
+            match rest {
+                [b'5', sep, m, tail @ ..]
+                    if is_sep(*sep) && *m == minor && tail.first().is_none_or(|&b| is_sep(b)) =>
+                {
+                    Some(name)
                 }
-            })
+                _ => None,
+            }
+        })
     })
 }
 
-/// Sonnet 5.5 refuses `block_binding` with thinking types other than `adaptive`.
+/// Sonnet 5.5 and Haiku 5.5 accept `block_binding` only with `adaptive` thinking; the
+/// API refuses it with `between_tools` on Sonnet 5.5 and with `disabled` on Haiku 5.5.
 /// For Fable 5.1 and Opus 5.5, the API only documents `adaptive` and `enabled`.
 /// Unknown or absent types must therefore leave the request unchanged.
 fn may_set_thinking_binding(model: &str, thinking_type: Option<&str>) -> bool {
     matches!(
         (prefix_bound_thinking_family(model), thinking_type),
-        (Some("sonnet"), Some("adaptive")) | (Some("fable" | "opus"), Some("adaptive" | "enabled"))
+        (Some("sonnet" | "haiku"), Some("adaptive"))
+            | (Some("fable" | "opus"), Some("adaptive" | "enabled"))
     )
 }
 
@@ -288,6 +293,10 @@ mod tests {
             "CLAUDE-SONNET-5-5",
             "claude-sonnet5.5",
             "claude_sonnet_5_5",
+            "claude-haiku-5-5",
+            "claude-haiku-5-5-20260901",
+            "CLAUDE-HAIKU-5-5",
+            "claude_haiku_5_5",
         ] {
             assert!(is_prefix_bound_thinking_model(model), "{model} must match");
         }
@@ -306,6 +315,10 @@ mod tests {
             "claude-sonnet-55",
             "xsonnet-5-5",
             "claude-sonnet-5-5x",
+            "claude-haiku-5",
+            "claude-haiku-4-5",
+            "claude-haiku-5-50",
+            "xhaiku-5-5",
             "",
         ] {
             assert!(
@@ -399,6 +412,32 @@ mod tests {
             BindingControl::NotApplicable,
             "{model} / {thinking}: body and headers must stay untouched"
         );
+    }
+
+    /// Claude Code sends its side requests (titles, summaries of tool output) to Haiku
+    /// with thinking disabled. Adding `block_binding` there would turn every one of them
+    /// into a 400, so only adaptive Haiku 5.5 turns may get the control.
+    #[test]
+    fn haiku_5_5_gets_the_control_only_with_adaptive_thinking() {
+        let original = body("claude-haiku-5-5", r#"{"type":"adaptive"}"#, SIGNED_REPLAY);
+        let BindingControl::Set { body: spliced, .. } =
+            plan_thinking_binding_control(&original, &["claude-code-20250219"])
+        else {
+            panic!("adaptive Haiku 5.5 signed replay must get the control");
+        };
+        assert_only_member_inserted(
+            &original,
+            &spliced,
+            b",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}",
+        );
+        for thinking in [
+            r#"{"type":"disabled"}"#,
+            r#"{"type":"enabled","budget_tokens":1024}"#,
+            r#"{"type":"between_tools"}"#,
+            "{}",
+        ] {
+            assert_not_applicable("claude-haiku-5-5", thinking);
+        }
     }
 
     #[test]

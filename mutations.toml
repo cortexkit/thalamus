@@ -313,13 +313,13 @@ expect_message = "task.0.is_none()"
 id = "thinking-binding-supported-pairs-only"
 guards = "Sonnet accepts block_binding only with adaptive thinking, not enabled or unknown types"
 file = "crates/thalamus-core/src/thinking_binding.rs"
-old = '(Some("sonnet"), Some("adaptive")) | (Some("fable" | "opus"), Some("adaptive" | "enabled"))'
-new = '(Some("sonnet"), Some("adaptive" | "enabled")) | (Some("fable" | "opus"), Some("adaptive" | "enabled")) // NON-VACUITY BREAK'
+old = '(Some("sonnet" | "haiku"), Some("adaptive"))'
+new = '(Some("sonnet" | "haiku"), Some("adaptive" | "enabled")) // NON-VACUITY BREAK'
 test_file = "crates/thalamus-core/src/thinking_binding.rs"
 runner = "cargo"
 package = "thalamus-core"
 target = "--lib"
-expect_red = ["thinking_binding::tests::sonnet_5_5_non_adaptive_types_are_untouched"]
+expect_red = ["thinking_binding::tests::sonnet_5_5_non_adaptive_types_are_untouched", "thinking_binding::tests::haiku_5_5_gets_the_control_only_with_adaptive_thinking"]
 expect_message = "NotApplicable"
 
 [[control]]
