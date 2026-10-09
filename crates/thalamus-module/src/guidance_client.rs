@@ -228,11 +228,11 @@ impl GuidanceCache {
         {
             Ok(bytes) => Some(bytes),
             Err(e) => {
-                // Surface the transport/route error (route_unbound / session_mismatch /
-                // module error) instead of swallowing it — the exact code names the
-                // failure. This whole `None` path is TRANSIENT (see `fetch`): the session
-                // is left unfrozen and retried, never frozen lifetime-none on a hiccup.
-                tracing::warn!(
+                // Failed calls leave the session's guidance unfrozen, so a later
+                // request can fetch it again. Startup retries may repeat the same
+                // error while Magic Context's store is opening. Log call details at
+                // debug; the smoke retry task warns when guidance turns off or on.
+                tracing::debug!(
                     target: "guidance",
                     "guidance.get call failed (variant={variant}, session={session_id}, root={}): {e}",
                     self.bind_root
@@ -330,8 +330,8 @@ pub enum GuidanceSmoke {
     Pass,
     /// A defect: the two variants are identical (a stale magic-context that ignores the
     /// `variant` field), or the reduce-less variant leaked a reduce directive. Carries
-    /// the reason. Guidance append must not activate; the value leg is otherwise fine
-    /// (guidance is additive — absence is safe).
+    /// the reason. Guidance append must not activate until a later smoke passes;
+    /// configured turns needing full guidance are refused meanwhile.
     Fail(String),
 }
 
