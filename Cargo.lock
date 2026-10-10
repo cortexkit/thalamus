@@ -1074,6 +1074,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-harness"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortexkit-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio-stream",
+]
+
+[[package]]
 name = "thalamus-module"
 version = "0.1.0"
 dependencies = [

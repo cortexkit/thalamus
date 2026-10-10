@@ -620,3 +620,69 @@ package = "thalamus-module"
 target = "--test real_daemon_e2e"
 expect_red = ["orphan_sweep::pruning_tests::prune_keeps_a_live_owner"]
 expect_message = "run for a live owner should be retained"
+
+[[control]]
+id = "harness-delivery-id-text-conflict"
+guards = "A delivery id can name only byte-identical text; a conflicting retry leaves the ledger unchanged"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "if existing.request.text.as_bytes() != request.text.as_bytes() {"
+new = "if false && existing.request.text.as_bytes() != request.text.as_bytes() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::different_text_is_refused_without_changing_any_stored_state"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "harness-receipt-forward-only"
+guards = "API and SQLite independently refuse backwards, skipped, repeated, and unsupported resolution transitions"
+edits = [
+  { file = "crates/thalamus-harness/src/ledger.rs", old = "if !allowed {", new = "if false && !allowed { // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness/src/schema.sql", old = "WHEN NOT (", new = "WHEN 0 AND NOT ( /* NON-VACUITY BREAK */" },
+]
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::only_declared_forward_edges_are_allowed_in_api_and_sql"]
+expect_message = "SQL allowed"
+
+[[control]]
+id = "harness-restart-sweep"
+guards = "Every handed-to-host delivery is marked unknown durably on restart without a resend"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'let in_flight = receipts_in(tx, "handed_to_host")?;'
+new = 'let in_flight = receipts_in(tx, "never_matches")?; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::restart_sweep_marks_only_in_flight_unknown_without_resending"]
+expect_message = "flight-a"
+
+[[control]]
+id = "harness-emulated-hand-over-once"
+guards = "A persistent emulated steer can enter host history exactly once and then stops re-insertion"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "if record.handed_over {"
+new = "if false && record.handed_over { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::hand_over_is_recorded_exactly_once_and_stops_reinsertion"]
+expect_message = "unwrap_err"
+
+[[control]]
+id = "harness-provider-target-called"
+guards = "A provider may deliver only to the exact session and scope that called one of its tools"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "if !called {"
+new = "if false && !called { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::provider_targets_require_the_exact_durable_provider_session_scope"]
+expect_message = "unwrap_err"
