@@ -1098,9 +1098,17 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "thalamus-core",
+ "thalamus-test-procinfo",
  "tokio",
  "tokio-stream",
  "tracing",
+]
+
+[[package]]
+name = "thalamus-test-procinfo"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

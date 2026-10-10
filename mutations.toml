@@ -606,3 +606,17 @@ package = "thalamus-core"
 target = "--lib"
 expect_red = ["proxy::tests::configured_guidance_unavailable_refuses_without_upstream_and_counts_turn"]
 expect_message = "guidance refusal must count an observed turn"
+
+
+[[control]]
+id = "real-daemon-prune-live-owner"
+guards = "A live real-daemon test keeps its run evidence"
+file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+old = "if live_pids.contains(&owner) {"
+new = "if false { // NON-VACUITY BREAK: ignore the live owner"
+test_file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test real_daemon_e2e"
+expect_red = ["orphan_sweep::pruning_tests::prune_keeps_a_live_owner"]
+expect_message = "run for a live owner should be retained"

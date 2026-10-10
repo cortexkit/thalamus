@@ -11,9 +11,13 @@
 
 use std::{
     collections::HashSet,
-    path::Path,
-    time::{Duration, Instant},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
+
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
 
 /// One process that the sweep signalled, with the listing line that condemned it.
 pub struct Reaped {
@@ -25,6 +29,7 @@ pub struct Reaped {
 pub struct Listed {
     pub pid: u32,
     /// The command line followed by the environment, exactly as `ps -E` prints it.
+    /// Empty when the kernel denies access; retaining the pid still protects its run.
     pub command: String,
 }
 
@@ -87,6 +92,254 @@ pub fn sweep(runs_root: &Path) -> Vec<Reaped> {
         std::thread::sleep(Duration::from_millis(100));
     }
     reaped
+}
+
+const MIN_FINISHED_RUN_AGE: Duration = Duration::from_secs(60 * 60);
+// Keep twenty recent runs: that is a useful tail of failed-run evidence for diagnosis,
+// while still putting a fixed bound on durable test data.
+const KEEP_RECENT_FINISHED_RUNS: usize = 20;
+
+/// Remove old evidence directories after confirming that neither their owner nor any
+/// process using the directory is still alive. Failure to inspect or remove an entry is
+/// reported and leaves that evidence in place; pruning must never fail a test run.
+pub fn prune_finished_runs(runs_root: &Path) {
+    let Some(listing) = process_listing(runs_root) else {
+        eprintln!("real-daemon run pruning skipped: process listing was unavailable");
+        return;
+    };
+    let processes = parse_listing(&listing);
+    let current_uid = current_uid();
+    #[cfg(target_os = "linux")]
+    prune_finished_runs_with_processes(
+        runs_root,
+        &processes,
+        current_uid,
+        process_uid,
+        process_cwd,
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let Some(uid_listing) = thalamus_test_procinfo::process_uids() else {
+            return;
+        };
+        let uid_for_pid = |pid| process_uid(pid, &uid_listing);
+        let cwd_for_pid = |pid| process_cwd(pid, &uid_listing);
+        prune_finished_runs_with_processes(
+            runs_root,
+            &processes,
+            current_uid,
+            uid_for_pid,
+            cwd_for_pid,
+        );
+    }
+}
+
+struct ProcessDetails {
+    pid: u32,
+    uid: Result<Option<u32>, ()>,
+    cwd: Result<Option<PathBuf>, ()>,
+    command_unavailable: bool,
+}
+
+fn prune_finished_runs_with_processes(
+    runs_root: &Path,
+    processes: &[Listed],
+    current_uid: u32,
+    uid_for_pid: impl Fn(u32) -> Result<Option<u32>, ()>,
+    cwd_for_pid: impl Fn(u32) -> Result<Option<PathBuf>, ()>,
+) {
+    match fs::symlink_metadata(runs_root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            eprintln!(
+                "real-daemon run pruning skipped: runs root is not a real directory: {}",
+                runs_root.display()
+            );
+            return;
+        }
+        Err(error) => {
+            eprintln!(
+                "real-daemon run pruning skipped: cannot inspect {}: {error}",
+                runs_root.display()
+            );
+            return;
+        }
+    }
+
+    let live_pids: HashSet<u32> = processes.iter().map(|process| process.pid).collect();
+    let entries = match fs::read_dir(runs_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "real-daemon run pruning skipped: cannot read {}: {error}",
+                runs_root.display()
+            );
+            return;
+        }
+    };
+    let now = SystemTime::now();
+    let mut finished = Vec::new();
+    let mut process_details: Option<Vec<ProcessDetails>> = None;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("real-daemon run pruning skipped an unreadable entry: {error}");
+                continue;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(owner) = run_owner_from_name(&name) else {
+            continue;
+        };
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                eprintln!(
+                    "real-daemon run pruning skipped {}: cannot inspect it: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!(
+                    "real-daemon run pruning skipped {}: cannot read its modification time: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if now
+            .duration_since(modified)
+            .map_or(true, |age| age < MIN_FINISHED_RUN_AGE)
+        {
+            continue;
+        }
+        if live_pids.contains(&owner) {
+            continue;
+        }
+        if processes
+            .iter()
+            .any(|process| command_mentions_path(&process.command, &path))
+        {
+            continue;
+        }
+
+        let process_details = process_details.get_or_insert_with(|| {
+            processes
+                .iter()
+                .map(|process| {
+                    let uid = uid_for_pid(process.pid);
+                    let cwd = match uid {
+                        Ok(Some(uid)) if uid == current_uid => cwd_for_pid(process.pid),
+                        Ok(_) => Ok(None),
+                        Err(()) => Err(()),
+                    };
+                    ProcessDetails {
+                        pid: process.pid,
+                        uid,
+                        cwd,
+                        command_unavailable: process.command.is_empty(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut process_is_using_run = false;
+        let mut process_details_unknown: Option<(u32, &str)> = None;
+        for details in process_details.iter() {
+            match &details.uid {
+                Ok(None) => continue,
+                Err(()) => {
+                    process_details_unknown = Some((details.pid, "uid"));
+                    break;
+                }
+                // A harness run is always this user's process, so other users' cwd
+                // cannot keep its evidence alive.
+                Ok(Some(uid)) if *uid != current_uid => continue,
+                Ok(Some(_)) => match &details.cwd {
+                    Ok(None) => continue,
+                    Err(()) => {
+                        process_details_unknown = Some((details.pid, "cwd"));
+                        break;
+                    }
+                    Ok(Some(cwd)) if cwd.starts_with(&path) => {
+                        process_is_using_run = true;
+                        break;
+                    }
+                    Ok(Some(_)) if details.command_unavailable => {
+                        process_details_unknown = Some((details.pid, "command line"));
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                },
+            }
+        }
+        if process_is_using_run {
+            continue;
+        }
+        if let Some((pid, unavailable)) = process_details_unknown {
+            eprintln!(
+                "real-daemon run pruning kept {}: current-user process {pid} {unavailable} could not be inspected",
+                path.display()
+            );
+            continue;
+        }
+        finished.push((modified, path));
+    }
+
+    finished.sort_by(|(left_time, left_path), (right_time, right_path)| {
+        right_time
+            .cmp(left_time)
+            .then_with(|| right_path.cmp(left_path))
+    });
+    for (_, path) in finished.into_iter().skip(KEEP_RECENT_FINISHED_RUNS) {
+        // Recheck immediately before removal so a swapped symlink is never handed to
+        // remove_dir_all. That API is used only for a real directory directly under root.
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!(
+                    "real-daemon run pruning skipped {}: cannot inspect it before removal: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => eprintln!("pruned old real-daemon run evidence at {}", path.display()),
+            Err(error) => eprintln!(
+                "failed to prune old real-daemon run evidence at {}: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+fn command_mentions_path(command: &str, path: &Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    command.match_indices(path).any(|(start, _)| {
+        let end = start + path.len();
+        let before = command[..start].chars().next_back();
+        let after = command[end..].chars().next();
+        let boundary = |ch: Option<char>| {
+            ch.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '=' | '\'' | '"'))
+        };
+        boundary(before)
+            && after.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '/' | '\'' | '"'))
+    })
 }
 
 // Signals the process directly. Spawning `/bin/kill` would put a subprocess launch in
@@ -190,6 +443,10 @@ fn program_name(command: &str) -> Option<&str> {
 fn run_owner_after(command: &str, marker: &str) -> Option<u32> {
     let start = command.find(marker)? + marker.len();
     let run_dir = command[start..].split(['/', ' ']).next()?;
+    run_owner_from_name(run_dir)
+}
+
+fn run_owner_from_name(run_dir: &str) -> Option<u32> {
     let mut fields = run_dir.rsplitn(4, '-');
     fields.next()?.parse::<u64>().ok()?;
     fields.next()?.parse::<u128>().ok()?;
@@ -198,13 +455,92 @@ fn run_owner_after(command: &str, marker: &str) -> Option<u32> {
     Some(owner)
 }
 
+#[allow(unsafe_code)]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid reads the calling process's effective uid and takes no pointers.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(target_os = "linux")]
+fn process_uid(pid: u32) -> Result<Option<u32>, ()> {
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    let status = match fs::read_to_string(process.join("status")) {
+        Ok(status) => status,
+        Err(_) if !process.exists() => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .map(Some)
+        .ok_or(())
+}
+
+#[cfg(target_os = "macos")]
+fn process_uid(pid: u32, uids: &HashMap<u32, u32>) -> Result<Option<u32>, ()> {
+    Ok(uids.get(&pid).copied())
+}
+
+/// Read a process's cwd without launching a subprocess for every run directory.
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: u32) -> Result<Option<PathBuf>, ()> {
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    let cwd = process.join("cwd");
+    match fs::read_link(&cwd) {
+        Ok(path) => Ok(Some(path)),
+        Err(_) if !process.exists() => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Query cwd through libproc, which reports the path for the target process without
+/// spawning a tool such as `lsof` in front of the first test.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn process_cwd(pid: u32, uids: &HashMap<u32, u32>) -> Result<Option<PathBuf>, ()> {
+    use std::{ffi::CStr, os::unix::ffi::OsStringExt};
+
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return Ok(None);
+    };
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>();
+    // SAFETY: libproc writes the documented vnode-path structure into this live,
+    // correctly sized buffer. A full-sized result is required before reading it.
+    let result = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size as libc::c_int,
+        )
+    };
+    if result != size as libc::c_int {
+        return if uids.contains_key(&(pid as u32)) {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    }
+    // SAFETY: proc_pidinfo returned the exact size of the initialized structure.
+    let info = unsafe { info.assume_init() };
+    // SAFETY: XNU NUL-terminates `vip_path` in a full proc_vnodepathinfo result.
+    let path = unsafe { CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
+    Ok(Some(PathBuf::from(std::ffi::OsString::from_vec(
+        path.to_bytes().to_vec(),
+    ))))
+}
+
 /// The process listing with each process's environment, one `pid command environment`
 /// line per process, or `None` if it could not be had.
 ///
 /// On Linux it is read from `/proc`: procps `ps` has no `-E` (it refuses the whole
 /// command line as an unsupported SysV option), and `/proc` needs no subprocess at all.
-/// `environ` is readable only for the user's own processes, which are the only ones
-/// this sweep is after, so the rest are left out.
+/// The process ID is retained with an empty command when arguments or environment are
+/// inaccessible, so the pruning pass can still protect its run by PID or cwd.
 #[cfg(target_os = "linux")]
 pub fn process_listing(_runs_root: &Path) -> Option<String> {
     let mut listing = String::new();
@@ -216,11 +552,13 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
         else {
             continue;
         };
-        // A process can exit between the directory scan and these reads; skip it.
+        // A process can exit, or deny argument access, between the pid scan and these
+        // reads. Keep its pid so pruning can still check liveness and cwd.
         let (Ok(cmdline), Ok(environ)) = (
             std::fs::read(entry.path().join("cmdline")),
             std::fs::read(entry.path().join("environ")),
         ) else {
+            listing.push_str(&format!("{pid} \n"));
             continue;
         };
         // Both files are NUL-separated. Joined with single spaces, they give the line
@@ -233,7 +571,8 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
         };
         let mut fields = words(&cmdline);
         if fields.is_empty() {
-            continue; // a kernel thread, or a process that has already exited
+            listing.push_str(&format!("{pid} \n"));
+            continue; // a kernel thread, or a process whose arguments are inaccessible
         }
         fields.extend(words(&environ));
         listing.push_str(&format!("{pid} {}\n", fields.join(" ")));
@@ -245,8 +584,8 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
 /// cannot supply the pid list or argument-buffer size.
 ///
 /// Querying in-process avoids macOS subprocess-launch stalls before the first test.
-/// KERN_PROCARGS2 is readable only for accessible processes; permission failures and
-/// processes that exit during the scan are skipped, not failures of the whole listing.
+/// When process arguments are inaccessible, the pid is still listed with an empty command
+/// so the pruning pass can attempt its cwd check and conservatively keep uncertain runs.
 #[cfg(target_os = "macos")]
 // The test crate denies unsafe code; only the Darwin kernel-query boundary needs FFI.
 #[allow(unsafe_code)]
@@ -316,9 +655,11 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
             )
         } != 0
         {
+            listing.push_str(&format!("{pid} \n"));
             continue;
         }
         let Some(command) = buffer.get(..size).and_then(parse_procargs) else {
+            listing.push_str(&format!("{pid} \n"));
             continue;
         };
         listing.push_str(&format!("{pid} {command}\n"));
@@ -614,5 +955,360 @@ mod sweep_tests {
             ],
             "only the dead harness's daemon and the gateways without a live owner are orphans"
         );
+    }
+}
+
+#[cfg(test)]
+mod pruning_tests {
+    use super::*;
+    use std::fs::File;
+
+    struct TempRuns {
+        base: PathBuf,
+        root: PathBuf,
+    }
+
+    impl TempRuns {
+        fn new() -> Self {
+            let base = thalamus_core::test_scratch_dir("real-daemon-prune");
+            let root = base.join("runs");
+            fs::create_dir_all(&root).expect("create temporary runs root");
+            Self { base, root }
+        }
+    }
+
+    impl Drop for TempRuns {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn run(root: &Path, owner: u32, nanos: u128, counter: u64) -> PathBuf {
+        let path = root.join(format!("test-kind-{owner}-{nanos}-{counter}"));
+        fs::create_dir(&path).expect("create run directory");
+        path
+    }
+
+    fn set_modified(path: &Path, modified: SystemTime) {
+        File::open(path)
+            .expect("open run directory metadata")
+            .set_modified(modified)
+            .expect("set run directory modification time");
+    }
+
+    fn prune_without_processes(root: &Path) {
+        prune_finished_runs_with_processes(root, &[], current_uid(), |_| Ok(None), |_| Ok(None));
+    }
+
+    fn old_time() -> SystemTime {
+        SystemTime::now() - Duration::from_secs(2 * 60 * 60)
+    }
+
+    fn old_finished_runs(root: &Path, first_nanos: u128) -> Vec<PathBuf> {
+        let base = old_time();
+        (0_u64..=KEEP_RECENT_FINISHED_RUNS as u64)
+            .map(|index| {
+                let run = run(root, u32::MAX, first_nanos + u128::from(index), index);
+                set_modified(&run, base + Duration::from_secs(index));
+                run
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prune_deletes_an_old_run_with_a_dead_owner() {
+        let temp = TempRuns::new();
+        let base = old_time();
+        let runs: Vec<PathBuf> = (0_u64..=KEEP_RECENT_FINISHED_RUNS as u64)
+            .map(|index| {
+                let run = run(
+                    &temp.root,
+                    u32::MAX,
+                    1_790_000_000_000_000_000 + u128::from(index),
+                    index,
+                );
+                set_modified(&run, base + Duration::from_secs(index));
+                run
+            })
+            .collect();
+
+        prune_without_processes(&temp.root);
+
+        assert!(
+            !runs[0].exists(),
+            "an old run with a dead owner should be deleted"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_live_owner() {
+        let temp = TempRuns::new();
+        let owner = std::process::id();
+        let base = old_time();
+        let live_run = run(&temp.root, owner, 1_790_000_000_000_000_001, 0);
+        set_modified(&live_run, base);
+        for index in 0_u64..KEEP_RECENT_FINISHED_RUNS as u64 {
+            let finished_run = run(
+                &temp.root,
+                u32::MAX,
+                1_790_000_000_000_000_100 + u128::from(index),
+                index + 1,
+            );
+            set_modified(&finished_run, base + Duration::from_secs(index + 1));
+        }
+        let processes = [Listed {
+            pid: owner,
+            command: "real-daemon-test-process".to_owned(),
+        }];
+
+        prune_finished_runs_with_processes(
+            &temp.root,
+            &processes,
+            current_uid(),
+            |_| Ok(Some(current_uid())),
+            |_| Ok(Some(std::env::current_dir().expect("current directory"))),
+        );
+
+        assert!(live_run.exists(), "run for a live owner should be retained");
+    }
+
+    #[test]
+    fn prune_keeps_a_run_that_is_too_young() {
+        let temp = TempRuns::new();
+        let run = run(&temp.root, u32::MAX, 1_790_000_000_000_000_002, 0);
+
+        prune_without_processes(&temp.root);
+
+        assert!(
+            run.exists(),
+            "a run younger than the one-hour minimum should stay"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_the_twenty_newest_finished_runs() {
+        let temp = TempRuns::new();
+        let base = old_time();
+        let mut runs = Vec::new();
+        for index in 0_u64..=KEEP_RECENT_FINISHED_RUNS as u64 {
+            let run = run(
+                &temp.root,
+                u32::MAX,
+                1_790_000_000_000_000_100 + u128::from(index),
+                index,
+            );
+            set_modified(&run, base + Duration::from_secs(index));
+            runs.push(run);
+        }
+
+        prune_without_processes(&temp.root);
+
+        assert!(
+            !runs[0].exists(),
+            "the oldest finished run should be pruned"
+        );
+        assert!(
+            runs[1..].iter().all(|run| run.exists()),
+            "the newest twenty finished runs should remain"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_names_that_do_not_match_the_harness_pattern() {
+        let temp = TempRuns::new();
+        let run = temp.root.join("notes-from-a-run");
+        fs::create_dir(&run).expect("create non-run directory");
+        set_modified(&run, old_time());
+
+        prune_without_processes(&temp.root);
+
+        assert!(
+            run.exists(),
+            "a directory outside the run naming pattern should stay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_does_not_follow_a_run_named_symlink_outside_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempRuns::new();
+        let target = temp.base.join("outside");
+        fs::create_dir(&target).expect("create outside target");
+        let evidence = target.join("daemon.log");
+        fs::write(&evidence, "keep me").expect("create outside evidence");
+        let link = temp.root.join("test-kind-4294967295-1790000000000000000-0");
+        symlink(&target, &link).expect("create run-named symlink");
+
+        prune_without_processes(&temp.root);
+
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "the symlink should be left alone"
+        );
+        assert_eq!(
+            fs::read_to_string(evidence).expect("outside evidence survives"),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_run_referenced_by_a_live_process_command_line() {
+        let temp = TempRuns::new();
+        let run = run(&temp.root, u32::MAX, 1_790_000_000_000_000_003, 0);
+        set_modified(&run, old_time());
+        let processes = [Listed {
+            pid: u32::MAX - 1,
+            command: format!("/usr/bin/worker --state-dir {}", run.display()),
+        }];
+
+        let other_uid = if current_uid() == 0 { 1 } else { 0 };
+        prune_finished_runs_with_processes(
+            &temp.root,
+            &processes,
+            current_uid(),
+            |_| Ok(Some(other_uid)),
+            |_| Err(()),
+        );
+
+        assert!(
+            run.exists(),
+            "a process using a run path should keep its evidence"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_run_that_is_a_live_process_working_directory() {
+        let temp = TempRuns::new();
+        let run = run(&temp.root, u32::MAX, 1_790_000_000_000_000_004, 0);
+        set_modified(&run, old_time());
+        let processes = [Listed {
+            pid: u32::MAX - 2,
+            command: "/usr/bin/worker --quiet".to_owned(),
+        }];
+
+        prune_finished_runs_with_processes(
+            &temp.root,
+            &processes,
+            current_uid(),
+            |_| Ok(Some(current_uid())),
+            |_| Ok(Some(run.join("working-directory"))),
+        );
+
+        assert!(
+            run.exists(),
+            "a live process cwd inside a run should keep its evidence"
+        );
+    }
+    #[test]
+    fn prune_ignores_an_other_user_cwd_that_cannot_be_read() {
+        let temp = TempRuns::new();
+        let runs = old_finished_runs(&temp.root, 1_790_000_000_000_000_200);
+        let other_uid = if current_uid() == 0 { 1 } else { 0 };
+        let processes = [Listed {
+            pid: u32::MAX - 3,
+            command: "/usr/bin/system-service".to_owned(),
+        }];
+
+        prune_finished_runs_with_processes(
+            &temp.root,
+            &processes,
+            current_uid(),
+            |_| Ok(Some(other_uid)),
+            |_| Err(()),
+        );
+
+        assert!(
+            !runs[0].exists(),
+            "an unreadable cwd owned by another uid should not block pruning"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_runs_when_a_current_user_cwd_cannot_be_read() {
+        let temp = TempRuns::new();
+        let runs = old_finished_runs(&temp.root, 1_790_000_000_000_000_300);
+        let processes = [Listed {
+            pid: u32::MAX - 4,
+            command: "/usr/bin/current-user-job".to_owned(),
+        }];
+
+        prune_finished_runs_with_processes(
+            &temp.root,
+            &processes,
+            current_uid(),
+            |_| Ok(Some(current_uid())),
+            |_| Err(()),
+        );
+
+        assert!(
+            runs.iter().all(|run| run.exists()),
+            "an unreadable current-user cwd should fail closed"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_runs_when_a_current_user_command_line_cannot_be_read() {
+        let temp = TempRuns::new();
+        let runs = old_finished_runs(&temp.root, 1_790_000_000_000_000_400);
+        let processes = [Listed {
+            pid: u32::MAX - 5,
+            command: String::new(),
+        }];
+
+        prune_finished_runs_with_processes(
+            &temp.root,
+            &processes,
+            current_uid(),
+            |_| Ok(Some(current_uid())),
+            |_| Ok(Some(std::env::current_dir().expect("current directory"))),
+        );
+
+        assert!(
+            runs.iter().all(|run| run.exists()),
+            "an unreadable current-user command line should fail closed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kinfo_proc_uid_matches_current_effective_uid() {
+        let uids =
+            thalamus_test_procinfo::process_uids().expect("KERN_PROC_ALL UID snapshot is readable");
+        assert_eq!(
+            uids.get(&std::process::id()),
+            Some(&current_uid()),
+            "the sysctl kinfo_proc uid should match the calling process effective uid"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_uid_reports_the_current_process_owner() {
+        assert_eq!(
+            process_uid(std::process::id()).expect("current process uid is readable"),
+            Some(current_uid())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_cwd_reads_the_current_test_directory() {
+        let expected = std::env::current_dir().expect("current directory");
+        let uids =
+            thalamus_test_procinfo::process_uids().expect("KERN_PROC_ALL UID snapshot is readable");
+        let actual = process_cwd(std::process::id(), &uids)
+            .expect("current process cwd should be inspectable")
+            .expect("current process should still be listed");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn parse_listing_retains_a_pid_when_its_command_is_unavailable() {
+        let listed = parse_listing("12345 \n");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pid, 12345);
+        assert!(listed[0].command.is_empty());
     }
 }

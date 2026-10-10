@@ -110,8 +110,15 @@ impl Drop for RealDaemon {
 fn sweep_orphans_from_earlier_runs() {
     static SWEEP: std::sync::Once = std::sync::Once::new();
     SWEEP.call_once(|| {
-        orphan_sweep::sweep(&evidence::runs_root());
+        let runs_root = evidence::runs_root();
+        orphan_sweep::sweep(&runs_root);
+        orphan_sweep::prune_finished_runs(&runs_root);
     });
+}
+
+fn new_real_daemon_run(label: &str) -> PathBuf {
+    sweep_orphans_from_earlier_runs();
+    evidence::new_run(label)
 }
 
 fn subconscious_root() -> PathBuf {
@@ -246,7 +253,7 @@ async fn mock_respond(
 /// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
-    let rig = evidence::new_run("http");
+    let rig = new_real_daemon_run("http");
     let thalamus_module = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
     start_real_daemon_running(upstream_port, transform_target, thalamus_module, rig).await
 }
@@ -422,7 +429,7 @@ fn descriptor_only_gateway(rig: &Path) -> PathBuf {
 #[tokio::test]
 #[ignore = "builds ck-subc in the pinned checkout and binds loopback ports"]
 async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
-    let rig = evidence::new_run("descriptor-nonce");
+    let rig = new_real_daemon_run("descriptor-nonce");
     let wrapper = descriptor_only_gateway(&rig);
     let (upstream_port, _) = spawn_mock_upstream().await;
     let daemon = start_real_daemon_running(upstream_port, None, wrapper, rig).await;
@@ -2066,7 +2073,7 @@ async fn ordinary_managed_turn_is_transformed_and_forwarded_with_only_the_transf
 #[tokio::test]
 #[ignore = "builds the pinned daemon and binds loopback ports"]
 async fn real_daemon_descriptor_nonce_transforms_and_forwards_outbound_turn() {
-    let rig = evidence::new_run("descriptor-outbound");
+    let rig = new_real_daemon_run("descriptor-outbound");
     let wrapper = descriptor_only_gateway(&rig);
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     let daemon =
@@ -2148,7 +2155,7 @@ struct WitnessedGateway {
 
 async fn start_witnessed_gateway() -> WitnessedGateway {
     let (upstream_port, _) = spawn_mock_upstream().await;
-    let rig = evidence::new_run("lifecycle");
+    let rig = new_real_daemon_run("lifecycle");
     let pid_file = rig.join("gateway.pid");
     let exit_file = rig.join("gateway.exit");
     let wrapper = rig.join("gateway-wrapper.sh");
@@ -2322,6 +2329,7 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
         .spawn()
         .expect("spawn the stand-in harness");
     let dead_owner = stand_in.id();
+    sweep_orphans_from_earlier_runs();
     let rig = evidence::new_run_owned_by("orphan", dead_owner);
     let (upstream_port, _) = spawn_mock_upstream().await;
     let gateway = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
