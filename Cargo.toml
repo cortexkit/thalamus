@@ -90,7 +90,10 @@ broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "79b127
 # cortexkit-store makes the store directory and its files owner-only, including existing
 # roots. From cortexkit-store 0.2.4 and cortexkit-lease 0.1.2 that holds on Windows too
 # (an owner-only DACL); earlier releases left Windows files with the parent's access.
-cortexkit-store = "0.2.4"
+# From 0.3.0 a writer open records the database's owner (module id and storage
+# namespace) inside the file and refuses any other owner, so one database can't be
+# opened by two writers under different namespaces, through a link or otherwise.
+cortexkit-store = "0.3.0"
 cortexkit-store-types = "0.2.2"
 cortexkit-lease = "0.1.2"
 

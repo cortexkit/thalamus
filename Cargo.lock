@@ -170,9 +170,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df7beeeeaf1f244870ff160eff79a6f6b2eb8f2d234da9a1f6aa2c60a8a93c93"
+checksum = "9270d5a7cdc0d91dd9357b50fd5272c17d6c60fcf9d663488ef3ea944a545240"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-store-types",
