@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Probe a private OpenCode server without reading the operator's sessions.
+
+All host writes and model traffic stay under a temporary HOME and loopback.
+The finally block stops both servers and removes their scratch directory.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import signal
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Tuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+DEFAULT_PASSWORD = None
+
+
+def request(base, method, path, body=None, password=None) -> Tuple[int, Any]:
+    if password is None:
+        password = DEFAULT_PASSWORD
+    headers = {"Content-Type": "application/json"}
+    if password:
+        token = base64.b64encode(("opencode:" + password).encode()).decode()
+        headers["Authorization"] = "Basic " + token
+    req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            raw = response.read().decode()
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = raw
+            return response.status, value
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+def listener_9999():
+    result = subprocess.run(["lsof", "-nP", "-iTCP:9999", "-sTCP:LISTEN"], capture_output=True, text=True)
+    return result.stdout.strip()
+
+
+class Mock(BaseHTTPRequestHandler):
+    requests = []
+    release = threading.Event()
+    arrived = threading.Event()
+    hold_next = False
+    fail_next = False
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.requests.append({"path": self.path, "body": body})
+        answer = {"id": "chatcmpl-probe", "object": "chat.completion", "created": 1,
+                  "model": "probe", "choices": [{"index": 0, "message": {"role": "assistant", "content": "PROBE_DONE"},
+                                                   "finish_reason": "stop"}],
+                  "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+        if Mock.hold_next:
+            Mock.hold_next = False
+            Mock.arrived.set()
+            Mock.release.wait(timeout=15)
+        if Mock.fail_next:
+            Mock.fail_next = False
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"PROBE_FAILURE","type":"invalid_request_error"}}')
+            return
+        text = json.dumps(body.get("messages", []))
+        if "TOOL_TURN" in text and not any(m.get("role") == "tool" for m in body.get("messages", [])):
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_probe", "type": "function", "function": {
+                    "name": "bash", "arguments": '{"command":"printf PROBE_TOOL","description":"Print a probe marker"}'}}]}
+            if "GATE_DENY" in text:
+                answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = '{"command":"printf PROBE_GATE","description":"Test a denied probe tool"}'
+            answer["choices"][0]["finish_reason"] = "tool_calls"
+        self.send_response(200)
+        if body.get("stream"):
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            choice = answer["choices"][0]
+            chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                     "model": "probe", "choices": [{"index": 0, "delta": choice["message"], "finish_reason": None}]}
+            if "tool_calls" in choice["message"]:
+                chunk["choices"][0]["delta"]["tool_calls"][0]["index"] = 0
+            end = {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}], "usage": answer["usage"]}
+            payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
+        else:
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            payload = json.dumps(answer)
+        try:
+            self.wfile.write(payload.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def run(discover=False, v2_plugin=False, process_only=False, auth=False):
+    global DEFAULT_PASSWORD
+    binary = shutil.which("opencode")
+    if binary is None:
+        raise RuntimeError("opencode executable is not on PATH")
+    before = listener_9999()
+    print("OPERATOR_BEFORE", before, flush=True)
+    print("VERSION", subprocess.check_output([binary, "--version"], text=True).strip(), flush=True)
+    root = Path(tempfile.mkdtemp(prefix="thalamus-opencode-probe-"))
+    process = None
+    port = None
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+    try:
+        home = root / "home"
+        work = root / "work"
+        work.mkdir()
+        home.mkdir()
+        config = {
+            "$schema": "https://opencode.ai/config.json", "model": "probe/probe", "permission": "allow", "enabled_providers": ["probe"],
+            "provider": {"probe": {"npm": "@ai-sdk/openai-compatible", "name": "Loopback probe",
+                                    "options": {"baseURL": "http://127.0.0.1:%s/v1" % mock.server_port, "apiKey": "fake"},
+                                    "models": {"probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}}}}},
+        }
+        plugin_path = root / "plugin.mjs"
+        shutil.copyfile(Path(__file__).with_name("plugin-v2.mjs" if v2_plugin else "plugin.mjs"), plugin_path)
+        config["plugin"] = [plugin_path.as_uri()]
+        config_path = root / "opencode.json"
+        config_path.write_text(json.dumps(config))
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith("OPENCODE_") or key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+                env.pop(key)
+        env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(root / "config"),
+                    "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"),
+                    "XDG_CACHE_HOME": str(root / "cache"), "OPENCODE_CONFIG": str(config_path),
+                    "OPENCODE_DISABLE_AUTOUPDATE": "true", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+                    "PROBE_PLUGIN_LOG": str(root / "plugin.log")})
+        if auth:
+            DEFAULT_PASSWORD = secrets.token_hex(16)
+            env["OPENCODE_SERVER_PASSWORD"] = DEFAULT_PASSWORD
+        port = free_port()
+        log = (root / "server.log").open("w+")
+        started = time.monotonic()
+        process = subprocess.Popen([binary, "serve", "--hostname", "127.0.0.1", "--port", str(port), "--print-logs"],
+                                   env=env, cwd=work, stdout=log, stderr=log, start_new_session=True)
+        base = "http://127.0.0.1:%s" % port
+        for _ in range(200):
+            if process.poll() is not None:
+                raise RuntimeError("server exited")
+            try:
+                status, health = request(base, "GET", "/global/health")
+                if status == 200:
+                    break
+            except (OSError, urllib.error.URLError):
+                pass
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("readiness deadline exceeded")
+        print("READY", round(time.monotonic() - started, 3), status, health, flush=True)
+        if auth:
+            for path in ("/global/health", "/api/health", "/session", "/api/session"):
+                print("AUTH", path, "none", request(base, "GET", path, password="")[0],
+                      "wrong", request(base, "GET", path, password="wrong")[0],
+                      "correct", request(base, "GET", path)[0], flush=True)
+        if process_only:
+            # Observe a bounded quiet interval; this is not an idle-close promise.
+            quiet_start = time.monotonic()
+            time.sleep(65)
+            print("QUIET_SECONDS", round(time.monotonic() - quiet_start, 3), "alive", process.poll() is None,
+                  "health", request(base, "GET", "/global/health"), flush=True)
+        status, schema = request(base, "GET", "/doc")
+        print("DOC_STATUS", status, flush=True)
+        if isinstance(schema, dict):
+            for path, methods in schema.get("paths", {}).items():
+                if any(word in path for word in ("synthetic", "/api/session", "prompt_async")):
+                    for method, spec in methods.items():
+                        print("ROUTE", method, path, json.dumps(spec.get("requestBody", {})), flush=True)
+            for name in ("PromptInput", "SessionInputAdmitted", "TextPartInput"):
+                print("SCHEMA", name, json.dumps(schema.get("components", {}).get("schemas", {}).get(name)), flush=True)
+        else:
+            print("DOC", str(schema)[:2000], flush=True)
+        if not discover and not process_only:
+            from scenarios import exercise
+            exercise(base, request, Mock)
+        elif not process_only:
+            status, session = request(base, "POST", "/session", {"title": "Probe"})
+            print("SESSION", status, session, flush=True)
+            sid = session["id"]
+            print("PROMPT", request(base, "POST", "/session/" + sid + "/message", {"model": {"providerID": "probe", "modelID": "probe"}, "parts": [{"type": "text", "text": "HISTORY_BYTES"}]}), flush=True)
+            print("HISTORY", request(base, "GET", "/session/" + sid + "/message"), flush=True)
+            print("MODEL_REQUESTS", json.dumps(Mock.requests), flush=True)
+        # Hook observations remain bounded even when the host emits many events.
+        if (root / "plugin.log").exists():
+            entries = [json.loads(line) for line in (root / "plugin.log").read_text().splitlines()]
+            print("HOOK_COUNTS", {kind: sum(e["kind"] == kind for e in entries) for kind in sorted({e["kind"] for e in entries})}, flush=True)
+            print("HOOK_SURFACES", json.dumps([e for e in entries if "loaded" in e["kind"] or "surface" in e["kind"] or "session" in e["kind"]]), flush=True)
+    finally:
+        if process:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            print("SHUTDOWN", process.returncode, flush=True)
+            with socket.socket() as sock:
+                assert port is not None
+                print("HOST_PORT_CLOSED", sock.connect_ex(("127.0.0.1", port)) != 0, flush=True)
+        mock.shutdown()
+        mock.server_close()
+        print("MOCK_STOPPED", True, flush=True)
+        if (root / "plugin.log").exists():
+            print("PLUGIN_FINAL", (root / "plugin.log").read_text()[:12000], flush=True)
+        if (root / "server.log").exists():
+            print("SERVER_LOG", (root / "server.log").read_text()[-12000:], flush=True)
+        shutil.rmtree(root)
+        after = listener_9999()
+        print("SCRATCH_REMOVED", not root.exists(), flush=True)
+        print("OPERATOR_AFTER", after, flush=True)
+        assert before == after, "operator listener changed"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--discover", action="store_true")
+    parser.add_argument("--v2-plugin", action="store_true")
+    parser.add_argument("--process-only", action="store_true")
+    parser.add_argument("--auth", action="store_true")
+    args = parser.parse_args()
+    run(args.discover, args.v2_plugin, args.process_only, args.auth)
