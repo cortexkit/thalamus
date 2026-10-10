@@ -24,7 +24,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
-  CK_MUTATE_REV: 73c7e66145e131eadffdd874c82d93548868b668
+  CK_MUTATE_REV: 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e
 
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
