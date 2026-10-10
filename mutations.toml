@@ -5,6 +5,48 @@
 # Cargo rows observe their selected target; the nightly broad audit observes the package.
 
 [[control]]
+id = "native-tls-roots-refusal-never-dispatches"
+guards = "Missing native CA roots refuse every turn with retryable 503 before any upstream transport bytes"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if let Some(reason) = state.client.unavailable_reason() {"
+new = "if let Some(reason) = None::<&str> { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::missing_native_tls_roots_refuses_every_turn_without_upstream_bytes"]
+expect_message = "missing-roots refusal HTTP status"
+
+[[control]]
+id = "native-tls-roots-refusal-keeps-listener-alive"
+guards = "An empty native CA store is a named refusal, never a startup panic"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''    let unavailable_reason =
+        (upstream.scheme != "http" && roots.is_empty()).then_some(MISSING_NATIVE_TLS_ROOTS);'''
+new = '''    assert!(upstream.scheme == "http" || !roots.is_empty(), "NON-VACUITY BREAK: missing native TLS roots");
+    let unavailable_reason =
+        (upstream.scheme != "http" && roots.is_empty()).then_some(MISSING_NATIVE_TLS_ROOTS);'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::missing_native_tls_roots_refuses_every_turn_without_upstream_bytes"]
+expect_message = "NON-VACUITY BREAK: missing native TLS roots"
+
+[[control]]
+id = "unix-project-root-rejects-windows-paths"
+guards = "A Unix gateway never accepts a Windows drive path as an absolute project scope"
+file = "crates/thalamus-core/src/identity.rs"
+old = "PathFlavor::Unix => path.starts_with('/').then(|| path.to_owned()),"
+new = "PathFlavor::Unix => project_root_key(path, PathFlavor::Windows).or_else(|| path.starts_with('/').then(|| path.to_owned())), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/identity.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["identity::tests::unix_scope_gate_rejects_windows_paths"]
+expect_message = "Unix gateway accepted a Windows root"
+
+[[control]]
 id = "transform-degraded-never-forwards-raw"
 guards = "Both a raw-only fence and an unavailable transform refuse the turn with 503 before any provider dispatch"
 file = "crates/thalamus-core/src/proxy.rs"

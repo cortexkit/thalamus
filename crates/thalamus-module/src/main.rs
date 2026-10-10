@@ -545,6 +545,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     // transform claims from it, and two separately constructed maps would record and claim
     // in different places while looking correct from either side.
     let compaction_observations = CompactionObservations::new();
+    let upstream_client = build_upstream_client(&upstream);
+    let upstream_unavailable_reason = upstream_client.unavailable_reason();
     let proxy_state = ProxyState {
         // A configured transform is a promise this gateway made about every turn it
         // serves. Recorded separately from whether one is currently installed, so a
@@ -552,7 +554,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         // than quietly becoming a plain forwarder.
         transform_required: config.transform_target.is_some(),
         channel2_ledger: Default::default(),
-        client: build_upstream_client(&upstream),
+        client: upstream_client,
         upstream,
         capture: capture.clone(),
         failure: Arc::clone(&failure),
@@ -601,6 +603,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     });
 
     let status = Arc::new(StatusView {
+        upstream_unavailable_reason,
         listen: config.listen.clone(),
         bound_addr,
         // Asked of the SINK, never of the config it was built from. A sink whose
@@ -799,6 +802,10 @@ impl ManagementCallers {
 }
 
 struct StatusView {
+    /// Missing usable CA certificates in the platform's native store block upstream
+    /// TLS. Health names the same cause as turn refusals, without asking supervision
+    /// to restart a responsive listener that cannot provision those certificates.
+    upstream_unavailable_reason: Option<&'static str>,
     listen: String,
     bound_addr: String,
     capture_dir: Option<String>,
@@ -975,11 +982,12 @@ impl StatusView {
     }
 
     fn health(&self) -> (HealthStatus, Option<String>) {
-        // The value leg (transform plane) is the primary health axis when a transform is
-        // configured. Report Degraded (never Failing, because the listener still serves
-        // raw and an auto-restart would kill in-flight streams to heal an off-wire plane)
-        // with the
-        // class token FIRST so fleet tooling keys on it without parsing prose.
+        if let Some(reason) = self.upstream_unavailable_reason {
+            return (HealthStatus::Degraded, Some(reason.into()));
+        }
+        // Failed context-management installation should not make supervision restart
+        // a responsive listener and cut off in-flight streams. Put the failure class
+        // first so fleet tooling can identify it without parsing the explanation.
         if self.transform_configured {
             match self.value_leg.lock().ok().and_then(|g| *g) {
                 Some(ValueLeg::Installed) => {}
@@ -1304,7 +1312,8 @@ where
 
     // The HELLO_ACK carries the managed storage descriptor. Open and migrate the MID
     // sidecar under the daemon-issued single-writer lease. A failure disables only the
-    // transform plane; the loopback listener remains a raw fail-open gateway.
+    // transform plane; the loopback listener stays up but refuses managed turns
+    // instead of forwarding a conversation it could not manage.
     let BootStores {
         report: boot,
         mids: mid_store,
@@ -2758,6 +2767,7 @@ mod tests {
     fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
         let dir = thalamus_core::test_scratch_dir("health");
         StatusView {
+            upstream_unavailable_reason: None,
             listen: "127.0.0.1:0".into(),
             bound_addr: "127.0.0.1:0".into(),
             capture_dir: None,
@@ -3290,6 +3300,36 @@ mod tests {
         assert!(
             err.to_string().contains("writer failed before HELLO_ACK"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn health_degraded_when_native_tls_roots_missing() {
+        use thalamus_core::proxy::{
+            build_upstream_client_with_root_loader, MISSING_NATIVE_TLS_ROOTS,
+        };
+
+        let client = build_upstream_client_with_root_loader(
+            &Upstream::default(),
+            rustls::RootCertStore::empty,
+        );
+        let mut status = status_with_storage(Some(boot(true, None)));
+        status.upstream_unavailable_reason = client.unavailable_reason();
+        assert_eq!(
+            status.health(),
+            (
+                HealthStatus::Degraded,
+                Some(MISSING_NATIVE_TLS_ROOTS.into())
+            )
+        );
+        status.transform_configured = true;
+        status.set_value_leg(ValueLeg::StoreBootFailed, None);
+        assert_eq!(
+            status.health(),
+            (
+                HealthStatus::Degraded,
+                Some(MISSING_NATIVE_TLS_ROOTS.into())
+            )
         );
     }
 

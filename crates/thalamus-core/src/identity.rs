@@ -208,17 +208,71 @@ where
 /// yields `None`; choosing whichever historical system block happened to appear
 /// first could route one conversation into another project's state.
 pub fn project_root_from_system(body: &serde_json::Value) -> Option<String> {
+    let flavor = if cfg!(windows) {
+        PathFlavor::Windows
+    } else {
+        PathFlavor::Unix
+    };
+    project_root_from_system_with_flavor(body, flavor)
+}
+
+#[derive(Clone, Copy)]
+enum PathFlavor {
+    Unix,
+    Windows,
+}
+
+/// Produce a lexical identity key, without filesystem IO on the request path.
+/// Only the drive letter and separators are normalized on Windows: folding directory
+/// names or resolving symlinks could conflate distinct project scopes.
+fn project_root_key(path: &str, flavor: PathFlavor) -> Option<String> {
+    match flavor {
+        PathFlavor::Unix => path.starts_with('/').then(|| path.to_owned()),
+        PathFlavor::Windows => {
+            let mut key = path.replace('\\', "/");
+            let drive_offset = if key.starts_with("//?/") { 4 } else { 0 };
+            let bytes = &key.as_bytes()[drive_offset..];
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/'
+            {
+                let drive_letter = key[drive_offset..drive_offset + 1].to_ascii_uppercase();
+                key.replace_range(drive_offset..drive_offset + 1, &drive_letter);
+                return Some(key);
+            }
+            let mut components = key
+                .strip_prefix("//?/UNC/")
+                .or_else(|| key.strip_prefix("//"))?
+                .split('/');
+            let server = components.next()?;
+            let share = components.next()?;
+            // A UNC root needs both a server and a share. Reject non-file device
+            // names (//./...) and extended forms not recognized above, rather
+            // than assigning them an ordinary project identity.
+            if server.is_empty() || matches!(server, "." | "?") || share.is_empty() {
+                return None;
+            }
+            Some(key)
+        }
+    }
+}
+
+fn project_root_from_system_with_flavor(
+    body: &serde_json::Value,
+    flavor: PathFlavor,
+) -> Option<String> {
     let mut root = None;
 
     let mut merge_text = |text: &str| {
         for candidate in scan_working_directories(text) {
-            if !std::path::Path::new(candidate).is_absolute() {
+            let Some(candidate) = project_root_key(candidate, flavor) else {
                 return false;
-            }
+            };
             match root.as_deref() {
                 Some(existing) if existing != candidate => return false,
                 Some(_) => {}
-                None => root = Some(candidate.to_string()),
+                None => root = Some(candidate),
             }
         }
         true
@@ -362,6 +416,124 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn windows_native_absolute_roots_are_lexical_and_agree() {
+        for (first, second, expected) in [
+            (
+                r"c:\Users\agent\project",
+                "C:/Users/agent/project",
+                "C:/Users/agent/project",
+            ),
+            (
+                r"\\server\share\project",
+                "//server/share/project",
+                "//server/share/project",
+            ),
+            (
+                r"\\?\c:\Users\agent\project",
+                "//?/C:/Users/agent/project",
+                "//?/C:/Users/agent/project",
+            ),
+            (
+                r"\\?\UNC\server\share\project",
+                "//?/UNC/server/share/project",
+                "//?/UNC/server/share/project",
+            ),
+        ] {
+            let body = json!({
+                "system": format!("Working directory: {first}"),
+                "messages": [{"role": "system", "content": [
+                    {"type": "text", "text": format!("Primary working directory: {second}")}
+                ]}]
+            });
+            assert_eq!(
+                project_root_from_system_with_flavor(&body, PathFlavor::Windows).as_deref(),
+                Some(expected)
+            );
+            let reversed = json!({"system": format!("Working directory: {second}\nWorking directory: {first}")});
+            assert_eq!(
+                project_root_from_system_with_flavor(&reversed, PathFlavor::Windows).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn unix_scope_gate_rejects_windows_paths() {
+        for path in [
+            r"C:\Users\agent\project",
+            "c:/Users/agent/project",
+            r"\\server\share\project",
+        ] {
+            let body = json!({"system": format!("Working directory: {path}")});
+            assert_eq!(
+                project_root_from_system_with_flavor(&body, PathFlavor::Unix),
+                None,
+                "Unix gateway accepted a Windows root: {path}"
+            );
+            #[cfg(not(windows))]
+            assert_eq!(project_root_from_system(&body), None);
+        }
+    }
+
+    #[test]
+    fn path_flavors_refuse_missing_relative_and_conflicting_roots() {
+        for flavor in [PathFlavor::Unix, PathFlavor::Windows] {
+            assert_eq!(
+                project_root_from_system_with_flavor(&json!({}), flavor),
+                None
+            );
+            for relative in [
+                "project",
+                "C:project",
+                r"\project",
+                r"\\server",
+                r"\\server\",
+            ] {
+                let body = json!({"system": format!("Working directory: {relative}")});
+                assert_eq!(project_root_from_system_with_flavor(&body, flavor), None);
+            }
+        }
+        for (flavor, first, second) in [
+            (PathFlavor::Unix, "/home/u/project", "/home/u/other"),
+            (PathFlavor::Unix, "/home/u/project", "/home/u/./project"),
+            (
+                PathFlavor::Windows,
+                "C:/Users/u/project",
+                "D:/Users/u/project",
+            ),
+            (
+                PathFlavor::Windows,
+                "C:/Users/u/project",
+                "C:/Users/u/Project",
+            ),
+            (
+                PathFlavor::Windows,
+                "//server/share/project",
+                "//server/other/project",
+            ),
+        ] {
+            let body = json!({"system": format!("Working directory: {first}\nWorking directory: {second}")});
+            assert_eq!(project_root_from_system_with_flavor(&body, flavor), None);
+        }
+    }
+
+    #[test]
+    fn unix_absolute_roots_keep_their_exact_spelling() {
+        for root in [
+            "/",
+            "/home/u/project",
+            "//server/share/project",
+            "/home/u/./project",
+        ] {
+            let body = json!({"system": format!("Working directory: {root}")});
+            assert_eq!(
+                project_root_from_system_with_flavor(&body, PathFlavor::Unix).as_deref(),
+                Some(root)
+            );
+        }
+    }
 
     #[test]
     fn extracts_session_id_case_insensitively() {

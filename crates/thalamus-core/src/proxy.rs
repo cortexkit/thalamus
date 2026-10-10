@@ -360,27 +360,68 @@ impl Upstream {
     }
 }
 
+/// Fixed health/refusal reason for an empty or unusable native CA store.
+pub const MISSING_NATIVE_TLS_ROOTS: &str = "upstream TLS unavailable: no usable native CA roots";
+
 /// The HTTPS client used to forward to the upstream. Built once, cloned per
 /// request (cheap: it wraps an Arc'd connection pool).
-pub type UpstreamClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+#[derive(Clone)]
+pub struct UpstreamClient {
+    inner: Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>,
+    unavailable_reason: Option<&'static str>,
+}
+
+impl UpstreamClient {
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        self.unavailable_reason
+    }
+
+    pub async fn request(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<Response<Incoming>, hyper_util::client::legacy::Error> {
+        self.inner.request(request).await
+    }
+}
 
 /// Build the rustls-backed client for upstream forwarding. Allows both `https`
 /// (the real Anthropic path) and `http` (loopback mock upstreams in hermetic
 /// tests); the real config always points at an `https` upstream.
 pub fn build_upstream_client(upstream: &Upstream) -> UpstreamClient {
-    let builder = hyper_rustls::HttpsConnectorBuilder::new();
-    let builder = if upstream.scheme == "http" {
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-        builder.with_tls_config(tls)
+    build_upstream_client_with_root_loader(upstream, || {
+        let native = rustls_native_certs::load_native_certs();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(native.certs);
+        roots
+    })
+}
+
+/// Inject native root loading without changing the machine's trust store.
+/// An empty store keeps the listener alive but blocks dispatch; substituting bundled
+/// roots would silently change which certificate authorities the gateway trusts.
+pub fn build_upstream_client_with_root_loader(
+    upstream: &Upstream,
+    load_roots: impl FnOnce() -> rustls::RootCertStore,
+) -> UpstreamClient {
+    let roots = if upstream.scheme == "http" {
+        rustls::RootCertStore::empty()
     } else {
-        builder
-            .with_native_roots()
-            .expect("native root certificates must load for upstream TLS")
+        load_roots()
     };
-    let https = builder.https_or_http().enable_http1().build();
-    Client::builder(TokioExecutor::new()).build(https)
+    let unavailable_reason =
+        (upstream.scheme != "http" && roots.is_empty()).then_some(MISSING_NATIVE_TLS_ROOTS);
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    UpstreamClient {
+        inner: Client::builder(TokioExecutor::new()).build(https),
+        unavailable_reason,
+    }
 }
 
 /// Shared per-proxy state handed to each connection.
@@ -946,6 +987,11 @@ async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
+    if let Some(reason) = state.client.unavailable_reason() {
+        return Ok(overloaded_response(format!(
+            "This turn was not sent. Retry later. ({reason})"
+        )));
+    }
     let request_stamp = state.ingress_allocator.allocate();
     let exchange_id = state.capture.next_exchange();
 
@@ -4595,6 +4641,86 @@ mod tests {
             true,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn missing_native_tls_roots_refuses_every_turn_without_upstream_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_bytes = Arc::new(AtomicU64::new(0));
+        let recorded = Arc::clone(&upstream_bytes);
+        // Count transport bytes, including a TLS ClientHello: an HTTP request recorder
+        // alone would miss an attempted dispatch whose TLS handshake failed.
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                recorded.fetch_add(count as u64, Ordering::SeqCst);
+            }
+        });
+
+        for transform_required in [false, true] {
+            let mut state = test_proxy_state(upstream_port);
+            state.transform_required = transform_required;
+            state.upstream.scheme = "https".into();
+            state.client = build_upstream_client_with_root_loader(
+                &state.upstream,
+                rustls::RootCertStore::empty,
+            );
+            let (proxy_task, proxy_port) = spawn_proxy(state).await;
+            let client = build_upstream_client(&Upstream::http_loopback(proxy_port));
+            // A second response proves the missing trust store did not kill the listener.
+            for body in [
+                r#"{"model":"m","messages":[{"role":"user","content":"next"}]}"#,
+                r#"{"model":"m","system":"Working directory: /w/p","messages":[{"role":"user","content":"next"}]}"#,
+            ] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(format!("http://127.0.0.1:{proxy_port}/v1/messages"))
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+                    .unwrap();
+                let response =
+                    tokio::time::timeout(Duration::from_secs(5), client.request(request))
+                        .await
+                        .expect("missing-roots refusal did not complete")
+                        .expect("listener must stay up without native TLS roots");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "missing-roots refusal HTTP status"
+                );
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({
+                        "type": "error",
+                        "error": { "type": "overloaded_error", "message": "This turn was not sent. Retry later. (upstream TLS unavailable: no usable native CA roots)" }
+                    })
+                );
+                assert_eq!(
+                    upstream_bytes.load(Ordering::SeqCst),
+                    0,
+                    "refusal emitted upstream transport bytes"
+                );
+            }
+            assert!(!proxy_task.is_finished(), "listener exited after refusal");
+            proxy_task.abort();
+            let _ = proxy_task.await;
+        }
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    #[test]
+    fn http_loopback_does_not_require_native_tls_roots() {
+        let client = build_upstream_client_with_root_loader(&Upstream::http_loopback(1), || {
+            panic!("HTTP loopback must not inspect the platform trust store")
+        });
+        assert_eq!(client.unavailable_reason(), None);
     }
 
     #[tokio::test]
