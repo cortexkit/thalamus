@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 CARGO_BINARY_CALLERS = {
     Path("crates/thalamus-module/tests/real_daemon_e2e.rs"),
     Path("crates/thalamus-module/tests/version.rs"),
+    # The process-split measurements start the gateway the same way (built only with
+    # --features split-spike).
+    Path("crates/thalamus-module/tests/harness_split_spike.rs"),
 }
 CARGO_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus"\)\);?\s*'

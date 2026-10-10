@@ -24,6 +24,9 @@ mod common;
 mod evidence;
 #[path = "support/orphan_sweep.rs"]
 mod orphan_sweep;
+#[path = "support/pinned_daemon.rs"]
+mod pinned_daemon;
+use pinned_daemon::build_ck_subc;
 
 use std::{
     convert::Infallible,
@@ -64,8 +67,6 @@ use common::{
 /// The module id the mock transform registers under (the proxy is pointed here
 /// via AIPROXY_TRANSFORM_TARGET).
 const MOCK_TRANSFORM_ID: &str = "mock-transform";
-
-const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 
 /// A real `ckdev-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
@@ -119,43 +120,6 @@ fn sweep_orphans_from_earlier_runs() {
 fn new_real_daemon_run(label: &str) -> PathBuf {
     sweep_orphans_from_earlier_runs();
     evidence::new_run(label)
-}
-
-fn subconscious_root() -> PathBuf {
-    std::env::var_os("THALAMUS_SUBCONSCIOUS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(SUBCONSCIOUS_REL))
-        .canonicalize()
-        .expect("pinned subconscious checkout must exist for the real-daemon test")
-}
-
-fn build_ck_subc() -> PathBuf {
-    let root = subconscious_root();
-    // Ask cargo where it put the binary rather than assuming `target/debug` under the
-    // crate root. That assumption is wrong whenever a target directory is configured
-    // elsewhere, which is common for shared build caches, and it fails as a missing
-    // binary long after the build itself succeeded.
-    let output = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args([
-            "build",
-            "--locked",
-            "--bin",
-            "ck-subc",
-            "--message-format=json-render-diagnostics",
-        ])
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("run cargo build for ck-subc");
-    assert!(output.status.success(), "building ck-subc failed");
-    let bin = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|msg| msg["reason"] == "compiler-artifact")
-        .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
-        .expect("cargo reported no executable for ck-subc");
-    assert!(bin.exists(), "ck-subc binary missing at {}", bin.display());
-    bin
 }
 
 /// A loopback mock upstream that records the request it received and streams back
