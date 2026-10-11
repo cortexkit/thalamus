@@ -128,6 +128,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
 
+      - name: Set up Node for bridge unit tests
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: OpenCode bridge syntax and unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          node --version
+          node opencode-plugin/thalamus/check.mjs
+          node --test opencode-plugin/thalamus/test/unit.test.mjs
+
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and
       # the value-leg transform e2es are all exercised. Hermetic — a loopback mock
