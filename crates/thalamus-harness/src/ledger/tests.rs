@@ -26,6 +26,27 @@ fn not_sent() -> ReceiptState {
         reason: NotSentReason::NoLongerCurrent,
     }
 }
+
+#[test]
+fn absent_host_metadata_preserves_legacy_callback_bytes() {
+    let callback = Callback {
+        sequence: 7,
+        recipient: CallbackRecipient::Core {
+            effect_id: DeliveryId("effect".into()),
+        },
+        receipt: Receipt {
+            request: request("effect"),
+            state: ReceiptState::OutcomeUnknown,
+            accepted_at: Timestamp(0),
+            hold_deadline: Timestamp(100),
+            updated_at: Timestamp(1),
+            host_metadata: None,
+        },
+        resolution: false,
+    };
+    let expected = br#"{"sequence":7,"recipient":{"recipient":"core","effect_id":"effect"},"receipt":{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1},"resolution":false}"#;
+    assert_eq!(serde_json::to_vec(&callback).unwrap(), expected);
+}
 fn anchor(id: &str, sequence: u64) -> TailAnchor {
     TailAnchor {
         after_message: MessageId(id.into()),
@@ -73,8 +94,10 @@ fn snapshot(store: &SqliteStore) -> Vec<String> {
             for table in [
                 "harness_delivery",
                 "harness_outbox",
+                "harness_callback_refusal",
                 "harness_emulated_steer",
                 "harness_provider_target",
+                "harness_adapter_checkpoint",
                 "cortexkit_schema_version",
             ] {
                 let mut statement = connection
@@ -926,7 +949,7 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
         store.with_conn(|connection| connection.execute_batch("CREATE TABLE steer_send (sentinel TEXT); INSERT INTO steer_send VALUES ('untouched'); PRAGMA user_version = 17;")).unwrap();
         {
             let ledger = open(&mut store);
-            assert_eq!(MIGRATIONS.len(), 2);
+            assert_eq!(MIGRATIONS.len(), 3);
             assert_eq!(HARNESS_LEDGER_NAMESPACE, "harness_ledger");
             ledger.store.with_conn(|connection| {
                 assert_eq!(connection.query_row("SELECT sentinel FROM steer_send", [], |r| r.get::<_, String>(0))?, "untouched");
@@ -953,8 +976,8 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
     assert!(matches!(
         Ledger::open(Arc::clone(&store.store), HoldLimit(100)),
         Err(LedgerError::Refused(LedgerRefusal::SchemaAhead {
-            recorded: 3,
-            supported: 2
+            recorded: 4,
+            supported: 3
         }))
     ));
     assert_eq!(snapshot(&store), before);

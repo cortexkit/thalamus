@@ -7,6 +7,7 @@ description = "OpenCode adapter for the harness module: host process lifecycle a
 
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
+async-trait = { workspace = true }
 base64 = "0.22"
 bytes = { workspace = true }
 http-body-util = { workspace = true }
@@ -16,7 +17,10 @@ libc = "0.2"
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+cortexkit-store = { workspace = true }
 thalamus-core = { path = "../thalamus-core" }

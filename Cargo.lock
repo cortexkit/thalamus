@@ -1117,8 +1117,10 @@ dependencies = [
 name = "thalamus-harness-opencode"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64",
  "bytes",
+ "cortexkit-store",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1126,9 +1128,11 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "sha2",
  "thalamus-core",
  "thalamus-harness",
  "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
@@ -1225,6 +1229,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

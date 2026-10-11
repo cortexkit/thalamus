@@ -744,7 +744,7 @@ expect_message = "unknown flag opened a daemon socket before refusal"
 
 [[control]]
 id = "harness-module-schema-ahead"
-guards = "A harness ledger at schema v3 cannot be admitted by the v2 binary"
+guards = "A harness ledger at schema v4 cannot be admitted by the v3 binary"
 file = "crates/thalamus-harness/src/ledger.rs"
 old = "if outcome.store_ahead() {"
 new = "if false && outcome.store_ahead() { // NON-VACUITY BREAK"
@@ -866,3 +866,105 @@ target = "--lib"
 platforms = ["linux", "macos"]
 expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
 expect_message = "startup log leaked the launch password"
+
+# Repeating a v1 POST can append the same prompt text again. Each control selects the
+# exact loopback test that observes its delivery invariant, independently of other controls.
+[[control]]
+id = "opencode-ambiguous-write-never-resends"
+guards = "A missing exact-ID row after an ambiguous v1 write stays unknown and never authorizes another POST"
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = '''        self.unknown(receipt)
+    }
+    /// Validate session'''
+new = '''        // NON-VACUITY BREAK: resend without fencing the original write.
+        let body = json!({"messageID": ids.message_id.0, "parts":[{"id":ids.part_id,"type":"text","text":receipt.request.text,"synthetic":false}]});
+        let _ = self.inner.http.write(&format!("/session/{}/prompt_async", http::segment(&state.checkpoint.handle.native_id.0)), body, true, self.inner.options.http_timeout).await;
+        self.unknown(receipt)
+    }
+    /// Validate session'''
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::ambiguous_write_never_blindly_resends"]
+expect_message = "blind resend duplicated a v1 write"
+
+[[control]]
+id = "opencode-queue-waits-for-epoch"
+guards = "A queue item remains accepted while the current epoch is active and rechecks policy only at handoff"
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = "&& (state.checkpoint.active || !state.checkpoint.reconciled)"
+new = "&& !state.checkpoint.reconciled // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::queue_waits_for_epoch_end_and_rechecks_at_handoff"]
+expect_message = "queued work started before epoch end"
+
+[[control]]
+id = "opencode-notice-keeps-synthetic-origin"
+guards = "A system notice uses the synthetic noReply message lane, never a person prompt"
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = "let notice = receipt.request.origin == DeliveryOrigin::SystemNotice;"
+new = "let notice = false; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::notice_never_uses_person_origin"]
+expect_message = "notice origin was not preserved"
+
+[[control]]
+id = "opencode-repeated-idle-is-not-another-boundary"
+guards = "Repeated idle frames cannot release the next queue item while a newly started epoch is busy"
+file = "crates/thalamus-harness-opencode/src/runner/events.rs"
+old = '''                self.reconcile_locked(&mut state).await?;
+                self.drain(&mut state).await?;'''
+new = '''                self.reconcile_locked(&mut state).await?;
+                if state.checkpoint.status == SessionStatus::Busy { state.checkpoint.active = false; } // NON-VACUITY BREAK
+                self.drain(&mut state).await?;'''
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::repeated_idle_does_not_drain_next_epoch"]
+expect_message = "repeated idle drained the next epoch"
+
+[[control]]
+id = "opencode-currentness-timeout-never-grants"
+guards = "A timed-out currentness check holds the delivery and expires it as recheck_unavailable without any host write"
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = "Ok(Ok(true)) => {}"
+new = "Ok(Ok(true)) | Err(_) => {} // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::currentness_timeout_is_never_current"]
+expect_message = "currentness timeout was treated as current"
+
+[[control]]
+id = "opencode-native-ids-preserve-timestamp-ties"
+guards = "Native ascending IDs, persisted once at handoff, sort after previously observed host messages when creation timestamps tie"
+file = "crates/thalamus-harness-opencode/src/runner/ids.rs"
+old = '''        let message = self.next(now, observed)?;
+        let part = self.next(now, None)?;'''
+new = '''        // NON-VACUITY BREAK: effect-only hash IDs discard the host's timestamp ordering.
+        use sha2::{Digest, Sha256};
+        let hash = format!("{:x}", Sha256::digest(format!("opencode-v1-sha256-hex-1\0{}", _id.0).as_bytes()));
+        return Ok(HostDeliveryMetadata { encoding: ENCODING.into(), message_id: MessageId(format!("msg_{hash}")), part_id: format!("prt_{hash}") });
+        let message = self.next(now, observed)?;
+        let part = self.next(now, None)?;'''
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::ascending_host_ids_preserve_tied_timestamp_handoff_order"]
+expect_message = "native timestamp tie sorted a delivery before its prior host message"

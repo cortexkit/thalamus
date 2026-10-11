@@ -7,13 +7,16 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
-pub const MIGRATION_VERSION: u32 = 2;
+pub const MIGRATION_VERSION: u32 = 3;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("schema.sql"),
 }, Migration {
     version: 2,
     statements: "CREATE TABLE harness_callback_refusal (sequence INTEGER PRIMARY KEY REFERENCES harness_outbox(sequence), code TEXT NOT NULL, refused_at INTEGER NOT NULL);",
+}, Migration {
+    version: 3,
+    statements: "CREATE TABLE harness_adapter_checkpoint (adapter TEXT NOT NULL, session TEXT NOT NULL, checkpoint TEXT NOT NULL, PRIMARY KEY(adapter, session));",
 }];
 
 /// Milliseconds in the caller's clock domain. The ledger never reads wall time.
@@ -93,6 +96,16 @@ pub struct Receipt {
     pub accepted_at: Timestamp,
     pub hold_deadline: Timestamp,
     pub updated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_metadata: Option<HostDeliveryMetadata>,
+}
+/// Store the message/part IDs and their encoding version before a host write. Recovery
+/// must look up those same IDs even if a later adapter uses a different encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDeliveryMetadata {
+    pub encoding: String,
+    pub message_id: MessageId,
+    pub part_id: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admission {
@@ -294,6 +307,7 @@ impl Ledger {
             accepted_at: now,
             updated_at: now,
             hold_deadline: Timestamp(deadline),
+            host_metadata: None,
         };
         tx.execute("INSERT INTO harness_delivery (id, session, state, receipt, caller_namespace, caller_id) VALUES (?1, ?2, 'accepted', ?3, ?4, ?5)", params![receipt.request.delivery_id.0, receipt.request.session.0, serde_json::to_string(&receipt)?, namespace, caller_id])?;
         Ok(Admission {
@@ -315,6 +329,69 @@ impl Ledger {
                 "INSERT OR IGNORE INTO harness_provider_target VALUES (?1, ?2, ?3)",
                 params![provider.0, session.0, scope.0],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Once set, message/part IDs and encoding cannot change on recovery or retry.
+    pub fn bind_host_metadata(
+        &mut self,
+        id: &DeliveryId,
+        metadata: HostDeliveryMetadata,
+    ) -> Result<Receipt> {
+        self.fenced(|tx| {
+            let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+            if let Some(existing) = &receipt.host_metadata {
+                if existing != &metadata {
+                    return Err(LedgerRefusal::DeliveryIdMetadataMismatch.into());
+                }
+                return Ok(receipt);
+            }
+            if receipt.state != ReceiptState::Accepted {
+                return Err(LedgerRefusal::DeliveryIdMetadataMismatch.into());
+            }
+            receipt.host_metadata = Some(metadata);
+            tx.execute(
+                "UPDATE harness_delivery SET receipt = ?2 WHERE id = ?1",
+                params![id.0, serde_json::to_string(&receipt)?],
+            )?;
+            Ok(receipt)
+        })
+    }
+
+    /// Read persisted receipts in acceptance order for queue scheduling and recovery.
+    /// Callers must not maintain a second delivery-deduplication store.
+    pub fn session_receipts(&self, session: &SessionId) -> Result<Vec<Receipt>> {
+        self.read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT receipt FROM harness_delivery WHERE session = ?1 ORDER BY rowid",
+            )?;
+            let rows = query.query_map([&session.0], |r| r.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+    }
+
+    /// Retain adapter event sequences and active-turn state across restarts. Checkpoints
+    /// do not replace delivery receipts or their atomic callback outbox.
+    pub fn adapter_checkpoint<T: serde::de::DeserializeOwned>(
+        &self,
+        adapter: &str,
+        session: &SessionId,
+    ) -> Result<Option<T>> {
+        self.read(|connection| {
+            let json: Option<String> = connection.query_row("SELECT checkpoint FROM harness_adapter_checkpoint WHERE adapter = ?1 AND session = ?2", params![adapter, session.0], |r| r.get(0)).optional()?;
+            json.map(|value| Ok(serde_json::from_str(&value)?)).transpose()
+        })
+    }
+
+    pub fn save_adapter_checkpoint<T: Serialize>(
+        &mut self,
+        adapter: &str,
+        session: &SessionId,
+        checkpoint: &T,
+    ) -> Result<()> {
+        self.fenced(|tx| {
+            tx.execute("INSERT INTO harness_adapter_checkpoint VALUES (?1, ?2, ?3) ON CONFLICT(adapter, session) DO UPDATE SET checkpoint = excluded.checkpoint", params![adapter, session.0, serde_json::to_string(checkpoint)?])?;
             Ok(())
         })
     }

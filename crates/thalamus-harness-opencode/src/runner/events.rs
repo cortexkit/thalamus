@@ -1,0 +1,339 @@
+use super::*;
+use http_body_util::BodyExt;
+
+/// A stream generation fences frames still buffered by a disconnected reader.
+#[derive(Debug, Clone, Copy)]
+pub struct EventStamp {
+    pub generation: u64,
+    pub sequence: u64,
+}
+impl Runner {
+    pub async fn history(&self, handle: &SessionHandle) -> Result<Vec<Value>, RunnerError> {
+        let lock = self.session(handle)?;
+        let state = lock.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed {
+            return Err(RunnerError::NotAdmitted);
+        }
+        self.read_history(handle).await
+    }
+    pub(super) async fn read_history(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<Vec<Value>, RunnerError> {
+        let value = self
+            .inner
+            .http
+            .json(
+                "GET",
+                &format!("/session/{}/message", http::segment(&handle.native_id.0)),
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await?
+            .ok_or(RunnerError::Gone)?;
+        let rows = value.as_array().ok_or(RunnerError::InvalidResponse)?;
+        if rows.iter().any(|row| {
+            !row["info"]["id"].is_string()
+                || row["info"]["sessionID"] != handle.native_id.0
+                || !row["parts"].is_array()
+        }) {
+            return Err(RunnerError::InvalidResponse);
+        }
+        Ok(rows.clone())
+    }
+    pub(super) async fn read_status(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<SessionStatus, RunnerError> {
+        let value = self
+            .inner
+            .http
+            .json(
+                "GET",
+                "/session/status",
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await?
+            .ok_or(RunnerError::InvalidResponse)?;
+        let statuses = value.as_object().ok_or(RunnerError::InvalidResponse)?;
+        match statuses
+            .get(&handle.native_id.0)
+            .map(|v| v["type"].as_str())
+        {
+            None | Some(Some("idle")) => Ok(SessionStatus::Idle),
+            Some(Some("busy" | "retry")) => Ok(SessionStatus::Busy),
+            _ => Err(RunnerError::InvalidResponse),
+        }
+    }
+    pub async fn session_status(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<SessionStatus, RunnerError> {
+        let session = self.session(handle)?;
+        let state = session.lock().await;
+        if state.checkpoint.handle != *handle {
+            return Err(RunnerError::NotAdmitted);
+        }
+        if state.checkpoint.status == SessionStatus::Closed {
+            return Ok(SessionStatus::Closed);
+        }
+        self.read_status(handle).await
+    }
+    /// Reconcile the host and retry policy checks for accepted deliveries that are still held.
+    /// This can also be driven manually when automatic maintenance is disabled.
+    pub async fn reconcile(&self, handle: &SessionHandle) -> Result<(), RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed {
+            return Err(RunnerError::NotAdmitted);
+        }
+        self.reconcile_locked(&mut state).await?;
+        self.drain(&mut state).await
+    }
+    pub(super) async fn reconcile_locked(&self, state: &mut Session) -> Result<(), RunnerError> {
+        state.checkpoint.reconciled = false;
+        self.save(state)?;
+        let status = self.read_status(&state.checkpoint.handle).await?;
+        let history = self.read_history(&state.checkpoint.handle).await?;
+        let receipts = self
+            .inner
+            .ledger
+            .lock()
+            .unwrap()
+            .session_receipts(&state.checkpoint.handle.id)?;
+        let mut unresolved = false;
+        for receipt in receipts {
+            if matches!(
+                receipt.state,
+                ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+            ) {
+                let resolved = self.resolve(state, &receipt).await?;
+                unresolved |= !matches!(resolved.state, ReceiptState::Landed { .. });
+            }
+        }
+        state.checkpoint.status = status;
+        if status == SessionStatus::Busy {
+            self.start_epoch(state)?;
+        } else if state.checkpoint.active {
+            // Host idle can arrive before the assistant's final error row. Wait for a
+            // stored terminal outcome that agrees with any earlier error before ending the epoch.
+            let assistant = history.iter().rev().find(|row| {
+                row["info"]["role"] == "assistant"
+                    && state
+                        .checkpoint
+                        .epoch_parent
+                        .as_ref()
+                        .is_none_or(|parent| row["info"]["parentID"] == *parent)
+                    && !state
+                        .checkpoint
+                        .assistant_baseline
+                        .iter()
+                        .any(|id| row["info"]["id"] == *id)
+            });
+            let outcome = assistant.and_then(|row| {
+                if let Some(error) = row["info"].get("error") {
+                    Some(error_outcome(error))
+                } else if row["info"]["finish"] == "stop" {
+                    Some(TurnOutcome::Succeeded)
+                } else {
+                    None
+                }
+            });
+            let outcome = match (state.checkpoint.error, outcome) {
+                (Some(earlier), Some(later)) if earlier == later => Some(later),
+                (None, later) => later,
+                _ => None,
+            };
+            if let Some(outcome) = outcome {
+                self.start_epoch(state)?;
+                state.checkpoint.active = false;
+                state.checkpoint.epoch_parent = None;
+                self.emit(
+                    state,
+                    AdapterEventKind::TurnEnded {
+                        turn_id: self.turn_id(state),
+                        outcome,
+                    },
+                    FactSource::Heuristic,
+                )?;
+            } else {
+                self.save(state)?;
+                return Ok(());
+            }
+        }
+        if !state.checkpoint.active {
+            state.checkpoint.assistant_baseline = history
+                .iter()
+                .filter(|row| row["info"]["role"] == "assistant")
+                .filter_map(|row| row["info"]["id"].as_str().map(str::to_owned))
+                .collect();
+        }
+        state.checkpoint.reconciled = !unresolved;
+        self.save(state)
+    }
+    pub(super) async fn drain(&self, state: &mut Session) -> Result<(), RunnerError> {
+        let receipts = self
+            .inner
+            .ledger
+            .lock()
+            .unwrap()
+            .session_receipts(&state.checkpoint.handle.id)?;
+        for receipt in receipts {
+            if receipt.state == ReceiptState::Accepted {
+                self.drive(state, receipt).await?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn begin_stream(&self, handle: &SessionHandle) -> Result<u64, RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed {
+            return Err(RunnerError::NotAdmitted);
+        }
+        state.checkpoint.generation += 1;
+        state.checkpoint.ingress = 0;
+        self.save(&state)?;
+        Ok(state.checkpoint.generation)
+    }
+    pub async fn ingest(
+        &self,
+        handle: &SessionHandle,
+        stamp: EventStamp,
+        event: Value,
+    ) -> Result<(), RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed {
+            return Err(RunnerError::NotAdmitted);
+        }
+        if stamp.generation != state.checkpoint.generation
+            || stamp.sequence <= state.checkpoint.ingress
+        {
+            return Ok(());
+        }
+        if event["properties"]["sessionID"] != handle.native_id.0 {
+            return Ok(());
+        }
+        state.checkpoint.ingress = stamp.sequence;
+        match event["type"].as_str() {
+            Some("session.error") => {
+                state.checkpoint.error = Some(error_outcome(&event["properties"]["error"]))
+            }
+            Some("session.status") if event["properties"]["status"]["type"] == "busy" => {
+                self.start_epoch(&mut state)?;
+            }
+            Some("session.idle") | Some("session.status")
+                if event["type"] == "session.idle"
+                    || event["properties"]["status"]["type"] == "idle" =>
+            {
+                self.reconcile_locked(&mut state).await?;
+                self.drain(&mut state).await?;
+            }
+            _ => {}
+        }
+        self.save(&state)
+    }
+    pub async fn stream_dropped(
+        &self,
+        handle: &SessionHandle,
+        generation: u64,
+    ) -> Result<(), RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if generation != state.checkpoint.generation {
+            return Ok(());
+        }
+        state.checkpoint.generation += 1;
+        state.checkpoint.status = SessionStatus::Uncertain;
+        state.checkpoint.reconciled = false;
+        self.save(&state)?;
+        self.reconcile_locked(&mut state).await?;
+        self.drain(&mut state).await
+    }
+    pub(super) async fn pump(
+        &self,
+        handle: SessionHandle,
+        generation: u64,
+    ) -> Result<(), RunnerError> {
+        let result = self.read_stream(&handle, generation).await;
+        self.stream_dropped(&handle, generation).await?;
+        result
+    }
+    async fn read_stream(
+        &self,
+        handle: &SessionHandle,
+        generation: u64,
+    ) -> Result<(), RunnerError> {
+        let mut body = self
+            .inner
+            .http
+            .stream(self.inner.options.http_timeout)
+            .await?;
+        let mut buffer = Vec::new();
+        let mut sequence = 0;
+        loop {
+            let frame = tokio::time::timeout(self.inner.options.stream_timeout, body.frame())
+                .await
+                .map_err(|_| RunnerError::Transport)?;
+            let Some(frame) = frame else {
+                return Err(RunnerError::Transport);
+            };
+            let frame = frame.map_err(|_| RunnerError::Transport)?;
+            if let Ok(data) = frame.into_data() {
+                buffer.extend_from_slice(&data);
+            }
+            if buffer.len() > 1024 * 1024 {
+                return Err(RunnerError::InvalidResponse);
+            }
+            // Normalize only SSE framing, never delivery text or stored history bytes.
+            while let Some((end, length)) = boundary(&buffer) {
+                let frame = String::from_utf8(buffer[..end].to_vec())
+                    .map_err(|_| RunnerError::InvalidResponse)?;
+                buffer.drain(..end + length);
+                let data = frame
+                    .lines()
+                    .filter_map(|line| {
+                        line.strip_prefix("data:")
+                            .map(|v| v.strip_prefix(' ').unwrap_or(v))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if data.is_empty() {
+                    continue;
+                }
+                let event =
+                    serde_json::from_str(&data).map_err(|_| RunnerError::InvalidResponse)?;
+                sequence += 1;
+                self.ingest(
+                    handle,
+                    EventStamp {
+                        generation,
+                        sequence,
+                    },
+                    event,
+                )
+                .await?;
+            }
+        }
+    }
+}
+fn boundary(bytes: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..bytes.len() {
+        if bytes[i..].starts_with(b"\n\n") {
+            return Some((i, 2));
+        }
+        if bytes[i..].starts_with(b"\r\n\r\n") {
+            return Some((i, 4));
+        }
+    }
+    None
+}
+fn error_outcome(error: &Value) -> TurnOutcome {
+    if error["name"] == "MessageAbortedError" {
+        TurnOutcome::Interrupted
+    } else {
+        TurnOutcome::Failed
+    }
+}

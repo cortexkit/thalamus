@@ -1,0 +1,130 @@
+//! Ordering has not yet been verified against a real private OpenCode host.
+//! A future live-host test must verify append order for messages sharing a creation timestamp;
+//! the loopback tests only reproduce the documented ordering rules.
+//!
+//! IDs are `<prefix>_<12 hex digits><14 random base-62 characters>`. The hex digits
+//! encode the low six bytes of `Unix milliseconds * 4096 + counter`, as in OpenCode 1.18.35:
+//! https://github.com/anomalyco/opencode/blob/v1.18.35/packages/opencode/src/id/id.ts#L16-L70
+//! OpenCode resets its counter whenever the clock changes, even backward. This adapter
+//! instead retains a high-water mark so its own IDs cannot reorder after clock rollback.
+use super::{DeliveryId, HostDeliveryMetadata, MessageId, RunnerError, Timestamp, Value};
+use rand::RngCore;
+use std::sync::Mutex;
+
+pub(super) const ENCODING: &str = "opencode-v1-ascending-monotonic-1";
+const MASK: u64 = (1 << 48) - 1;
+static PROCESS_IDS: Mutex<NativeIds> = Mutex::new(NativeIds { last: None });
+
+#[derive(Default)]
+pub(super) struct NativeIds {
+    last: Option<u64>,
+}
+impl NativeIds {
+    fn next(&mut self, now: Timestamp, observed: Option<u64>) -> Result<u64, RunnerError> {
+        let base = ((now.0 as u128 * 0x1000) & MASK as u128) as u64;
+        let floor = self.last.into_iter().chain(observed).max();
+        let stamp = base
+            .saturating_add(1)
+            .max(floor.map_or(0, |last| last.saturating_add(1)));
+        if stamp > MASK {
+            return Err(RunnerError::IdAllocationExhausted);
+        }
+        self.last = Some(stamp);
+        Ok(stamp)
+    }
+    pub(super) fn allocate(
+        &mut self,
+        _id: &DeliveryId,
+        now: Timestamp,
+        observed: Option<u64>,
+    ) -> Result<HostDeliveryMetadata, RunnerError> {
+        let message = self.next(now, observed)?;
+        let part = self.next(now, None)?;
+        Ok(HostDeliveryMetadata {
+            encoding: ENCODING.into(),
+            message_id: MessageId(render("msg", message)),
+            part_id: render("prt", part),
+        })
+    }
+}
+pub(super) fn allocate(
+    id: &DeliveryId,
+    now: Timestamp,
+    history: &[Value],
+) -> Result<HostDeliveryMetadata, RunnerError> {
+    // Separate host/module counters can differ within one millisecond. Advance past native
+    // IDs already observed at that timestamp so the new user row cannot sort before them.
+    let observed = history
+        .iter()
+        .filter(|row| row["info"]["time"]["created"].as_u64() == Some(now.0))
+        .flat_map(|row| {
+            std::iter::once(&row["info"]["id"]).chain(
+                row["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|part| &part["id"]),
+            )
+        })
+        .filter_map(|id| id.as_str().and_then(stamp))
+        .max();
+    PROCESS_IDS
+        .lock()
+        .map_err(|_| RunnerError::IdAllocationExhausted)?
+        .allocate(id, now, observed)
+}
+fn stamp(id: &str) -> Option<u64> {
+    let tail = id
+        .strip_prefix("msg_")
+        .or_else(|| id.strip_prefix("prt_"))?;
+    if tail.len() != 26
+        || !tail.is_ascii()
+        || !tail.as_bytes()[12..].iter().all(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    u64::from_str_radix(&tail[..12], 16).ok()
+}
+fn render(prefix: &str, stamp: u64) -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut entropy = [0u8; 14];
+    rand::thread_rng().fill_bytes(&mut entropy);
+    let suffix: String = entropy
+        .into_iter()
+        .map(|byte| ALPHABET[(byte % 62) as usize] as char)
+        .collect();
+    format!("{prefix}_{stamp:012x}{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_layout_and_monotonic_counter_survive_repeated_and_backwards_clock() {
+        let mut ids = NativeIds::default();
+        let a = ids
+            .allocate(&DeliveryId("a".into()), Timestamp(100), None)
+            .unwrap();
+        let b = ids
+            .allocate(&DeliveryId("b".into()), Timestamp(100), None)
+            .unwrap();
+        let c = ids
+            .allocate(&DeliveryId("c".into()), Timestamp(90), None)
+            .unwrap();
+        assert!(a.message_id.0 < b.message_id.0 && b.message_id.0 < c.message_id.0);
+        assert_eq!(stamp(&a.message_id.0), Some(0x64001));
+        assert_eq!(stamp(&a.part_id), Some(0x64002));
+        assert_eq!(stamp(&b.message_id.0), Some(0x64003));
+        assert_eq!(stamp(&c.message_id.0), Some(0x64005));
+        assert_eq!(a.message_id.0.len(), 30);
+        assert_eq!(a.part_id.len(), 30);
+    }
+    #[test]
+    fn exhaustion_refuses_instead_of_wrapping_a_monotonic_id() {
+        let mut ids = NativeIds { last: Some(MASK) };
+        assert!(matches!(
+            ids.allocate(&DeliveryId("full".into()), Timestamp(0), None),
+            Err(RunnerError::IdAllocationExhausted)
+        ));
+    }
+}

@@ -133,7 +133,7 @@ fn schema_ahead_is_refused_without_opening_ledger() {
             .migrate(
                 HARNESS_LEDGER_NAMESPACE,
                 &[Migration {
-                    version: 3,
+                    version: 4,
                     statements: "SELECT 1;",
                 }],
             )
@@ -145,8 +145,8 @@ fn schema_ahead_is_refused_without_opening_ledger() {
         .to_string();
     assert!(
         error.contains("SchemaAhead")
-            && error.contains("recorded: 3")
-            && error.contains("supported: 2"),
+            && error.contains("recorded: 4")
+            && error.contains("supported: 3"),
         "{error}"
     );
 }

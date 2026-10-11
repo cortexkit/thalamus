@@ -1,4 +1,579 @@
-//! Sessions on the private OpenCode server: v1 delivery (native steer, module-held
-//! queue, emulated notices), history preflight before any uncertain retry, interrupt,
-//! and turn-end grading, all recorded in the receipt ledger
-//! (docs/harness-step2-opencode.md, sections 3 and 5).
+//! A delivery is confirmed only when its exact message ID, text and origin can be read from
+//! OpenCode history. HTTP acknowledgement alone cannot confirm that persistence.
+//! The caller authenticates session admission, owns server shutdown and the leased database,
+//! and supplies the clock used for delivery hold deadlines.
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use thalamus_harness::{contract::*, ledger::*};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+
+mod adapter;
+mod events;
+mod http;
+mod ids;
+pub use events::EventStamp;
+#[cfg(test)]
+mod tests;
+
+/// An authenticated loopback HTTP address. Connecting grants no authority to kill the server.
+/// Passwords are never debug-printed.
+#[derive(Clone)]
+pub struct ServerEndpoint {
+    pub base_url: String,
+    pub password: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurrentnessError {
+    Unavailable,
+}
+#[async_trait]
+pub trait Currentness: Send + Sync {
+    async fn still_current(
+        &self,
+        effect_id: &DeliveryId,
+        session: &SessionId,
+        class: DeliveryClass,
+    ) -> Result<bool, CurrentnessError>;
+}
+/// Unix-epoch milliseconds, matching OpenCode's Date.now() and the ledger's hold deadlines.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+#[derive(Clone)]
+pub struct RunnerOptions {
+    pub http_timeout: Duration,
+    pub currentness_timeout: Duration,
+    pub stream_timeout: Duration,
+    pub maintenance_interval: Option<Duration>,
+    pub model: Option<Value>,
+}
+impl Default for RunnerOptions {
+    fn default() -> Self {
+        Self {
+            http_timeout: Duration::from_secs(5),
+            currentness_timeout: Duration::from_secs(1),
+            stream_timeout: Duration::from_secs(30),
+            maintenance_interval: Some(Duration::from_millis(250)),
+            model: None,
+        }
+    }
+}
+#[derive(Debug)]
+pub enum RunnerError {
+    Ledger(LedgerError),
+    Transport,
+    InvalidResponse,
+    NotAdmitted,
+    Gone,
+    InvalidEndpoint,
+    IdAllocationExhausted,
+}
+impl From<LedgerError> for RunnerError {
+    fn from(e: LedgerError) -> Self {
+        Self::Ledger(e)
+    }
+}
+impl std::fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OpenCode runner: {self:?}")
+    }
+}
+impl std::error::Error for RunnerError {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStatus {
+    Idle,
+    Busy,
+    Uncertain,
+    Closed,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Checkpoint {
+    handle: SessionHandle,
+    sequence: u64,
+    generation: u64,
+    ingress: u64,
+    epoch: u64,
+    active: bool,
+    status: SessionStatus,
+    reconciled: bool,
+    error: Option<TurnOutcome>,
+    assistant_baseline: Vec<String>,
+    #[serde(default)]
+    epoch_parent: Option<String>,
+    #[serde(default)]
+    epoch_announced: bool,
+}
+struct Session {
+    checkpoint: Checkpoint,
+    events: broadcast::Sender<Result<AdapterEvent, EventsError>>,
+    pumping: bool,
+}
+struct Inner {
+    http: http::Http,
+    ledger: Arc<Mutex<Ledger>>,
+    currentness: Arc<dyn Currentness>,
+    clock: Arc<dyn Clock>,
+    options: RunnerOptions,
+    facts: HostFacts,
+    sessions: Mutex<BTreeMap<SessionId, Arc<AsyncMutex<Session>>>>,
+    admission_lock: AsyncMutex<()>,
+}
+#[derive(Clone)]
+pub struct Runner {
+    inner: Arc<Inner>,
+}
+const CHECKPOINT_KEY: &str = "opencode-v1";
+const ENCODING: &str = ids::ENCODING;
+impl Runner {
+    /// The caller supplies verified bridge, tool and scope facts after admitting a managed session.
+    /// A healthy HTTP server alone does not prove that context transforms and tool gates are loaded.
+    pub fn new(
+        endpoint: ServerEndpoint,
+        ledger: Arc<Mutex<Ledger>>,
+        currentness: Arc<dyn Currentness>,
+        clock: Arc<dyn Clock>,
+        facts: HostFacts,
+        options: RunnerOptions,
+    ) -> Result<Self, RunnerError> {
+        Ok(Self {
+            inner: Arc::new(Inner {
+                http: http::Http::new(endpoint)?,
+                ledger,
+                currentness,
+                clock,
+                options,
+                facts,
+                sessions: Mutex::new(BTreeMap::new()),
+                admission_lock: AsyncMutex::new(()),
+            }),
+        })
+    }
+    fn session(&self, handle: &SessionHandle) -> Result<Arc<AsyncMutex<Session>>, RunnerError> {
+        if handle.host.harness != HarnessIdentity::Opencode {
+            return Err(RunnerError::NotAdmitted);
+        }
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&handle.id)
+            .cloned()
+            .ok_or(RunnerError::NotAdmitted)
+    }
+    fn save(&self, state: &Session) -> Result<(), RunnerError> {
+        self.inner.ledger.lock().unwrap().save_adapter_checkpoint(
+            CHECKPOINT_KEY,
+            &state.checkpoint.handle.id,
+            &state.checkpoint,
+        )?;
+        Ok(())
+    }
+    fn transition(&self, id: &DeliveryId, to: ReceiptState) -> Result<Receipt, RunnerError> {
+        Ok(self
+            .inner
+            .ledger
+            .lock()
+            .unwrap()
+            .transition(id, to, self.inner.clock.now())?)
+    }
+    fn record(&self, id: &DeliveryId) -> Result<Receipt, RunnerError> {
+        self.inner
+            .ledger
+            .lock()
+            .unwrap()
+            .record(id)?
+            .ok_or(RunnerError::InvalidResponse)
+    }
+    fn emit(
+        &self,
+        state: &mut Session,
+        kind: AdapterEventKind,
+        source: FactSource,
+    ) -> Result<(), RunnerError> {
+        state.checkpoint.sequence += 1;
+        self.save(state)?;
+        let _ = state.events.send(Ok(AdapterEvent {
+            session: state.checkpoint.handle.id.clone(),
+            sequence: state.checkpoint.sequence,
+            quality: Quality::Weak,
+            source,
+            kind,
+        }));
+        Ok(())
+    }
+    async fn exact_history(
+        &self,
+        handle: &SessionHandle,
+        ids: &HostDeliveryMetadata,
+    ) -> Result<Option<Value>, RunnerError> {
+        self.inner
+            .http
+            .json(
+                "GET",
+                &format!(
+                    "/session/{}/message/{}",
+                    http::segment(&handle.native_id.0),
+                    http::segment(&ids.message_id.0)
+                ),
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await
+    }
+    fn matches(receipt: &Receipt, handle: &SessionHandle, row: &Value) -> bool {
+        let Some(ids) = &receipt.host_metadata else {
+            return false;
+        };
+        let Some(parts) = row.get("parts").and_then(Value::as_array) else {
+            return false;
+        };
+        if parts.len() != 1 {
+            return false;
+        }
+        let part = &parts[0];
+        let synthetic = receipt.request.origin == DeliveryOrigin::SystemNotice;
+        row["info"]["id"] == ids.message_id.0
+            && row["info"]["sessionID"] == handle.native_id.0
+            && row["info"]["role"] == "user"
+            && part["id"] == ids.part_id
+            && part["messageID"] == ids.message_id.0
+            && part["sessionID"] == handle.native_id.0
+            && part["type"] == "text"
+            && part["text"].as_str().map(str::as_bytes) == Some(receipt.request.text.as_bytes())
+            && part
+                .get("synthetic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                == synthetic
+            && (part.get("synthetic").is_none() || part["synthetic"].is_boolean())
+            && (part.get("ignored").is_none() || part["ignored"] == false)
+    }
+    fn land(&self, receipt: &Receipt) -> Result<Receipt, RunnerError> {
+        if receipt.state == ReceiptState::Accepted {
+            self.transition(&receipt.request.delivery_id, ReceiptState::HandedToHost)?;
+        }
+        self.transition(
+            &receipt.request.delivery_id,
+            ReceiptState::Landed {
+                via: if receipt.request.origin == DeliveryOrigin::SystemNotice {
+                    LandedVia::Emulated
+                } else {
+                    LandedVia::Native
+                },
+                evidence: LandedEvidence::HostHistory {
+                    message_id: receipt
+                        .host_metadata
+                        .as_ref()
+                        .ok_or(RunnerError::InvalidResponse)?
+                        .message_id
+                        .clone(),
+                },
+            },
+        )
+    }
+    fn unknown(&self, receipt: &Receipt) -> Result<Receipt, RunnerError> {
+        if receipt.state == ReceiptState::Accepted {
+            self.transition(&receipt.request.delivery_id, ReceiptState::HandedToHost)?;
+        }
+        if receipt.state != ReceiptState::OutcomeUnknown {
+            return self.transition(&receipt.request.delivery_id, ReceiptState::OutcomeUnknown);
+        }
+        self.record(&receipt.request.delivery_id)
+    }
+    async fn resolve(
+        &self,
+        state: &mut Session,
+        receipt: &Receipt,
+    ) -> Result<Receipt, RunnerError> {
+        let ids = receipt
+            .host_metadata
+            .as_ref()
+            .ok_or(RunnerError::InvalidResponse)?;
+        if let Ok(Some(row)) = self.exact_history(&state.checkpoint.handle, ids).await {
+            if Self::matches(receipt, &state.checkpoint.handle, &row) {
+                let landed = self.land(receipt)?;
+                self.emit(
+                    state,
+                    AdapterEventKind::DeliveryLanded {
+                        delivery_id: receipt.request.delivery_id.clone(),
+                    },
+                    FactSource::Protocol,
+                )?;
+                return Ok(landed);
+            }
+        }
+        // A history GET returning 404 says only that this read found no row. The original
+        // timed-out POST can still commit later, so absence must never authorize a resend.
+        state.checkpoint.reconciled = false;
+        self.save(state)?;
+        self.unknown(receipt)
+    }
+    /// Validate session, class, origin, caller and hold policy even on retries. Already landed
+    /// or not-sent receipts return unchanged without contacting the host.
+    pub async fn submit(
+        &self,
+        handle: &SessionHandle,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if state.checkpoint.handle != *handle
+            || state.checkpoint.status == SessionStatus::Closed
+            || request.session != handle.id
+        {
+            return Err(RunnerError::NotAdmitted);
+        }
+        let admission = self
+            .inner
+            .ledger
+            .lock()
+            .unwrap()
+            .accept(request, self.inner.clock.now())?;
+        if matches!(
+            admission.receipt.state,
+            ReceiptState::Landed { .. } | ReceiptState::NotSent { .. }
+        ) {
+            return Ok(admission.receipt);
+        }
+        self.drive(&mut state, admission.receipt).await
+    }
+    async fn drive(
+        &self,
+        state: &mut Session,
+        mut receipt: Receipt,
+    ) -> Result<Receipt, RunnerError> {
+        if matches!(
+            receipt.state,
+            ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+        ) {
+            return self.resolve(state, &receipt).await;
+        }
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        if self.inner.clock.now().0 > receipt.hold_deadline.0 {
+            return self.transition(
+                &receipt.request.delivery_id,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::RecheckUnavailable,
+                },
+            );
+        }
+        if receipt.request.class == DeliveryClass::Queue
+            && (state.checkpoint.active || !state.checkpoint.reconciled)
+        {
+            return Ok(receipt);
+        }
+        if !state.checkpoint.reconciled {
+            return Ok(receipt);
+        }
+        if state.checkpoint.active && state.checkpoint.error.is_some() {
+            return Ok(receipt);
+        }
+        if let Some(held) = self.check_currentness(&receipt).await? {
+            return Ok(held);
+        }
+        if receipt.host_metadata.is_none() {
+            let history = match self.read_history(&state.checkpoint.handle).await {
+                Ok(history) => history,
+                Err(_) => return Ok(receipt),
+            };
+            let metadata = ids::allocate(
+                &receipt.request.delivery_id,
+                self.inner.clock.now(),
+                &history,
+            )?;
+            receipt = self
+                .inner
+                .ledger
+                .lock()
+                .unwrap()
+                .bind_host_metadata(&receipt.request.delivery_id, metadata)?;
+        }
+        let ids = receipt
+            .host_metadata
+            .as_ref()
+            .ok_or(RunnerError::InvalidResponse)?;
+        match self.exact_history(&state.checkpoint.handle, ids).await {
+            Ok(Some(row)) if Self::matches(&receipt, &state.checkpoint.handle, &row) => {
+                let landed = self.land(&receipt)?;
+                self.emit(
+                    state,
+                    AdapterEventKind::DeliveryLanded {
+                        delivery_id: receipt.request.delivery_id.clone(),
+                    },
+                    FactSource::Protocol,
+                )?;
+                return Ok(landed);
+            }
+            Ok(Some(_)) => {
+                state.checkpoint.reconciled = false;
+                self.save(state)?;
+                return self.unknown(&receipt);
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(receipt),
+        }
+        if ids.encoding != ENCODING {
+            return self.unknown(&receipt);
+        }
+        // The history request can take seconds. Recheck policy and the hold deadline at
+        // the actual handoff, rather than using permission obtained before that request.
+        if let Some(held) = self.check_currentness(&receipt).await? {
+            return Ok(held);
+        }
+        let notice = receipt.request.origin == DeliveryOrigin::SystemNotice;
+        let mut body = json!({ "messageID": ids.message_id.0, "parts": [{ "id": ids.part_id, "type": "text", "text": receipt.request.text, "synthetic": notice }] });
+        if let Some(model) = &self.inner.options.model {
+            body["model"] = model.clone();
+        }
+        let route = if notice {
+            body["noReply"] = json!(true);
+            "message"
+        } else {
+            "prompt_async"
+        };
+        // Mark HandedToHost before POST: recovery cannot know whether a crash happened
+        // before transmission or after persistence, and must read history instead of resending.
+        self.transition(&receipt.request.delivery_id, ReceiptState::HandedToHost)?;
+        if !notice && !state.checkpoint.active {
+            self.reserve_epoch(state)?;
+        }
+        if state.checkpoint.active {
+            // Each v1 model step parents its assistant to the latest user row, including
+            // synthetic notices. An older terminal assistant must not release this epoch's queue.
+            state.checkpoint.epoch_parent = Some(ids.message_id.0.clone());
+            self.save(state)?;
+        }
+        let response = self
+            .inner
+            .http
+            .write(
+                &format!(
+                    "/session/{}/{route}",
+                    http::segment(&state.checkpoint.handle.native_id.0)
+                ),
+                body,
+                !notice,
+                self.inner.options.http_timeout,
+            )
+            .await;
+        if response.is_err() {
+            return self
+                .resolve(state, &self.record(&receipt.request.delivery_id)?)
+                .await;
+        }
+        let in_flight = self.record(&receipt.request.delivery_id)?;
+        match self.exact_history(&state.checkpoint.handle, ids).await {
+            Ok(Some(row)) if Self::matches(&receipt, &state.checkpoint.handle, &row) => {
+                let landed = self.land(&in_flight)?;
+                self.emit(
+                    state,
+                    AdapterEventKind::DeliveryLanded {
+                        delivery_id: receipt.request.delivery_id,
+                    },
+                    FactSource::Protocol,
+                )?;
+                Ok(landed)
+            }
+            Ok(None) => {
+                state.checkpoint.reconciled = false;
+                self.save(state)?;
+                Ok(in_flight)
+            }
+            _ => {
+                state.checkpoint.reconciled = false;
+                self.save(state)?;
+                self.unknown(&in_flight)
+            }
+        }
+    }
+    async fn check_currentness(&self, receipt: &Receipt) -> Result<Option<Receipt>, RunnerError> {
+        if self.inner.clock.now().0 > receipt.hold_deadline.0 {
+            return Ok(Some(self.transition(
+                &receipt.request.delivery_id,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::RecheckUnavailable,
+                },
+            )?));
+        }
+        let current = tokio::time::timeout(
+            self.inner.options.currentness_timeout,
+            self.inner.currentness.still_current(
+                &receipt.request.delivery_id,
+                &receipt.request.session,
+                receipt.request.class,
+            ),
+        )
+        .await;
+        match current {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                return Ok(Some(self.transition(
+                    &receipt.request.delivery_id,
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::NoLongerCurrent,
+                    },
+                )?))
+            }
+            _ => {
+                if self.inner.clock.now().0 > receipt.hold_deadline.0 {
+                    return Ok(Some(self.transition(
+                        &receipt.request.delivery_id,
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::RecheckUnavailable,
+                        },
+                    )?));
+                }
+                return Ok(Some(receipt.clone()));
+            }
+        }
+        if self.inner.clock.now().0 > receipt.hold_deadline.0 {
+            return Ok(Some(self.transition(
+                &receipt.request.delivery_id,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::RecheckUnavailable,
+                },
+            )?));
+        }
+        Ok(None)
+    }
+    fn reserve_epoch(&self, state: &mut Session) -> Result<(), RunnerError> {
+        state.checkpoint.active = true;
+        state.checkpoint.epoch += 1;
+        state.checkpoint.status = SessionStatus::Busy;
+        state.checkpoint.error = None;
+        state.checkpoint.epoch_announced = false;
+        state.checkpoint.epoch_parent = None;
+        self.save(state)
+    }
+    fn start_epoch(&self, state: &mut Session) -> Result<(), RunnerError> {
+        if !state.checkpoint.active {
+            self.reserve_epoch(state)?;
+        }
+        if state.checkpoint.epoch_announced {
+            return Ok(());
+        }
+        state.checkpoint.epoch_announced = true;
+        self.emit(
+            state,
+            AdapterEventKind::TurnStarted {
+                turn_id: self.turn_id(state),
+            },
+            FactSource::Heuristic,
+        )
+    }
+    fn turn_id(&self, state: &Session) -> TurnId {
+        TurnId(format!(
+            "{}:{}",
+            state.checkpoint.handle.id.0, state.checkpoint.epoch
+        ))
+    }
+}
