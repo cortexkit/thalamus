@@ -19,19 +19,26 @@ pub(super) struct StartupLog {
 }
 
 impl StartupLog {
-    pub(super) fn open(path: &Path, password: &str) -> io::Result<(Self, Stdio, Stdio)> {
+    pub(super) fn open(
+        path: &Path,
+        password: &str,
+        bridge_token: Option<&str>,
+    ) -> io::Result<(Self, Stdio, Stdio)> {
         let file = super::private_file(path)?;
         let (reader, writer) = UnixStream::pair()?;
         reader.set_read_timeout(Some(Duration::from_millis(25)))?;
         let stderr = writer.try_clone()?;
         let stdout: OwnedFd = writer.into();
         let stderr: OwnedFd = stderr.into();
-        let secrets = vec![
+        let mut secrets = vec![
             password.as_bytes().to_vec(),
             base64::engine::general_purpose::STANDARD
                 .encode(format!("opencode:{password}"))
                 .into_bytes(),
         ];
+        if let Some(token) = bridge_token {
+            secrets.push(token.as_bytes().to_vec());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let requested_stop = stop.clone();
         let reader = std::thread::Builder::new()

@@ -53,6 +53,15 @@ pub struct HostConfig {
     pub inventory_dir: PathBuf,
 }
 
+#[derive(Clone)]
+pub struct BridgeLaunch {
+    pub plugin: PathBuf,
+    pub url: String,
+    pub token: String,
+    /// Provider configuration is supplied by the module, never inherited from the operator.
+    pub providers: serde_json::Value,
+}
+
 #[derive(Debug)]
 pub enum HostError {
     UnsupportedPlatform,
@@ -204,6 +213,69 @@ pub async fn start(config: HostConfig) -> Result<HostHandle, HostError> {
     admit(handle, deadline).await
 }
 
+/// Starts the private host with a plugin that refuses unadmitted model/tool steps, passing
+/// its module URL and bearer token explicitly. The version probe is isolated too: even this
+/// short command must not read the operator's configuration.
+pub async fn start_managed(
+    config: HostConfig,
+    bridge: BridgeLaunch,
+) -> Result<HostHandle, HostError> {
+    let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    fs::read(&bridge.plugin)?;
+    let probe_root = config.state_dir.with_extension("version");
+    fs::create_dir(&probe_root)?;
+    private_dir(&probe_root)?;
+    struct VersionHome(PathBuf);
+    impl Drop for VersionHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _probe_home = VersionHome(probe_root.clone());
+    let mut probe = tokio::process::Command::new(fs::canonicalize(&config.executable)?);
+    probe
+        .arg("--version")
+        .current_dir(&probe_root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &probe_root)
+        .env("XDG_CONFIG_HOME", probe_root.join("config"))
+        .env("XDG_DATA_HOME", probe_root.join("data"))
+        .env("XDG_STATE_HOME", probe_root.join("state"))
+        .env("XDG_CACHE_HOME", probe_root.join("cache"))
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout_at(deadline, probe.output())
+        .await
+        .map_err(|_| HostError::StartupTimeout)??;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !ACCEPTED_VERSIONS.contains(&version.as_str()) {
+        return Err(HostError::VersionRefused(version));
+    }
+    let expected = version.clone();
+    let spawned = tokio::task::spawn_blocking(move || {
+        prepare_spawn_inner(
+            config,
+            Some((bridge, version)),
+            #[cfg(test)]
+            None,
+        )
+    });
+    let handle = tokio::time::timeout_at(deadline, spawned)
+        .await
+        .map_err(|_| HostError::StartupTimeout)?
+        .map_err(|e| HostError::Worker(e.to_string()))??;
+    let mut handle = admit(handle, deadline).await?;
+    if handle.endpoint.health_version().await? != expected {
+        handle.shutdown().await?;
+        return Err(HostError::Health(
+            "executable and server versions disagree".into(),
+        ));
+    }
+    Ok(handle)
+}
+
 async fn admit(
     mut handle: HostHandle,
     deadline: tokio::time::Instant,
@@ -332,6 +404,7 @@ type InitialIdentityReader =
 fn prepare_spawn(config: HostConfig) -> Result<HostHandle, HostError> {
     prepare_spawn_inner(
         config,
+        None,
         #[cfg(test)]
         None,
     )
@@ -339,6 +412,7 @@ fn prepare_spawn(config: HostConfig) -> Result<HostHandle, HostError> {
 
 fn prepare_spawn_inner(
     config: HostConfig,
+    bridge: Option<(BridgeLaunch, String)>,
     #[cfg(test)] initial_reader: Option<InitialIdentityReader>,
 ) -> Result<HostHandle, HostError> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -363,9 +437,39 @@ fn prepare_spawn_inner(
         }
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
-        file.write_all(
-            b"{\"$schema\":\"https://opencode.ai/config.json\",\"enabled_providers\":[]}",
-        )?;
+        let mut settings =
+            serde_json::json!({"$schema":"https://opencode.ai/config.json","enabled_providers":[]});
+        if let Some((launch, _)) = &bridge {
+            let plugin = fs::canonicalize(&launch.plugin)?;
+            fs::read(&plugin)?;
+            let path = plugin
+                .to_str()
+                .ok_or_else(|| HostError::Health("plugin path is not UTF-8".into()))?;
+            let encoded: String = path
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            let uri = format!("file://{encoded}");
+            if !launch.providers.is_object() {
+                return Err(HostError::Health(
+                    "provider configuration must be an object".into(),
+                ));
+            }
+            for key in ["provider", "model", "enabled_providers"] {
+                if let Some(value) = launch.providers.get(key) {
+                    settings[key] = value.clone();
+                }
+            }
+            settings["plugin"] = serde_json::json!([uri]);
+        }
+        serde_json::to_writer(&mut file, &settings)
+            .map_err(|e| HostError::Health(e.to_string()))?;
         file.sync_all()?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
@@ -376,7 +480,11 @@ fn prepare_spawn_inner(
         let password = random_token();
         let launch = random_token();
         let log_path = state_dir.join(STARTUP_LOG_FILE);
-        let (log, stdout, stderr) = logging::StartupLog::open(&log_path, &password)?;
+        let (log, stdout, stderr) = logging::StartupLog::open(
+            &log_path,
+            &password,
+            bridge.as_ref().map(|(b, _)| b.token.as_str()),
+        )?;
         let mut command = Command::new(&executable);
         command
             .args(&arguments)
@@ -389,6 +497,8 @@ fn prepare_spawn_inner(
         // Replacing HOME/XDG keeps user plugins, configuration and sessions out of its state.
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("OPENCODE_")
+                || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
+                || key == "THALAMUS_OPENCODE_VERSION"
                 || key == "OPENAI_API_KEY"
                 || key == "ANTHROPIC_API_KEY"
             {
@@ -405,6 +515,12 @@ fn prepare_spawn_inner(
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
             .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
             .env("OPENCODE_SERVER_PASSWORD", &password);
+        if let Some((launch, version)) = &bridge {
+            command
+                .env("THALAMUS_BRIDGE_URL", &launch.url)
+                .env("THALAMUS_BRIDGE_TOKEN", &launch.token)
+                .env("THALAMUS_OPENCODE_VERSION", version);
+        }
         // OpenCode cannot inherit our temporary listening socket, so release its chosen port
         // before spawn. If another listener claims the port, it cannot pass authenticated
         // readiness without this launch's unpredictable password.

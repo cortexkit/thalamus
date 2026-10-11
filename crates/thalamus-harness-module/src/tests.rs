@@ -17,7 +17,7 @@ use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{read_frame, write_frame};
 use thalamus_harness::{contract::*, ledger::*};
 #[path = "../tests/support/scratch.rs"]
-mod scratch;
+pub(crate) mod scratch;
 
 fn ack(path: &Path) -> ModuleHelloAckBody {
     ModuleHelloAckBody {
@@ -38,7 +38,7 @@ fn ack(path: &Path) -> ModuleHelloAckBody {
         ),
     }
 }
-fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
+pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     let (store, ledger, _) = wire::open_ledger(&ack(path)).unwrap();
     (store, ledger)
 }
@@ -194,7 +194,7 @@ fn closed_delivery_contract_records_no_adapter_for_every_class_and_origin() {
     let mut unknown = serde_json::json!({"method":"harness.deliver","params":delivery("fresh")});
     unknown["params"]["extra"] = serde_json::json!(true);
     assert!(serde_json::from_value::<management::Request>(unknown).is_err());
-    assert_eq!(management::describe()["adapters"], serde_json::json!([]));
+    assert_eq!(management::describe()["adapters"][0]["harness"], "opencode");
     assert_eq!(management::describe()["admitted_adapters"], 0);
 }
 

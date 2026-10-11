@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod cli;
 pub mod core_client;
 pub mod health;
 pub mod management;
+pub mod opencode;
 pub mod wire;
 
 pub const MODULE_ID: &str = "thalamus-harness";

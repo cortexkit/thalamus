@@ -42,12 +42,22 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                     description: None,
                 },
                 ManagementOperation {
+                    name: "harness.open".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.close".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.interrupt".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
                     name: "harness.deliver".into(),
                     kind: ManagementOperationKind::Mutate,
                     description: None,
                 },
             ],
-            config_schema: serde_json::json!({"type":"object"}),
+            // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
+            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -102,6 +112,9 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     .map_err(|_| "HELLO_ACK timed out")?
 }
 
+/// The host-readiness reason when the OpenCode adapter has no usable configuration.
+pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
+
 pub fn open_ledger(
     ack: &ModuleHelloAckBody,
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
@@ -126,6 +139,26 @@ pub fn open_ledger(
     Ok((store, Arc::new(Mutex::new(ledger)), root))
 }
 
+pub(crate) fn configure_opencode(
+    config: Result<crate::opencode::Config, Error>,
+    root: PathBuf,
+    ledger: SharedLedger,
+    client: Arc<dyn crate::core_client::CoreClient>,
+    health: Arc<Health>,
+) -> Option<Arc<crate::opencode::Manager>> {
+    match config.and_then(|config| {
+        crate::opencode::Manager::new(config, root, ledger, client, health.clone())
+    }) {
+        Ok(manager) => Some(Arc::new(manager)),
+        Err(_) => {
+            health.host(Some(OPENCODE_CONFIG_UNAVAILABLE.into()));
+            // No session has been launched, so there is no handshake failure to report.
+            // Configuration failure belongs to host readiness, not bridge handshake health.
+            None
+        }
+    }
+}
+
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
     // It caches the daemon's secret because the inherited pipe is readable only once.
@@ -145,16 +178,23 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, drainer) = match boot {
+    let (ledger, drainer, manager) = match boot {
         Ok((store, ledger, root)) => {
             health.storage(None);
-            let client = Arc::new(SubcCoreClient::new(connection_file_path, root));
+            let client = Arc::new(SubcCoreClient::new(connection_file_path, root.clone()));
+            let manager = configure_opencode(
+                crate::opencode::Config::from_env(),
+                root,
+                ledger.clone(),
+                client.clone(),
+                health.clone(),
+            );
             let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
-            (Some(ledger), Some(drainer))
+            (Some(ledger), Some(drainer), manager)
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None)
+            (None, None, None)
         }
     };
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -166,9 +206,12 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve(&mut reader, &tx, ledger.clone(), health.clone()) => result,
+        result = serve_with_manager(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone()) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
+    if let Some(manager) = manager {
+        manager.shutdown().await;
+    }
     health.connected(false);
     if let Some(task) = drainer {
         task.abort();
@@ -216,6 +259,7 @@ async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
 struct Job {
     frame: Frame,
     request: Request,
+    caller: Option<String>,
 }
 struct Worker(tokio::task::JoinHandle<()>);
 impl Drop for Worker {
@@ -230,39 +274,67 @@ pub async fn serve<R: AsyncRead + Unpin>(
     ledger: Option<SharedLedger>,
     health: Arc<Health>,
 ) -> Result<(), Error> {
+    serve_with_manager(reader, tx, ledger, health, None).await
+}
+pub async fn serve_with_manager<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+) -> Result<(), Error> {
+    let mut routes = std::collections::BTreeMap::<(u16, u32), String>::new();
     let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
     let egress = tx.clone();
     let worker_health = health.clone();
     let _worker = Worker(tokio::spawn(async move {
-        while let Some(job) = work_rx.recv().await {
-            let frame = job.frame;
+        let mut jobs = tokio::task::JoinSet::new();
+        loop {
+            let job = tokio::select! {
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                job = work_rx.recv(), if jobs.len() < QUEUE_CAPACITY => match job { Some(job) => job, None => break },
+            };
             let shared = ledger.clone();
+            let manager = manager.clone();
             let worker_health = worker_health.clone();
-            let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, Error> {
-                match job.request {
+            let egress = egress.clone();
+            jobs.spawn(async move {
+                let result = match job.request {
                     Request::Describe {} => {
                         let mut description = management::describe();
+                        if let Some(manager) = manager.as_ref() {
+                            description["admitted_adapters"] =
+                                serde_json::json!(manager.admitted_count().await);
+                        }
                         let (status, reason, metrics) = worker_health.report();
-                        description["health"] = serde_json::json!({"status":status,"reason":reason,"metrics":metrics});
+                        description["health"] =
+                            serde_json::json!({"status":status,"reason":reason,"metrics":metrics});
                         Ok(description)
+                    }
+                    request => match manager {
+                        Some(manager) => {
+                            management::dispatch_live(request, job.caller.as_deref(), &manager)
+                                .await
+                        }
+                        None => tokio::task::spawn_blocking(move || {
+                            management::dispatch(request, &shared.ok_or("ledger unavailable")?)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.into())),
                     },
-                    request => management::dispatch(request, &shared.ok_or("ledger unavailable")?),
+                };
+                let response = match result {
+                    Ok(value) => reply(
+                        &job.frame,
+                        FrameType::Response,
+                        serde_json::json!({"result":value}),
+                    ),
+                    Err(e) => error(&job.frame, "delivery_refused", &e.to_string()),
+                };
+                if let Ok(frame) = response {
+                    let _ = send(&egress, frame).await;
                 }
-            }).await;
-            let response = match result {
-                Ok(Ok(value)) => reply(
-                    &frame,
-                    FrameType::Response,
-                    serde_json::json!({"result":value}),
-                ),
-                Ok(Err(e)) => error(&frame, "delivery_refused", &e.to_string()),
-                Err(e) => error(&frame, "worker_failed", &e.to_string()),
-            };
-            if let Ok(frame) = response {
-                if send(&egress, frame).await.is_err() {
-                    break;
-                }
-            }
+            });
         }
     }));
     loop {
@@ -285,8 +357,32 @@ pub async fn serve<R: AsyncRead + Unpin>(
                 send(tx, pong).await?;
             }
             FrameType::Request if frame.header.channel == 0 => {
-                let response = control(&frame, &health)
-                    .or_else(|e| error(&frame, "invalid_request", &e.to_string()));
+                let response = control(&frame, &health);
+                if response.is_ok() {
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
+                        if body["op"] == "route.bind" {
+                            if let Some(channel) = body["route_channel"]
+                                .as_u64()
+                                .and_then(|n| u16::try_from(n).ok())
+                            {
+                                // The authenticated daemon stamps scope/principal on route.bind.
+                                // Use those stamps to isolate callers, never identity claimed in an RPC body.
+                                let caller = if body["scope"].is_null() {
+                                    format!("route:{channel}:{}", body["epoch"])
+                                } else {
+                                    serde_json::json!({"scope":body["scope"],"principal":body["principal"]}).to_string()
+                                };
+                                if let Some(epoch) =
+                                    body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
+                                {
+                                    routes.insert((channel, epoch), caller);
+                                }
+                            }
+                        }
+                    }
+                }
+                let response =
+                    response.or_else(|e| error(&frame, "invalid_request", &e.to_string()));
                 send(tx, response?).await?;
             }
             FrameType::Request => {
@@ -297,7 +393,14 @@ pub async fn serve<R: AsyncRead + Unpin>(
                 };
                 match parsed {
                     Ok(request) => {
-                        if let Err(job) = work_tx.try_send(Job { frame, request }) {
+                        let caller = routes
+                            .get(&(frame.header.channel, frame.header.epoch))
+                            .cloned();
+                        if let Err(job) = work_tx.try_send(Job {
+                            frame,
+                            request,
+                            caller,
+                        }) {
                             send(
                                 tx,
                                 error(
@@ -320,9 +423,9 @@ pub async fn serve<R: AsyncRead + Unpin>(
 fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
-        // route.bind's scope field is an extensible daemon metadata stamp. This
-        // adapter-free surface grants no permission from it; discard it before
-        // parsing so new scope attributes cannot reject an otherwise valid bind.
+        // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
+        // Remove it before parsing the closed route-bind DTO so new metadata attributes from
+        // a newer daemon do not prevent an otherwise valid connection.
         if let Some(object) = body.as_object_mut() {
             object.remove("scope");
         }

@@ -11,6 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
+rand = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }

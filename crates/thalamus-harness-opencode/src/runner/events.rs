@@ -100,7 +100,7 @@ impl Runner {
             .inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .session_receipts(&state.checkpoint.handle.id)?;
         let mut unresolved = false;
         for receipt in receipts {
@@ -177,12 +177,37 @@ impl Runner {
             .inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .session_receipts(&state.checkpoint.handle.id)?;
         for receipt in receipts {
             if receipt.state == ReceiptState::Accepted {
                 self.drive(state, receipt).await?;
             }
+        }
+        Ok(())
+    }
+    /// Plugin observations can be lost and are independent of the runner's SSE reconnect
+    /// generations. Read history/status rather than treating an idle observation as proof of
+    /// completion. Maintenance asks core whether queued deliveries are still current; this
+    /// hook handler never asks core or dispatches a queued prompt.
+    pub async fn observe(&self, handle: &SessionHandle, event: Value) -> Result<(), RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed {
+            return Err(RunnerError::NotAdmitted);
+        }
+        if event["properties"]["sessionID"] != handle.native_id.0 {
+            return Ok(());
+        }
+        if event["type"] == "session.error" {
+            state.checkpoint.error = Some(error_outcome(&event["properties"]["error"]));
+            self.save(&state)?;
+        }
+        if matches!(
+            event["type"].as_str(),
+            Some("session.idle" | "session.status" | "session.error")
+        ) {
+            self.reconcile_locked(&mut state).await?;
         }
         Ok(())
     }

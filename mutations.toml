@@ -968,3 +968,60 @@ target = "--lib"
 select = "expected"
 expect_red = ["runner::tests::ascending_host_ids_preserve_tied_timestamp_handoff_order"]
 expect_message = "native timestamp tie sorted a delivery before its prior host message"
+
+[[control]]
+id = "opencode-runner-outer-plugin-fence"
+guards = "A revoked plugin admission cannot authorize a prompt handoff, even for a runner session already opened"
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = '''        if !self
+            .inner
+            .options
+            .admission
+            .admitted(&state.checkpoint.handle.native_id)
+        {'''
+new = '''        if false { // NON-VACUITY BREAK: bypass the outer plugin admission fence'''
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+expect_red = ["runner::tests::outer_fence_refuses_handoff_after_plugin_admission_is_revoked"]
+expect_message = "outer fence allowed prompt handoff"
+
+[[control]]
+id = "opencode-bridge-wrong-credential"
+guards = "Loopback callers without the launch credential cannot admit a session"
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''.get(token).cloned()'''
+new = '''.values().next().cloned() /* NON-VACUITY BREAK: accept any credential */'''
+test_file = "crates/thalamus-harness-module/src/bridge.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::tests::wrong_bridge_credential_is_rejected"]
+expect_message = "wrong credential accepted"
+
+[[control]]
+id = "opencode-bridge-session-binding"
+guards = "One launch credential cannot admit another session or authorize its hooks or observations"
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''.is_some_and(|bound| bound != session)'''
+new = '''.is_some_and(|bound| false && bound != session) // NON-VACUITY BREAK: ignore the session binding'''
+test_file = "crates/thalamus-harness-module/src/bridge.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::tests::another_session_cannot_use_bound_bridge_credential"]
+expect_message = "another session accepted"
+
+[[control]]
+id = "opencode-runner-recorded-admission"
+guards = "The runner cannot admit a native session that the bridge has not recorded as admitted"
+file = "crates/thalamus-harness-opencode/src/runner/adapter.rs"
+old = '''        while !self.inner.options.admission.admitted(&native_id) {'''
+new = '''        while false && !self.inner.options.admission.admitted(&native_id) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+expect_red = ["runner::tests::runner_cannot_admit_a_session_without_recorded_plugin_admission"]
+expect_message = "session admitted without plugin admission"

@@ -1,0 +1,569 @@
+//! Authenticates plugin admission and allows model/tool steps only for the bound session.
+//! History management and tool-provider policy are not enabled; their gate seam is `hook_allowed`.
+use crate::{health::Health, Error};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, service::service_fn, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use thalamus_harness::contract::{NativeSessionId, SessionHandle};
+use thalamus_harness_opencode::runner::{Admission, Runner};
+use tokio::sync::{mpsc, oneshot};
+
+const LIMIT: usize = 1024 * 1024;
+#[derive(Default)]
+struct LaunchState {
+    active: bool,
+    session: Option<String>,
+    recorded: bool,
+    sequence: u64,
+    sink: Option<(Runner, SessionHandle)>,
+}
+#[derive(Clone)]
+pub struct Launch {
+    state: Arc<Mutex<LaunchState>>,
+    pub token: String,
+}
+impl Admission for Launch {
+    fn admitted(&self, native_id: &NativeSessionId) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.active && s.recorded && s.session.as_deref() == Some(&native_id.0))
+            .unwrap_or(false)
+    }
+}
+impl Launch {
+    pub fn attach(&self, runner: Runner, session: SessionHandle) -> Result<(), Error> {
+        let mut state = self.state.lock().map_err(|_| "bridge state poisoned")?;
+        if !state.active
+            || !state.recorded
+            || state.session.as_deref() != Some(&session.native_id.0)
+        {
+            return Err("not_admitted".into());
+        }
+        state.sink = Some((runner, session));
+        Ok(())
+    }
+    pub fn revoke(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active = false;
+            state.recorded = false;
+            state.sink = None;
+        }
+    }
+}
+struct State {
+    launches: Mutex<BTreeMap<String, Arc<Mutex<LaunchState>>>>,
+    health: Arc<Health>,
+    observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
+}
+pub struct Bridge {
+    pub url: String,
+    state: Arc<State>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Bridge {
+    pub fn start(health: Arc<Health>) -> Result<Self, Error> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (observations, mut rx) = mpsc::channel::<(Runner, SessionHandle, Value)>(64);
+        let state = Arc::new(State {
+            launches: Mutex::new(BTreeMap::new()),
+            health,
+            observations,
+        });
+        let (stop, stopped) = oneshot::channel();
+        let shared = state.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let thread = std::thread::Builder::new().name("harness-bridge".into()).spawn(move || {
+            runtime.block_on(async move {
+                let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return; };
+                let worker_health = shared.health.clone();
+                let worker = tokio::spawn(async move {
+                    while let Some((runner, session, event)) = rx.recv().await {
+                        if runner.observe(&session, event).await.is_err() {
+                            worker_health.observation(Some("observation reconciliation failed".into()));
+                        }
+                    }
+                });
+                let mut connections = tokio::task::JoinSet::new();
+                tokio::pin!(stopped);
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                        accepted = listener.accept(), if connections.len() < 64 => {
+                            let Ok((stream, _)) = accepted else { break; };
+                            let state = shared.clone();
+                            connections.spawn(async move {
+                                let service = service_fn(move |request| exchange(state.clone(), request));
+                                let connection = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(TokioIo::new(stream), service);
+                                let _ = tokio::time::timeout(Duration::from_secs(2), connection).await;
+                            });
+                        }
+                    }
+                }
+                worker.abort();
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                let _ = worker.await;
+            });
+        })?;
+        Ok(Self {
+            url,
+            state,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+    pub fn launch(&self) -> Result<Launch, Error> {
+        let mut entropy = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut entropy);
+        let token: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
+        let state = Arc::new(Mutex::new(LaunchState {
+            active: true,
+            ..LaunchState::default()
+        }));
+        self.state
+            .launches
+            .lock()
+            .map_err(|_| "bridge registry poisoned")?
+            .insert(token.clone(), state.clone());
+        Ok(Launch { state, token })
+    }
+    pub fn revoke(&self, launch: &Launch) {
+        launch.revoke();
+        if let Ok(mut launches) = self.state.launches.lock() {
+            launches.remove(&launch.token);
+        }
+    }
+}
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+fn response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("fixed response headers")
+}
+fn valid_id(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
+}
+fn uuid(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    })
+}
+async fn exchange(
+    state: Arc<State>,
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let denied = || response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    let token = request
+        .headers()
+        .get("Authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "));
+    let launch = token.and_then(|token| state.launches.lock().ok()?.get(token).cloned());
+    let Some(launch) = launch else {
+        return Ok(denied());
+    };
+    if request.method() != "POST"
+        || request
+            .headers()
+            .get("Content-Type")
+            .and_then(|h| h.to_str().ok())
+            != Some("application/json")
+    {
+        return Ok(response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_request"}),
+        ));
+    }
+    let path = request.uri().path().to_owned();
+    let body = tokio::time::timeout(
+        Duration::from_secs(1),
+        Limited::new(request.into_body(), LIMIT).collect(),
+    )
+    .await;
+    let value: Value = match body {
+        Ok(Ok(body)) => match serde_json::from_slice(&body.to_bytes()) {
+            Ok(value) => value,
+            Err(_) => {
+                return Ok(response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error":"invalid_json"}),
+                ))
+            }
+        },
+        _ => {
+            return Ok(response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error":"body_limit"}),
+            ))
+        }
+    };
+    Ok(handle(&state, &launch, &path, value))
+}
+fn handle(
+    state: &State,
+    launch: &Mutex<LaunchState>,
+    path: &str,
+    value: Value,
+) -> Response<Full<Bytes>> {
+    let invalid = || response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
+    if value["protocol_version"] != 1
+        || !uuid(&value["request_id"])
+        || !valid_id(&value["session_id"])
+    {
+        return invalid();
+    }
+    let mut reply = json!({"protocol_version":1,"request_id":value["request_id"]});
+    let Ok(mut launch) = launch.lock() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"unavailable"}),
+        );
+    };
+    let session = value["session_id"].as_str().expect("validated identity");
+    if !launch.active
+        || launch
+            .session
+            .as_deref()
+            .is_some_and(|bound| bound != session)
+    {
+        return response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    }
+    match path {
+        "/bridge/v1/admit" => {
+            let capabilities = json!({"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false});
+            if value["plugin_version"] != "0.1.0"
+                || value["opencode_version"] != "1.18.35"
+                || value["capabilities"] != capabilities
+            {
+                reply["decision"] = json!("deny");
+                reply["reason"] = json!("unsupported_capabilities_or_version");
+            } else {
+                launch.session = Some(session.to_owned());
+                launch.recorded = true;
+                reply["decision"] = json!("allow");
+            }
+        }
+        "/bridge/v1/hook" => {
+            reply["decision"] = json!(if hook_allowed(&launch, &value) {
+                "allow"
+            } else {
+                "deny"
+            });
+        }
+        "/bridge/v1/observe" => {
+            if !launch.recorded || launch.session.as_deref() != Some(session) {
+                return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+            }
+            let Some(sequence) = value["sequence"].as_u64().filter(|s| *s > 0) else {
+                return invalid();
+            };
+            if !matches!(
+                value["hook"].as_str(),
+                Some("event" | "chat.message" | "tool.execute.after")
+            ) || !value["payload"].is_object()
+            {
+                return invalid();
+            }
+            if let Some(loss) = value.get("loss") {
+                let (Some(overflow), Some(failed)) =
+                    (loss["overflow"].as_u64(), loss["failed"].as_u64())
+                else {
+                    return invalid();
+                };
+                if overflow > 0 || failed > 0 {
+                    state
+                        .health
+                        .observation(Some("plugin reported lost observations".into()));
+                }
+            }
+            if sequence > launch.sequence {
+                if sequence != launch.sequence + 1 {
+                    state
+                        .health
+                        .observation(Some("observation sequence gap".into()));
+                }
+                launch.sequence = sequence;
+                state.health.observed();
+                if value["hook"] == "event" {
+                    if let Some((runner, session)) = &launch.sink {
+                        if state
+                            .observations
+                            .try_send((
+                                runner.clone(),
+                                session.clone(),
+                                value["payload"]["event"].clone(),
+                            ))
+                            .is_err()
+                        {
+                            state
+                                .health
+                                .observation(Some("module observation queue overflow".into()));
+                        }
+                    }
+                }
+            }
+            reply["accepted"] = json!(true);
+        }
+        _ => return response(StatusCode::NOT_FOUND, json!({"error":"unknown_route"})),
+    }
+    response(StatusCode::OK, reply)
+}
+fn hook_allowed(launch: &LaunchState, value: &Value) -> bool {
+    // Magic Context's history decisions and AFT's tool policy will use cached session-open
+    // bindings here. Admission currently proves only that the plugin's refusal hooks loaded;
+    // it does not prove context was managed or register any provider tools.
+    if !launch.recorded || launch.session.as_deref() != value["session_id"].as_str() {
+        return false;
+    }
+    let payload = &value["payload"];
+    match value["hook"].as_str() {
+        Some("experimental.chat.messages.transform") => {
+            payload["message_ids"].as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(valid_id)
+                    && payload["message_count"].as_u64() == Some(ids.len() as u64)
+            })
+        }
+        Some("tool.execute.before") => {
+            valid_id(&payload["tool"])
+                && valid_id(&payload["call_id"])
+                && payload["args"].is_object()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(super) async fn post(
+        url: &str,
+        token: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let address = url.strip_prefix("http://").unwrap();
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("Host", address)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        task.abort();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+    fn admit(session: &str) -> Value {
+        json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000001","session_id":session,
+            "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false}})
+    }
+    fn hook(session: &str) -> Value {
+        json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000002","session_id":session,"hook":"experimental.chat.messages.transform","payload":{"message_ids":["msg_fake"],"message_count":1}})
+    }
+    #[tokio::test]
+    async fn wrong_bridge_credential_is_rejected() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let launch = bridge.launch().unwrap();
+        let reply = post(
+            &bridge.url,
+            "wrong-token",
+            "/bridge/v1/admit",
+            admit("ses_one"),
+        )
+        .await;
+        assert_eq!(
+            reply.0,
+            StatusCode::UNAUTHORIZED,
+            "wrong credential accepted"
+        );
+        assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/admit",
+                admit("ses_one")
+            )
+            .await
+            .1["decision"],
+            "allow"
+        );
+    }
+    #[tokio::test]
+    async fn another_session_cannot_use_bound_bridge_credential() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let launch = bridge.launch().unwrap();
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/admit",
+                admit("ses_one")
+            )
+            .await
+            .1["decision"],
+            "allow"
+        );
+        for (path, body) in [
+            ("/bridge/v1/admit", admit("ses_other")),
+            ("/bridge/v1/hook", hook("ses_other")),
+            (
+                "/bridge/v1/observe",
+                json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"ses_other","hook":"event","sequence":1,"payload":{}}),
+            ),
+        ] {
+            assert_eq!(
+                post(&bridge.url, &launch.token, path, body).await.0,
+                StatusCode::UNAUTHORIZED,
+                "another session accepted"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn session_admission_is_recorded_before_allow() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let launch = bridge.launch().unwrap();
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/hook",
+                hook("ses_one")
+            )
+            .await
+            .1["decision"],
+            "deny"
+        );
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/admit",
+                admit("ses_one")
+            )
+            .await
+            .1["decision"],
+            "allow"
+        );
+        assert!(
+            launch.admitted(&NativeSessionId("ses_one".into())),
+            "allow did not record admission"
+        );
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/hook",
+                hook("ses_one")
+            )
+            .await
+            .1["decision"],
+            "allow"
+        );
+        bridge.revoke(&launch);
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/hook",
+                hook("ses_one")
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    #[tokio::test]
+    async fn unsupported_bridge_shapes_and_loss_are_visible() {
+        let health = Arc::new(Health::default());
+        let bridge = Bridge::start(health.clone()).unwrap();
+        let launch = bridge.launch().unwrap();
+        for field in ["plugin_version", "opencode_version", "capabilities"] {
+            let mut body = admit("ses_one");
+            body[field] = json!("unsupported");
+            assert_eq!(
+                post(&bridge.url, &launch.token, "/bridge/v1/admit", body)
+                    .await
+                    .1["decision"],
+                "deny"
+            );
+            assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
+        }
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/admit",
+                admit("ses_one")
+            )
+            .await
+            .1["decision"],
+            "allow"
+        );
+        let mut bad = hook("ses_one");
+        bad["payload"]["message_count"] = json!(2);
+        assert_eq!(
+            post(&bridge.url, &launch.token, "/bridge/v1/hook", bad)
+                .await
+                .1["decision"],
+            "deny"
+        );
+        let observe = json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"ses_one","hook":"chat.message","payload":{},"sequence":3,"loss":{"overflow":1,"failed":2}});
+        assert_eq!(
+            post(&bridge.url, &launch.token, "/bridge/v1/observe", observe)
+                .await
+                .1["accepted"],
+            true
+        );
+        let (_, _, metrics) = health.report();
+        assert_eq!(metrics["components"]["observation_quality"]["ready"], false);
+        assert_eq!(metrics["observations"], 1);
+    }
+}

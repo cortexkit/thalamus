@@ -1099,9 +1099,14 @@ name = "thalamus-harness-module"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1110,6 +1115,7 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "thalamus-harness",
+ "thalamus-harness-opencode",
  "tokio",
 ]
 

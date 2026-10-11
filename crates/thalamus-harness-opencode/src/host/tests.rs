@@ -502,7 +502,7 @@ async fn initial_identity_read_failure_kills_and_reaps_child() {
             tx.send(actual).unwrap();
             Err(io::Error::other("injected initial identity read failure").into())
         });
-        prepare_spawn_inner(config, Some(reader))
+        prepare_spawn_inner(config, None, Some(reader))
     });
     let identity = rx.await.unwrap();
     let emergency = EmergencySignal(identity.clone());

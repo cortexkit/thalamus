@@ -11,6 +11,13 @@ impl Runner {
         if host.harness != HarnessIdentity::Opencode {
             return Err(RunnerError::NotAdmitted);
         }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !self.inner.options.admission.admitted(&native_id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RunnerError::NotAdmitted);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let id = SessionId(format!(
             "opencode:{:x}",
             Sha256::digest(format!("{}\0{}", host.id.0, native_id.0).as_bytes())
@@ -20,7 +27,13 @@ impl Runner {
             host: host.clone(),
             native_id,
         };
-        let existing = self.inner.sessions.lock().unwrap().get(&handle.id).cloned();
+        let existing = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&handle.id)
+            .cloned();
         if let Some(existing) = existing {
             let mut state = existing.lock().await;
             if state.checkpoint.handle != handle || state.checkpoint.status == SessionStatus::Closed
@@ -34,7 +47,7 @@ impl Runner {
             .inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .adapter_checkpoint::<Checkpoint>(CHECKPOINT_KEY, &handle.id)?;
         let checkpoint = if let Some(mut saved) = saved {
             if saved.handle != handle || saved.status == SessionStatus::Closed {
@@ -86,7 +99,7 @@ impl Runner {
         self.inner
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(handle.id.clone(), session.clone());
         let mut state = session.lock().await;
         self.save(&state)?;
@@ -121,7 +134,7 @@ impl Runner {
                     .inner
                     .ledger
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .session_receipts(&handle.id);
                 let Ok(pending) = pending else {
                     continue;
@@ -176,7 +189,7 @@ impl Adapter for Runner {
                 "POST",
                 "/session",
                 Some(json!({"title": "Managed conversation"})),
-                self.inner.options.http_timeout,
+                self.inner.options.open_timeout,
             )
             .await
             .map_err(|_| OpenSessionError::TransportUnavailable)?
@@ -187,7 +200,10 @@ impl Adapter for Runner {
             .ok_or(OpenSessionError::TransportUnavailable)?;
         self.admit(host, NativeSessionId(id.into()))
             .await
-            .map_err(|_| OpenSessionError::TransportUnavailable)
+            .map_err(|error| match error {
+                RunnerError::NotAdmitted => OpenSessionError::NotAdmitted,
+                _ => OpenSessionError::TransportUnavailable,
+            })
     }
     async fn resume_session(
         &self,
@@ -338,7 +354,7 @@ impl Adapter for Runner {
             .inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .session_receipts(&session.id)
             .map_err(|_| CloseSessionError::TransportUnavailable)?;
         for receipt in receipts {

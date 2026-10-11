@@ -318,8 +318,16 @@ struct Fixture {
     handle: SessionHandle,
     store: Arc<cortexkit_store::SqliteStore>,
 }
+struct TestAdmission;
+impl Admission for TestAdmission {
+    fn admitted(&self, _: &NativeSessionId) -> bool {
+        true
+    }
+}
 fn options() -> RunnerOptions {
     RunnerOptions {
+        admission: Arc::new(TestAdmission),
+        open_timeout: Duration::from_millis(100),
         http_timeout: Duration::from_millis(100),
         currentness_timeout: Duration::from_millis(30),
         maintenance_interval: None,
@@ -1538,4 +1546,71 @@ async fn held_queue_has_no_host_ids_and_first_handoff_ids_survive_retry_and_resu
     assert_eq!(receipt.state, ReceiptState::OutcomeUnknown);
     assert_eq!(receipt.host_metadata, Some(ids));
     assert_eq!(f.writes(), 2);
+}
+
+struct SwitchAdmission(std::sync::atomic::AtomicBool);
+impl Admission for SwitchAdmission {
+    fn admitted(&self, _: &NativeSessionId) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+#[tokio::test]
+async fn outer_fence_refuses_handoff_after_plugin_admission_is_revoked() {
+    let fixture = Fixture::new().await;
+    let admission = Arc::new(SwitchAdmission(std::sync::atomic::AtomicBool::new(true)));
+    let runner = Runner::new(
+        fixture.mock.endpoint.clone(),
+        fixture.ledger.clone(),
+        fixture.recheck.clone(),
+        fixture.clock.clone(),
+        facts(),
+        RunnerOptions {
+            admission: admission.clone(),
+            ..options()
+        },
+    )
+    .unwrap();
+    let handle = runner
+        .resume_session(&fixture.handle.host, &fixture.handle.native_id)
+        .await
+        .unwrap();
+    admission.0.store(false, Ordering::SeqCst);
+    let result = runner
+        .submit(
+            &handle,
+            fixture.request("outer-fence", DeliveryClass::Steer, DeliveryOrigin::Person),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RunnerError::NotAdmitted)),
+        "outer fence allowed prompt handoff"
+    );
+    assert!(
+        fixture.mock.state.lock().unwrap().writes.is_empty(),
+        "unadmitted prompt reached host"
+    );
+}
+#[tokio::test]
+async fn runner_cannot_admit_a_session_without_recorded_plugin_admission() {
+    let fixture = Fixture::new().await;
+    let runner = Runner::new(
+        fixture.mock.endpoint.clone(),
+        fixture.ledger.clone(),
+        fixture.recheck.clone(),
+        fixture.clock.clone(),
+        facts(),
+        RunnerOptions {
+            admission: Arc::new(Unadmitted),
+            ..options()
+        },
+    )
+    .unwrap();
+    let result = runner
+        .resume_session(&fixture.handle.host, &fixture.handle.native_id)
+        .await;
+    assert!(
+        matches!(result, Err(ResumeSessionError::NotAdmitted)),
+        "session admitted without plugin admission"
+    );
+    assert!(fixture.mock.state.lock().unwrap().writes.is_empty());
 }

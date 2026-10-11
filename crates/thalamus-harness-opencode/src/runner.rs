@@ -46,8 +46,21 @@ pub trait Currentness: Send + Sync {
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
 }
+/// Reports whether the module recorded successful plugin admission for this native session.
+/// The runner checks it when opening the session and again immediately before sending text.
+pub trait Admission: Send + Sync {
+    fn admitted(&self, native_id: &NativeSessionId) -> bool;
+}
+struct Unadmitted;
+impl Admission for Unadmitted {
+    fn admitted(&self, _: &NativeSessionId) -> bool {
+        false
+    }
+}
 #[derive(Clone)]
 pub struct RunnerOptions {
+    pub admission: Arc<dyn Admission>,
+    pub open_timeout: Duration,
     pub http_timeout: Duration,
     pub currentness_timeout: Duration,
     pub stream_timeout: Duration,
@@ -57,6 +70,8 @@ pub struct RunnerOptions {
 impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
+            admission: Arc::new(Unadmitted),
+            open_timeout: Duration::from_secs(30),
             http_timeout: Duration::from_secs(5),
             currentness_timeout: Duration::from_secs(1),
             stream_timeout: Duration::from_secs(30),
@@ -155,6 +170,8 @@ impl Runner {
             }),
         })
     }
+    /// Recover only the shared registry/ledger mutexes so another session's panic is contained.
+    /// Durable receipts remain transactional in SQLite; per-session async locks do not poison.
     fn session(&self, handle: &SessionHandle) -> Result<Arc<AsyncMutex<Session>>, RunnerError> {
         if handle.host.harness != HarnessIdentity::Opencode {
             return Err(RunnerError::NotAdmitted);
@@ -162,17 +179,21 @@ impl Runner {
         self.inner
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&handle.id)
             .cloned()
             .ok_or(RunnerError::NotAdmitted)
     }
     fn save(&self, state: &Session) -> Result<(), RunnerError> {
-        self.inner.ledger.lock().unwrap().save_adapter_checkpoint(
-            CHECKPOINT_KEY,
-            &state.checkpoint.handle.id,
-            &state.checkpoint,
-        )?;
+        self.inner
+            .ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .save_adapter_checkpoint(
+                CHECKPOINT_KEY,
+                &state.checkpoint.handle.id,
+                &state.checkpoint,
+            )?;
         Ok(())
     }
     fn transition(&self, id: &DeliveryId, to: ReceiptState) -> Result<Receipt, RunnerError> {
@@ -180,14 +201,14 @@ impl Runner {
             .inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .transition(id, to, self.inner.clock.now())?)
     }
     fn record(&self, id: &DeliveryId) -> Result<Receipt, RunnerError> {
         self.inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .record(id)?
             .ok_or(RunnerError::InvalidResponse)
     }
@@ -334,7 +355,7 @@ impl Runner {
             .inner
             .ledger
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .accept(request, self.inner.clock.now())?;
         if matches!(
             admission.receipt.state,
@@ -394,7 +415,7 @@ impl Runner {
                 .inner
                 .ledger
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .bind_host_metadata(&receipt.request.delivery_id, metadata)?;
         }
         let ids = receipt
@@ -440,6 +461,14 @@ impl Runner {
         } else {
             "prompt_async"
         };
+        if !self
+            .inner
+            .options
+            .admission
+            .admitted(&state.checkpoint.handle.native_id)
+        {
+            return Err(RunnerError::NotAdmitted);
+        }
         // Mark HandedToHost before POST: recovery cannot know whether a crash happened
         // before transmission or after persistence, and must read history instead of resending.
         self.transition(&receipt.request.delivery_id, ReceiptState::HandedToHost)?;

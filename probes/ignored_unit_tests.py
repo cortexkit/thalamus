@@ -64,6 +64,7 @@ CORPUS_REPLAYS = {
 LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
     "thalamus-harness-opencode host::tests::real_opencode_private_host",
+    "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY

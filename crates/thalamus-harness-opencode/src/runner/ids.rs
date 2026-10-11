@@ -1,6 +1,9 @@
-//! Ordering has not yet been verified against a real private OpenCode host.
-//! A future live-host test must verify append order for messages sharing a creation timestamp;
-//! the loopback tests only reproduce the documented ordering rules.
+//! New delivery IDs must sort after messages already present at handoff, even when creation
+//! timestamps tie. Verified on real private OpenCode 1.18.35: the module's
+//! `real_opencode_bridge_delivery_and_tied_history_order` test reads host HTTP history and
+//! confirms a new notice follows all five existing messages with six equal timestamps.
+//! Only the disposable host database is changed to force ties; the runner clock is frozen
+//! at that timestamp before allocation so its observed-ID path also runs.
 //!
 //! IDs are `<prefix>_<12 hex digits><14 random base-62 characters>`. The hex digits
 //! encode the low six bytes of `Unix milliseconds * 4096 + counter`, as in OpenCode 1.18.35:
