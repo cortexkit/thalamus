@@ -1,0 +1,9 @@
+[package]
+name = "thalamus-harness-opencode"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "OpenCode adapter for the harness module: host process lifecycle and the v1 runner"
+
+[dependencies]
+thalamus-harness = { path = "../thalamus-harness" }
