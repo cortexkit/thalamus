@@ -25,9 +25,12 @@ import os
 import re
 import sys
 
+# A field declaration, not a struct literal that initializes one: `flag: AtomicBool,` is a
+# slot, `flag: AtomicBool::new(false),` in a constructor is the same slot again and would be
+# counted twice.
 SLOT = re.compile(
     r"^\s*(?:pub(?:\(crate\))?\s+)?(\w+)\s*:\s*"
-    r"(Mutex<Option<|RwLock<Option<|OnceCell<|OnceLock<|AtomicBool)"
+    r"(Mutex<Option<|RwLock<Option<|OnceCell<|OnceLock<|AtomicBool(?!\s*::))"
 )
 
 # Slots whose verdict latching is intended, with the reason it may never clear.
@@ -41,6 +44,14 @@ KNOWN_VERDICT_LATCHES = {
     "the passing verdict publishes the shared guidance provider",
     "attach_epoch_check": "unreachable is re-derived by one owned task until the first "
     "answered verdict; that verdict describes this attach, not continuous peer health",
+}
+
+
+# Slots that hold a live state rewritten on every transition, keyed by file and name
+# because the name alone ("control") says nothing about whether it latches.
+LIVE_STATES = {
+    ("crates/thalamus-harness-module/src/health.rs", "control"): "daemon connection "
+    "state: set true on connect and false on disconnect, never held after it changes",
 }
 
 
@@ -178,6 +189,8 @@ def classify(path, body, name):
     """Which of the three shapes this slot is."""
     if name in KNOWN_VERDICT_LATCHES:
         return "verdict", KNOWN_VERDICT_LATCHES[name]
+    if (path, name) in LIVE_STATES:
+        return "live", LIVE_STATES[(path, name)]
     if name.startswith("last_"):
         return "diagnostic", "most-recent semantics: the next occurrence replaces it"
     if name.endswith("_stats") or name in {"storage", "store_guard", "command_store"}:
@@ -196,10 +209,16 @@ CONTROL_SLOTS = [
     ("    reduce_stats: OnceCell<Arc<ReduceStats>>,", "reduce_stats", "publication"),
     ("    enabled: AtomicBool,", "enabled", "UNCLASSIFIED"),
 ]
+# The live-state rule must match the file and name together, not the name alone.
+CONTROL_LIVE = [
+    ("crates/thalamus-harness-module/src/health.rs", "control", "live"),
+    ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
+]
 CONTROL_NON_SLOTS = [
     "    name: String,",
     "    cache: Mutex<HashMap<String, u64>>,",
     "    // probe_ready: OnceLock<bool> was removed",
+    "            control: AtomicBool::new(false),",
 ]
 # A file mixing shipped and test-only code in the shapes this repo uses: a test-only
 # helper before shipped code, a test-only struct field, a test module holding raw
@@ -239,6 +258,10 @@ def control_failures():
         got, _ = classify("<control>", "", name)
         if got != kind:
             failures.append(f"{name} classified {got}, expected {kind}")
+    for path, name, kind in CONTROL_LIVE:
+        got, _ = classify(path, "", name)
+        if got != kind:
+            failures.append(f"{path}:{name} classified {got}, expected {kind}")
     for line in CONTROL_NON_SLOTS:
         if SLOT.match(line):
             failures.append(f"not a one-shot slot, but matched: {line.strip()}")
@@ -274,7 +297,7 @@ def main():
         print(f"  no sources under {args.root}")
         return 2
 
-    buckets = {"verdict": [], "diagnostic": [], "publication": [], "UNCLASSIFIED": []}
+    buckets = {"verdict": [], "diagnostic": [], "publication": [], "live": [], "UNCLASSIFIED": []}
     for path in files:
         body = shipped_source(path)
         for lineno, line in enumerate(body.splitlines(), 1):
@@ -288,7 +311,7 @@ def main():
     total = sum(len(v) for v in buckets.values())
     print(f"  {total} one-shot slot(s) in shipped code\n")
 
-    for kind in ("verdict", "UNCLASSIFIED", "diagnostic", "publication"):
+    for kind in ("verdict", "UNCLASSIFIED", "diagnostic", "publication", "live"):
         rows = buckets[kind]
         if not rows:
             continue
