@@ -131,10 +131,12 @@ class LiveBridge(unittest.TestCase):
             cwd=work, env=env, stdout=self.log, stderr=self.log, start_new_session=True)
         self.addCleanup(self.stop_host)
         deadline = time.monotonic() + 15
+        last_health = None
         while time.monotonic() < deadline:
             self.assertIsNone(self.process.poll(), "private OpenCode host exited during startup")
             try:
-                status, health = self.call("GET", "/global/health")
+                status, health = request(self.base, "GET", "/global/health", password=self.password, timeout=1)
+                last_health = (status, health)
                 if status == 200:
                     self.assertEqual(health["version"], version)
                     break
@@ -142,7 +144,9 @@ class LiveBridge(unittest.TestCase):
                 pass
             time.sleep(0.05)
         else:
-            self.fail("private host did not become healthy")
+            self.log.seek(0)
+            diagnostics = self.log.read()[-2000:].replace(self.token, "[redacted]").replace(self.password, "[redacted]")
+            self.fail("private host did not become healthy: last_health=" + str(last_health) + " " + diagnostics)
 
     @staticmethod
     def stop_server(server):

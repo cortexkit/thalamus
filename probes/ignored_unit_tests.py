@@ -65,6 +65,9 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
     "thalamus-harness-opencode host::tests::real_opencode_private_host",
     "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
+    # Built Magic Context export, OpenCode/MC/daemon binaries and schema-100 context.db fixture;
+    # every database is a scratch copy so the test cannot migrate a live shared store.
+    "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY

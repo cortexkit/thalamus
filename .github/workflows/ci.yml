@@ -140,6 +140,8 @@ jobs:
           node --version
           node opencode-plugin/thalamus/check.mjs
           node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs
+          python3 probes/mc_import_boundary.py
+          python3 -m unittest probes/test_mc_import_boundary.py
 
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and

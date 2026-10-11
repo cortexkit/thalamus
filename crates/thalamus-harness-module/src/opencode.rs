@@ -56,7 +56,7 @@ impl MagicContextConfig {
         };
         let launch = host::MagicContextLaunch {
             host_runner: path(&self.host_runner)?,
-            project_root: std::fs::canonicalize(path(&self.project_root)?)?,
+            project_root: path(&self.project_root)?,
             connection_file: path(&self.connection_file)?,
             storage_dir: path(&self.storage_dir)?,
             config_path: path(&self.config_path)?,

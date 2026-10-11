@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { loadPinnedAdapter, magicContextLane } from "./magic-context.mjs";
+import { loadPinnedAdapter, magicContextLane, mcFailureCode } from "./magic-context.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -22,7 +22,7 @@ function eventSession(event) {
     : props?.sessionID ?? props?.info?.sessionID ?? props?.part?.sessionID;
 }
 
-export function createBridge({ env = process.env, now = () => performance.now(), loadMagicContext = loadPinnedAdapter, report = (entry) => {
+export function createBridge({ env = process.env, openCodeClient, now = () => performance.now(), loadMagicContext = loadPinnedAdapter, report = (entry) => {
   process.stderr.write(JSON.stringify(entry) + "\n");
 } } = {}) {
   let settings;
@@ -68,16 +68,24 @@ export function createBridge({ env = process.env, now = () => performance.now(),
           if (binding?.enabled !== true || binding.session !== sessionID || binding.harness !== "opencode") throw failure("invalid_reply");
           let lane;
           let reason = null;
+          let versionMismatch;
           try {
-            lane = magicContextLane(await loadMagicContext(binding), { now });
-          } catch {
-            reason = "magic_context_adapter_unavailable";
+            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient }), { now });
+          } catch (error) {
+            if (error?.code === "store_version_mismatch" && Number.isSafeInteger(error.found) && error.found >= 0 && Number.isSafeInteger(error.expected) && error.expected >= 0) {
+              reason = "store_version_mismatch";
+              versionMismatch = { found: error.found, expected: error.expected };
+            } else reason = mcFailureCode(error, "magic_context_adapter_unavailable");
           }
-          const ready = await exchange(settings, "/bridge/v2/magic-context/ready", {
-            ...envelope(sessionID), ready: reason === null, last_failure: reason,
-          }, now() + DEADLINE_MS, now);
-          if (reason || ready.decision !== "allow") throw failure("magic_context_not_ready");
-          state.lane = lane;
+          try {
+            const ready = await exchange(settings, "/bridge/v2/magic-context/ready", {
+              ...envelope(sessionID), ready: reason === null, last_failure: reason, version_mismatch: versionMismatch,
+            }, now() + DEADLINE_MS, now);
+            if (reason || ready.decision !== "allow") throw failure(reason === "store_version_mismatch" ? reason : "magic_context_not_ready");
+            state.lane = lane;
+          } finally {
+            if (lane && state.lane !== lane) await lane.dispose();
+          }
         } else if (reply.decision !== "allow" || reply.magic_context !== null) {
           throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
         }
@@ -171,7 +179,13 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       const event = input?.event;
       const sessionID = eventSession(event);
       if (event?.type === "session.created") startAdmission(sessionID);
-      const after = event?.type === "session.deleted" ? () => sessions.delete(sessionID) : undefined;
+      const state = sessions.get(sessionID);
+      const after = event?.type === "session.deleted" ? () => {
+        sessions.delete(sessionID);
+        void Promise.resolve().then(() => state?.lane?.dispose()).catch(() => {
+          diagnostic("THALAMUS_MC_DISPOSE_FAILED", "session.deleted", undefined, "dispose_failed");
+        });
+      } : undefined;
       observe("event", sessionID, { event }, after);
     },
     "chat.message"(input, output) {
@@ -193,14 +207,31 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         if (!state.lane) return;
         try {
           const result = await state.lane.transform({ session: sessionID, messages: output.messages, kind: state.firstStep ? "bootstrap" : "ordinary" });
-          output.messages = result.view;
+          // OpenCode serializes the existing output.messages array, so replace its contents in place.
+          output.messages.splice(0, output.messages.length, ...result.view);
           state.firstStep = false;
-          observe("event", sessionID, { magic_context: { last_failure: result.lastFailure } });
+          report({ code: "THALAMUS_MC_STEP", kind: result.kind, last_failure: result.lastFailure });
+          observe("event", sessionID, { magic_context: { last_failure: result.lastFailure, kind: result.kind } });
         } catch (error) {
-          observe("event", sessionID, { magic_context: { last_failure: "magic_context_step_refused" } });
+          const kind = typeof error.kind === "string" && /^[a-z_]{1,32}$/.test(error.kind) ? error.kind : "unknown";
+          const lastFailure = error.lastFailure ?? mcFailureCode(error, "magic_context_step_refused");
+          report({ code: "THALAMUS_MC_STEP", kind, last_failure: lastFailure });
+          observe("event", sessionID, { magic_context: { last_failure: lastFailure, kind } });
           throw error;
         }
       });
+    },
+    async "experimental.session.compacting"(input) {
+      if (!env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER && !sessions.get(input?.sessionID)?.lane) return;
+      // Native summarization would replace history outside Magic Context's record.
+      // Refuse it while the selected provider owns the conversation.
+      try {
+        await admit(identity(input?.sessionID), now() + DEADLINE_MS);
+      } finally {
+        const error = failure("THALAMUS_MODEL_SEND_REFUSED");
+        error.retryable = true;
+        throw error;
+      }
     },
     "tool.execute.before"(input, output) {
       return gate("tool.execute.before", "THALAMUS_TOOL_REFUSED", () => {

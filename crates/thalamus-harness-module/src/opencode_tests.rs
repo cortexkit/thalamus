@@ -893,6 +893,10 @@ async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
 fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
     let config = MagicContextConfig::default();
     assert!(!config.enabled);
+    assert!(serde_json::from_value::<MagicContextConfig>(
+        json!({"enabled":true,"allowMigration":true})
+    )
+    .is_err());
     assert!(config.launch().unwrap().is_none());
     let enabled = MagicContextConfig {
         enabled: true,
@@ -912,4 +916,35 @@ fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
         .unwrap_err()
         .to_string()
         .contains("absolute"));
+}
+
+#[test]
+#[ignore = "requires real OpenCode, the pinned MC dist, a local MC/daemon binary and a throwaway v100 fixture"]
+fn real_opencode_magic_context_lane() {
+    for variable in [
+        "THALAMUS_OPENCODE_BIN",
+        "THALAMUS_MC_HOST_RUNNER",
+        "THALAMUS_MC_BIN",
+        "THALAMUS_MC_CONTEXT_FIXTURE",
+        "THALAMUS_SUBC_BIN",
+    ] {
+        assert!(
+            std::env::var_os(variable).is_some(),
+            "set {variable} for the local-only MC proof"
+        );
+    }
+    let output = Command::new("python3")
+        .arg(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../opencode-plugin/thalamus/test/magic-context-live.py"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&output.stdout));
 }

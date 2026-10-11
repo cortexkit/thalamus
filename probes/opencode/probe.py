@@ -32,7 +32,7 @@ def free_port():
 DEFAULT_PASSWORD = None
 
 
-def request(base, method, path, body=None, password=None) -> Tuple[int, Any]:
+def request(base, method, path, body=None, password=None, timeout=20) -> Tuple[int, Any]:
     if password is None:
         password = DEFAULT_PASSWORD
     headers = {"Content-Type": "application/json"}
@@ -42,7 +42,7 @@ def request(base, method, path, body=None, password=None) -> Tuple[int, Any]:
     req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
                                  headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             raw = response.read().decode()
             try:
                 value = json.loads(raw)

@@ -1030,8 +1030,8 @@ expect_message = "session admitted without plugin admission"
 id = "opencode-mc-refused-fallback-fences-send"
 guards = "A Magic Context refusal cannot authorize sending its attached diagnostic view"
 file = "opencode-plugin/thalamus/magic-context.mjs"
-old = '''if (fallback?.admissible !== true) throw failure("magic_context_fallback_refused");'''
-new = '''if (false) throw failure("magic_context_fallback_refused"); // NON-VACUITY BREAK'''
+old = '''if (fallback?.admissible !== true) {'''
+new = '''if (false) { // NON-VACUITY BREAK'''
 test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
@@ -1068,3 +1068,72 @@ target = "--lib"
 select = "expected"
 expect_red = ["host::tests::magic_context_launch_is_explicit_and_strips_supervised_identity"]
 expect_message = "private OpenCode inherited supervised SUBC identity"
+
+[[control]]
+id = "opencode-mc-commit-acknowledgement-before-send"
+guards = "The provider send waits for Magic Context's committed run result, not a started asynchronous pass"
+file = "opencode-plugin/thalamus/magic-context.mjs"
+old = '''const result = await within(Promise.resolve().then(() => adapter.run({ sessionId: input.session, messages: input.messages, kind: "model" })), now() + budget, now);'''
+new = '''const result = { messages: input.messages, kind: "ordinary" }; void within(Promise.resolve().then(() => adapter.run({ sessionId: input.session, messages: input.messages, kind: "model" })), now() + budget, now); // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC commit acknowledgement fences the provider send"]
+expect_message = "provider send escaped before MC's commit acknowledgement"
+
+[[control]]
+id = "opencode-mc-replay-is-owner-view"
+guards = "Every later step publishes Magic Context's frozen replay instead of the host's raw wire-only history"
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''output.messages.splice(0, output.messages.length, ...result.view);'''
+new = '''output.messages.splice(0, output.messages.length, ...(state.firstStep ? result.view : output.messages)); // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["bridge publishes MC's frozen replay unchanged on later steps"]
+expect_message = "bridge changed MC's frozen replay"
+
+[[control]]
+id = "opencode-mc-production-never-allows-migration"
+guards = "Production construction cannot opt into migrating a shared Magic Context store used by older hosts"
+file = "opencode-plugin/thalamus/magic-context.mjs"
+old = '''    configPath: binding.config_path,
+  });'''
+new = '''    configPath: binding.config_path,
+    allowMigration: true, // NON-VACUITY BREAK
+  });'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["public constructor gets explicit roots and client but never migration permission"]
+expect_message = "allowMigration"
+
+[[control]]
+id = "opencode-mc-view-keeps-host-array-reference"
+guards = "Inserted MC heads reach OpenCode's retained messages array rather than a discarded hook wrapper replacement"
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''output.messages.splice(0, output.messages.length, ...result.view);'''
+new = '''output.messages = result.view; // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC inserted heads remain in OpenCode's original messages array"]
+expect_message = "MC view replaced OpenCode's retained array reference"
+
+[[control]]
+id = "opencode-mc-private-import-boundary"
+guards = "MC fixture helper imports cannot enter the production plugin"
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''import { randomUUID } from "node:crypto";'''
+new = '''import { randomUUID } from "node:crypto";
+import { resolveProjectIdentity } from "/pin/magic-context/packages/plugin/src/private.ts"; // NON-VACUITY BREAK'''
+test_file = "probes/test_mc_import_boundary.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_mc_import_boundary.PublicMCImportBoundary.test_production_uses_only_the_public_mc_export"]
+expect_message = "production imported a private MC dependency"

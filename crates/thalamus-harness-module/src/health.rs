@@ -20,6 +20,8 @@ struct Readiness {
     magic_context_config_wired: bool,
     magic_context_ready: bool,
     magic_context_last_failure: Option<String>,
+    magic_context_versions: Option<(u64, u64)>,
+    magic_context_kind: Option<String>,
 }
 
 pub struct Health {
@@ -47,12 +49,20 @@ impl Default for Health {
                 magic_context_config_wired: false,
                 magic_context_ready: false,
                 magic_context_last_failure: None,
+                magic_context_versions: None,
+                magic_context_kind: None,
             }),
         }
     }
 }
 
 impl Health {
+    pub fn magic_context_kind(&self, kind: &str) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .magic_context_kind = Some(kind.into());
+    }
     pub fn magic_context_ready(&self, ready: bool) {
         self.readiness
             .write()
@@ -75,10 +85,15 @@ impl Health {
         }
     }
     pub fn magic_context_failure(&self, code: &str) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .magic_context_last_failure = Some(code.into());
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        r.magic_context_last_failure = Some(code.into());
+        r.magic_context_versions = None;
+    }
+    pub fn magic_context_store_mismatch(&self, found: u64, expected: u64) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        r.magic_context_ready = false;
+        r.magic_context_last_failure = Some("store_version_mismatch".into());
+        r.magic_context_versions = Some((found, expected));
     }
     pub fn connected(&self, connected: bool) {
         self.control.store(connected, Ordering::Relaxed);
@@ -148,7 +163,13 @@ impl Health {
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
         let mc_failure = (r.magic_context_configured && !r.magic_context_ready)
-            .then(|| r.magic_context_last_failure.clone())
+            .then(|| {
+                if r.magic_context_last_failure.as_deref() == Some("store_version_mismatch") {
+                    Some("Magic Context not ready (store version mismatch)".to_string())
+                } else {
+                    r.magic_context_last_failure.clone()
+                }
+            })
             .flatten();
         let detail = [
             &r.store,
@@ -157,9 +178,9 @@ impl Health {
             &control,
             &r.outbox,
             &r.host,
+            &mc_failure,
             &r.bridge,
             &r.observation,
-            &mc_failure,
         ]
         .into_iter()
         .find_map(|e| e.clone());
@@ -176,7 +197,7 @@ impl Health {
             "control":component(&control),"receipt_outbox":component(&r.outbox),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
-            "magic_context":{"configured":r.magic_context_configured,"ready":r.magic_context_configured && r.magic_context_ready,"config_path_wired":r.magic_context_config_wired,"last_failure":r.magic_context_last_failure}
+            "magic_context":{"configured":r.magic_context_configured,"ready":r.magic_context_configured && r.magic_context_ready,"config_path_wired":r.magic_context_config_wired,"reason":mc_failure,"last_failure":r.magic_context_last_failure,"last_kind":r.magic_context_kind,"version_mismatch":r.magic_context_versions.map(|(found, expected)| json!({"found":found,"expected":expected}))}
         },"observations":self.observed.load(Ordering::Relaxed)});
         (status, detail, metrics)
     }

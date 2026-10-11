@@ -182,6 +182,15 @@ fn valid_id(value: &Value) -> bool {
         .as_str()
         .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
 }
+fn valid_mc_code(value: &Value) -> bool {
+    value.as_str().is_some_and(|code| {
+        !code.is_empty()
+            && code.len() <= 96
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
 fn uuid(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == 36
@@ -306,13 +315,27 @@ fn handle(
                 state.health.magic_context_ready(true);
                 reply["decision"] = json!("allow");
             } else if value["ready"] == false
-                && value["last_failure"] == "magic_context_adapter_unavailable"
+                && valid_mc_code(&value["last_failure"])
+                && value["last_failure"] != "store_version_mismatch"
             {
                 launch.recorded = false;
                 state.health.magic_context_ready(false);
                 state
                     .health
-                    .magic_context_failure("magic_context_adapter_unavailable");
+                    .magic_context_failure(value["last_failure"].as_str().expect("checked code"));
+                reply["decision"] = json!("deny");
+            } else if value["ready"] == false && value["last_failure"] == "store_version_mismatch" {
+                let (Some(found), Some(expected)) = (
+                    value["version_mismatch"]["found"].as_u64(),
+                    value["version_mismatch"]["expected"].as_u64(),
+                ) else {
+                    return invalid();
+                };
+                if found == expected {
+                    return invalid();
+                }
+                launch.recorded = false;
+                state.health.magic_context_store_mismatch(found, expected);
                 reply["decision"] = json!("deny");
             } else {
                 return invalid();
@@ -362,9 +385,19 @@ fn handle(
                 if value["hook"] == "event" {
                     if launch.magic_context.is_some() {
                         let failure = &value["payload"]["magic_context"]["last_failure"];
-                        if failure == "magic_context_step_failed"
-                            || failure == "magic_context_step_refused"
+                        if let Some(kind) = value["payload"]["magic_context"]["kind"]
+                            .as_str()
+                            .filter(|kind| {
+                                !kind.is_empty()
+                                    && kind.len() <= 32
+                                    && kind
+                                        .bytes()
+                                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                            })
                         {
+                            state.health.magic_context_kind(kind);
+                        }
+                        if valid_mc_code(failure) {
                             state.health.magic_context_ready(false);
                             state
                                 .health
@@ -684,6 +717,60 @@ mod tests {
         assert!(
             !launch.admitted(&NativeSessionId("ses_one".into())),
             "MC preparation admitted an unready adapter"
+        );
+    }
+    #[tokio::test]
+    async fn magic_context_schema_refusal_is_visible_without_admission() {
+        let health = Arc::new(Health::default());
+        health.storage(None);
+        health.connected(true);
+        health.magic_context_configured(true, true);
+        let bridge = Bridge::start(health.clone()).unwrap();
+        let launch = bridge
+            .launch_with_magic_context(Some(MagicContextLaunch {
+                host_runner: "/scratch/host-runner.js".into(),
+                project_root: "/scratch/project".into(),
+                connection_file: "/scratch/subc.json".into(),
+                storage_dir: "/scratch/store".into(),
+                config_path: "/scratch/mc.jsonc".into(),
+            }))
+            .unwrap();
+        post(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/admit",
+            admit("ses_one"),
+        )
+        .await;
+        let mismatch = json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000004","session_id":"ses_one","ready":false,"last_failure":"store_version_mismatch","version_mismatch":{"found":95,"expected":100}});
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v2/magic-context/ready",
+                mismatch
+            )
+            .await
+            .1["decision"],
+            "deny"
+        );
+        assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
+        let (status, reason, metrics) = health.report();
+        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        assert_eq!(
+            reason.as_deref(),
+            Some("Magic Context not ready (store version mismatch)")
+        );
+        let component = &metrics["components"]["magic_context"];
+        assert_eq!(component["ready"], false);
+        assert_eq!(component["last_failure"], "store_version_mismatch");
+        assert_eq!(
+            component["version_mismatch"],
+            json!({"found":95,"expected":100})
+        );
+        assert_eq!(
+            component["reason"],
+            "Magic Context not ready (store version mismatch)"
         );
     }
     #[tokio::test]
