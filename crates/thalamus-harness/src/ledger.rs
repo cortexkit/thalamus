@@ -7,10 +7,13 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
-pub const MIGRATION_VERSION: u32 = 1;
+pub const MIGRATION_VERSION: u32 = 2;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("schema.sql"),
+}, Migration {
+    version: 2,
+    statements: "CREATE TABLE harness_callback_refusal (sequence INTEGER PRIMARY KEY REFERENCES harness_outbox(sequence), code TEXT NOT NULL, refused_at INTEGER NOT NULL);",
 }];
 
 /// Milliseconds in the caller's clock domain. The ledger never reads wall time.
@@ -115,6 +118,12 @@ pub struct Callback {
     /// True when this callback reports host-history evidence correcting a previous
     /// `outcome_unknown` receipt. The outbox retains that earlier receipt before this one.
     pub resolution: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallbackRefusal {
+    pub sequence: i64,
+    pub code: String,
+    pub refused_at: Timestamp,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailAnchor {
@@ -396,6 +405,29 @@ impl Ledger {
                 return Err(LedgerRefusal::CallbackNotFound.into());
             }
             Ok(())
+        })
+    }
+
+    /// A terminal receiver refusal is retained separately from acknowledgement, so restart
+    /// cannot turn a protocol conflict into an endless delivery loop or a claimed success.
+    pub fn stop_callback(&mut self, callback: &Callback, code: &str, now: Timestamp) -> Result<()> {
+        self.fenced(|tx| {
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_outbox WHERE sequence = ?1 AND recipient = ?2 AND acknowledged = 0)", params![callback.sequence, serde_json::to_string(&callback.recipient)?], |r| r.get(0))?;
+            if !exists {
+                return Err(LedgerRefusal::CallbackNotFound.into());
+            }
+            tx.execute("INSERT OR IGNORE INTO harness_callback_refusal VALUES (?1, ?2, ?3)", params![callback.sequence, code, now.0])?;
+            Ok(())
+        })
+    }
+
+    pub fn callback_refusals(&self) -> Result<Vec<CallbackRefusal>> {
+        self.read(|connection| {
+            let mut statement = connection.prepare("SELECT r.sequence, r.code, r.refused_at FROM harness_callback_refusal r JOIN harness_outbox o USING (sequence) WHERE o.acknowledged = 0 ORDER BY r.sequence")?;
+            let rows = statement.query_map([], |row| Ok(CallbackRefusal {
+                sequence: row.get(0)?, code: row.get(1)?, refused_at: Timestamp(row.get(2)?),
+            }))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
         })
     }
 }

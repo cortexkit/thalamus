@@ -1,0 +1,23 @@
+#![forbid(unsafe_code)]
+
+pub mod cli;
+pub mod core_client;
+pub mod health;
+pub mod management;
+pub mod wire;
+
+pub const MODULE_ID: &str = "thalamus-harness";
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub fn now() -> thalamus_harness::ledger::Timestamp {
+    thalamus_harness::ledger::Timestamp(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as u64,
+    )
+}
+
+#[cfg(test)]
+mod tests;

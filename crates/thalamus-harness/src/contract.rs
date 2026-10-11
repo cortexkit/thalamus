@@ -304,7 +304,8 @@ errors!(DeliverError {
     NotAdmitted,
     DeliveryIdReuse,
     TransportUnavailable,
-    OutcomeUnknown
+    OutcomeUnknown,
+    NoAdapter
 });
 errors!(NotifyUiError {
     UiNoticeUnsupported,

@@ -28,6 +28,13 @@ CARGO_BINARY_CALLERS = {
 CARGO_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus"\)\);?\s*'
 )
+HARNESS_BINARY_CALLERS = {
+    Path("crates/thalamus-harness-module/tests/cli.rs"),
+    Path("crates/thalamus-harness-module/tests/real_daemon_e2e.rs"),
+}
+HARNESS_BINARY_STAGING = re.compile(
+    r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'
+)
 FORBIDDEN_PATTERNS = (
     re.compile(r"CARGO_BIN_EXE_ck-"),
     re.compile(r"target/(?:debug|release)/ck-"),
@@ -50,6 +57,8 @@ def scan_tree(root: Path) -> tuple[int, list[tuple[Path, int, str]]]:
         for line_number, line in enumerate(path.read_text().splitlines(), start=1):
             cargo_path_is_staged = (
                 relative in CARGO_BINARY_CALLERS and CARGO_BINARY_STAGING.fullmatch(line)
+            ) or (
+                relative in HARNESS_BINARY_CALLERS and HARNESS_BINARY_STAGING.fullmatch(line)
             )
             if any(pattern.search(line) for pattern in FORBIDDEN_PATTERNS) and not cargo_path_is_staged:
                 violations.append((path, line_number, line.strip()))
@@ -80,14 +89,22 @@ def planted_controls_are_refused() -> bool:
             'let unwrapped = env!("CARGO_BIN_EXE_ck-thalamus");\n'
         )
 
+        harness = root / "crates/thalamus-harness-module/tests/cli.rs"
+        harness.parent.mkdir(parents=True)
+        harness.write_text(
+            'let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));\n'
+            'let unwrapped = env!("CARGO_BIN_EXE_ck-thalamus-harness");\n'
+        )
+
         checked, violations = scan_tree(root)
         names = {path.relative_to(root).as_posix() for path, _, _ in violations}
         expected = {
             "crates/sample/tests/direct.rs",
             "crates/sample/src/written_path.rs",
             "crates/thalamus-module/tests/version.rs",
+            "crates/thalamus-harness-module/tests/cli.rs",
         }
-        return checked == 3 and names == expected and len(violations) == 3
+        return checked == 4 and names == expected and len(violations) == 4
 
 
 def main() -> int:

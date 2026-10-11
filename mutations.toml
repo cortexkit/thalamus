@@ -728,3 +728,55 @@ package = "thalamus-harness"
 target = "--lib"
 expect_red = ["ledger::tests::provider_targets_require_the_exact_durable_provider_session_scope"]
 expect_message = "unwrap_err"
+
+[[control]]
+id = "harness-module-unknown-flag-before-io"
+guards = "An unknown flag is refused before nonce, connection-file or daemon I/O, even beside an offline probe"
+file = "crates/thalamus-harness-module/src/cli.rs"
+old = '''_ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),'''
+new = '_ => break, // NON-VACUITY BREAK: stop parsing at the unknown flag'
+test_file = "crates/thalamus-harness-module/tests/cli.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test cli"
+expect_red = ["unknown_flag_is_refused_before_any_io"]
+expect_message = "unknown flag opened a daemon socket before refusal"
+
+[[control]]
+id = "harness-module-schema-ahead"
+guards = "A harness ledger at schema v3 cannot be admitted by the v2 binary"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "if outcome.store_ahead() {"
+new = "if false && outcome.store_ahead() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["tests::schema_ahead_is_refused_without_opening_ledger"]
+expect_message = "schema-ahead store was admitted"
+
+[[control]]
+id = "harness-module-daemon-eof"
+guards = "Daemon EOF ends the harness control loop successfully rather than creating a restart error"
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "None => return Ok(()),"
+new = 'None => return Err("NON-VACUITY BREAK: daemon EOF is an error".into()),'
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["tests::exits_successfully_on_daemon_eof"]
+expect_message = "daemon EOF must be a successful exit"
+
+[[control]]
+id = "harness-module-refused-callback-unacknowledged"
+guards = "A terminal core refusal is durably stopped but never acknowledged as delivered"
+file = "crates/thalamus-harness-module/src/core_client.rs"
+old = ".stop_callback(&callback, &code, crate::now())?;"
+new = ".acknowledge(callback.sequence, &callback.recipient)?; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["tests::refused_callback_is_left_unacknowledged_across_restart"]
+expect_message = "refused callback must remain unacknowledged"

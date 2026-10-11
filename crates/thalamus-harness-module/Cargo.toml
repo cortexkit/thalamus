@@ -1,0 +1,28 @@
+[package]
+name = "thalamus-harness-module"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Independent supervised harness control and durable callback process"
+
+[[bin]]
+name = "ck-thalamus-harness"
+path = "src/main.rs"
+
+[dependencies]
+thalamus-harness = { path = "../thalamus-harness" }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
+subc-client-rs = { workspace = true }
+subc-os = { workspace = true }
+cortexkit-store = { workspace = true }
+cortexkit-store-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+cortexkit-test-support = "0.1.0"
+rusqlite = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

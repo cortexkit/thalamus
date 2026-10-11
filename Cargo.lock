@@ -1089,6 +1089,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-harness-module"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortexkit-store",
+ "cortexkit-store-types",
+ "cortexkit-test-support",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "subc-client-rs",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "thalamus-harness",
+ "tokio",
+]
+
+[[package]]
 name = "thalamus-harness-opencode"
 version = "0.1.0"
 dependencies = [
