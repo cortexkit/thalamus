@@ -119,12 +119,12 @@ async function within(promise, deadline) {
 // Match opencode-plugin/thalamus/transport.mjs's fetch, streamed body collection,
 // JSON decode and abort lifecycle. Raise its 1 MiB ceiling to include the gateway's
 // 1.9 MiB maximum stand-in and the requested 3 MiB cap case.
-export async function httpExchange(origin, text, requestID, deadline) {
+export async function httpExchange(origin, text, requestID, deadline, route = "/transform") {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, deadline - performance.now()));
   try {
     return await within((async () => {
-      const response = await fetch(`${origin}/transform`, {
+      const response = await fetch(`${origin}${route}`, {
         method: "POST", redirect: "error", signal: controller.signal,
         headers: {
           Authorization: "Bearer synthetic-benchmark",

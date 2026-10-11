@@ -5,8 +5,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { makePayload, percentile, SIZES } from "./payload.mjs";
+import { makePayload, SIZES } from "./payload.mjs";
 import { CAP, DirectClient, httpExchange } from "./transport.mjs";
+import { measurePair, validateCounts } from "./measurement.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -18,9 +19,14 @@ const smoke = args.includes("--smoke");
 const runs = smoke ? 2 : Number(option("runs", 400));
 const warmup = smoke ? 1 : Number(option("warmup", 50));
 const cpuRuns = smoke ? 2 : Number(option("cpu-runs", 200));
-if (![runs, warmup, cpuRuns].every(Number.isSafeInteger) || warmup < 1 || (!smoke && (runs < 200 || cpuRuns < 200))) {
-  throw new Error("Use at least 200 measured runs, 200 CPU runs, and one warm-up per path");
-}
+validateCounts({ runs, warmup, cpuRuns, smoke });
+
+const httpRoutes = { http_echo: "/echo", relay: "/transform", chained: "/chain" };
+const comparisons = [
+  { name: "mixed_transport", baseline: "direct", candidate: "relay" },
+  { name: "http_echo_to_relay", baseline: "http_echo", candidate: "relay" },
+  { name: "relay_to_chained", baseline: "relay", candidate: "chained" },
+];
 
 function version(command, args) {
   return execFileSync(command, args, { encoding: "utf8" }).trim();
@@ -61,7 +67,7 @@ async function trial(mode, payload, direct, origin) {
   const deadline = start + 15_000;
   const response = mode === "direct"
     ? await direct.exchange(text, payload.request_id, deadline)
-    : await httpExchange(origin, text, payload.request_id, deadline);
+    : await httpExchange(origin, text, payload.request_id, deadline, httpRoutes[mode]);
   const milliseconds = performance.now() - start;
   // Identity verification is outside the latency clock, and does not stringify the reply.
   assert.equal(response.text, text, "Echo did not preserve every byte");
@@ -82,10 +88,6 @@ async function cpuBatch(mode, payload, direct, origin) {
     rust_user_us_per_request: (after.user_us - before.user_us) / cpuRuns,
     rust_system_us_per_request: (after.system_us - before.system_us) / cpuRuns,
   };
-}
-
-function summarize(values) {
-  return { p50_ms: percentile(values, 0.5), p99_ms: percentile(values, 0.99) };
 }
 
 // macOS has a short AF_UNIX path limit; /tmp avoids its longer per-user temp path.
@@ -111,52 +113,61 @@ try {
     const payload = makePayload(size.bytes);
     assert.equal(Buffer.byteLength(JSON.stringify(payload)), size.bytes);
     const loadavgBefore = os.loadavg();
-    for (let index = 0; index < warmup; index++) {
-      await trial("direct", payload, direct, server.ready.origin);
-      await trial("relay", payload, direct, server.ready.origin);
-    }
-    const samples = { direct_ms: [], relay_ms: [], added_ms: [] };
-    for (let index = 0; index < runs; index++) {
-      const order = index % 2 === 0 ? ["direct", "relay"] : ["relay", "direct"];
-      const pair = {};
-      for (const mode of order) pair[mode] = await trial(mode, payload, direct, server.ready.origin);
-      samples.direct_ms.push(pair.direct);
-      samples.relay_ms.push(pair.relay);
-      samples.added_ms.push(pair.relay - pair.direct);
+    const paired = {};
+    for (const { name, baseline, candidate } of comparisons) {
+      const before = os.loadavg();
+      paired[name] = {
+        ...await measurePair({ baseline, candidate, runs, warmup,
+          trial: (arm) => trial(arm, payload, direct, server.ready.origin) }),
+        loadavg_before: before, loadavg_after: os.loadavg(),
+      };
+      const result = paired[name];
+      console.log(`${size.label} ${name}: ${baseline} ${result.baseline.p50_ms.toFixed(3)}/${result.baseline.p99_ms.toFixed(3)} ms, ${candidate} ${result.candidate.p50_ms.toFixed(3)}/${result.candidate.p99_ms.toFixed(3)} ms, paired added ${result.paired_added.p50_ms.toFixed(3)}/${result.paired_added.p99_ms.toFixed(3)} ms (p50/p99)`);
     }
     const cpu = {};
-    const cpuOrder = sizeIndex % 2 === 0 ? ["direct", "relay"] : ["relay", "direct"];
+    const arms = ["direct", "relay", "http_echo", "chained"];
+    const cpuOrder = sizeIndex % 2 === 0 ? arms : arms.toReversed();
     for (const mode of cpuOrder) cpu[mode] = await cpuBatch(mode, payload, direct, server.ready.origin);
-    const directSummary = summarize(samples.direct_ms);
-    const relaySummary = summarize(samples.relay_ms);
+    const mixed = paired.mixed_transport;
     const measurement = {
       ...size, messages: payload.messages.length, warmup_per_path: warmup, runs_per_path: runs,
-      direct: directSummary, relay: relaySummary, paired_added: summarize(samples.added_ms),
-      marginal_quantile_difference: {
-        p50_ms: relaySummary.p50_ms - directSummary.p50_ms,
-        p99_ms: relaySummary.p99_ms - directSummary.p99_ms,
+      comparison: "mixed_transport",
+      direct: mixed.baseline, relay: mixed.candidate, paired_added: mixed.paired_added,
+      marginal_quantile_difference: mixed.marginal_quantile_difference,
+      comparisons: {
+        http_echo_to_relay: paired.http_echo_to_relay,
+        relay_to_chained: paired.relay_to_chained,
       },
-      cpu, loadavg_before: loadavgBefore, loadavg_after: os.loadavg(), samples,
+      cpu, loadavg_before: loadavgBefore, loadavg_after: os.loadavg(),
+      samples: {
+        direct_ms: mixed.samples.baseline_ms, relay_ms: mixed.samples.candidate_ms,
+        added_ms: mixed.samples.added_ms,
+      },
     };
     measurements.push(measurement);
-    console.log(`${size.label}: direct ${directSummary.p50_ms.toFixed(3)}/${directSummary.p99_ms.toFixed(3)} ms, relay ${relaySummary.p50_ms.toFixed(3)}/${relaySummary.p99_ms.toFixed(3)} ms, paired added ${measurement.paired_added.p50_ms.toFixed(3)}/${measurement.paired_added.p99_ms.toFixed(3)} ms (p50/p99)`);
   }
   const finalStats = await stats(server.ready.origin);
   const expectedPerPath = SIZES.length * (warmup + runs + cpuRuns);
-  assert.equal(finalStats.relay_requests, expectedPerPath);
-  assert.equal(finalStats.echo_requests, 2 * expectedPerPath);
+  const expectedRelay = SIZES.length * (3 * (warmup + runs) + cpuRuns);
+  assert.equal(finalStats.relay_requests, expectedRelay);
+  assert.equal(finalStats.chained_requests, expectedPerPath);
+  assert.equal(finalStats.second_relay_requests, expectedPerPath);
+  assert.equal(finalStats.http_echo_requests, expectedPerPath);
+  assert.equal(finalStats.echo_requests, 2 * expectedPerPath + expectedRelay);
   const report = {
     started, finished: new Date().toISOString(), smoke, host,
     uptime_after: version("uptime", []), loadavg_after: os.loadavg(),
-    config: { runs, warmup, cpu_runs: cpuRuns, paired_order: "alternating direct/relay then relay/direct", rust_worker_threads: 2 },
+    config: { runs, warmup, cpu_runs: cpuRuns, comparisons,
+      paired_order: "adjacent pairs alternating baseline/candidate then candidate/baseline for each comparison",
+      rust_worker_threads: 2 },
     initial_server_stats: initialStats, final_server_stats: finalStats, measurements,
   };
   if (!smoke || args.includes("--output")) {
-    const output = path.resolve(option("output", path.join(here, "results.json")));
+    const output = path.resolve(option("output", path.join(here, "results-controlled.json")));
     await writeFile(output, `${JSON.stringify(report, null, 2)}\n`);
     console.log(`Raw results: ${output}`);
   }
-  console.log(`Verified ${expectedPerPath} relay + ${expectedPerPath} direct byte-identical exchanges; HTTP TCP connections accepted: ${finalStats.http_connections}`);
+  console.log(`Verified ${expectedPerPath} direct + ${expectedRelay} relay + ${expectedPerPath} HTTP echo + ${expectedPerPath} chained byte-identical exchanges; HTTP TCP connections accepted: ${finalStats.http_connections}`);
 } finally {
   direct?.close();
   if (server) {

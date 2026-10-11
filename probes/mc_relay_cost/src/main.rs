@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
+use hyper::{body::Body, server::conn::http1, service::service_fn, Request, Response};
 use hyper_util::rt::TokioIo;
 use std::{
     convert::Infallible,
@@ -82,15 +82,32 @@ async fn write_frame(socket: &mut UnixStream, header: &Header, body: &[u8]) -> i
     socket.write_all(body).await
 }
 
-struct State {
+struct Hop {
     upstream: Mutex<UnixStream>,
     sequence: AtomicU64,
-    relay_requests: AtomicU64,
-    echo_requests: AtomicU64,
+    requests: AtomicU64,
+}
+
+impl Hop {
+    fn new(upstream: UnixStream) -> Self {
+        Self {
+            upstream: Mutex::new(upstream),
+            sequence: AtomicU64::new(1),
+            requests: AtomicU64::new(0),
+        }
+    }
+}
+
+struct State {
+    single: Hop,
+    chained: Hop,
+    second: Arc<Hop>,
+    echo_requests: Arc<AtomicU64>,
+    http_echo_requests: AtomicU64,
     http_connections: AtomicU64,
 }
 
-async fn echo(mut socket: UnixStream, state: Arc<State>) -> io::Result<()> {
+async fn echo(mut socket: UnixStream, requests: Arc<AtomicU64>) -> io::Result<()> {
     loop {
         let (mut header, body) = read_frame(&mut socket).await?;
         if header.kind != 0 {
@@ -102,7 +119,23 @@ async fn echo(mut socket: UnixStream, state: Arc<State>) -> io::Result<()> {
         // The synthetic owner returns an unchanged, same-sized view, not a JSON parse.
         header.kind = 1;
         write_frame(&mut socket, &header, &body).await?;
-        state.echo_requests.fetch_add(1, Ordering::Relaxed);
+        requests.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn framed_relay(mut socket: UnixStream, hop: Arc<Hop>) -> io::Result<()> {
+    loop {
+        let (mut header, body) = read_frame(&mut socket).await?;
+        if header.kind != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected request",
+            ));
+        }
+        // Both forwarding legs call relay: identical framing, buffering and socket I/O.
+        let body = relay(Bytes::from(body), &hop).await?;
+        header.kind = 1;
+        write_frame(&mut socket, &header, &body).await?;
     }
 }
 
@@ -118,14 +151,14 @@ fn process_cpu() -> io::Result<(u64, u64)> {
     Ok((micros(usage.ru_utime), micros(usage.ru_stime)))
 }
 
-async fn relay(body: Bytes, state: &State) -> io::Result<Vec<u8>> {
-    let correlation = state.sequence.fetch_add(1, Ordering::Relaxed);
+async fn relay(body: Bytes, hop: &Hop) -> io::Result<Vec<u8>> {
+    let correlation = hop.sequence.fetch_add(1, Ordering::Relaxed);
     let header = Header {
         len: body.len() as u32,
         kind: 0,
         correlation,
     };
-    let mut socket = state.upstream.lock().await;
+    let mut socket = hop.upstream.lock().await;
     write_frame(&mut socket, &header, &body).await?;
     let (reply, body) = read_frame(&mut socket).await?;
     if reply.kind != 1 || reply.correlation != correlation || reply.len != header.len {
@@ -134,7 +167,7 @@ async fn relay(body: Bytes, state: &State) -> io::Result<Vec<u8>> {
             "mismatched echo reply",
         ));
     }
-    state.relay_requests.fetch_add(1, Ordering::Relaxed);
+    hop.requests.fetch_add(1, Ordering::Relaxed);
     Ok(body)
 }
 
@@ -146,10 +179,15 @@ fn response(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-async fn serve(
-    request: Request<Incoming>,
+async fn serve<B>(
+    request: Request<B>,
     state: Arc<State>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<Full<Bytes>>, Infallible>
+where
+    B: Body,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let route = request.uri().path().to_owned();
     let result = match (request.method().as_str(), request.uri().path()) {
         ("GET", "/stats") => match process_cpu() {
             Ok((user_us, system_us)) => response(
@@ -157,15 +195,18 @@ async fn serve(
                 serde_json::to_vec(&serde_json::json!({
                     "user_us": user_us,
                     "system_us": system_us,
-                    "relay_requests": state.relay_requests.load(Ordering::Relaxed),
+                    "relay_requests": state.single.requests.load(Ordering::Relaxed),
+                    "chained_requests": state.chained.requests.load(Ordering::Relaxed),
+                    "second_relay_requests": state.second.requests.load(Ordering::Relaxed),
                     "echo_requests": state.echo_requests.load(Ordering::Relaxed),
+                    "http_echo_requests": state.http_echo_requests.load(Ordering::Relaxed),
                     "http_connections": state.http_connections.load(Ordering::Relaxed),
                 }))
                 .unwrap(),
             ),
             Err(error) => response(500, error.to_string()),
         },
-        ("POST", "/transform") => {
+        ("POST", "/transform" | "/echo" | "/chain") => {
             if request
                 .headers()
                 .get("authorization")
@@ -175,10 +216,23 @@ async fn serve(
                 response(401, "unauthorized")
             } else {
                 match Limited::new(request.into_body(), CAP).collect().await {
-                    Ok(body) => match relay(body.to_bytes(), &state).await {
-                        Ok(body) => response(200, body),
-                        Err(error) => response(502, error.to_string()),
-                    },
+                    Ok(body) => {
+                        let body = body.to_bytes();
+                        if route == "/echo" {
+                            state.http_echo_requests.fetch_add(1, Ordering::Relaxed);
+                            response(200, body)
+                        } else {
+                            let hop = if route == "/chain" {
+                                &state.chained
+                            } else {
+                                &state.single
+                            };
+                            match relay(body, hop).await {
+                                Ok(body) => response(200, body),
+                                Err(error) => response(502, error.to_string()),
+                            }
+                        }
+                    }
                     Err(error) => response(413, error.to_string()),
                 }
             }
@@ -194,23 +248,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .ok_or("usage: mc-relay-cost SOCKET_PATH")?;
     let unix = UnixListener::bind(&path)?;
+    let chain_path = format!("{path}.relay");
+    let chain_unix = UnixListener::bind(&chain_path)?;
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let state = Arc::new(State {
-        upstream: Mutex::new(UnixStream::connect(&path).await?),
-        sequence: AtomicU64::new(1),
-        relay_requests: AtomicU64::new(0),
-        echo_requests: AtomicU64::new(0),
+        single: Hop::new(UnixStream::connect(&path).await?),
+        chained: Hop::new(UnixStream::connect(&chain_path).await?),
+        second: Arc::new(Hop::new(UnixStream::connect(&path).await?)),
+        echo_requests: Arc::new(AtomicU64::new(0)),
+        http_echo_requests: AtomicU64::new(0),
         http_connections: AtomicU64::new(0),
     });
-    let echo_state = state.clone();
+    let echo_requests = state.echo_requests.clone();
     tokio::spawn(async move {
         loop {
             let (socket, _) = unix.accept().await.expect("echo accept failed");
-            let state = echo_state.clone();
+            let requests = echo_requests.clone();
             tokio::spawn(async move {
-                if let Err(error) = echo(socket, state).await {
+                if let Err(error) = echo(socket, requests).await {
                     if error.kind() != io::ErrorKind::UnexpectedEof {
                         eprintln!("echo failed: {error}");
+                    }
+                }
+            });
+        }
+    });
+    let second = state.second.clone();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = chain_unix.accept().await.expect("relay accept failed");
+            let hop = second.clone();
+            tokio::spawn(async move {
+                if let Err(error) = framed_relay(socket, hop).await {
+                    if error.kind() != io::ErrorKind::UnexpectedEof {
+                        eprintln!("framed relay failed: {error}");
                     }
                 }
             });
@@ -315,20 +386,102 @@ mod tests {
     #[tokio::test]
     async fn relay_preserves_opaque_non_json_bytes_and_counts_the_echo() {
         let (upstream, peer) = UnixStream::pair().unwrap();
-        let state = Arc::new(State {
-            upstream: Mutex::new(upstream),
-            sequence: AtomicU64::new(1),
-            relay_requests: AtomicU64::new(0),
-            echo_requests: AtomicU64::new(0),
-            http_connections: AtomicU64::new(0),
-        });
-        let echo_task = tokio::spawn(echo(peer, state.clone()));
+        let hop = Hop::new(upstream);
+        let requests = Arc::new(AtomicU64::new(0));
+        let echo_task = tokio::spawn(echo(peer, requests.clone()));
         let body = Bytes::from_static(&[0xff, 0, 123, 125, 0]);
-        assert_eq!(relay(body.clone(), &state).await.unwrap(), body);
-        assert_eq!(state.relay_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(relay(body.clone(), &hop).await.unwrap(), body);
+        assert_eq!(hop.requests.load(Ordering::Relaxed), 1);
         // The sender increments its counter after the socket write; let that task finish.
         tokio::task::yield_now().await;
-        assert_eq!(state.echo_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_echo_needs_no_unix_peer_and_enforces_shared_admission() {
+        let (single, single_peer) = UnixStream::pair().unwrap();
+        let (chained, chained_peer) = UnixStream::pair().unwrap();
+        let (second, second_peer) = UnixStream::pair().unwrap();
+        drop((single_peer, chained_peer, second_peer));
+        let state = Arc::new(State {
+            single: Hop::new(single),
+            chained: Hop::new(chained),
+            second: Arc::new(Hop::new(second)),
+            echo_requests: Arc::new(AtomicU64::new(0)),
+            http_echo_requests: AtomicU64::new(0),
+            http_connections: AtomicU64::new(0),
+        });
+        let opaque = Bytes::from_static(&[0xff, 0, 123, 125, 0]);
+        let request = Request::post("/echo")
+            .header("authorization", "Bearer synthetic-benchmark")
+            .body(Full::new(opaque.clone()))
+            .unwrap();
+        let reply = serve(request, state.clone()).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(
+            reply.into_body().collect().await.unwrap().to_bytes(),
+            opaque
+        );
+        assert_eq!(state.http_echo_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(state.single.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.chained.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.second.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.echo_requests.load(Ordering::Relaxed), 0);
+
+        for route in ["/echo", "/transform", "/chain"] {
+            let unauthorized = Request::post(route).body(Full::new(Bytes::new())).unwrap();
+            assert_eq!(
+                serve(unauthorized, state.clone()).await.unwrap().status(),
+                401
+            );
+            let oversized = Request::post(route)
+                .header("authorization", "Bearer synthetic-benchmark")
+                .body(Full::new(Bytes::from(vec![0; CAP + 1])))
+                .unwrap();
+            assert_eq!(serve(oversized, state.clone()).await.unwrap().status(), 413);
+        }
+        assert_eq!(state.http_echo_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn http_relay_chain_adds_exactly_one_identical_opaque_forward_leg() {
+        let (single, single_peer) = UnixStream::pair().unwrap();
+        let (chained, chained_peer) = UnixStream::pair().unwrap();
+        let (second, second_peer) = UnixStream::pair().unwrap();
+        let state = Arc::new(State {
+            single: Hop::new(single),
+            chained: Hop::new(chained),
+            second: Arc::new(Hop::new(second)),
+            echo_requests: Arc::new(AtomicU64::new(0)),
+            http_echo_requests: AtomicU64::new(0),
+            http_connections: AtomicU64::new(0),
+        });
+        let single_echo = tokio::spawn(echo(single_peer, state.echo_requests.clone()));
+        let second_echo = tokio::spawn(echo(second_peer, state.echo_requests.clone()));
+        state.second.sequence.store(41, Ordering::Relaxed);
+        let second_relay = tokio::spawn(framed_relay(chained_peer, state.second.clone()));
+        let opaque = Bytes::from_static(&[0xff, 0, 123, 125, 0]);
+        for route in ["/transform", "/chain", "/chain"] {
+            let request = Request::post(route)
+                .header("authorization", "Bearer synthetic-benchmark")
+                .body(Full::new(opaque.clone()))
+                .unwrap();
+            let reply = serve(request, state.clone()).await.unwrap();
+            assert_eq!(reply.status(), 200);
+            assert_eq!(
+                reply.into_body().collect().await.unwrap().to_bytes(),
+                opaque
+            );
+        }
+        assert_eq!(state.single.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(state.chained.requests.load(Ordering::Relaxed), 2);
+        assert_eq!(state.second.requests.load(Ordering::Relaxed), 2);
+        tokio::task::yield_now().await;
+        assert_eq!(state.echo_requests.load(Ordering::Relaxed), 3);
+        assert_eq!(state.http_echo_requests.load(Ordering::Relaxed), 0);
+        single_echo.abort();
+        second_echo.abort();
+        second_relay.abort();
     }
 }
