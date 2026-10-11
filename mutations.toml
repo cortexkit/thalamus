@@ -511,7 +511,7 @@ expect_message = "0 != 1"
 id = "scan-ignored-unit-tests"
 guards = "An ordinary ignored unit test cannot silently disappear between CI's two test slices"
 file = "probes/ignored_unit_tests.py"
-old = "unlisted = sorted(ignored - CORPUS_REPLAYS)"
+old = "unlisted = sorted(ignored - REGISTERED)"
 new = "unlisted = [] # NON-VACUITY BREAK"
 test_file = "probes/test_mutation_scan_controls.py"
 runner = "command"
@@ -780,3 +780,89 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["tests::refused_callback_is_left_unacknowledged_across_restart"]
 expect_message = "refused callback must remain unacknowledged"
+
+[[control]]
+id = "opencode-host-signals-recheck-identity"
+guards = "A reused PID or group never grants signalling authority over another process"
+file = "crates/thalamus-harness-opencode/src/host/identity.rs"
+old = '''    let Some(current) = read_identity(recorded.pid)? else {
+        return Ok(false);
+    };'''
+new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::identity_checked_shutdown_refuses_reused_pid"]
+expect_message = "reused PID must refuse signalling"
+
+[[control]]
+id = "opencode-host-unaccepted-version"
+guards = "Only measured versions in the explicit accepted set may be admitted"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "if !ACCEPTED_VERSIONS.contains(&version.as_str()) {"
+new = "if false && !ACCEPTED_VERSIONS.contains(&version.as_str()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::unaccepted_version_is_refused_and_stopped"]
+expect_message = "unaccepted version must be refused, not admitted"
+
+[[control]]
+id = "opencode-host-sweep-foreign-record"
+guards = "A foreign module's record cannot authorize orphan reaping even with a matching kernel identity"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "if !is_our_record(&path, &record) {"
+new = "if false && !is_our_record(&path, &record) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::sweep_never_reaps_foreign_record"]
+expect_message = "foreign record must not grant kill authority"
+
+[[control]]
+id = "opencode-host-uninventoried-child-cleanup"
+guards = "An initial identity-read failure kills and reaps the still-owned unreaped child instead of leaking it"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "let signalled = unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };"
+new = "let signalled = 0; // NON-VACUITY BREAK: omit the owned child's group kill"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::initial_identity_read_failure_kills_and_reaps_child"]
+expect_message = "initial identity failure must kill and reap the owned child"
+
+[[control]]
+id = "opencode-host-startup-log-cap"
+guards = "Private startup diagnostics never exceed one MiB, even while both output streams keep draining"
+file = "crates/thalamus-harness-opencode/src/host/logging.rs"
+old = "let count = bytes.len().min(LOG_LIMIT.saturating_sub(*written));"
+new = "let count = bytes.len(); // NON-VACUITY BREAK: allow the last write to overrun the log cap"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
+expect_message = "startup log must be capped at one MiB"
+
+[[control]]
+id = "opencode-host-startup-log-redaction"
+guards = "Child output cannot disclose the launch password or its HTTP Basic credential in startup diagnostics"
+file = "crates/thalamus-harness-opencode/src/host/logging.rs"
+old = "self.pending[offset..].starts_with(secret)"
+new = "{ false && self.pending[offset..].starts_with(secret) /* NON-VACUITY BREAK */ }"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
+expect_message = "startup log leaked the launch password"

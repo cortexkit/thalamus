@@ -57,6 +57,17 @@ CORPUS_REPLAYS = {
     "thalamus-module::bin/ck-thalamus subc_transform::tests::plan_outcome_over_real_mc_response",
 }
 
+# Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
+# the program's path from an environment variable and fails when it is absent; they are
+# run by hand on a machine that has the program, and their fake-backed siblings are the
+# CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
+LOCAL_HOST_BINARY = {
+    # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
+    "thalamus-harness-opencode host::tests::real_opencode_private_host",
+}
+
+REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY
+
 
 def listed(run_ignored: str) -> set[str]:
     """Names of lib/bins tests under one ignored-selection mode."""
@@ -101,8 +112,8 @@ def main() -> int:
         )
         return 2
 
-    unlisted = sorted(ignored - CORPUS_REPLAYS)
-    departed = sorted(CORPUS_REPLAYS - ignored)
+    unlisted = sorted(ignored - REGISTERED)
+    departed = sorted(REGISTERED - ignored)
 
     # A registered replay can leave the ignored set two ways, and only one is benign.
     # If the test is still in the full listing it simply lost its #[ignore] and the
@@ -135,7 +146,7 @@ def main() -> int:
     if not unlisted:
         print(
             f"checked {len(every)} unit tests: "
-            f"{len(ignored)} ignored, all known corpus replays"
+            f"{len(ignored)} ignored, all registered (corpus replays or local-binary tests)"
         )
         return 0
 

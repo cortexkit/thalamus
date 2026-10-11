@@ -20,10 +20,10 @@ class ScanControls(unittest.TestCase):
 
     def test_ignored_unit_probe_refuses_a_planted_unlisted_test(self):
         planted = "thalamus-core tests::ordinary_test_parked_as_ignored"
-        names = ignored_unit_tests.CORPUS_REPLAYS | {planted}
+        names = ignored_unit_tests.REGISTERED | {planted}
         output = io.StringIO()
         # Keep the real classifier and refusal path. Only Cargo's listing is a
-        # fixture; the existing corpus replays remain present in both listings.
+        # fixture; every registered ignored test remains present in both listings.
         with patch.object(ignored_unit_tests, "listed", return_value=names):
             with contextlib.redirect_stdout(output):
                 code = ignored_unit_tests.main()
