@@ -1025,3 +1025,46 @@ package = "thalamus-harness-opencode"
 target = "--lib"
 expect_red = ["runner::tests::runner_cannot_admit_a_session_without_recorded_plugin_admission"]
 expect_message = "session admitted without plugin admission"
+
+[[control]]
+id = "opencode-mc-refused-fallback-fences-send"
+guards = "A Magic Context refusal cannot authorize sending its attached diagnostic view"
+file = "opencode-plugin/thalamus/magic-context.mjs"
+old = '''if (fallback?.admissible !== true) throw failure("magic_context_fallback_refused");'''
+new = '''if (false) throw failure("magic_context_fallback_refused"); // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["refused Magic Context fallback blocks the provider send"]
+expect_message = "Missing expected rejection"
+
+[[control]]
+id = "opencode-mc-preparation-is-not-admission"
+guards = "Returning the MC binding cannot admit an adapter that has not acknowledged readiness"
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''                    launch.recorded = false;
+                    reply["decision"] = json!("prepare");'''
+new = '''                    launch.recorded = true; // NON-VACUITY BREAK
+                    reply["decision"] = json!("prepare");'''
+test_file = "crates/thalamus-harness-module/src/bridge.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::tests::magic_context_preparation_is_not_admission"]
+expect_message = "MC preparation admitted an unready adapter"
+
+[[control]]
+id = "opencode-mc-independent-client-identity"
+guards = "The private OpenCode child cannot inherit its supervised parent's SUBC identity"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = '''|| key.to_string_lossy().starts_with("SUBC_")'''
+new = '''|| false /* NON-VACUITY BREAK: inherit supervised identity */'''
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["host::tests::magic_context_launch_is_explicit_and_strips_supervised_identity"]
+expect_message = "private OpenCode inherited supervised SUBC identity"

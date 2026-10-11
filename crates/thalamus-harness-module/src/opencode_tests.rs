@@ -85,6 +85,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         executable,
         plugin,
         providers: json!({}),
+        magic_context: Default::default(),
     }
 }
 #[tokio::test]
@@ -538,6 +539,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         executable,
         plugin,
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
+        magic_context: Default::default(),
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);
@@ -885,4 +887,29 @@ async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
     }
     drop(daemon);
     assert!(serve.await.unwrap().is_ok());
+}
+
+#[test]
+fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
+    let config = MagicContextConfig::default();
+    assert!(!config.enabled);
+    assert!(config.launch().unwrap().is_none());
+    let enabled = MagicContextConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(enabled.launch().is_err());
+    let relative = MagicContextConfig {
+        enabled: true,
+        host_runner: Some("host-runner.js".into()),
+        project_root: Some("/project".into()),
+        connection_file: Some("/subc.json".into()),
+        storage_dir: Some("/store".into()),
+        config_path: Some("/mc.jsonc".into()),
+    };
+    assert!(relative
+        .launch()
+        .unwrap_err()
+        .to_string()
+        .contains("absolute"));
 }

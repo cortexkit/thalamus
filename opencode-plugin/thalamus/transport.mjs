@@ -1,4 +1,4 @@
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 export const PLUGIN_VERSION = "0.1.0";
 export const DEADLINE_MS = 1_000;
 export const MAX_BYTES = 1_048_576;

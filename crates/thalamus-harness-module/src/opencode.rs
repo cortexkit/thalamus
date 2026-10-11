@@ -27,6 +27,43 @@ pub struct Config {
     pub plugin: PathBuf,
     #[serde(default = "empty_object")]
     pub providers: Value,
+    #[serde(default)]
+    pub magic_context: MagicContextConfig,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MagicContextConfig {
+    pub enabled: bool,
+    pub host_runner: Option<PathBuf>,
+    pub project_root: Option<PathBuf>,
+    pub connection_file: Option<PathBuf>,
+    pub storage_dir: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+}
+
+impl MagicContextConfig {
+    fn launch(&self) -> Result<Option<host::MagicContextLaunch>, Error> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let path = |value: &Option<PathBuf>| -> Result<PathBuf, Error> {
+            let path = value.as_ref().ok_or("Magic Context launch path missing")?;
+            if !path.is_absolute() {
+                return Err("Magic Context launch paths must be absolute".into());
+            }
+            Ok(path.clone())
+        };
+        let launch = host::MagicContextLaunch {
+            host_runner: path(&self.host_runner)?,
+            project_root: std::fs::canonicalize(path(&self.project_root)?)?,
+            connection_file: path(&self.connection_file)?,
+            storage_dir: path(&self.storage_dir)?,
+            config_path: path(&self.config_path)?,
+        };
+        std::fs::read(&launch.host_runner)?;
+        Ok(Some(launch))
+    }
 }
 fn empty_object() -> Value {
     json!({})
@@ -40,6 +77,7 @@ impl Config {
     pub(crate) fn from_path(path: PathBuf) -> Result<Self, Error> {
         let config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         std::fs::read(&config.plugin)?;
+
         Ok(config)
     }
 }
@@ -125,6 +163,14 @@ impl Manager {
         health: Arc<Health>,
     ) -> Result<Self, Error> {
         std::fs::read(&config.plugin)?;
+        health.magic_context_configured(
+            config.magic_context.enabled,
+            config
+                .magic_context
+                .config_path
+                .as_ref()
+                .is_some_and(|p| p.is_absolute()),
+        );
         Ok(Self {
             config,
             root,
@@ -150,9 +196,14 @@ impl Manager {
         native: Option<&NativeSessionId>,
         requires_magic_context: bool,
     ) -> Result<SessionHandle, Refusal> {
-        if requires_magic_context {
+        if requires_magic_context && !self.config.magic_context.enabled {
             return Err(Refusal::UnsupportedPolicy);
         }
+        let magic_context = self.config.magic_context.launch().map_err(|_| {
+            self.health
+                .magic_context_failure("magic_context_launch_config_invalid");
+            Refusal::UnsupportedPolicy
+        })?;
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
         if let Some(existing) = live.as_mut() {
@@ -180,7 +231,10 @@ impl Manager {
             .host_for(caller, Some("private host starting".into()));
         // Waiting for the first admission is not a failed handshake. Preserve any earlier
         // launch failure until a successful admission clears it, but do not invent one here.
-        let launch = self.bridge.launch().map_err(|_| Refusal::HostUnavailable)?;
+        let launch = self
+            .bridge
+            .launch_with_magic_context(magic_context.clone())
+            .map_err(|_| Refusal::HostUnavailable)?;
         // Name the state directory with separate randomness, not the bearer token: directory
         // paths appear in host logs and must not reveal the credential.
         let name = format!("launch-{:016x}", rand::random::<u64>());
@@ -195,6 +249,7 @@ impl Manager {
                 url: self.bridge.url.clone(),
                 token: launch.token.clone(),
                 providers: self.config.providers.clone(),
+                magic_context,
             },
         )
         .await;
@@ -406,6 +461,9 @@ impl Manager {
                 let _ = live.host.shutdown().await;
             }
         }
+    }
+    pub async fn magic_context_admitted(&self) -> bool {
+        self.config.magic_context.enabled && self.admitted_count().await > 0
     }
 }
 fn facts() -> HostFacts {

@@ -16,6 +16,10 @@ struct Readiness {
     observation: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     bridge_errors: std::collections::BTreeMap<String, String>,
+    magic_context_configured: bool,
+    magic_context_config_wired: bool,
+    magic_context_ready: bool,
+    magic_context_last_failure: Option<String>,
 }
 
 pub struct Health {
@@ -39,12 +43,43 @@ impl Default for Health {
                 observation: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
+                magic_context_configured: false,
+                magic_context_config_wired: false,
+                magic_context_ready: false,
+                magic_context_last_failure: None,
             }),
         }
     }
 }
 
 impl Health {
+    pub fn magic_context_ready(&self, ready: bool) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .magic_context_ready = ready;
+    }
+    pub fn magic_context_configured(&self, configured: bool, config_wired: bool) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        r.magic_context_configured = configured;
+        r.magic_context_config_wired = configured && config_wired;
+        if configured {
+            r.magic_context_last_failure = Some(
+                if config_wired {
+                    "magic_context_adapter_seams_unavailable"
+                } else {
+                    "magic_context_config_path_unwired"
+                }
+                .into(),
+            );
+        }
+    }
+    pub fn magic_context_failure(&self, code: &str) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .magic_context_last_failure = Some(code.into());
+    }
     pub fn connected(&self, connected: bool) {
         self.control.store(connected, Ordering::Relaxed);
     }
@@ -112,6 +147,9 @@ impl Health {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
+        let mc_failure = (r.magic_context_configured && !r.magic_context_ready)
+            .then(|| r.magic_context_last_failure.clone())
+            .flatten();
         let detail = [
             &r.store,
             &r.lease,
@@ -121,6 +159,7 @@ impl Health {
             &r.host,
             &r.bridge,
             &r.observation,
+            &mc_failure,
         ]
         .into_iter()
         .find_map(|e| e.clone());
@@ -136,7 +175,8 @@ impl Health {
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
             "control":component(&control),"receipt_outbox":component(&r.outbox),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
-            "observation_quality":component(&r.observation)
+            "observation_quality":component(&r.observation),
+            "magic_context":{"configured":r.magic_context_configured,"ready":r.magic_context_configured && r.magic_context_ready,"config_path_wired":r.magic_context_config_wired,"last_failure":r.magic_context_last_failure}
         },"observations":self.observed.load(Ordering::Relaxed)});
         (status, detail, metrics)
     }
@@ -145,6 +185,37 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn magic_context_health_distinguishes_configuration_readiness_and_last_failure() {
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        assert_eq!(
+            health.report().2["components"]["magic_context"]["configured"],
+            false
+        );
+        health.magic_context_configured(true, false);
+        assert_eq!(
+            health.report().1.as_deref(),
+            Some("magic_context_config_path_unwired")
+        );
+        health.magic_context_configured(true, true);
+        health.magic_context_ready(true);
+        assert_eq!(health.report().0, HealthStatus::Ok);
+        health.magic_context_failure("magic_context_step_failed");
+        health.magic_context_ready(false);
+        assert_eq!(health.report().0, HealthStatus::Degraded);
+        health.magic_context_ready(true);
+        let (_, _, metrics) = health.report();
+        assert_eq!(
+            metrics["components"]["magic_context"]["config_path_wired"],
+            true
+        );
+        assert_eq!(
+            metrics["components"]["magic_context"]["last_failure"],
+            "magic_context_step_failed"
+        );
+    }
     #[test]
     fn health_separates_components_and_never_fails() {
         let health = Health::default();

@@ -57,7 +57,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"}},"required":["executable","plugin"],"additionalProperties":false}),
+            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -305,6 +305,8 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                         if let Some(manager) = manager.as_ref() {
                             description["admitted_adapters"] =
                                 serde_json::json!(manager.admitted_count().await);
+                            description["adapters"][0]["capabilities"]["magic_context"] =
+                                serde_json::json!(manager.magic_context_admitted().await);
                         }
                         let (status, reason, metrics) = worker_health.report();
                         description["health"] =

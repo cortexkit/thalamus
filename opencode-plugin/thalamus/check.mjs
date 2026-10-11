@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const files = [
-  "index.mjs", "bridge.mjs", "transport.mjs", "check.mjs",
-  "test/helpers.mjs", "test/unit.test.mjs",
+  "index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs", "check.mjs",
+  "test/helpers.mjs", "test/unit.test.mjs", "test/magic-context.test.mjs",
 ];
 console.log(`Node ${process.version}`);
 for (const file of files) {

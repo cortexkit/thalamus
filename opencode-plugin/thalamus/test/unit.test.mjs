@@ -35,7 +35,7 @@ test("admission on session start authenticates all calls and leaves admitted his
   await execute(b);
   await b.idle();
   assert.deepEqual(output, original);
-  const admissions = module.requests.filter((r) => r.path === "/bridge/v1/admit");
+  const admissions = module.requests.filter((r) => r.path === "/bridge/v2/admit");
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].body.plugin_version, PLUGIN_VERSION);
   assert.equal(admissions[0].body.opencode_version, "1.18.35");
@@ -46,7 +46,7 @@ test("admission on session start authenticates all calls and leaves admitted his
     assert.equal(request.body.session_id, "ses_test");
   }
   assert.equal(new Set(module.requests.map((r) => r.body.request_id)).size, module.requests.length);
-  const gates = module.requests.filter((r) => r.path === "/bridge/v1/hook");
+  const gates = module.requests.filter((r) => r.path === "/bridge/v2/hook");
   assert.deepEqual(gates[0].body.payload, { message_ids: ["msg_test"], message_count: 1 });
   assert.deepEqual(gates[1].body.payload, { tool: "bash", call_id: "call_test", args: tool()[1].args });
   assert(!JSON.stringify(gates[0]).includes("PRIVATE_HISTORY"));
@@ -57,18 +57,18 @@ test("a gate races session-start admission without skipping it or duplicating it
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   const module = await moduleFor(t, async (req) => {
-    if (req.url === "/bridge/v1/admit") await held;
+    if (req.url === "/bridge/v2/admit") await held;
     return {};
   });
   const b = bridge(module.url);
   created(b);
   const outgoing = send(b);
   await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/hook").length, 0);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/hook").length, 0);
   release();
   await outgoing;
   await b.idle();
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/admit").length, 1);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/admit").length, 1);
 });
 
 test("refused admission never sends a hook and can retry on a later turn", async (t) => {
@@ -77,19 +77,19 @@ test("refused admission never sends a hook and can retry on a later turn", async
   const b = bridge(module.url);
   await assert.rejects(send(b), modelRefusal);
   await assert.rejects(execute(b), toolRefusal);
-  assert(module.requests.every((r) => r.path === "/bridge/v1/admit"));
+  assert(module.requests.every((r) => r.path === "/bridge/v2/admit"));
   allow = true;
   await send(b);
 });
 
 test("each model step needs a new allow even after successful admission", async (t) => {
   let deny = false;
-  const module = await moduleFor(t, (req) => ({ decision: req.url === "/bridge/v1/hook" && deny ? "deny" : "allow" }));
+  const module = await moduleFor(t, (req) => ({ decision: req.url === "/bridge/v2/hook" && deny ? "deny" : "allow" }));
   const b = bridge(module.url);
   await send(b);
   deny = true;
   await assert.rejects(send(b), modelRefusal);
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/hook").length, 2);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/hook").length, 2);
 });
 
 test("module tool refusal rejects execution without changing args", async (t) => {
@@ -103,27 +103,27 @@ test("module tool refusal rejects execution without changing args", async (t) =>
 
 for (const phase of ["admission", "model", "tool"]) {
   test(`${phase} timeout refuses with deadline before any hook is sent`, async (t) => {
-    const module = await moduleFor(t, (req) => req.url === "/bridge/v1/admit" ? null : {});
+    const module = await moduleFor(t, (req) => req.url === "/bridge/v2/admit" ? null : {});
     const b = bridge(module.url);
     if (phase === "admission") created(b);
     const expected = phase === "tool" ? toolRefusal : modelRefusal;
     await assert.rejects(phase === "tool" ? execute(b) : send(b), { ...expected, reason: "deadline" });
     await b.idle();
-    assert(module.requests.some((r) => r.path === "/bridge/v1/admit"));
-    assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/hook").length, 0);
+    assert(module.requests.some((r) => r.path === "/bridge/v2/admit"));
+    assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/hook").length, 0);
   });
 }
 
 test("admission time and hook time share a budget rather than resetting it", async (t) => {
   let clock = 0;
   const module = await moduleFor(t, (req) => {
-    if (req.url === "/bridge/v1/admit") clock = DEADLINE_MS;
+    if (req.url === "/bridge/v2/admit") clock = DEADLINE_MS;
     return {};
   });
   const b = bridge(module.url, { now: () => clock });
   const outcome = await send(b).then(() => null, (error) => error);
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/admit").length, 1);
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/hook").length, 0,
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/admit").length, 1);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/hook").length, 0,
     "admission consumed the whole budget, so the hook request must not be sent");
   assert.equal(outcome?.message, modelRefusal.message);
   assert.equal(outcome?.retryable, true);
@@ -132,9 +132,9 @@ test("admission time and hook time share a budget rather than resetting it", asy
 
 test("partial response body cannot bypass the hook deadline", async (t) => {
   const module = await moduleFor(t, (req, res) => {
-    if (req.url === "/bridge/v1/hook") {
+    if (req.url === "/bridge/v2/hook") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.write('{"protocol_version":1,');
+      res.write('{"protocol_version":2,');
       return null;
     }
     return {};
@@ -179,10 +179,10 @@ test("v1 entry exports only one plugin and loads with missing launch settings", 
 });
 
 for (const reply of [
-  { decision: "unknown" }, { decision: true }, { request_id: "wrong" }, { protocol_version: 2 },
+  { decision: "unknown" }, { decision: true }, { request_id: "wrong" }, { protocol_version: 1 },
 ]) {
   test(`invalid hook reply ${JSON.stringify(reply)} refuses both gates`, async (t) => {
-    const module = await moduleFor(t, (req) => req.url === "/bridge/v1/hook" ? reply : {});
+    const module = await moduleFor(t, (req) => req.url === "/bridge/v2/hook" ? reply : {});
     const b = bridge(module.url);
     await assert.rejects(send(b), modelRefusal);
     await assert.rejects(execute(b), toolRefusal);
@@ -193,16 +193,16 @@ test("malformed admission never becomes an admitted session", async (t) => {
   const module = await moduleFor(t, () => ({ request_id: "wrong" }));
   const b = bridge(module.url);
   await assert.rejects(send(b), modelRefusal);
-  assert(module.requests.every((r) => r.path === "/bridge/v1/admit"));
+  assert(module.requests.every((r) => r.path === "/bridge/v2/admit"));
 });
 
 for (const mode of ["http-error", "invalid-json", "oversized"]) {
   test(`${mode} response applies both gate defaults`, async (t) => {
     const module = await moduleFor(t, (req, res, body) => {
-      if (req.url !== "/bridge/v1/hook") return {};
+      if (req.url !== "/bridge/v2/hook") return {};
       if (mode === "http-error") json(res, { decision: "allow" }, 401);
       if (mode === "invalid-json") res.end("not JSON");
-      if (mode === "oversized") json(res, { protocol_version: 1, request_id: body.request_id, decision: "allow", padding: "x".repeat(MAX_BYTES) });
+      if (mode === "oversized") json(res, { protocol_version: 2, request_id: body.request_id, decision: "allow", padding: "x".repeat(MAX_BYTES) });
       return null;
     });
     const b = bridge(module.url);
@@ -244,14 +244,14 @@ test("cyclic or oversized tool args apply the gate default", async (t) => {
   for (const args of [cyclic, { text: "x".repeat(MAX_BYTES) }]) {
     await assert.rejects(execute(b, [tool()[0], { args }]), toolRefusal);
   }
-  assert(module.requests.every((r) => r.path === "/bridge/v1/admit"));
+  assert(module.requests.every((r) => r.path === "/bridge/v2/admit"));
 });
 
 test("observe hooks are fire-and-forget, snapshot payloads and report overflow", async (t) => {
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   const module = await moduleFor(t, async (req) => {
-    if (req.url === "/bridge/v1/observe") await held;
+    if (req.url === "/bridge/v2/observe") await held;
     return {};
   });
   const b = bridge(module.url);
@@ -265,7 +265,7 @@ test("observe hooks are fire-and-forget, snapshot payloads and report overflow",
   assert.equal(b.reports.filter((r) => r.code === "THALAMUS_OBSERVE_OVERFLOW").length, 3);
   release();
   await b.idle();
-  const observations = module.requests.filter((r) => r.path === "/bridge/v1/observe");
+  const observations = module.requests.filter((r) => r.path === "/bridge/v2/observe");
   assert.equal(observations.length, QUEUE_CAPACITY + 1);
   assert.equal(observations[0].body.payload.output.text, "original");
   assert.equal(observations.at(-1).body.loss.overflow, 3);
@@ -276,7 +276,7 @@ test("observe hooks are fire-and-forget, snapshot payloads and report overflow",
 test("observe timeout and malformed acknowledgement are reported, not silent", async (t) => {
   let mode = "timeout";
   const module = await moduleFor(t, (req) => {
-    if (req.url !== "/bridge/v1/observe") return {};
+    if (req.url !== "/bridge/v2/observe") return {};
     return mode === "timeout" ? null : { accepted: false };
   });
   const b = bridge(module.url);
@@ -314,8 +314,8 @@ test("chat.message admits resumed sessions and event identity routes message and
   b.hooks.event({ event: { type: "message.updated", properties: { info: { sessionID: "ses_test" } } } });
   b.hooks.event({ event: { type: "message.part.updated", properties: { part: { sessionID: "ses_test" } } } });
   await b.idle();
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/admit").length, 1);
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/observe").length, 3);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/admit").length, 1);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/observe").length, 3);
   b.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_test" } } } });
   await b.idle();
   assert.equal(b.stats().sessions, 0);
@@ -330,7 +330,7 @@ test("session tracking is bounded and excess identities refuse instead of evicti
   assert.equal(b.stats().sessions, SESSION_CAPACITY);
   assert(!module.requests.some((r) => r.body.session_id === "ses_overflow"));
   await send(b, history("ses_0"));
-  assert.equal(module.requests.filter((r) => r.path === "/bridge/v1/admit" && r.body.session_id === "ses_0").length, 1);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/admit" && r.body.session_id === "ses_0").length, 1);
 });
 
 test("an already-expired admission wait refuses and still consumes a late rejection", async () => {

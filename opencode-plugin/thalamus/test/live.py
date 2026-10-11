@@ -45,15 +45,15 @@ class Module(BaseHTTPRequestHandler):
         server = cast(ModuleServer, self.server)
         server.requests.append({"path": self.path, "body": body})
         valid = self.headers.get("Authorization") == "Bearer " + server.token
-        if self.path == "/bridge/v1/admit":
+        if self.path == "/bridge/v2/admit":
             valid = valid and body["plugin_version"] == "0.1.0" and body["opencode_version"] == "1.18.35"
             valid = valid and body["capabilities"]["model_send_gate"] is True
             if valid:
                 server.admitted.add(body["session_id"])
         else:
             valid = valid and body["session_id"] in server.admitted
-        reply = {"protocol_version": 1, "request_id": body["request_id"]}
-        reply.update({"accepted": valid} if self.path == "/bridge/v1/observe" else {"decision": "allow" if valid else "deny"})
+        reply = {"protocol_version": 2, "request_id": body["request_id"]}
+        reply.update({"accepted": valid} if self.path == "/bridge/v2/observe" else {"decision": "allow" if valid else "deny", "magic_context": None})
         self.send_response(200 if valid else 401)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -97,7 +97,7 @@ class LiveBridge(unittest.TestCase):
             self.assertNotEqual(self.module_port, 9999)
         plugin = self.root / "plugin"
         plugin.mkdir()
-        for name in ("index.mjs", "bridge.mjs", "transport.mjs"):
+        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs"):
             shutil.copyfile(Path(__file__).resolve().parents[1] / name, plugin / name)
         config = {
             "$schema": "https://opencode.ai/config.json", "model": "probe/probe",
@@ -190,7 +190,7 @@ class LiveBridge(unittest.TestCase):
         self.assertEqual(len(Mock.requests), 1)
         self.assertIn("PROBE_DONE", json.dumps([result, messages]))
         self.assertIn(self.session_id, self.module.admitted)
-        gates = [r["body"] for r in self.module.requests if r["path"] == "/bridge/v1/hook"]
+        gates = [r["body"] for r in self.module.requests if r["path"] == "/bridge/v2/hook"]
         self.assertTrue(any(g["hook"] == "experimental.chat.messages.transform" for g in gates))
         print("admitted module: provider requests=1; admission and gate reached", flush=True)
 

@@ -60,6 +60,16 @@ pub struct BridgeLaunch {
     pub token: String,
     /// Provider configuration is supplied by the module, never inherited from the operator.
     pub providers: serde_json::Value,
+    pub magic_context: Option<MagicContextLaunch>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MagicContextLaunch {
+    pub host_runner: PathBuf,
+    pub project_root: PathBuf,
+    pub connection_file: PathBuf,
+    pub storage_dir: PathBuf,
+    pub config_path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -222,6 +232,23 @@ pub async fn start_managed(
 ) -> Result<HostHandle, HostError> {
     let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
     fs::read(&bridge.plugin)?;
+    if let Some(mc) = &bridge.magic_context {
+        if [
+            &mc.host_runner,
+            &mc.project_root,
+            &mc.connection_file,
+            &mc.storage_dir,
+            &mc.config_path,
+        ]
+        .iter()
+        .any(|path| !path.is_absolute())
+        {
+            return Err(HostError::Worker(
+                "Magic Context launch paths must be absolute".into(),
+            ));
+        }
+        fs::read(&mc.host_runner)?;
+    }
     let probe_root = config.state_dir.with_extension("version");
     fs::create_dir(&probe_root)?;
     private_dir(&probe_root)?;
@@ -493,10 +520,15 @@ fn prepare_spawn_inner(
             .stdout(stdout)
             .stderr(stderr)
             .process_group(0);
+        // SUBC_* identifies the daemon-supervised harness module, not its OpenCode child.
+        // Remove that identity so Magic Context opens an independent direct-client route.
         // Inherited OpenCode settings and provider keys must not affect this private server.
         // Replacing HOME/XDG keeps user plugins, configuration and sessions out of its state.
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("OPENCODE_")
+                || key.to_string_lossy().starts_with("SUBC_")
+                || key.to_string_lossy().starts_with("MAGIC_CONTEXT_")
+                || key.to_string_lossy().starts_with("THALAMUS_MAGIC_CONTEXT_")
                 || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
                 || key == "THALAMUS_OPENCODE_VERSION"
                 || key == "OPENAI_API_KEY"
@@ -520,6 +552,12 @@ fn prepare_spawn_inner(
                 .env("THALAMUS_BRIDGE_URL", &launch.url)
                 .env("THALAMUS_BRIDGE_TOKEN", &launch.token)
                 .env("THALAMUS_OPENCODE_VERSION", version);
+            if let Some(mc) = &launch.magic_context {
+                command
+                    .env("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER", &mc.host_runner)
+                    .env("MAGIC_CONTEXT_STORAGE_DIR", &mc.storage_dir)
+                    .env("MAGIC_CONTEXT_CONFIG_PATH", &mc.config_path);
+            }
         }
         // OpenCode cannot inherit our temporary listening socket, so release its chosen port
         // before spawn. If another listener claims the port, it cannot pass authenticated

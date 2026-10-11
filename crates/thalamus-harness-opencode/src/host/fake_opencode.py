@@ -17,7 +17,7 @@ status = {}
 
 def bridge(path, body):
     request = urllib.request.Request(os.environ["THALAMUS_BRIDGE_URL"] + path,
-        data=json.dumps({"protocol_version": 1, "request_id": str(uuid.uuid4()), "session_id": "ses_fake", **body}).encode(),
+        data=json.dumps({"protocol_version": 2, "request_id": str(uuid.uuid4()), "session_id": "ses_fake", **body}).encode(),
         headers={"Authorization": "Bearer " + os.environ["THALAMUS_BRIDGE_TOKEN"], "Content-Type": "application/json", "Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=1) as response:
         return json.load(response)
@@ -95,7 +95,7 @@ class Health(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         if self.path == "/session":
             if options.get("bridge"):
-                reply = bridge("/bridge/v1/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "history_transform": False, "magic_context": False, "native_tools": False}})
+                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "history_transform": False, "magic_context": False, "native_tools": False}})
                 assert reply["decision"] == "allow"
             result = {"id": "ses_fake"}
         elif self.path == "/session/ses_fake/abort":

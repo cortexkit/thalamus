@@ -1,5 +1,6 @@
 //! Authenticates plugin admission and allows model/tool steps only for the bound session.
-//! History management and tool-provider policy are not enabled; their gate seam is `hook_allowed`.
+//! Returning Magic Context's launch binding is not permission to send. The plugin must
+//! confirm that its history adapter initialized before the runner may dispatch a prompt.
 use crate::{health::Health, Error};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -13,6 +14,7 @@ use std::{
     time::Duration,
 };
 use thalamus_harness::contract::{NativeSessionId, SessionHandle};
+use thalamus_harness_opencode::host::MagicContextLaunch;
 use thalamus_harness_opencode::runner::{Admission, Runner};
 use tokio::sync::{mpsc, oneshot};
 
@@ -24,6 +26,7 @@ struct LaunchState {
     recorded: bool,
     sequence: u64,
     sink: Option<(Runner, SessionHandle)>,
+    magic_context: Option<MagicContextLaunch>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -129,11 +132,18 @@ impl Bridge {
         })
     }
     pub fn launch(&self) -> Result<Launch, Error> {
+        self.launch_with_magic_context(None)
+    }
+    pub fn launch_with_magic_context(
+        &self,
+        magic_context: Option<MagicContextLaunch>,
+    ) -> Result<Launch, Error> {
         let mut entropy = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut entropy);
         let token: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
         let state = Arc::new(Mutex::new(LaunchState {
             active: true,
+            magic_context,
             ..LaunchState::default()
         }));
         self.state
@@ -242,13 +252,13 @@ fn handle(
     value: Value,
 ) -> Response<Full<Bytes>> {
     let invalid = || response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
-    if value["protocol_version"] != 1
+    if value["protocol_version"] != 2
         || !uuid(&value["request_id"])
         || !valid_id(&value["session_id"])
     {
         return invalid();
     }
-    let mut reply = json!({"protocol_version":1,"request_id":value["request_id"]});
+    let mut reply = json!({"protocol_version":2,"request_id":value["request_id"]});
     let Ok(mut launch) = launch.lock() else {
         return response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -265,7 +275,7 @@ fn handle(
         return response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
     }
     match path {
-        "/bridge/v1/admit" => {
+        "/bridge/v2/admit" => {
             let capabilities = json!({"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false});
             if value["plugin_version"] != "0.1.0"
                 || value["opencode_version"] != "1.18.35"
@@ -275,18 +285,47 @@ fn handle(
                 reply["reason"] = json!("unsupported_capabilities_or_version");
             } else {
                 launch.session = Some(session.to_owned());
-                launch.recorded = true;
-                reply["decision"] = json!("allow");
+                if let Some(mc) = &launch.magic_context {
+                    let binding = json!({"enabled":true,"session":session,"harness":"opencode","project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":"opencode-aisdk","observation":"answer"});
+                    launch.recorded = false;
+                    reply["decision"] = json!("prepare");
+                    reply["magic_context"] = binding;
+                } else {
+                    launch.recorded = true;
+                    reply["decision"] = json!("allow");
+                    reply["magic_context"] = Value::Null;
+                }
             }
         }
-        "/bridge/v1/hook" => {
+        "/bridge/v2/magic-context/ready" => {
+            if launch.magic_context.is_none() || launch.session.as_deref() != Some(session) {
+                return invalid();
+            }
+            if value["ready"] == true && value["last_failure"].is_null() {
+                launch.recorded = true;
+                state.health.magic_context_ready(true);
+                reply["decision"] = json!("allow");
+            } else if value["ready"] == false
+                && value["last_failure"] == "magic_context_adapter_unavailable"
+            {
+                launch.recorded = false;
+                state.health.magic_context_ready(false);
+                state
+                    .health
+                    .magic_context_failure("magic_context_adapter_unavailable");
+                reply["decision"] = json!("deny");
+            } else {
+                return invalid();
+            }
+        }
+        "/bridge/v2/hook" => {
             reply["decision"] = json!(if hook_allowed(&launch, &value) {
                 "allow"
             } else {
                 "deny"
             });
         }
-        "/bridge/v1/observe" => {
+        "/bridge/v2/observe" => {
             if !launch.recorded || launch.session.as_deref() != Some(session) {
                 return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
             }
@@ -321,6 +360,21 @@ fn handle(
                 launch.sequence = sequence;
                 state.health.observed();
                 if value["hook"] == "event" {
+                    if launch.magic_context.is_some() {
+                        let failure = &value["payload"]["magic_context"]["last_failure"];
+                        if failure == "magic_context_step_failed"
+                            || failure == "magic_context_step_refused"
+                        {
+                            state.health.magic_context_ready(false);
+                            state
+                                .health
+                                .magic_context_failure(failure.as_str().expect("checked failure"));
+                        } else if value["payload"].get("magic_context").is_some()
+                            && failure.is_null()
+                        {
+                            state.health.magic_context_ready(true);
+                        }
+                    }
                     if let Some((runner, session)) = &launch.sink {
                         if state
                             .observations
@@ -401,11 +455,11 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap())
     }
     fn admit(session: &str) -> Value {
-        json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000001","session_id":session,
+        json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":session,
             "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false}})
     }
     fn hook(session: &str) -> Value {
-        json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000002","session_id":session,"hook":"experimental.chat.messages.transform","payload":{"message_ids":["msg_fake"],"message_count":1}})
+        json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000002","session_id":session,"hook":"experimental.chat.messages.transform","payload":{"message_ids":["msg_fake"],"message_count":1}})
     }
     #[tokio::test]
     async fn wrong_bridge_credential_is_rejected() {
@@ -414,7 +468,7 @@ mod tests {
         let reply = post(
             &bridge.url,
             "wrong-token",
-            "/bridge/v1/admit",
+            "/bridge/v2/admit",
             admit("ses_one"),
         )
         .await;
@@ -428,7 +482,7 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/admit",
+                "/bridge/v2/admit",
                 admit("ses_one")
             )
             .await
@@ -444,7 +498,7 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/admit",
+                "/bridge/v2/admit",
                 admit("ses_one")
             )
             .await
@@ -452,11 +506,11 @@ mod tests {
             "allow"
         );
         for (path, body) in [
-            ("/bridge/v1/admit", admit("ses_other")),
-            ("/bridge/v1/hook", hook("ses_other")),
+            ("/bridge/v2/admit", admit("ses_other")),
+            ("/bridge/v2/hook", hook("ses_other")),
             (
-                "/bridge/v1/observe",
-                json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"ses_other","hook":"event","sequence":1,"payload":{}}),
+                "/bridge/v2/observe",
+                json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"ses_other","hook":"event","sequence":1,"payload":{}}),
             ),
         ] {
             assert_eq!(
@@ -474,7 +528,7 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/hook",
+                "/bridge/v2/hook",
                 hook("ses_one")
             )
             .await
@@ -485,7 +539,7 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/admit",
+                "/bridge/v2/admit",
                 admit("ses_one")
             )
             .await
@@ -500,7 +554,7 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/hook",
+                "/bridge/v2/hook",
                 hook("ses_one")
             )
             .await
@@ -512,12 +566,124 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/hook",
+                "/bridge/v2/hook",
                 hook("ses_one")
             )
             .await
             .0,
             StatusCode::UNAUTHORIZED
+        );
+    }
+    #[tokio::test]
+    async fn protocol_v1_is_not_compatible_with_v2() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let launch = bridge.launch().unwrap();
+        let mut body = admit("ses_one");
+        body["protocol_version"] = json!(1);
+        assert_eq!(
+            post(&bridge.url, &launch.token, "/bridge/v2/admit", body)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v1/admit",
+                admit("ses_one")
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    #[tokio::test]
+    async fn magic_context_preparation_is_not_admission() {
+        let health = Arc::new(Health::default());
+        health.magic_context_configured(true, true);
+        let bridge = Bridge::start(health.clone()).unwrap();
+        let launch = bridge
+            .launch_with_magic_context(Some(MagicContextLaunch {
+                host_runner: "/scratch/host-runner.js".into(),
+                project_root: "/scratch/project".into(),
+                connection_file: "/scratch/subc.json".into(),
+                storage_dir: "/scratch/store".into(),
+                config_path: "/scratch/mc.jsonc".into(),
+            }))
+            .unwrap();
+        let prepared = post(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/admit",
+            admit("ses_one"),
+        )
+        .await
+        .1;
+        assert_eq!(prepared["decision"], "prepare");
+        assert_eq!(prepared["magic_context"]["session"], "ses_one");
+        assert_eq!(
+            prepared["magic_context"]["subc"]["connection_file"],
+            "/scratch/subc.json"
+        );
+        assert!(
+            !launch.admitted(&NativeSessionId("ses_one".into())),
+            "MC preparation admitted an unready adapter"
+        );
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v2/hook",
+                hook("ses_one")
+            )
+            .await
+            .1["decision"],
+            "deny"
+        );
+        let ready = |ready: bool| json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000004","session_id":"ses_one","ready":ready,"last_failure":if ready { Value::Null } else { json!("magic_context_adapter_unavailable") }});
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v2/magic-context/ready",
+                ready(false)
+            )
+            .await
+            .1["decision"],
+            "deny"
+        );
+        assert_eq!(
+            health.report().2["components"]["magic_context"]["last_failure"],
+            "magic_context_adapter_unavailable"
+        );
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v2/magic-context/ready",
+                ready(true)
+            )
+            .await
+            .1["decision"],
+            "allow"
+        );
+        assert!(launch.admitted(&NativeSessionId("ses_one".into())));
+        assert_eq!(
+            health.report().2["components"]["magic_context"]["ready"],
+            true
+        );
+        post(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/admit",
+            admit("ses_one"),
+        )
+        .await;
+        assert!(
+            !launch.admitted(&NativeSessionId("ses_one".into())),
+            "MC preparation admitted an unready adapter"
         );
     }
     #[tokio::test]
@@ -529,7 +695,7 @@ mod tests {
             let mut body = admit("ses_one");
             body[field] = json!("unsupported");
             assert_eq!(
-                post(&bridge.url, &launch.token, "/bridge/v1/admit", body)
+                post(&bridge.url, &launch.token, "/bridge/v2/admit", body)
                     .await
                     .1["decision"],
                 "deny"
@@ -540,7 +706,7 @@ mod tests {
             post(
                 &bridge.url,
                 &launch.token,
-                "/bridge/v1/admit",
+                "/bridge/v2/admit",
                 admit("ses_one")
             )
             .await
@@ -550,14 +716,14 @@ mod tests {
         let mut bad = hook("ses_one");
         bad["payload"]["message_count"] = json!(2);
         assert_eq!(
-            post(&bridge.url, &launch.token, "/bridge/v1/hook", bad)
+            post(&bridge.url, &launch.token, "/bridge/v2/hook", bad)
                 .await
                 .1["decision"],
             "deny"
         );
-        let observe = json!({"protocol_version":1,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"ses_one","hook":"chat.message","payload":{},"sequence":3,"loss":{"overflow":1,"failed":2}});
+        let observe = json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"ses_one","hook":"chat.message","payload":{},"sequence":3,"loss":{"overflow":1,"failed":2}});
         assert_eq!(
-            post(&bridge.url, &launch.token, "/bridge/v1/observe", observe)
+            post(&bridge.url, &launch.token, "/bridge/v2/observe", observe)
                 .await
                 .1["accepted"],
             true

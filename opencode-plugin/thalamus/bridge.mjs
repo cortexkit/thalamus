@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { loadPinnedAdapter, magicContextLane } from "./magic-context.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -21,7 +22,7 @@ function eventSession(event) {
     : props?.sessionID ?? props?.info?.sessionID ?? props?.part?.sessionID;
 }
 
-export function createBridge({ env = process.env, now = () => performance.now(), report = (entry) => {
+export function createBridge({ env = process.env, now = () => performance.now(), loadMagicContext = loadPinnedAdapter, report = (entry) => {
   process.stderr.write(JSON.stringify(entry) + "\n");
 } } = {}) {
   let settings;
@@ -52,17 +53,34 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     let state = sessions.get(sessionID);
     if (!state) {
       if (sessions.size >= SESSION_CAPACITY) throw failure("session_capacity");
-      state = { admitted: false, pending: null };
+      state = { admitted: false, pending: null, lane: null, firstStep: true };
       sessions.set(sessionID, state);
     }
     if (state.admitted) return;
     if (!state.pending) {
       state.pending = (async () => {
-        const reply = await exchange(settings, "/bridge/v1/admit", {
+        const reply = await exchange(settings, "/bridge/v2/admit", {
           ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
           opencode_version: settings.version, capabilities: CAPABILITIES,
         }, now() + DEADLINE_MS, now);
-        if (reply.decision !== "allow") throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
+        if (reply.decision === "prepare") {
+          const binding = reply.magic_context;
+          if (binding?.enabled !== true || binding.session !== sessionID || binding.harness !== "opencode") throw failure("invalid_reply");
+          let lane;
+          let reason = null;
+          try {
+            lane = magicContextLane(await loadMagicContext(binding), { now });
+          } catch {
+            reason = "magic_context_adapter_unavailable";
+          }
+          const ready = await exchange(settings, "/bridge/v2/magic-context/ready", {
+            ...envelope(sessionID), ready: reason === null, last_failure: reason,
+          }, now() + DEADLINE_MS, now);
+          if (reason || ready.decision !== "allow") throw failure("magic_context_not_ready");
+          state.lane = lane;
+        } else if (reply.decision !== "allow" || reply.magic_context !== null) {
+          throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
+        }
         state.admitted = true;
       })().finally(() => { state.pending = null; });
     }
@@ -75,15 +93,16 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     });
   }
 
-  async function gate(hook, marker, prepare) {
+  async function gate(hook, marker, prepare, transform) {
     const deadline = now() + DEADLINE_MS;
     try {
       const { sessionID, payload } = prepare();
       await admit(sessionID, deadline);
-      const reply = await exchange(settings, "/bridge/v1/hook", {
+      const reply = await exchange(settings, "/bridge/v2/hook", {
         ...envelope(sessionID), hook, payload,
       }, deadline, now);
       if (reply.decision !== "allow") throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
+      if (transform) await transform(sessionID, sessions.get(sessionID));
     } catch (cause) {
       // Without a validated history result from Magic Context, a failed dispatch check must refuse.
       const error = failure(marker);
@@ -101,7 +120,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         const deadline = now() + DEADLINE_MS;
         try {
           await admit(item.request.session_id, deadline);
-          const reply = await exchange(settings, "/bridge/v1/observe", {
+          const reply = await exchange(settings, "/bridge/v2/observe", {
             ...item.request, loss: { overflow, failed },
           }, deadline, now);
           if (reply.accepted !== true) throw failure("invalid_reply");
@@ -168,8 +187,19 @@ export function createBridge({ env = process.env, now = () => performance.now(),
           if (identity(message?.info?.sessionID) !== sessionID) throw failure("invalid_identity");
           return identity(message?.info?.id);
         });
-        // Magic Context will own history transforms and replay; this hook sends only dispatch metadata.
+        // The module receives only dispatch IDs/counts; Magic Context's adapter transforms history.
         return { sessionID, payload: { message_ids: messageIDs, message_count: messages.length } };
+      }, async (sessionID, state) => {
+        if (!state.lane) return;
+        try {
+          const result = await state.lane.transform({ session: sessionID, messages: output.messages, kind: state.firstStep ? "bootstrap" : "ordinary" });
+          output.messages = result.view;
+          state.firstStep = false;
+          observe("event", sessionID, { magic_context: { last_failure: result.lastFailure } });
+        } catch (error) {
+          observe("event", sessionID, { magic_context: { last_failure: "magic_context_step_refused" } });
+          throw error;
+        }
       });
     },
     "tool.execute.before"(input, output) {
