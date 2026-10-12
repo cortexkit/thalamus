@@ -64,6 +64,9 @@ use thalamus_core::{
 };
 
 mod attach_check;
+// Step gateway integration replaces this test-only declaration with runtime module registration.
+#[cfg(test)]
+mod cc_step_codec;
 mod ck_map;
 mod command_client;
 mod guidance_client;

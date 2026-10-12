@@ -1,0 +1,253 @@
+//! Immutable native ingest and publication write-ahead state for Claude Code.
+//!
+//! The native codec supplies normalized ingest bytes and original wire provenance;
+//! rendered tags, replacements and cache markers must never enter this ledger as
+//! ingest. Identity is message-local, not a hash of the preceding rendered array.
+//! A resolved MID epoch and project define a lineage. Existing MID classification
+//! and the descent hop log remain authoritative; this store never retires a hop.
+//!
+//! Keep the actor closure open through provider response-header admission. SQLite
+//! transactions protect durable edits, while the actor permit protects the ordering
+//! of RPCs and sends between those edits. Pending hooks retain their original request
+//! fence so recovery can fetch Magic Context's committed answer instead of allocating
+//! tags again. Magic Context (MC) is the external step-transform provider.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use cortexkit_store::{Migration, SqliteStore, StoreError};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[path = "cc_step_state/store.rs"]
+mod store;
+#[cfg(test)]
+#[path = "cc_step_state/tests.rs"]
+mod tests;
+
+pub const NAMESPACE: &str = "cc_step_state";
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    // One lineage row makes source admission, hook freezing and publication intent
+    // atomic. A separate namespace lets the previous binary still open its legacy
+    // MID, deferred-command and descent tables without seeing newer chain versions.
+    statements: "CREATE TABLE cc_step_lineage (
+        lineage_id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL
+    );",
+}];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    pub project: String,
+    /// The resolved conversation key includes the subagent identity, when present.
+    pub conversation_key: String,
+    pub epoch: u64,
+}
+
+impl Scope {
+    pub fn lineage_id(&self) -> String {
+        format!(
+            "ccl-{}",
+            digest_fields(&[
+                self.project.as_bytes(),
+                self.conversation_key.as_bytes(),
+                &self.epoch.to_be_bytes(),
+            ])
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceMessage {
+    pub mid: String,
+    pub ordinal: u64,
+    pub ingest: Vec<u8>,
+    /// First-seen raw native bytes, retained even when an equivalent render returns.
+    pub provenance: Vec<u8>,
+}
+
+impl SourceMessage {
+    /// Allocate using a durable ordinal, never an index renumbered after a cut.
+    /// Equal content at different ordinals represents two distinct occurrences.
+    pub fn native(ordinal: u64, ingest: Vec<u8>, provenance: Vec<u8>) -> Self {
+        let mid = format!("ccs-{}", digest_fields(&[&ordinal.to_be_bytes(), &ingest]));
+        Self {
+            mid,
+            ordinal,
+            ingest,
+            provenance,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admission {
+    pub source: SourceMessage,
+    /// Only a first admission is new ingest; returning messages are replay evidence.
+    pub newly_admitted: bool,
+}
+
+/// Import evidence must be calculated from the original message with the legacy
+/// codec, not copied from a pin or from a tagged render. The native codec separately
+/// supplies `source.ingest`; the two normalization schemes are deliberately distinct.
+#[derive(Debug, Clone)]
+pub struct ImportMessage {
+    pub source: SourceMessage,
+    pub legacy_identity_fp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGeneration {
+    pub compaction_id: String,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFence {
+    pub request_id: String,
+    pub source_mid: String,
+    pub input_digest: String,
+    pub declaration_generation: String,
+    pub view: ViewGeneration,
+    /// Ordered subject parts for one whole message, including tool-use IDs.
+    pub parts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectOutcome {
+    pub part: String,
+    pub operations: Vec<u8>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageOutcome {
+    Applied(Vec<SubjectOutcome>),
+    /// Unavailability covers the whole message, never just its failing subject.
+    Unavailable {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenAnswer {
+    /// Preserve the provider's exact answer bytes, without parse/serialize replay.
+    pub wire: Vec<u8>,
+    pub outcome: MessageOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub fence: StepFence,
+    pub answer: Option<FrozenAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationIntent {
+    pub request_id: String,
+    pub input_digest: String,
+    pub view: ViewGeneration,
+    pub source_mids: Vec<String>,
+    pub final_messages_digest: String,
+    /// Exact finalized provider envelope, after marker and guidance composition.
+    pub envelope: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchState {
+    Prepared,
+    Dispatched,
+    Terminal(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub intent: PublicationIntent,
+    pub envelope_digest: String,
+    pub answer_digests: Vec<String>,
+    pub dispatch: DispatchState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    IdentityMismatch,
+    OrdinalReuse,
+    UnknownSource,
+    FenceMismatch,
+    PartialOutcome,
+    UnfrozenSource,
+    PublicationMismatch,
+    NotDispatched,
+    InvalidImport,
+    ScopeMismatch,
+    ExhaustedOrdinal,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Store(StoreError),
+    Refused(Refusal),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "{error}"),
+            Self::Refused(reason) => write!(f, "CC step refused: {reason:?}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<StoreError> for Error {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LineageState {
+    scope: Scope,
+    next_ordinal: u64,
+    sources: BTreeMap<String, SourceMessage>,
+    steps: BTreeMap<String, StepRecord>,
+    publications: BTreeMap<String, Publication>,
+}
+
+impl LineageState {
+    fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            next_ordinal: 0,
+            sources: BTreeMap::new(),
+            steps: BTreeMap::new(),
+            publications: BTreeMap::new(),
+        }
+    }
+}
+
+/// One owner per leased store. Share this handle across requests so all sends for
+/// a lineage use the same permit; main-agent and subagent permits are independent.
+pub struct StepLedger {
+    store: Arc<SqliteStore>,
+    actors: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+pub struct LineageActor<'a> {
+    ledger: &'a StepLedger,
+    scope: &'a Scope,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+fn digest_fields(fields: &[&[u8]]) -> String {
+    let mut digest = Sha256::new();
+    for field in fields {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field);
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}

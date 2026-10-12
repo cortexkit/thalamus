@@ -1,0 +1,200 @@
+//! Preserve Claude Code messages while planning cache markers on a render copy.
+//!
+//! System, tools and model settings remain in the gateway's request envelope.
+//! Stable message identifiers and source ordinals accompany each message sent to
+//! Magic Context; they are never added to the provider's message fields. Raw JSON
+//! keeps thinking blocks and their signatures byte-exact across that exchange.
+
+mod raw;
+
+use crate::ck_map::{self, TtlDecision};
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecError(pub String);
+
+impl std::fmt::Display for CodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+impl From<serde_json::Error> for CodecError {
+    fn from(error: serde_json::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Magic Context's Claude Code status payload, isolated so profile schema changes
+/// have one home. RawValue serializes the message without changing its JSON spelling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepMessage {
+    pub ordinal: u64,
+    pub mid: String,
+    pub message: Box<RawValue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentForm {
+    Scalar,
+    Blocks,
+}
+
+/// Immutable source message after transport cache directives are stripped.
+/// Cache breakpoints added during rendering never enter its bytes or digest.
+#[derive(Debug, Clone)]
+pub struct IngestMessage {
+    message: Box<RawValue>,
+    digest: String,
+    form: ContentForm,
+}
+
+impl IngestMessage {
+    pub fn from_raw(message: &RawValue) -> Result<Self, CodecError> {
+        let message = raw::strip_message(message.get())?;
+        let fields = raw::object(&message)?;
+        let role: String = serde_json::from_str(raw::field(&fields, "role")?.get())?;
+        if !matches!(role.as_str(), "user" | "assistant" | "system") {
+            return Err(CodecError("unsupported Anthropic message role".into()));
+        }
+        let content = raw::field(&fields, "content")?;
+        let form = if content.get().starts_with('"') {
+            ContentForm::Scalar
+        } else if content.get().starts_with('[') {
+            ContentForm::Blocks
+        } else {
+            return Err(CodecError(
+                "message content must be a string or array".into(),
+            ));
+        };
+        let digest = format!("{:x}", Sha256::digest(message.as_bytes()));
+        Ok(Self {
+            message: RawValue::from_string(message)?,
+            digest,
+            form,
+        })
+    }
+
+    pub fn raw(&self) -> &RawValue {
+        &self.message
+    }
+
+    pub fn ingest_digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn content_form(&self) -> ContentForm {
+        self.form
+    }
+
+    pub fn step_message(&self, mid: String, ordinal: u64) -> StepMessage {
+        StepMessage {
+            ordinal,
+            mid,
+            message: self.message.clone(),
+        }
+    }
+}
+
+/// Only the envelope's `messages` enter ingest; role=system reminders inside it
+/// are conversation messages and must not be mistaken for the system channel.
+pub fn ingest_request(body: &[u8]) -> Result<Vec<IngestMessage>, CodecError> {
+    let body: &RawValue = serde_json::from_slice(body)?;
+    let fields = raw::object(body.get())?;
+    let messages: Vec<&RawValue> = serde_json::from_str(raw::field(&fields, "messages")?.get())?;
+    messages.into_iter().map(IngestMessage::from_raw).collect()
+}
+
+pub struct CacheRequest<'a> {
+    /// Cache directives on system blocks and tool definitions, counted by the
+    /// gateway before rendering; they consume the same four-marker provider budget.
+    pub envelope_markers: usize,
+    pub authored_policy: Option<&'a Value>,
+    pub requested_ttl: Option<&'a str>,
+    pub extended_ttl_offered: bool,
+}
+
+pub struct RenderedMessages {
+    pub messages: Vec<Box<RawValue>>,
+    pub anchors: Vec<(usize, usize)>,
+    pub ttl_decision: TtlDecision,
+}
+
+/// Assemble Magic Context's replacement head and the immutable surviving tail.
+/// The caller validates the exact cut boundary and retained thinking/tool sequence.
+/// On Anthropic models that bind thinking signatures to their prompt prefix,
+/// the gateway must still install `thinking.block_binding`'s `drop_block` control
+/// and its enabling `anthropic-beta` header. Only the provider may drop a block
+/// whose binding no longer matches; byte fidelity alone cannot validate it.
+pub fn render(
+    head: &[IngestMessage],
+    tail: &[IngestMessage],
+    cache: CacheRequest<'_>,
+) -> Result<RenderedMessages, CodecError> {
+    for message in head {
+        if raw::has_signed_blocks(message.raw().get())? {
+            return Err(CodecError(
+                "replacement cannot author signed reasoning".into(),
+            ));
+        }
+    }
+    let mut messages: Vec<Box<RawValue>> = head
+        .iter()
+        .chain(tail)
+        .map(|message| message.message.clone())
+        .collect();
+    let inherited =
+        thalamus_core::encoded_messages_cache_control_count(&messages).map_err(CodecError)?;
+    let existing = cache
+        .envelope_markers
+        .checked_add(inherited)
+        .ok_or_else(|| CodecError("cache marker count overflow".into()))?;
+
+    // Decode a temporary CK view solely to reuse the existing cache planner.
+    // Never encode that view onto the wire: doing so could change thinking block
+    // key order, whitespace or unknown members even when their values are unchanged.
+    let body = serde_json::to_vec(&serde_json::json!({"messages": messages}))?;
+    let mut projection = broca_provider::families::anthropic_decode::decode(&body)
+        .map_err(|error| CodecError(error.to_string()))?
+        .messages;
+    if projection.len() != messages.len() {
+        return Err(CodecError(
+            "cache projection changed message coordinates".into(),
+        ));
+    }
+    for (index, message) in projection.iter_mut().enumerate() {
+        message.meta.synthetic = index < head.len();
+    }
+    let ttl_decision = ck_map::decide_ttl(cache.requested_ttl, cache.extended_ttl_offered);
+    let policy = ck_map::marker_policy_for(ttl_decision, cache.authored_policy);
+    let anchors = ck_map::apply_cc_cache_markers(&mut projection, existing, policy.as_ref())
+        .map_err(|error| CodecError(error.0))?;
+    let policy = policy.unwrap_or_else(|| serde_json::json!({"type":"ephemeral"}));
+    for &(message, block) in &anchors {
+        messages[message] =
+            RawValue::from_string(raw::mark_block(messages[message].get(), block, &policy)?)?;
+    }
+    let final_count = cache
+        .envelope_markers
+        .checked_add(
+            thalamus_core::encoded_messages_cache_control_count(&messages).map_err(CodecError)?,
+        )
+        .ok_or_else(|| CodecError("cache marker count overflow".into()))?;
+    if final_count > 4 {
+        return Err(CodecError(
+            "render exceeds Anthropic's four-marker limit".into(),
+        ));
+    }
+    Ok(RenderedMessages {
+        messages,
+        anchors,
+        ttl_decision,
+    })
+}
+
+#[cfg(test)]
+mod tests;

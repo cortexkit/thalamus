@@ -1,0 +1,111 @@
+# Run all mid::cc_step_state::tests for each edit: expect_red names the sole failing
+# regression, and sibling tests distinguish a targeted break from broad corruption.
+
+[[control]]
+id = "cc-step-id-includes-content"
+guards = "A message ID cannot be reused for different normalized ingest bytes."
+file = "crates/thalamus-core/src/cc_step_state.rs"
+old = "digest_fields(&[&ordinal.to_be_bytes(), &ingest])"
+new = "digest_fields(&[&ordinal.to_be_bytes()])"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["mid::cc_step_state::tests::ids_are_message_local_across_prefix_rewrite"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "mid::cc_step_state::tests"
+
+[[control]]
+id = "cc-step-known-id-refuses-overwrite"
+guards = "Known-ID content mismatches are refused without overwriting immutable ingest."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "return Err(Refusal::IdentityMismatch);"
+new = """state.sources.insert(source.mid.clone(), source.clone());
+            return Ok(Admission { source, newly_admitted: true });"""
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["mid::cc_step_state::tests::known_id_content_mismatch_is_refused"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.scope]
+after = "fn admit(state:"
+
+[control.select]
+filter = "mid::cc_step_state::tests"
+
+[[control]]
+id = "cc-step-frozen-answer-replays"
+guards = "Restart recovery returns the frozen answer instead of a recomputed answer."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "return Ok(frozen.clone());"
+new = """let _ = frozen;
+                return Ok(answer);"""
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["mid::cc_step_state::tests::frozen_answer_is_replayed_byte_identically_after_restart"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "mid::cc_step_state::tests"
+# Each control reproduces a byte-fidelity or provider-budget regression on synthetic data.
+# Selection is exact so unrelated gateway tests cannot supply the expected failure.
+
+[[control]]
+id = "cc-native-strip-only-cache-control"
+guards = "Transport normalization never deletes provider members other than recognized cache_control directives"
+file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
+old = '.position(|member| member.name == "cache_control")'
+new = '.position(|member| member.name == "cache_control" || member.name == "provider_extra") // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_codec/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_codec::tests::cache_stripping_preserves_non_cache_members"]
+expect_message = "only cache_control transport members may be stripped"
+
+[[control]]
+id = "cc-native-thinking-is-raw-not-reserialized"
+guards = "Surviving thinking and redacted_thinking preserve complete original JSON bytes, not only parsed values"
+file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
+old = '    remove_cache_control(&output)'
+new = '''    if matches!(block_kind.as_deref(), Some("thinking" | "redacted_thinking")) {
+        let stripped = remove_cache_control(&output)?;
+        return Ok(serde_json::to_string(&serde_json::from_str::<Value>(&stripped)?)?); // NON-VACUITY BREAK
+    }
+    remove_cache_control(&output)'''
+test_file = "crates/thalamus-module/src/cc_step_codec/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_codec::tests::signed_thinking_spelling_is_never_reserialized"]
+expect_message = "signed block bytes changed"
+
+[[control]]
+id = "cc-native-no-fifth-cache-marker"
+guards = "The final raw message render and preserved envelope together never exceed Anthropic's four-marker budget"
+file = "crates/thalamus-module/src/cc_step_codec.rs"
+old = '    Ok(RenderedMessages {'
+new = '''    // NON-VACUITY BREAK: add a fifth marker after the budget check.
+    messages[1] = RawValue::from_string(raw::mark_block(messages[1].get(), 0, &policy)?)?;
+    Ok(RenderedMessages {'''
+test_file = "crates/thalamus-module/src/cc_step_codec/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_codec::tests::fifth_marker_is_never_rendered"]
+expect_message = "a fifth provider marker escaped"

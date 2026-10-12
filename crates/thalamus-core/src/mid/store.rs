@@ -591,6 +591,20 @@ impl MidStore {
     }
 }
 
+/// Read import evidence in the caller's transaction so pins and their allocation
+/// floor cannot come from different resolutions. This does not advance legacy state.
+pub fn import_snapshot_in_conn(
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> rusqlite::Result<(Vec<PinnedMid>, Vec<HistoricalPin>, u64)> {
+    let next = load_next_ordinal(conn, key)?;
+    Ok((
+        load_pins(conn, key, next)?,
+        load_history(conn, key, next),
+        next,
+    ))
+}
+
 /// Load the active pins for a conversation key, bounded by the high-water mark.
 ///
 /// Unlike history, these are AUTHORITATIVE: the prefix-reuse path copies their ordinals
