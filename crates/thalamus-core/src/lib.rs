@@ -53,6 +53,7 @@ pub mod tool_surface;
 pub mod transcript_read;
 pub mod transform;
 pub mod turn_phase;
+pub mod upstream_credential;
 pub mod usage_store;
 
 pub use cache_probe::{

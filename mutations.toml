@@ -2082,3 +2082,90 @@ package = "thalamus-harness-claude"
 target = "--lib"
 expect_red = ["mcp::tests::unknown_tool_use_is_refused_after_bounded_wait"]
 expect_message = "unattributable calls must be refused"
+
+[[control]]
+id = "credential-dummy-key-stripped"
+guards = "Registered OAuth requests remove every incoming API key, including the harness dummy"
+file = "crates/thalamus-core/src/upstream_credential/headers.rs"
+old = '    headers.remove("x-api-key");'
+new = '    // NON-VACUITY BREAK: leave the client dummy key'
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::tests::registered_oauth_header_rules"]
+expect_message = "OAuth must remove all client keys, including dummy"
+
+[[control]]
+id = "credential-never-sends-both-auth-kinds"
+guards = "Registered OAuth requests carry only gateway authorization, never an API-key header too"
+file = "crates/thalamus-core/src/upstream_credential/headers.rs"
+old = '    headers.insert(name, value);'
+new = '''    headers.insert(name, value);
+    if lease.auth_kind == AuthKind::AnthropicOAuth {
+        headers.insert("x-api-key", HeaderValue::from_static("synthetic-extra-key")); // NON-VACUITY BREAK
+    }'''
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::tests::registered_oauth_header_rules"]
+expect_message = "OAuth must remove all client keys, including dummy"
+
+[[control]]
+id = "credential-beta-stable-union"
+guards = "Auth adaptation unions client and thinking-binding betas instead of replacing their feature contract"
+file = "crates/thalamus-core/src/upstream_credential/headers.rs"
+old = '    match kind {'
+new = '''    tokens.clear(); // NON-VACUITY BREAK: overwrite rather than union
+    match kind {'''
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::tests::beta_union_keeps_client_and_thinking_binding_tokens"]
+expect_message = "stable beta union"
+
+[[control]]
+id = "credential-variant-two-byte-equal"
+guards = "Unregistered user sessions retain all original header bytes without credential substitution"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = 'return Ok(RequestPlan::Passthrough(request.headers.clone()));'
+new = '''let mut rewritten = request.headers.clone();
+                rewritten.remove("authorization"); // NON-VACUITY BREAK
+                return Ok(RequestPlan::Passthrough(rewritten));'''
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::tests::unregistered_variant_two_is_byte_equal_without_vault_or_shape_calls"]
+expect_message = "variant 2 headers byte-equal"
+
+[[control]]
+id = "credential-secret-redacted-debug"
+guards = "Lease secrets cannot enter Debug, safe errors or nonsecret reports"
+file = "crates/thalamus-core/src/upstream_credential.rs"
+old = 'f.write_str("SecretBytes([REDACTED])")'
+new = 'write!(f, "NON-VACUITY BREAK {}", String::from_utf8_lossy(&self.0))'
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::tests::sentinel_secret_never_appears_in_debug_errors_or_reports"]
+expect_message = "secret absent from every Debug surface"
+
+[[control]]
+id = "credential-subscriptions-never-overflow-to-platform"
+guards = "Exhausted OAuth subscriptions refuse new default registrations rather than admitting paid platform keys"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = '''candidate.auth_kind == AuthKind::AnthropicOAuth
+                            && candidate.refresh_adapter == RefreshAdapter::Anthropic'''
+new = '''(candidate.auth_kind == AuthKind::AnthropicOAuth
+                            && candidate.refresh_adapter == RefreshAdapter::Anthropic)
+                            || candidate.auth_kind == AuthKind::AnthropicApiKey // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::tests::all_subscriptions_limited_registration_never_uses_platform_key"]
+expect_message = "limited subscriptions must not admit a platform key"
