@@ -52,6 +52,8 @@ KNOWN_VERDICT_LATCHES = {
 LIVE_STATES = {
     ("crates/thalamus-harness-module/src/health.rs", "control"): "daemon connection "
     "state: set true on connect and false on disconnect, never held after it changes",
+    ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "
+    "reopened after disconnect and cleared on close, never a verdict that the owner is healthy",
 }
 
 
@@ -213,6 +215,8 @@ CONTROL_SLOTS = [
 CONTROL_LIVE = [
     ("crates/thalamus-harness-module/src/health.rs", "control", "live"),
     ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
+    ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
+    ("crates/other/src/native_tools.rs", "route", "UNCLASSIFIED"),
 ]
 CONTROL_NON_SLOTS = [
     "    name: String,",

@@ -21,9 +21,10 @@ The bridge registers:
 Absent/invalid settings, denial, timeout, network/decode failures and local gate
 errors refuse rather than silently skip. Model sends have no last-good replay in
 this skeleton. Magic Context must supply and validate that result when its lane
-is built. System pieces, compaction and native AFT tool execution are not enabled
-or advertised; the module must not admit this capability set for policies that
-require those lanes. History contents are not sent on the model-gate hot path.
+is built. Owner-supplied system-prompt and status-bar contributions remain deferred. Native AFT execution is an optional,
+module-forwarded lane for scoped module-launched sessions; it is off by default.
+The module must not admit policies requiring an absent lane. History contents
+are not sent on the model-gate hot path.
 
 **Loader errors are a separate boundary:** a plugin that never loads cannot
 fence anything. The module/runner must refuse prompt dispatch until this
@@ -38,7 +39,7 @@ From the repository root, with Node 22 or newer (no package install):
 ```sh
 node --version
 node opencode-plugin/thalamus/check.mjs
-node --test opencode-plugin/thalamus/test/unit.test.mjs
+node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs
 ```
 
 The syntax gate prints its Node version and check count. Unit tests use a real

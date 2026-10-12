@@ -61,6 +61,7 @@ pub struct BridgeLaunch {
     /// Provider configuration is supplied by the module, never inherited from the operator.
     pub providers: serde_json::Value,
     pub magic_context: Option<MagicContextLaunch>,
+    pub native_tools: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -530,6 +531,7 @@ fn prepare_spawn_inner(
                 || key.to_string_lossy().starts_with("MAGIC_CONTEXT_")
                 || key.to_string_lossy().starts_with("THALAMUS_MAGIC_CONTEXT_")
                 || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
+                || key == "THALAMUS_NATIVE_TOOLS"
                 || key == "THALAMUS_OPENCODE_VERSION"
                 || key == "OPENAI_API_KEY"
                 || key == "ANTHROPIC_API_KEY"
@@ -552,6 +554,9 @@ fn prepare_spawn_inner(
                 .env("THALAMUS_BRIDGE_URL", &launch.url)
                 .env("THALAMUS_BRIDGE_TOKEN", &launch.token)
                 .env("THALAMUS_OPENCODE_VERSION", version);
+            if launch.native_tools {
+                command.env("THALAMUS_NATIVE_TOOLS", "true");
+            }
             if let Some(mc) = &launch.magic_context {
                 command
                     .env("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER", &mc.host_runner)

@@ -219,7 +219,7 @@ class Flow:
         print("OpenCode", version, flush=True)
         plugin = self.root / "plugin"
         plugin.mkdir(exist_ok=True)
-        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs"):
+        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs", "native-tools.mjs"):
             shutil.copyfile(Path(__file__).resolve().parents[1] / name, plugin / name)
         config = self.root / "opencode.json"
         config.write_text(json.dumps({"model": "probe/probe", "enabled_providers": ["probe"], "permission": "allow",

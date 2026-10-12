@@ -7,7 +7,7 @@ from probe import Mock
 
 class Provider(Mock):
     def do_GET(self):
-        body = json.dumps({"requests": len(Mock.requests)}).encode()
+        body = json.dumps({"requests": len(Mock.requests), "captures": Mock.requests}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

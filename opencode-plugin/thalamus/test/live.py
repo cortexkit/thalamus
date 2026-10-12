@@ -97,7 +97,7 @@ class LiveBridge(unittest.TestCase):
             self.assertNotEqual(self.module_port, 9999)
         plugin = self.root / "plugin"
         plugin.mkdir()
-        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs"):
+        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs", "native-tools.mjs"):
             shutil.copyfile(Path(__file__).resolve().parents[1] / name, plugin / name)
         config = {
             "$schema": "https://opencode.ai/config.json", "model": "probe/probe",

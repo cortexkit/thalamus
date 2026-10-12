@@ -68,6 +68,7 @@ LOCAL_HOST_BINARY = {
     # Built Magic Context export, OpenCode/MC/daemon binaries and schema-100 context.db fixture;
     # every database is a scratch copy so the test cannot migrate a live shared store.
     "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
+    "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY

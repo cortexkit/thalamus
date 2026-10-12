@@ -1,0 +1,132 @@
+//! A supervised fake scope owner/provider for private-daemon integration tests.
+use serde_json::{json, Value};
+use std::{io::Write, path::PathBuf};
+use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let nonce = subc_os::launch_nonce()?.expect("fixture must be supervised");
+    let id = std::env::var("SUBC_MODULE_ID")?;
+    let thalamus_harness_module::cli::Command::Run(path) =
+        thalamus_harness_module::cli::parse(std::env::args_os().skip(1))?
+    else {
+        return Err("fixture requires --subc <connection-file>".into());
+    };
+    let config = connection_file::read(&path)?;
+    let endpoint = &config.endpoints[0];
+    let mut stream =
+        tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+    authenticate_client(&mut stream, &config, std::time::Duration::from_secs(2)).await?;
+    let flags = Flags::new(false, Priority::Interactive, false);
+    let manifest = json!({"module_id":id,"module_version":"0.1.0","protocol_ver":2,
+        "provides":[{"role":"tool_provider","tools":[{"name":"read","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}]});
+    let hello = json!({"manifest":manifest,"protocol_ver":2,"launch_nonce":nonce.value()});
+    write_frame(
+        &mut stream,
+        &Frame::build(
+            FrameType::Hello,
+            flags,
+            0,
+            0,
+            1,
+            hello.to_string().into_bytes(),
+        )?,
+    )
+    .await?;
+    let ack = read_frame(&mut stream).await?.expect("HELLO_ACK");
+    assert_eq!(
+        ack.header.ty,
+        FrameType::HelloAck,
+        "{}",
+        String::from_utf8_lossy(&ack.body)
+    );
+    let evidence = PathBuf::from(std::env::var("FIXTURE_EVIDENCE")?);
+    if id == "prefrontal-core" {
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[
+            {"ref":"not-carrier","scope_epoch":1,"kind":"head"},
+            {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft"]}]}]});
+        write_frame(
+            &mut stream,
+            &Frame::build(
+                FrameType::Request,
+                flags,
+                0,
+                0,
+                2,
+                sync.to_string().into_bytes(),
+            )?,
+        )
+        .await?;
+    }
+    while let Some(request) = read_frame(&mut stream).await? {
+        if request.header.ty == FrameType::Ping {
+            write_frame(
+                &mut stream,
+                &Frame::build(
+                    FrameType::Pong,
+                    flags,
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    vec![],
+                )?,
+            )
+            .await?;
+            continue;
+        }
+        if id == "prefrontal-core"
+            && request.header.corr == 2
+            && request.header.ty == FrameType::Response
+        {
+            let mut body: Value = serde_json::from_slice(&request.body)?;
+            assert_eq!(body["results"][0]["outcome"], "created", "{body}");
+            assert_eq!(body["results"][1]["outcome"], "created", "{body}");
+            // The test opener impersonates this supervised fake core only on
+            // the private daemon. Never print its short-lived launch credential.
+            body["consumer_identity"] = json!({"module_id":id,"launch_nonce":nonce.value()});
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&evidence)?;
+            file.write_all(body.to_string().as_bytes())?;
+            continue;
+        }
+        if request.header.ty != FrameType::Request {
+            continue;
+        }
+        let body: Value = serde_json::from_slice(&request.body)?;
+        let response = if body["op"] == "route.bind" {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&evidence)?;
+            writeln!(file, "{body}")?;
+            json!({"op":"route.bind"})
+        } else if body["name"] == "tool.catalog" {
+            json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Private fake AFT read","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1}]})
+        } else if body["name"] == "read" {
+            json!({"content":[{"type":"text","text":"SCOPED_OWNER_EXECUTED"}],"isError":false})
+        } else if body["op"] == "health.check" {
+            json!({"status":"ok","reason":null,"metrics":{}})
+        } else {
+            json!({})
+        };
+        write_frame(
+            &mut stream,
+            &Frame::build(
+                FrameType::Response,
+                flags,
+                request.header.channel,
+                request.header.epoch,
+                request.header.corr,
+                response.to_string().into_bytes(),
+            )?,
+        )
+        .await?;
+    }
+    Ok(())
+}

@@ -86,6 +86,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         plugin,
         providers: json!({}),
         magic_context: Default::default(),
+        native_tools: Default::default(),
     }
 }
 #[tokio::test]
@@ -506,7 +507,7 @@ fn provider() -> (ChildGuard, u16) {
             .expect("fake provider did not publish its private port"),
     )
 }
-async fn provider_requests(port: u16) -> u64 {
+async fn provider_report(port: u16) -> Value {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Empty};
     use hyper_util::rt::TokioIo;
@@ -532,7 +533,10 @@ async fn provider_requests(port: u16) -> u64 {
     let value: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     task.abort();
-    value["requests"].as_u64().unwrap()
+    value
+}
+async fn provider_requests(port: u16) -> u64 {
+    provider_report(port).await["requests"].as_u64().unwrap()
 }
 fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
     Config {
@@ -540,6 +544,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         plugin,
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         magic_context: Default::default(),
+        native_tools: Default::default(),
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);
@@ -947,4 +952,450 @@ fn real_opencode_magic_context_lane() {
         String::from_utf8_lossy(&output.stderr)
     );
     print!("{}", String::from_utf8_lossy(&output.stdout));
+}
+
+async fn native_fixture(
+    budget_ms: u64,
+) -> (
+    Scratch,
+    Managed,
+    Arc<crate::native_tools::tests::FakeAft>,
+    SessionHandle,
+    SharedLedger,
+) {
+    let root = Scratch(scratch::scratch("fake-native-tools"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger.clone(),
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        health,
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(budget_ms);
+    instance.config.native_tools.enabled = true;
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let session = manager
+        .open_with_scope(
+            "caller",
+            None,
+            false,
+            Some(&crate::native_tools::tests::scope()),
+        )
+        .await
+        .unwrap();
+    (root, manager, owner, session, ledger)
+}
+
+async fn native_http(manager: &Manager, path: &str, mut body: Value) -> Value {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    let slot = manager.slot("caller").await;
+    let live_guard = slot.lock().await;
+    let live = live_guard.as_ref().unwrap();
+    let token = live.launch.token.clone();
+    body["session_id"] = json!(live.session.native_id.0);
+    drop(live_guard);
+    body["protocol_version"] = json!(2);
+    body["request_id"] = json!("00000000-0000-0000-0000-000000000001");
+    let address = manager.bridge.url.strip_prefix("http://").unwrap();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("Host", address)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let reply =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    task.abort();
+    reply
+}
+
+#[tokio::test]
+async fn native_call_reaches_owner_with_host_call_id() {
+    let (_root, manager, owner, session, _) = native_fixture(1000).await;
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_host_exact","args":{"filePath":"src/main.rs"}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "completed");
+    let requests = owner.requests.lock().unwrap();
+    let (bound, call) = requests
+        .iter()
+        .find(|(_, body)| body["name"] == "read")
+        .expect("module did not forward to AFT");
+    assert_eq!(bound, &session.native_id.0);
+    assert_eq!(
+        call["tool_call_id"], "call_host_exact",
+        "host call id changed"
+    );
+    assert_eq!(call["call_key"], "call_host_exact");
+    assert_eq!(call["preset"], "head");
+    assert_eq!(call["arguments"], json!({"filePath":"src/main.rs"}));
+    assert_eq!(call["schema_pin"], format!("tp1:read:{}:1", "a".repeat(64)));
+    assert_eq!(
+        *owner.opens.lock().unwrap(),
+        vec![
+            (None, crate::native_tools::tests::scope()),
+            (
+                Some(session.native_id.0.clone()),
+                crate::native_tools::tests::scope()
+            )
+        ]
+    );
+}
+
+#[tokio::test]
+async fn native_owner_outage_never_changes_frozen_catalog() {
+    let (_root, manager, owner, _, _) = native_fixture(1000).await;
+    let before = native_http(&manager, "/bridge/v2/native-tools/catalog", json!({})).await
+        ["catalog"]
+        .clone();
+    owner.mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_down","args":{}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "provider_unavailable");
+    assert_eq!(reply["result"]["message"], "provider_unavailable: aft");
+    for _ in 0..3 {
+        let after = native_http(&manager, "/bridge/v2/native-tools/catalog", json!({})).await
+            ["catalog"]
+            .clone();
+        assert_eq!(
+            after["tools"],
+            crate::native_tools::tests::catalog(1000)["tools"],
+            "owner outage removed tools"
+        );
+        assert_eq!(
+            after.to_string().as_bytes(),
+            before.to_string().as_bytes(),
+            "session tool bytes changed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_execution_honors_owner_deadline_not_fixed_budget() {
+    let (_root, manager, owner, _, _) = native_fixture(25).await;
+    owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let reply = tokio::time::timeout(
+        Duration::from_millis(500),
+        native_http(
+            &manager,
+            "/bridge/v2/native-tools/execute",
+            json!({"tool":"bash","call_id":"call_deadline","args":{"command":"hold","wait":true}}),
+        ),
+    )
+    .await
+    .expect("fixed module deadline replaced AFT deadline");
+    assert_eq!(reply["result"]["outcome"], "deadline_exceeded");
+}
+
+#[tokio::test]
+async fn native_push_enters_ledger_as_system_notice() {
+    let (_root, manager, owner, session, ledger) = native_fixture(1000).await;
+    owner.mode.store(5, std::sync::atomic::Ordering::SeqCst);
+    native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"bash","call_id":"call_notice","args":{"command":"background"}}),
+    )
+    .await;
+    let receipt = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let receipt = {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .session_receipts(&session.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }))
+            };
+            if let Some(receipt) = receipt {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Push never reached delivery ledger");
+    assert_eq!(receipt.request.origin, DeliveryOrigin::SystemNotice);
+    assert_eq!(receipt.request.class, DeliveryClass::Steer);
+    assert!(receipt.request.text.contains("NOTICE_MARKER"));
+    assert!(
+        matches!(receipt.request.caller, DeliveryCaller::Provider { ref provider, ref scope, .. } if provider.0 == "aft" && *scope == crate::native_tools::tests::scope().ledger_id())
+    );
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .pending_callbacks()
+        .unwrap()
+        .iter()
+        .any(|callback| callback.receipt.request.delivery_id == receipt.request.delivery_id));
+}
+
+#[tokio::test]
+async fn native_execution_outlives_gate_and_connection_budgets() {
+    let (_root, manager, owner, _, _) = native_fixture(3000).await;
+    owner.mode.store(4, std::sync::atomic::Ordering::SeqCst);
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"bash","call_id":"call_long","args":{"command":"long","wait":true}}),
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["outcome"], "completed",
+        "gate/connection budget truncated tool execution"
+    );
+}
+
+#[tokio::test]
+async fn native_missing_scope_offers_no_provider_tools_or_bare_fallback() {
+    let root = Scratch(scratch::scratch("native-missing-scope"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    health.native_tools_configured(true);
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        health.clone(),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    instance.config.native_tools.enabled = true;
+    instance.health.native_tools_configured(true);
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let session = manager.open("caller", None, false).await.unwrap();
+    assert!(
+        owner.opens.lock().unwrap().is_empty(),
+        "missing scope opened a bare provider route"
+    );
+    assert!(owner.requests.lock().unwrap().is_empty());
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_missing","args":{}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "session_scope_missing");
+    let slot = manager.slot("caller").await;
+    let live = slot.lock().await;
+    let state = live
+        .as_ref()
+        .unwrap()
+        .host
+        .record()
+        .unwrap()
+        .state_dir
+        .clone();
+    let env: Value =
+        serde_json::from_slice(&fs::read(state.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(env["THALAMUS_NATIVE_TOOLS"], Value::Null);
+    assert_eq!(
+        health.report().2["components"]["native_tools"]["sessions"]["caller"]["reason"],
+        "no session scope: provider tools not offered"
+    );
+    assert_eq!(live.as_ref().unwrap().session, session);
+}
+
+#[tokio::test]
+async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
+    let root = Scratch(scratch::scratch("native-catalog-outage"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    owner.mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    instance.config.native_tools.enabled = true;
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let request = serde_json::from_value(json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
+    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true})
+    );
+    assert!(
+        !root.0.join("hosts").exists(),
+        "catalog outage launched a partial-tool host"
+    );
+    assert_eq!(
+        owner.opens.lock().unwrap()[0].1,
+        crate::native_tools::tests::scope()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE_BIN; private real OpenCode and quota-free fake AFT/provider routes"]
+async fn real_opencode_native_tools_off_and_on_provider_envelope() {
+    let executable = PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN"),
+    );
+    let plugin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
+    for enabled in [false, true] {
+        for model in ["probe", "gpt-5-probe"] {
+            let root = Scratch(scratch::scratch("real-native-tools"));
+            let (_store, ledger) = open(&root.0.join("ledger.db"));
+            let (_provider, port) = provider();
+            let mut config = real_config(executable.clone(), plugin.clone(), port);
+            config.providers["model"] = json!(format!("probe/{model}"));
+            config.providers["provider"]["probe"]["models"][model] =
+                json!({"name":model,"limit":{"context":32768,"output":1024}});
+            let mut instance = Manager::new(
+                config,
+                root.0.clone(),
+                ledger,
+                Arc::new(Core(std::sync::Mutex::new(vec![]))),
+                Arc::new(Health::default()),
+            )
+            .unwrap();
+            let owner = crate::native_tools::tests::FakeAft::new(3000);
+            instance.config.native_tools.enabled = enabled;
+            instance.native_provider =
+                enabled.then(|| owner.clone() as Arc<dyn crate::native_tools::Provider>);
+            let manager = Managed::new(instance);
+            let session = manager
+                .open_with_scope(
+                    "caller",
+                    None,
+                    false,
+                    Some(&crate::native_tools::tests::scope()),
+                )
+                .await
+                .unwrap();
+            manager
+                .deliver(
+                    "caller",
+                    DeliveryRequest {
+                        delivery_id: DeliveryId("tool-turn".into()),
+                        session: session.id.clone(),
+                        class: DeliveryClass::Steer,
+                        origin: DeliveryOrigin::Person,
+                        text: "TOOL_TURN".into(),
+                        caller: DeliveryCaller::Core,
+                        hold_limit: None,
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while provider_requests(port).await < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("host never completed tool loop");
+            let captures = provider_report(port).await["captures"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let definitions =
+                |capture: &Value| capture["body"]["tools"].as_array().unwrap().clone();
+            assert_eq!(
+                definitions(&captures[0]),
+                definitions(&captures[1]),
+                "tool definitions changed across model steps"
+            );
+            let defs = definitions(&captures[0]);
+            let names: Vec<_> = defs
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect();
+            let unique: std::collections::HashSet<_> = names.iter().collect();
+            assert_eq!(
+                unique.len(),
+                names.len(),
+                "duplicate builtin names in outgoing request"
+            );
+            assert!(!names.contains(&"shell") && !names.contains(&"patch"));
+            assert!(names.contains(&"read") && names.contains(&"bash"));
+            assert_eq!(names.contains(&"edit"), model == "probe");
+            assert_eq!(names.contains(&"write"), model == "probe");
+            assert_eq!(names.contains(&"apply_patch"), model != "probe");
+            if enabled {
+                for name in ["read", "bash", "outline"] {
+                    let def = defs.iter().find(|t| t["function"]["name"] == name).unwrap();
+                    assert_eq!(def["function"]["description"], format!("AFT OWNER {name}"));
+                    let catalog = crate::native_tools::tests::catalog(3000);
+                    let expected = catalog["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["name"] == name)
+                        .unwrap();
+                    // OpenCode may add a $schema marker, but must preserve the owner's
+                    // properties and additionalProperties restriction sent to the model.
+                    assert_eq!(
+                        def["function"]["parameters"]["properties"],
+                        expected["input_schema"]["properties"]
+                    );
+                    assert_eq!(def["function"]["parameters"]["additionalProperties"], false);
+                }
+                let calls = owner.requests.lock().unwrap();
+                let (native, call) = calls
+                    .iter()
+                    .find(|(_, call)| call["name"] == "bash")
+                    .expect("real host bypassed module/AFT route");
+                assert_eq!(native, &session.native_id.0);
+                assert_eq!(call["tool_call_id"], "call_probe");
+                assert!(captures[1]["body"]["messages"]
+                    .to_string()
+                    .contains("AFT_MODULE_EXECUTED"));
+            } else {
+                assert!(
+                    owner.opens.lock().unwrap().is_empty(),
+                    "flag-off connected to AFT"
+                );
+                assert!(!names.contains(&"outline"));
+                let bash = defs
+                    .iter()
+                    .find(|t| t["function"]["name"] == "bash")
+                    .unwrap();
+                assert_ne!(bash["function"]["description"], "AFT OWNER bash");
+                assert!(captures[1]["body"]["messages"]
+                    .to_string()
+                    .contains("PROBE_TOOL"));
+            }
+            println!("OpenCode 1.18.35 native_tools={enabled} model={model}: {} captured requests, {} unique tools; builtin and module-call controls passed", captures.len(), names.len());
+            manager.shutdown().await;
+        }
+    }
 }

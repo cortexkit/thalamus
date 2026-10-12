@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { loadPinnedAdapter, magicContextLane, mcFailureCode } from "./magic-context.mjs";
+import { nativeTools } from "./native-tools.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -38,6 +39,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
   let sequence = 0;
   let overflow = 0;
   let failed = 0;
+  let nativeReady = false;
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };
@@ -61,7 +63,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
       state.pending = (async () => {
         const reply = await exchange(settings, "/bridge/v2/admit", {
           ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
-          opencode_version: settings.version, capabilities: CAPABILITIES,
+           opencode_version: settings.version, capabilities: nativeReady ? { ...CAPABILITIES, native_tools: true } : CAPABILITIES,
         }, now() + DEADLINE_MS, now);
         if (reply.decision === "prepare") {
           const binding = reply.magic_context;
@@ -251,6 +253,19 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
 
   return {
     hooks,
+    async initializeNativeTools() {
+      try {
+        const lane = await nativeTools({ settings, env, now, admit: (sessionID) => admit(sessionID, now() + DEADLINE_MS) });
+        if (lane) {
+          Object.assign(hooks, lane);
+          nativeReady = true;
+        }
+      } catch {
+        // Keep refusal hooks loaded even when catalog discovery fails. The
+        // module will reject admission without the native readiness capability.
+        diagnostic("THALAMUS_NATIVE_TOOLS_FAILED", "catalog", undefined, "catalog_unavailable");
+      }
+    },
     idle: () => active ? new Promise((resolve) => waiters.push(resolve)) : Promise.resolve(),
     stats: () => ({ queued: queue.length, active, overflow, failed, sessions: sessions.size }),
   };

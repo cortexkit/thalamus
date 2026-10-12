@@ -33,6 +33,9 @@ assert args[args.index("--hostname") + 1] == "127.0.0.1"
 port = int(args[args.index("--port") + 1])
 root = Path(os.environ["HOME"]).parent
 (root / "captured.json").write_text(json.dumps(dict(os.environ)))
+if options.get("launch_evidence"):
+    Path(options["launch_evidence"]).write_text(json.dumps({key: os.environ.get(key) for key in (
+        "THALAMUS_BRIDGE_URL", "THALAMUS_BRIDGE_TOKEN", "THALAMUS_NATIVE_TOOLS")}))
 if options.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 print("server listening", flush=True)
@@ -95,7 +98,7 @@ class Health(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         if self.path == "/session":
             if options.get("bridge"):
-                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "history_transform": False, "magic_context": False, "native_tools": False}})
+                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "history_transform": False, "magic_context": False, "native_tools": os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
                 assert reply["decision"] == "allow"
             result = {"id": "ses_fake"}
         elif self.path == "/session/ses_fake/abort":

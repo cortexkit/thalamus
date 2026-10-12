@@ -641,6 +641,7 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
             token: "fixture-only".into(),
             providers: serde_json::json!({}),
             magic_context: Some(mc.clone()),
+            native_tools: false,
         },
     )
     .await

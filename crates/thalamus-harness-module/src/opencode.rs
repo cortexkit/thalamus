@@ -29,6 +29,8 @@ pub struct Config {
     pub providers: Value,
     #[serde(default)]
     pub magic_context: MagicContextConfig,
+    #[serde(default)]
+    pub native_tools: crate::native_tools::Config,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -120,6 +122,7 @@ struct Live {
     runner: Runner,
     session: SessionHandle,
     monitor: tokio::task::JoinHandle<()>,
+    scope: Option<crate::management::SessionScope>,
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -137,6 +140,7 @@ pub struct Manager {
     clock: Arc<dyn runner::Clock>,
     health: Arc<Health>,
     callers: Mutex<BTreeMap<String, Slot>>,
+    native_provider: Option<Arc<dyn crate::native_tools::Provider>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +151,8 @@ pub enum Refusal {
     HostUnavailable,
     SessionGone,
     TransportUnavailable,
+    ProviderCatalogUnavailable,
+    ScopeNotCarrier,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -163,6 +169,8 @@ impl Manager {
         health: Arc<Health>,
     ) -> Result<Self, Error> {
         std::fs::read(&config.plugin)?;
+        let native_provider = crate::native_tools::SubcProvider::from_config(&config.native_tools)?;
+        health.native_tools_configured(config.native_tools.enabled);
         health.magic_context_configured(
             config.magic_context.enabled,
             config
@@ -180,6 +188,7 @@ impl Manager {
             clock: Arc::new(Clock),
             health,
             callers: Mutex::new(BTreeMap::new()),
+            native_provider,
         })
     }
     async fn slot(&self, caller: &str) -> Slot {
@@ -196,6 +205,16 @@ impl Manager {
         native: Option<&NativeSessionId>,
         requires_magic_context: bool,
     ) -> Result<SessionHandle, Refusal> {
+        self.open_with_scope(caller, native, requires_magic_context, None)
+            .await
+    }
+    pub async fn open_with_scope(
+        &self,
+        caller: &str,
+        native: Option<&NativeSessionId>,
+        requires_magic_context: bool,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<SessionHandle, Refusal> {
         if requires_magic_context && !self.config.magic_context.enabled {
             return Err(Refusal::UnsupportedPolicy);
         }
@@ -207,6 +226,9 @@ impl Manager {
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
         if let Some(existing) = live.as_mut() {
+            if existing.scope.as_ref() != scope {
+                return Err(Refusal::UnsupportedPolicy);
+            }
             if native.is_some_and(|id| id != &existing.session.native_id) {
                 return Err(Refusal::ResumeUnsupported);
             }
@@ -231,13 +253,41 @@ impl Manager {
             .host_for(caller, Some("private host starting".into()));
         // Waiting for the first admission is not a failed handshake. Preserve any earlier
         // launch failure until a successful admission clears it, but do not invent one here.
-        let launch = self
-            .bridge
-            .launch_with_magic_context(magic_context.clone())
-            .map_err(|_| Refusal::HostUnavailable)?;
         // Name the state directory with separate randomness, not the bearer token: directory
         // paths appear in host logs and must not reveal the credential.
         let name = format!("launch-{:016x}", rand::random::<u64>());
+        let native_tools = match (&self.native_provider, scope) {
+            (Some(provider), Some(scope)) => Some(
+                crate::native_tools::Lane::freeze(
+                    provider.clone(),
+                    self.ledger.clone(),
+                    scope.clone(),
+                )
+                .await
+                .map_err(|outcome| match outcome {
+                    crate::native_tools::Outcome::ProviderError { code, .. }
+                        if code == "scope_not_carrier" =>
+                    {
+                        Refusal::ScopeNotCarrier
+                    }
+                    _ => Refusal::ProviderCatalogUnavailable,
+                })?,
+            ),
+            _ => None,
+        };
+        let offered = native_tools.is_some();
+        if self.config.native_tools.enabled {
+            self.health.native_tools_for(
+                caller,
+                offered,
+                (!offered).then_some("no session scope: provider tools not offered"),
+            );
+        }
+        let launch = self
+            .bridge
+            .launch_with_lanes(magic_context.clone(), native_tools)
+            .map_err(|_| Refusal::HostUnavailable)?;
+        launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         let result = host::start_managed(
             host::HostConfig {
                 executable: self.config.executable.clone(),
@@ -250,6 +300,7 @@ impl Manager {
                 token: launch.token.clone(),
                 providers: self.config.providers.clone(),
                 magic_context,
+                native_tools: offered,
             },
         )
         .await;
@@ -350,6 +401,7 @@ impl Manager {
                     runner,
                     session: session.clone(),
                     monitor,
+                    scope: scope.cloned(),
                 });
                 Ok(session)
             }
@@ -431,6 +483,7 @@ impl Manager {
             return Err(CloseSessionError::NotAdmitted);
         }
         let mut live = slot.take().ok_or(CloseSessionError::NotAdmitted)?;
+        self.health.native_tools_closed(caller);
         self.bridge.revoke(&live.launch);
         let closed = live.runner.close_session(&live.session).await;
         live.host
@@ -503,8 +556,8 @@ fn facts() -> HostFacts {
             wire_only: host(vec![WireOnly::HistoryTransform]),
             emulated_history: host(EmulatedHistory::NoPersistence),
         },
-        // AFT and Magic Context tool forwarding is not installed. Leave authorization false;
-        // only a future daemon-issued scope can authorize first-party provider calls.
+        // A selector names a scope but does not describe its kind or authority attributes.
+        // Provider admission uses daemon stamps; do not invent those host facts here.
         scope: ScopeFacts {
             scope: ScopeId(String::new()),
             authority_owner: String::new(),

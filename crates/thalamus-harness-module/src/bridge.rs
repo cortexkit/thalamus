@@ -27,6 +27,8 @@ struct LaunchState {
     sequence: u64,
     sink: Option<(Runner, SessionHandle)>,
     magic_context: Option<MagicContextLaunch>,
+    native_tools: Option<Arc<crate::native_tools::Lane>>,
+    scope_missing: bool,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -42,6 +44,11 @@ impl Admission for Launch {
     }
 }
 impl Launch {
+    pub fn require_scope(&self, missing: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.scope_missing = missing;
+        }
+    }
     pub fn attach(&self, runner: Runner, session: SessionHandle) -> Result<(), Error> {
         let mut state = self.state.lock().map_err(|_| "bridge state poisoned")?;
         if !state.active
@@ -55,6 +62,13 @@ impl Launch {
     }
     pub fn revoke(&self) {
         if let Ok(mut state) = self.state.lock() {
+            if let Some(lane) = state.native_tools.clone() {
+                // Let pending executions settle to typed cancellation before their
+                // owner route is closed; never abort the HTTP execution task here.
+                tokio::spawn(async move {
+                    lane.close().await;
+                });
+            }
             state.active = false;
             state.recorded = false;
             state.sink = None;
@@ -106,14 +120,21 @@ impl Bridge {
                     tokio::select! {
                         _ = &mut stopped => break,
                         Some(_) = connections.join_next(), if !connections.is_empty() => {},
-                        accepted = listener.accept(), if connections.len() < 64 => {
-                            let Ok((stream, _)) = accepted else { break; };
-                            let state = shared.clone();
-                            connections.spawn(async move {
+                         accepted = listener.accept(), if connections.len() < 64 => {
+                             let Ok((stream, _)) = accepted else { break; };
+                             let state = shared.clone();
+                             let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some())));
+                             connections.spawn(async move {
                                 let service = service_fn(move |request| exchange(state.clone(), request));
-                                let connection = hyper::server::conn::http1::Builder::new()
-                                    .serve_connection(TokioIo::new(stream), service);
-                                let _ = tokio::time::timeout(Duration::from_secs(2), connection).await;
+                                 let mut builder = hyper::server::conn::http1::Builder::new();
+                                 if native {
+                                     builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(2)).keep_alive(false);
+                                 }
+                                 let connection = builder.serve_connection(TokioIo::new(stream), service);
+                                 // Gate/body budgets stay bounded in exchange. Execution
+                                 // has the owner's budget and may hold a connection for minutes.
+                                 if native { let _ = connection.await; }
+                                 else { let _ = tokio::time::timeout(Duration::from_secs(2), connection).await; }
                             });
                         }
                     }
@@ -138,12 +159,20 @@ impl Bridge {
         &self,
         magic_context: Option<MagicContextLaunch>,
     ) -> Result<Launch, Error> {
+        self.launch_with_lanes(magic_context, None)
+    }
+    pub fn launch_with_lanes(
+        &self,
+        magic_context: Option<MagicContextLaunch>,
+        native_tools: Option<Arc<crate::native_tools::Lane>>,
+    ) -> Result<Launch, Error> {
         let mut entropy = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut entropy);
         let token: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
         let state = Arc::new(Mutex::new(LaunchState {
             active: true,
             magic_context,
+            native_tools,
             ..LaunchState::default()
         }));
         self.state
@@ -252,7 +281,79 @@ async fn exchange(
             ))
         }
     };
+    if path.starts_with("/bridge/v2/native-tools/") {
+        return Ok(native_exchange(&launch, &path, value).await);
+    }
     Ok(handle(&state, &launch, &path, value))
+}
+
+async fn native_exchange(
+    launch: &Mutex<LaunchState>,
+    path: &str,
+    value: Value,
+) -> Response<Full<Bytes>> {
+    if value["protocol_version"] != 2 || !uuid(&value["request_id"]) {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
+    }
+    let (lane, sink) = {
+        let Ok(launch) = launch.lock() else {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"unavailable"}),
+            );
+        };
+        if !launch.active {
+            return response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+        }
+        if path != "/bridge/v2/native-tools/catalog"
+            && (!launch.recorded || launch.session.as_deref() != value["session_id"].as_str())
+        {
+            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+        }
+        let Some(lane) = launch.native_tools.clone() else {
+            if launch.scope_missing && path == "/bridge/v2/native-tools/execute" {
+                return response(
+                    StatusCode::OK,
+                    json!({"protocol_version":2,"request_id":value["request_id"],"result":{"outcome":"session_scope_missing"}}),
+                );
+            }
+            return response(StatusCode::NOT_FOUND, json!({"error":"lane_disabled"}));
+        };
+        (lane, launch.sink.clone())
+    };
+    let mut reply = json!({"protocol_version":2,"request_id":value["request_id"]});
+    match path {
+        "/bridge/v2/native-tools/catalog" => reply["catalog"] = lane.catalog(),
+        "/bridge/v2/native-tools/cancel" if valid_id(&value["call_id"]) => {
+            lane.cancel(value["call_id"].as_str().expect("validated id"))
+                .await;
+            reply["accepted"] = json!(true);
+        }
+        "/bridge/v2/native-tools/execute"
+            if valid_id(&value["call_id"])
+                && valid_id(&value["tool"])
+                && value["args"].is_object() =>
+        {
+            let Some((runner, session)) = sink else {
+                return response(
+                    StatusCode::CONFLICT,
+                    json!({"error":"session_not_attached"}),
+                );
+            };
+            let outcome = lane
+                .execute(
+                    runner,
+                    session,
+                    value["tool"].as_str().expect("validated tool"),
+                    value["call_id"].as_str().expect("validated id"),
+                    value["args"].clone(),
+                )
+                .await;
+            reply["result"] = serde_json::to_value(outcome).expect("typed outcome");
+        }
+        _ => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})),
+    }
+    response(StatusCode::OK, reply)
 }
 fn handle(
     state: &State,
@@ -285,7 +386,7 @@ fn handle(
     }
     match path {
         "/bridge/v2/admit" => {
-            let capabilities = json!({"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false});
+            let capabilities = json!({"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":launch.native_tools.is_some()});
             if value["plugin_version"] != "0.1.0"
                 || value["opencode_version"] != "1.18.35"
                 || value["capabilities"] != capabilities

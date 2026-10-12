@@ -57,7 +57,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
+            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -260,6 +260,7 @@ struct Job {
     frame: Frame,
     request: Request,
     caller: Option<String>,
+    principal: Option<subc_protocol::Principal>,
 }
 struct Worker(tokio::task::JoinHandle<()>);
 impl Drop for Worker {
@@ -283,7 +284,8 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
     health: Arc<Health>,
     manager: Option<Arc<crate::opencode::Manager>>,
 ) -> Result<(), Error> {
-    let mut routes = std::collections::BTreeMap::<(u16, u32), String>::new();
+    let mut routes =
+        std::collections::BTreeMap::<(u16, u32), (String, Option<subc_protocol::Principal>)>::new();
     let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
     let egress = tx.clone();
     let worker_health = health.clone();
@@ -300,6 +302,17 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
             let egress = egress.clone();
             jobs.spawn(async move {
                 let result = match job.request {
+                    Request::Open { ref params }
+                        if params
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| Some(&scope.owner) != job.principal.as_ref()) =>
+                    {
+                        // Only the daemon-attested scope owner may assign its scope
+                        // to a host; otherwise a local caller could borrow the module's
+                        // carrier authority for another agent's provider tools.
+                        Ok(serde_json::json!({"ok":false,"error":"scope_owner_mismatch"}))
+                    }
                     Request::Describe {} => {
                         let mut description = management::describe();
                         if let Some(manager) = manager.as_ref() {
@@ -309,6 +322,15 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                                 serde_json::json!(manager.magic_context_admitted().await);
                         }
                         let (status, reason, metrics) = worker_health.report();
+                        if let Some(native) = metrics["components"].get("native_tools") {
+                            description["adapters"][0]["native_tools"] = native.clone();
+                            description["adapters"][0]["capabilities"]["native_tools"] =
+                                native["offered"].clone();
+                            if native["offered"] == true {
+                                description["adapters"][0]["capabilities"]["tools"] =
+                                    serde_json::json!("native");
+                            }
+                        }
                         description["health"] =
                             serde_json::json!({"status":status,"reason":reason,"metrics":metrics});
                         Ok(description)
@@ -377,7 +399,9 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                                 if let Some(epoch) =
                                     body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
                                 {
-                                    routes.insert((channel, epoch), caller);
+                                    let principal =
+                                        serde_json::from_value(body["principal"].clone()).ok();
+                                    routes.insert((channel, epoch), (caller, principal));
                                 }
                             }
                         }
@@ -395,13 +419,14 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                 };
                 match parsed {
                     Ok(request) => {
-                        let caller = routes
+                        let binding = routes
                             .get(&(frame.header.channel, frame.header.epoch))
                             .cloned();
                         if let Err(job) = work_tx.try_send(Job {
                             frame,
                             request,
-                            caller,
+                            caller: binding.as_ref().map(|(caller, _)| caller.clone()),
+                            principal: binding.and_then(|(_, principal)| principal),
                         }) {
                             send(
                                 tx,

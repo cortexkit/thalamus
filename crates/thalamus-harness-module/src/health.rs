@@ -22,6 +22,8 @@ struct Readiness {
     magic_context_last_failure: Option<String>,
     magic_context_versions: Option<(u64, u64)>,
     magic_context_kind: Option<String>,
+    native_tools_configured: bool,
+    native_sessions: std::collections::BTreeMap<String, Value>,
 }
 
 pub struct Health {
@@ -51,12 +53,34 @@ impl Default for Health {
                 magic_context_last_failure: None,
                 magic_context_versions: None,
                 magic_context_kind: None,
+                native_tools_configured: false,
+                native_sessions: Default::default(),
             }),
         }
     }
 }
 
 impl Health {
+    pub fn native_tools_configured(&self, configured: bool) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_tools_configured = configured;
+    }
+    pub fn native_tools_for(&self, caller: &str, offered: bool, reason: Option<&str>) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_sessions
+            .insert(caller.into(), json!({"offered":offered,"reason":reason}));
+    }
+    pub fn native_tools_closed(&self, caller: &str) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_sessions
+            .remove(caller);
+    }
     pub fn magic_context_kind(&self, kind: &str) {
         self.readiness
             .write()
@@ -192,13 +216,16 @@ impl Health {
         let component = |error: &Option<String>| json!({"ready":error.is_none(), "reason":error});
         // Report the reason separately from the aggregate so operators can see
         // which independent component needs repair without expanding every metric.
-        let metrics = json!({"reason":detail,"components":{
+        let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
             "control":component(&control),"receipt_outbox":component(&r.outbox),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
             "magic_context":{"configured":r.magic_context_configured,"ready":r.magic_context_configured && r.magic_context_ready,"config_path_wired":r.magic_context_config_wired,"reason":mc_failure,"last_failure":r.magic_context_last_failure,"last_kind":r.magic_context_kind,"version_mismatch":r.magic_context_versions.map(|(found, expected)| json!({"found":found,"expected":expected}))}
         },"observations":self.observed.load(Ordering::Relaxed)});
+        if r.native_tools_configured {
+            metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
+        }
         (status, detail, metrics)
     }
 }

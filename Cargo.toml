@@ -76,6 +76,7 @@ subc-protocol = "0.30.0"
 subc-transport = "0.11.0"
 subc-client-rs = "0.27.0"
 subc-os = "0.1.10"
+cortexkit-role-tool-provider = "0.6.0"
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
 # types shared with magic-context's transform; broca-provider carries the feature-free

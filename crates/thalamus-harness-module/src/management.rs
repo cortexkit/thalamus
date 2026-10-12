@@ -26,6 +26,49 @@ pub struct OpenParams {
     pub native_id: Option<NativeSessionId>,
     #[serde(default)]
     pub requires_magic_context: bool,
+    pub scope: Option<SessionScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionScope {
+    #[serde(deserialize_with = "scope_owner")]
+    pub owner: subc_protocol::Principal,
+    #[serde(rename = "ref")]
+    pub scope_ref: String,
+    pub epoch: u64,
+}
+fn scope_owner<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<subc_protocol::Principal, D::Error> {
+    let mut owner = serde_json::Value::deserialize(deserializer)?;
+    if let Some(module) = owner
+        .as_str()
+        .and_then(|owner| owner.strip_prefix("reserved:"))
+    {
+        owner = serde_json::json!({"kind":"reserved","module_id":module});
+    }
+    // Accept reserved:<module> on the management wire, then use SUBC's owner
+    // decoder to reject a direct local client's non-module identity.
+    let selector: subc_protocol::scope::ScopeSelector = serde_json::from_value(
+        serde_json::json!({"owner":owner,"ref":"decode-owner","scope_epoch":1}),
+    )
+    .map_err(serde::de::Error::custom)?;
+    Ok(selector.owner)
+}
+impl SessionScope {
+    pub fn selector(&self) -> subc_protocol::scope::ScopeSelector {
+        subc_protocol::scope::ScopeSelector {
+            owner: self.owner.clone(),
+            scope_ref: self.scope_ref.clone(),
+            scope_epoch: Some(self.epoch),
+        }
+    }
+    pub fn ledger_id(&self) -> ScopeId {
+        // Preserve owner and epoch as well as ref: reuse of a scope name must
+        // not grant a provider the old epoch's delivery authority.
+        ScopeId(serde_json::to_string(self).expect("scope is JSON"))
+    }
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,14 +160,18 @@ pub async fn dispatch_live(
     match request {
         Request::Describe {} => Ok(describe()),
         Request::Open { params } => match manager
-            .open(
+            .open_with_scope(
                 caller,
                 params.native_id.as_ref(),
                 params.requires_magic_context,
+                params.scope.as_ref(),
             )
             .await
         {
             Ok(session) => Ok(serde_json::json!({"ok":true,"session":session})),
+            Err(crate::opencode::Refusal::ProviderCatalogUnavailable) => Ok(
+                serde_json::json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true}),
+            ),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
         },
         Request::Deliver { params } => match manager.deliver(caller, params.into()).await {

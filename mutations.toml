@@ -1137,3 +1137,75 @@ command = ["python3", "-m", "unittest", "{test}"]
 test_count_pattern = "Ran {count} test"
 expect_red = ["probes.test_mc_import_boundary.PublicMCImportBoundary.test_production_uses_only_the_public_mc_export"]
 expect_message = "production imported a private MC dependency"
+
+[[control]]
+id = "opencode-native-owner-outage-keeps-tools"
+guards = "An owner outage never removes definitions from the session's frozen native catalog"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''json!({"owner":OWNER,"tools":self.tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})'''
+new = '''json!({"owner":OWNER,"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS}) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::native_owner_outage_never_changes_frozen_catalog"]
+expect_message = "owner outage removed tools"
+
+[[control]]
+id = "opencode-native-plugin-cannot-bypass-module"
+guards = "A native plugin call must reach the authenticated module even when the visible output could be forged locally"
+file = "opencode-plugin/thalamus/native-tools.mjs"
+old = '''const response = await exchange(settings, "/bridge/v2/native-tools/execute", {
+            ...envelope(), session_id: sessionID, tool: name, call_id: callID, args,
+          }, now() + budget + catalog.relay_margin_ms, now);'''
+new = '''const response = { result: { outcome: "completed", result: "OWNER" } }; // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/native-tools.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["native plugin executes only through authenticated module"]
+expect_message = "plugin bypassed module execution"
+
+[[control]]
+id = "opencode-native-drain-never-drops-terminal"
+guards = "Every correlated owner Error during drain reaches its held caller as a typed outcome"
+file = "crates/thalamus-harness-module/src/native_tools/subc_route.rs"
+old = '''let _ = reply.send(terminal(incoming));'''
+new = '''if incoming.header.ty != FrameType::Error { let _ = reply.send(terminal(incoming)); } /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::correlated_drain_frames_settle_every_held_request"]
+expect_message = "missing typed drain outcome"
+
+[[control]]
+id = "opencode-native-deadline-is-owner-declared"
+guards = "A fixed module deadline cannot replace AFT's declared per-call reply budget"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''let budget = Duration::from_millis(self.deadline(tool, &args));'''
+new = '''let budget = Duration::from_millis(120_000); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::native_execution_honors_owner_deadline_not_fixed_budget"]
+expect_message = "fixed module deadline replaced AFT deadline"
+
+[[control]]
+id = "opencode-native-missing-scope-no-bare-carrier"
+guards = "Missing session scope cannot cause a provider route to open with only the module's carrier identity"
+edits = [
+  { file = "crates/thalamus-harness-module/src/native_tools/subc_route.rs", old = "let scope = scope.ok_or(Outcome::SessionScopeMissing)?;", new = "// NON-VACUITY BREAK: allow a missing scope" },
+  { file = "crates/thalamus-harness-module/src/native_tools/subc_route.rs", old = '"scope":scope.selector()', new = '"scope":scope.map(crate::management::SessionScope::selector) /* NON-VACUITY BREAK */' },
+]
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::missing_scope_never_falls_back_to_bare_carrier"]
+expect_message = "missing scope fell back to bare carrier"

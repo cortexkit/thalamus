@@ -9,6 +9,10 @@ description = "Independent supervised harness control and durable callback proce
 name = "ck-thalamus-harness"
 path = "src/main.rs"
 
+[[bin]]
+name = "ckdev-harness-native-fixture"
+path = "tests/support/native_fixture.rs"
+
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
@@ -21,6 +25,7 @@ subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-os = { workspace = true }
+cortexkit-role-tool-provider = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 serde = { workspace = true }

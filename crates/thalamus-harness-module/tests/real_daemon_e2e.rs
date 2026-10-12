@@ -228,3 +228,225 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
         "daemon EOF must produce process exit 0"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT; private daemon scope owner, fake AFT, and supervised harness"]
+async fn real_daemon_native_routes_require_listed_scope_carrier() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let rig = scratch::scratch("native-scope-carrier");
+    let fixture = ckdev_binary(env!("CARGO_BIN_EXE_ckdev-harness-native-fixture"));
+    let real_aft = std::env::var_os("THALAMUS_PRIVATE_AFT_BIN")
+        .map(PathBuf::from)
+        .map(ckdev_binary);
+    let aft_program = real_aft.clone().unwrap_or_else(|| fixture.clone());
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let daemon_binary = ckdev_binary(pinned_daemon::build_ck_subc());
+    let config = rig.join("config/cortexkit");
+    let runtime = rig.join("runtime");
+    let data = rig.join("data");
+    for path in [&config, &runtime, &data] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = rig.join("opencode");
+    std::fs::write(
+        &executable,
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch_evidence = rig.join("launch.json");
+    std::fs::write(
+        rig.join("options.json"),
+        json!({"bridge":true,"launch_evidence":launch_evidence}).to_string(),
+    )
+    .unwrap();
+    let plugin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
+    let harness_config = rig.join("harness.json");
+    std::fs::write(&harness_config, json!({"executable":executable,"plugin":plugin,"native_tools":{"enabled":true,"connection_file":runtime.join("subc-connection.json"),"project_root":rig}}).to_string()).unwrap();
+    let scope_evidence = rig.join("scopes.json");
+    let bind_evidence = rig.join("binds.jsonl");
+    for name in ["home", "cache", "state"] {
+        std::fs::create_dir_all(rig.join(name)).unwrap();
+    }
+    std::fs::write(config.join("subc.jsonc"), json!({"version":1,"scope_authority_owners":["prefrontal-core"],"storage":{"backend":"sqlite","data_home":data},"modules":{
+        "prefrontal-core":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":scope_evidence}},
+        "aft":{"program":aft_program,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":bind_evidence}},
+        MODULE_ID:{"program":binary,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config}}
+    }}).to_string()).unwrap();
+    let child = Command::new(daemon_binary)
+        .process_group(0)
+        .env("HOME", rig.join("home"))
+        .current_dir(&rig)
+        .env("XDG_CACHE_HOME", rig.join("cache"))
+        .env("XDG_STATE_HOME", rig.join("state"))
+        .env("XDG_CONFIG_HOME", rig.join("config"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_DATA_HOME", &data)
+        .env("SUBC_PORT", "0")
+        .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let group = child.id();
+    let _daemon = Daemon { child, group };
+    let connection_path = runtime.join("subc-connection.json");
+    wait_for_file(&connection_path).await;
+    wait_for_file(&scope_evidence).await;
+    let connection = connection_file::read(&connection_path).unwrap();
+    let endpoint = &connection.endpoints[0];
+    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .unwrap();
+    authenticate_client(&mut stream, &connection, Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut corr = 10;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let catalog = rpc(&mut stream, 0, 0, corr, json!({"op":"catalog.list"})).await;
+            corr += 1;
+            if ["aft", MODULE_ID].iter().all(|id| {
+                catalog["modules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|module| module["module_id"] == *id)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("private modules did not register");
+    let scope_owner: Value =
+        serde_json::from_slice(&std::fs::read(&scope_evidence).unwrap()).unwrap();
+    let direct = rpc(&mut stream, 0, 0, corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "direct-test")})).await;
+    corr += 1;
+    let borrowed = rpc(&mut stream, direct["route_channel"].as_u64().unwrap() as u16, direct["route_epoch"].as_u64().unwrap() as u32, corr, json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+    corr += 1;
+    assert_eq!(
+        borrowed["result"]["error"], "scope_owner_mismatch",
+        "direct caller borrowed core's scope"
+    );
+    assert!(!bind_evidence.exists());
+    let route = rpc(&mut stream, 0, 0, corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "scope-test"),"consumer_identity":scope_owner["consumer_identity"]})).await;
+    corr += 1;
+    let channel = route["route_channel"].as_u64().unwrap() as u16;
+    let epoch = route["route_epoch"].as_u64().unwrap() as u32;
+    let denied = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"not-carrier","epoch":1}}})).await;
+    corr += 1;
+    assert_eq!(
+        denied["result"]["error"], "scope_not_carrier",
+        "unlisted module admitted scoped provider route: {denied}"
+    );
+    assert!(!bind_evidence.exists(), "scope refusal reached the owner");
+    let allowed = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+    corr += 1;
+    assert_eq!(
+        allowed["result"]["ok"], true,
+        "listed carrier failed to open: {allowed}"
+    );
+    if real_aft.is_none() {
+        let binds: Vec<Value> = std::fs::read_to_string(&bind_evidence)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            binds.len(),
+            1,
+            "execution route opened before first tool call"
+        );
+        assert_eq!(
+            binds[0]["principal"],
+            json!({"kind":"reserved","module_id":"thalamus-harness"})
+        );
+        assert_eq!(
+            binds[0]["scope"]["owner"],
+            json!({"kind":"reserved","module_id":"prefrontal-core"})
+        );
+        assert_eq!(binds[0]["scope"]["ref"], "carrier");
+        assert_eq!(binds[0]["scope"]["scope_epoch"], 1);
+    }
+    let file = rig.join("fixture.txt");
+    std::fs::write(&file, "SCOPED_OWNER_EXECUTED\n").unwrap();
+    let launch: Value = serde_json::from_slice(&std::fs::read(&launch_evidence).unwrap()).unwrap();
+    let url = launch["THALAMUS_BRIDGE_URL"].as_str().unwrap();
+    let address = url.strip_prefix("http://").unwrap();
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+            .await
+            .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let native_id = allowed["result"]["session"]["native_id"].as_str().unwrap();
+    let call = json!({"protocol_version":2,"request_id":"00000000-0000-0000-0000-000000000001","session_id":native_id,"tool":"read","call_id":"call_scoped","args":{"filePath":file}});
+    let reply = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri("/bridge/v2/native-tools/execute")
+                .header("Host", address)
+                .header("Content-Type", "application/json")
+                .header(
+                    "Authorization",
+                    format!(
+                        "Bearer {}",
+                        launch["THALAMUS_BRIDGE_TOKEN"].as_str().unwrap()
+                    ),
+                )
+                .body(http_body_util::Full::new(bytes::Bytes::from(
+                    call.to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    use http_body_util::BodyExt;
+    let result: Value =
+        serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    task.abort();
+    assert_eq!(
+        result["result"]["outcome"], "completed",
+        "scoped execution failed: {result}"
+    );
+    assert!(result["result"]["result"]
+        .to_string()
+        .contains("SCOPED_OWNER_EXECUTED"));
+    if real_aft.is_some() {
+        assert!(
+            result["result"]["result"]
+                .get("structuredContent")
+                .is_some(),
+            "real AFT did not grant the scoped module first-party output"
+        );
+    } else {
+        let binds: Vec<Value> = std::fs::read_to_string(&bind_evidence)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[1]["identity"]["session"], native_id);
+        assert_eq!(
+            binds[1]["principal"],
+            json!({"kind":"reserved","module_id":"thalamus-harness"})
+        );
+        assert_eq!(binds[1]["scope"], binds[0]["scope"]);
+    }
+    let closed = rpc(
+        &mut stream,
+        channel,
+        epoch,
+        corr,
+        json!({"method":"harness.close","params":{"session":allowed["result"]["session"]["id"]}}),
+    )
+    .await;
+    assert_eq!(closed["result"]["ok"], true);
+    println!("private pinned daemon: real_aft={}; scope_not_carrier refused before bind; listed reserved harness carrier admitted catalog and read execution", real_aft.is_some());
+}
