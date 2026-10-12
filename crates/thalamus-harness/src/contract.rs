@@ -277,6 +277,7 @@ errors!(OpenSessionError {
     HostGone,
     NotAdmitted,
     InvalidLaunchPlan,
+    ProjectRootNotApplied,
     TransportUnavailable
 });
 errors!(ResumeSessionError {

@@ -15,17 +15,58 @@ use tokio_stream::StreamExt;
 /// `release`, `requests` and `stop` each answer one JSON line. Closing stdin also stops and
 /// deletes the host, so a failing test cannot leave the private server running.
 const DRIVER: &str = r#"
-import json, sys
+import json, os, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 from host import Host, Model, listener_9999
 before = listener_9999()
-host = Host(sys.argv[1], extra_config={"compaction": {"auto": False}})
+TOKEN = "private-live-runner-token"
+admitted = set()
+class Module(BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert self.headers['Authorization'] == 'Bearer ' + TOKEN
+        reply = {'protocol_version': 2, 'request_id': body['request_id']}
+        if self.path == '/bridge/v2/admit':
+            assert body['opencode_version'] == '2.0.26'
+            admitted.add(body['session_id'])
+            temporary = host.root / 'admissions.pending'
+            temporary.write_text(json.dumps(sorted(admitted)))
+            temporary.replace(host.root / 'admissions.json')
+            reply.update(decision='allow', magic_context=None)
+        elif self.path == '/bridge/v2/hook':
+            reply['decision'] = 'allow' if body['session_id'] in admitted else 'deny'
+        elif self.path == '/bridge/v2/observe': reply['accepted'] = True
+        raw = json.dumps(reply).encode()
+        self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
+module = ThreadingHTTPServer(('127.0.0.1',0),Module)
+threading.Thread(target=module.serve_forever,daemon=True).start()
+class ManagedHost(Host):
+    def env(self):
+        env = super().env()
+        env.update(THALAMUS_BRIDGE_URL='http://127.0.0.1:%d' % module.server_port, THALAMUS_BRIDGE_TOKEN_FD=str(self.pass_fds[0]), THALAMUS_OPENCODE_VERSION='2.0.26')
+        return env
+host = ManagedHost(sys.argv[1], plugin=Path(sys.argv[2]).parents[1] / 'opencode-plugin/thalamus', extra_config={"compaction": {"auto": False}})
+read, write = os.pipe(); os.write(write,TOKEN.encode()); os.close(write); host.pass_fds=(read,)
+(host.root / 'admissions.json').write_text('[]')
 def say(value):
     print(json.dumps(value), flush=True)
 try:
     info = host.start()
+    # Plugin loading is separate from /api/info readiness. A creation event must
+    # not outrun the real entry's event subscription.
+    import time
+    deadline = time.monotonic() + 20
+    while True:
+        status, _, listing = host.request('GET', '/api/plugin')
+        if status == 200 and any(plugin.get('id') == 'thalamus' and plugin.get('state',{}).get('status') == 'active' for plugin in listing.get('data',[])):
+            break
+        assert time.monotonic() < deadline, 'real bridge did not become active'
+        time.sleep(0.02)
     assert host.port != 9999
-    say({"base": host.base, "password": host.password, "version": info["version"]})
+    say({"base": host.base, "password": host.password, "version": info["version"], "admissions": str(host.root / 'admissions.json')})
     for line in sys.stdin:
         command = line.strip()
         if command == "hold":
@@ -97,10 +138,15 @@ impl Driver {
         self.read().await
     }
 }
-struct Always;
-impl Admission for Always {
-    fn admitted(&self, _: &NativeSessionId) -> bool {
-        true
+struct Recorded(std::path::PathBuf);
+impl Admission for Recorded {
+    fn admitted(&self, session: &NativeSessionId) -> bool {
+        // Only the real plugin's authenticated creation handshake writes this file;
+        // HTTP readiness or a session-create reply cannot manufacture admission.
+        std::fs::read(&self.0)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .is_some_and(|ids| ids.contains(&session.0))
     }
 }
 struct Current;
@@ -139,7 +185,7 @@ fn facts() -> HostFacts {
         },
         capabilities: Capabilities {
             runner: cap(true),
-            bridge: Capability::Host { value: false },
+            bridge: Capability::Host { value: true },
             steer: Capability::Host { value: None },
             steer_interrupts_tools: cap(false),
             queue: Capability::Host { value: None },
@@ -206,7 +252,7 @@ async fn real_opencode2_runner_private_host() {
         Arc::new(WallClock),
         facts(),
         RunnerOptions {
-            admission: Arc::new(Always),
+            admission: Arc::new(Recorded(ready["admissions"].as_str().unwrap().into())),
             stream_timeout: Duration::from_secs(300),
             maintenance_interval: Some(Duration::from_millis(50)),
             model: Some(ModelRef {

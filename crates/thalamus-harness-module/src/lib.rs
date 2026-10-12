@@ -4,9 +4,11 @@ pub mod bridge;
 pub mod cli;
 pub mod core_client;
 pub mod health;
+mod lanes;
 pub mod management;
 pub mod native_tools;
 pub mod opencode;
+mod pi;
 pub mod wire;
 
 pub const MODULE_ID: &str = "thalamus-harness";

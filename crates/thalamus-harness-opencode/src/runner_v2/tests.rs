@@ -202,7 +202,7 @@ async fn serve(
         ("POST", "/api/session") => {
             assert_eq!(body["title"], "Managed conversation");
             s.created_with = body.clone();
-            let mut session = json!({"id": "ses_mock"});
+            let mut session = json!({"id": "ses_mock", "location": body["location"]});
             if !s.drop_model && !body["model"].is_null() {
                 session["model"] = body["model"].clone();
             }
@@ -383,6 +383,7 @@ impl Admission for TestAdmission {
 }
 fn options() -> RunnerOptions {
     RunnerOptions {
+        project_root: None,
         admission: Arc::new(TestAdmission),
         open_timeout: Duration::from_millis(100),
         http_timeout: Duration::from_millis(100),

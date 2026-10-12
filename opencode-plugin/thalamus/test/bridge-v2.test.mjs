@@ -18,6 +18,7 @@ async function plugin(env, options = {}) {
   const host = fakeHostV2();
   const reports = [];
   const bridge = await setupV2(host.ctx, { env, report: (entry) => reports.push(entry), ...options });
+  if (options.bootstrap !== false) await bridge.created({ type: "session.created", data: { sessionID: "ses_v2" } });
   return { host, bridge, reports };
 }
 
@@ -38,12 +39,12 @@ test("the entry is a single default {id, setup} object and registers every hook"
   assert.equal(host.transforms.length, 0, "no native tools without the launch flag");
 });
 
-test("the first session.prompt admits with the frozen 2.x values and later hooks reuse it", async (t) => {
+test("session creation admits with the frozen 2.x values before a prompt and later hooks reuse it", async (t) => {
   const module = await moduleFor(t);
   const { host, bridge, reports } = await plugin(envV2(module.url));
   await host.session("prompt", promptEvent());
   await bridge.idle();
-  assert.equal(paths(module, "/bridge/v2/admit").length, 1, "prompt must start admission");
+  assert.equal(paths(module, "/bridge/v2/admit").length, 1, "creation must start admission");
   const event = contextEvent();
   const original = structuredClone(event);
   await host.session("context", event);
@@ -69,12 +70,12 @@ test("the first session.prompt admits with the frozen 2.x values and later hooks
   assert.deepEqual(reports, []);
 });
 
-test("a context step without an earlier prompt admits once, then gates", async (t) => {
+test("a context step without creation admission refuses and cannot admit late", async (t) => {
   const module = await moduleFor(t);
-  const { host } = await plugin(envV2(module.url));
-  await host.session("context", contextEvent());
-  await host.session("context", contextEvent());
-  assert.deepEqual(module.requests.map((r) => r.path), ["/bridge/v2/admit", "/bridge/v2/hook", "/bridge/v2/hook"]);
+  const { host } = await plugin(envV2(module.url), { bootstrap: false });
+  await assert.rejects(host.session("context", contextEvent()), modelRefusal);
+  await assert.rejects(host.tool("execute.before", beforeEvent()), toolRefusal);
+  assert.deepEqual(module.requests, []);
 });
 
 // The harness module's validator is written against exactly these request
@@ -160,10 +161,14 @@ async function refusalCase(t, mode, fire, local) {
   // Closing twice would wait forever for a second close event.
   if (mode.down) await module.close();
   else t.after(() => module.close());
-  const { host, bridge } = await plugin(mode.env ?? envV2(module.url), mode.budget ? { now: () => clock } : {});
+  const { host, bridge } = await plugin(mode.env ?? envV2(module.url), mode.budget ? { now: () => clock, bootstrap: false } : {});
+  if (mode.budget) void bridge.created({ type: "session.created", data: { sessionID: "ses_v2" } });
   let sessionID = "ses_v2";
   if (mode.capacity) {
-    for (let i = 0; i < SESSION_CAPACITY; i++) await host.session("context", contextEvent(`ses_${i}`));
+    for (let i = 0; i < SESSION_CAPACITY - 1; i++) {
+      await bridge.created({ type: "session.created", data: { sessionID: `ses_${i}` } });
+      await host.session("context", contextEvent(`ses_${i}`));
+    }
     sessionID = "ses_overflow";
   }
   const before = paths(module, "/bridge/v2/hook").length;
@@ -182,13 +187,13 @@ test("every failure refuses the model step from the context hook", async (t) => 
     event: (event) => ({ ...event, messages: [event.messages[2]] }) }]) {
     await refusalCase(t, mode, (host, sessionID, shape) => host.session("context", shape(contextEvent(sessionID))), modelRefusal);
   }
-  // A refused admission is not cached: a later step admits again.
+  // A refused creation admission stays refused even if the module later recovers.
   let allow = false;
   const module = await moduleFor(t, () => ({ decision: allow ? "allow" : "deny" }));
   const { host } = await plugin(envV2(module.url));
   await assert.rejects(host.session("context", contextEvent()), modelRefusal);
   allow = true;
-  await host.session("context", contextEvent());
+  await assert.rejects(host.session("context", contextEvent()), modelRefusal);
 });
 
 test("every failure refuses the tool call from execute.before and leaves its input alone", async (t) => {
@@ -208,14 +213,14 @@ test("every failure refuses the tool call from execute.before and leaves its inp
 
 test("compaction is refused while Magic Context owns history and left to the host otherwise", async (t) => {
   const module = await moduleFor(t);
-  const owned = await plugin({ ...envV2(module.url), THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/pin/mc/host-runner.js" });
+  const owned = await plugin({ ...envV2(module.url), THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/pin/mc/host-runner.js" }, { bootstrap: false });
   const event = { ...contextEvent(), result: undefined };
   await assert.rejects(owned.host.session("compaction", event), { ...modelRefusal, reason: "magic_context_owns_history" });
   assert.equal(event.result, undefined, "a refused compaction must not supply a summary");
   // A launch with invalid settings still knows Magic Context owns history.
   const broken = await plugin({ THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/pin/mc/host-runner.js" });
   await assert.rejects(broken.host.session("compaction", { ...contextEvent() }), modelRefusal);
-  const plain = await plugin(envV2(module.url));
+  const plain = await plugin(envV2(module.url), { bootstrap: false });
   assert.equal(await plain.host.session("compaction", { ...contextEvent() }), undefined);
   assert.equal(module.requests.length, 0);
 });
@@ -274,4 +279,28 @@ test("native tools are not registered and capability stays false when the catalo
   assert.equal(host.registered.session.has("context"), true);
   await host.session("context", contextEvent());
   assert.deepEqual(paths(module, "/bridge/v2/admit")[0].body.capabilities, CAPABILITIES_V2);
+});
+
+// Session create must finish admission before a runner is allowed to hand over text.
+// The event iterator is the real 2.0.26 Promise API, not callback registration.
+test("creation subscription admits before any prompt and a duplicate creation cannot retry", async (t) => {
+  const admitted = new Set();
+  const module = await moduleFor(t, (req, _res, body) => {
+    if (req.url === "/bridge/v2/admit") admitted.add(body.session_id);
+    return {};
+  });
+  const host = fakeHostV2();
+  host.ctx.event = { async *subscribe() {
+    yield { type: "session.created", data: { sessionID: "ses_v2" } };
+    yield { type: "session.created", data: { sessionID: "ses_v2" } };
+  } };
+  const bridge = await setupV2(host.ctx, { env: envV2(module.url), report() {} });
+  const deadline = Date.now() + 1000;
+  while (!admitted.has("ses_v2") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert(admitted.has("ses_v2"), "creation admission never opened the session: not_admitted");
+  const second = fakeHostV2();
+  await setupV2(second.ctx, { bridge });
+  await second.session("context", contextEvent());
+  await second.tool("execute.before", beforeEvent());
+  assert.equal(paths(module, "/bridge/v2/admit").length, 1);
 });

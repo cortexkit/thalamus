@@ -38,8 +38,7 @@ const REFUSAL_PROJECT_ROOT_MISSING: &[u8] =
     br#"{"result":{"error":"project_root_missing","ok":false}}"#;
 const REFUSAL_PROJECT_ROOT_RELATIVE: &[u8] =
     br#"{"result":{"error":"project_root_relative","ok":false}}"#;
-const REFUSAL_HARNESS_UNAVAILABLE: &[u8] =
-    br#"{"result":{"error":"harness_unavailable","ok":false}}"#;
+const REFUSAL_NO_ADAPTER: &[u8] = br#"{"result":{"error":"no_adapter","ok":false}}"#;
 const REFUSAL_PROJECT_ROOT_MISMATCH: &[u8] =
     br#"{"result":{"differs_from":"magic_context","error":"project_root_mismatch","ok":false}}"#;
 
@@ -49,8 +48,8 @@ const RECEIPT_HOST_EXITED_BEFORE_LANDING: &[u8] = br#"{"method":"delivery.receip
 const RECEIPT_NOTICE_LANDED_NATIVE: &[u8] = br#"{"method":"delivery.receipt","params":{"sequence":1,"recipient":{"recipient":"core","effect_id":"effect-notice"},"receipt":{"request":{"delivery_id":"effect-notice","session":"session-vector","class":"steer","origin":"system_notice","text":"notice text","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"landed","via":"native","evidence":{"evidence":"host_history","message_id":"msg_host_entry"}},"accepted_at":10,"hold_deadline":60010,"updated_at":12},"resolution":false}}"#;
 
 /// One entry of `harness.describe`'s `sessions` array.
-const SESSION_WEAK: &[u8] = br#"{"harness":"opencode","model":{"id":"claude-sonnet-4-5","provider":"anthropic"},"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"weak"}"#;
-const SESSION_STRONG: &[u8] = br#"{"harness":"opencode","model":null,"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"strong"}"#;
+const SESSION_WEAK: &[u8] = br#"{"harness":"opencode","lane":"v1","model":{"id":"claude-sonnet-4-5","provider":"anthropic"},"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"weak","version":"1.18.35"}"#;
+const SESSION_STRONG: &[u8] = br#"{"harness":"opencode","lane":"v2","model":null,"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"strong","version":"2.0.26"}"#;
 
 fn ledger(label: &str) -> SharedLedger {
     let path = scratch::scratch(label).join("store.db");
@@ -173,7 +172,10 @@ fn fake_config(root: &Path) -> Config {
     let executable = root.join("opencode");
     std::fs::write(
         &executable,
-        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py"),
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -185,6 +187,8 @@ fn fake_config(root: &Path) -> Config {
     let plugin = root.join("plugin.mjs");
     std::fs::write(&plugin, "export default async function() { return {} }").unwrap();
     Config {
+        opencode2: None,
+        pi: None,
         executable,
         plugin,
         providers: json!({}),
@@ -249,6 +253,7 @@ fn open_vectors_decode_to_the_agreed_fields_and_reencode_exactly() {
     let pi = open_params(OPEN_PI);
     assert_eq!(pi.harness, OpenHarness::Pi);
     assert_eq!(pi.model, None);
+    assert_eq!(pi.check(), Ok(PathBuf::from("/work/project")));
     assert_eq!(reencode_open(&pi), OPEN_PI);
 
     // The field set stays closed: an unknown field, an unknown harness or a missing harness
@@ -275,7 +280,7 @@ async fn open_refusal_vectors_are_the_module_reply_bytes() {
     let cases: [(&[u8], &[u8]); 3] = [
         (OPEN_MISSING_ROOT, REFUSAL_PROJECT_ROOT_MISSING),
         (OPEN_RELATIVE_ROOT, REFUSAL_PROJECT_ROOT_RELATIVE),
-        (OPEN_PI, REFUSAL_HARNESS_UNAVAILABLE),
+        (OPEN_PI, REFUSAL_NO_ADAPTER),
     ];
     let mut bare = Connection::start(ledger("vectors-bare"), None);
     for (request, reply) in cases {
@@ -473,7 +478,7 @@ fn session_description_vectors_round_trip_in_struct_and_sorted_reply_form() {
         assert_eq!(serde_json::to_vec(&value).unwrap(), bytes);
     }
     let mut extra: Value = serde_json::from_slice(SESSION_WEAK).unwrap();
-    extra["lane"] = json!("v1");
+    extra["unrecognized_field"] = json!("v1");
     assert!(serde_json::from_value::<SessionDescription>(extra).is_err());
 }
 
@@ -508,6 +513,38 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
     assert_eq!(
         serde_json::to_vec(&sessions[0]).unwrap(),
         serde_json::to_vec(&expected).unwrap()
+    );
+    connection.stop().await;
+}
+
+#[tokio::test]
+async fn host_ignoring_project_root_returns_the_pinned_named_refusal() {
+    use std::os::unix::fs::PermissionsExt;
+    const REFUSAL: &[u8] = br#"{"result":{"error":"project_root_not_applied","ok":false}}"#;
+    let root = Scratch(scratch::scratch("vector-root-not-applied"));
+    let executable = root.0.join("opencode2");
+    std::fs::write(&executable, include_str!("fixtures/fake_opencode2.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.0.join("options.json"), r#"{"omit_root":true}"#).unwrap();
+    let plugin = root.0.join("plugin");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("server.mjs"),
+        "export default {id:'thalamus',setup(){}}",
+    )
+    .unwrap();
+    let mut config = fake_config(&root.0);
+    config.executable = executable;
+    config.plugin = plugin;
+    std::fs::write(root.0.join("options.json"), r#"{"omit_root":true}"#).unwrap();
+    let shared = ledger("vector-root-not-applied-ledger");
+    let live = Stopping(manager(&root.0, config, shared.clone()));
+    let mut connection = Connection::start(shared, Some(live.0.clone()));
+    connection.bind().await;
+    assert_eq!(
+        connection.send(OPEN_OPENCODE).await,
+        REFUSAL,
+        "host ignored root without its named refusal"
     );
     connection.stop().await;
 }

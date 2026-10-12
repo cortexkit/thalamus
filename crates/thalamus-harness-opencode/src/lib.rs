@@ -11,3 +11,13 @@
 pub mod host;
 pub mod runner;
 pub mod runner_v2;
+
+/// OpenCode 1 canonicalizes its directory on create; keep the caller's accepted
+/// spelling while verifying that the stored directory names the same project.
+pub fn same_project_root(requested: &str, actual: &str) -> bool {
+    requested == actual
+        || std::fs::canonicalize(requested)
+            .ok()
+            .zip(std::fs::canonicalize(actual).ok())
+            .is_some_and(|(a, b)| a == b)
+}

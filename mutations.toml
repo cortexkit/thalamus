@@ -2186,3 +2186,97 @@ target = "--lib"
 select = "expected"
 expect_red = ["proxy::tests::channel2_notice_is_not_reported_after_upstream_529"]
 expect_message = "the next transform request reported the wrong Channel-2 delivery id"
+
+[[control]]
+id = "module-opencode2-model-send-needs-message-ids"
+guards = "An OpenCode 2 model-send gate refuses an empty ID list even when total message count is positive"
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''!ids.is_empty()
+                    && ids.iter().all(valid_id)
+                    && payload["message_count"]
+                        .as_u64()
+                        .is_some_and(|count| count >= ids.len() as u64)'''
+new = '''true /* NON-VACUITY BREAK */
+                    && ids.iter().all(valid_id)
+                    && payload["message_count"]
+                        .as_u64()
+                        .is_some_and(|count| count >= ids.len() as u64)'''
+test_file = "crates/thalamus-harness-module/src/bridge.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::lane_tests::opencode2_model_send_rejects_empty_ids"]
+expect_message = "empty message_ids authorized a model send"
+
+[[control]]
+id = "module-pi-is-openable"
+guards = "A configured Pi harness.open reaches its own host instead of the obsolete harness_unavailable refusal"
+file = "crates/thalamus-harness-module/src/management.rs"
+old = '''Request::Open { params } => {
+            let project_root = match params.check() {'''
+new = '''Request::Open { params } => {
+            if params.harness == OpenHarness::Pi { return Ok(serde_json::json!({"ok":false,"error":"harness_unavailable"})); } // NON-VACUITY BREAK
+            let project_root = match params.check() {'''
+test_file = "crates/thalamus-harness-module/src/lane_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::lanes::pi_module_opens_records_root_model_and_delivers"]
+expect_message = "harness did not open"
+
+[[control]]
+id = "module-session-keeps-accepted-project-root"
+guards = "An admitted session records the project root accepted by harness.open"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = "project_root: project_root.map(std::path::Path::to_path_buf),"
+new = "project_root: None, // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/lane_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::lanes::session_open_records_accepted_root"]
+expect_message = "session opened without recording its root"
+
+[[control]]
+id = "opencode1-create-carries-project-header"
+guards = "Every OpenCode 1 request selects the project; create cannot silently use the host's private working directory"
+file = "crates/thalamus-harness-opencode/src/runner/http.rs"
+old = "if let Some(root) = &self.project_root {"
+new = '''if let Some(root) = self.project_root.as_ref().filter(|_| path != "/session") { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-opencode/src/runner/http.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::http::directory_tests::project_directory_header_is_sent_on_every_session_request"]
+expect_message = "project directory header missing on /session"
+
+[[control]]
+id = "opencode2-create-carries-project-header"
+guards = "Every OpenCode 2 request selects the project, including the create request"
+file = "crates/thalamus-harness-opencode/src/runner_v2/http.rs"
+old = "if let Some(root) = &self.project_root {"
+new = '''if let Some(root) = self.project_root.as_ref().filter(|_| path != "/api/session") { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-opencode/src/runner_v2/http.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner_v2::http::directory_tests::project_directory_header_is_sent_on_every_session_request"]
+expect_message = "project directory header missing on /api/session"
+
+[[control]]
+id = "opencode2-creation-admission-unblocks-open"
+guards = "A session admits at creation before a runner can open it; prompts cannot repair missing creation admission"
+file = "opencode-plugin/thalamus/bridge-v2.mjs"
+old = '''if (event?.type !== "session.created") return;'''
+new = '''return; // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/bridge-v2.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/bridge-v2.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["creation subscription admits before any prompt and a duplicate creation cannot retry"]
+expect_message = "creation admission never opened the session: not_admitted"

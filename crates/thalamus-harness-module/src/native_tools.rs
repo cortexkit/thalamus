@@ -1,4 +1,5 @@
 //! Frozen owner catalogs and the module-owned execution/Push route.
+use crate::lanes::Runner;
 use crate::{management::SharedLedger, Error};
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
@@ -10,7 +11,6 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use subc_client_rs::ConsumerIdentity;
 use thalamus_harness::{contract::*, ledger::*};
-use thalamus_harness_opencode::runner::Runner;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 pub const OWNER: &str = "aft";
@@ -253,7 +253,7 @@ impl Lane {
     }
     pub async fn execute(
         &self,
-        runner: Runner,
+        runner: impl Into<Runner>,
         session: SessionHandle,
         name: &str,
         call_id: &str,
@@ -266,7 +266,7 @@ impl Lane {
                 detail: Value::Null,
             };
         };
-        let route = match self.execution_route(runner, session.clone()).await {
+        let route = match self.execution_route(runner.into(), session.clone()).await {
             Ok(route) => route,
             Err(outcome) => return outcome,
         };

@@ -55,9 +55,9 @@ from `settingsFromEnv`, exactly as on 1.x.
   The Magic Context lane itself is off on OpenCode 2: a `prepare` admission
   reply is refused until Magic Context has an OpenCode 2 adapter.
 - `session.hook("prompt")` and `tool.hook("execute.after")`: best-effort
-  observations in the same bounded queue as 1.x (`QUEUE_CAPACITY`). The first
-  `session.prompt` starts admission; if no prompt has started it yet, the first
-  `context` step does.
+  observations in the same bounded queue as 1.x (`QUEUE_CAPACITY`). An async
+  `ctx.event.subscribe()` iterator starts admission on `session.created`, before
+  any prompt. Neither a prompt nor a context step retries failed creation admission.
 - With `THALAMUS_NATIVE_TOOLS=true`, native AFT tools through
   `ctx.tool.transform`, each with `codemode: false` (otherwise OpenCode 2 hides
   plugin tools behind its code-mode `execute` tool). A same-name built-in is
@@ -69,7 +69,7 @@ fence and the `execute.before` tool gate; neither returns normally.
 
 ### 2.x hook payloads
 
-One line per request the bridge sends for a prompt, one tool call and its
+One line per request the bridge sends for session creation, a prompt, one tool call and its
 result, in order. `route` is the request path; envelopes (`protocol_version`,
 `request_id`, `session_id`, observe `sequence` and `loss`) are as on 1.x and
 omitted here. `test/bridge-v2.test.mjs` compares these lines with the bytes
@@ -77,6 +77,12 @@ sent. `session.context` lists the ids of the step's messages that carry one,
 in order (tool results have no id), and `message_count` counts every message;
 a step with no id-bearing message is refused locally. Observe payloads are the
 OpenCode 2 hook event as the host passed it.
+
+Creation is an event `{type:"session.created", data:{sessionID:"ses_v2", ...}, ...}`.
+It sends the first JSONL line below, with `session_id: "ses_v2"` in the common
+envelope and no history or event contents. The remaining lines require that
+creation admission to have succeeded; a missed or denied creation leaves the
+first prompt fenced. Duplicate creation events do not repeat admission.
 
 ```jsonl
 {"route":"/bridge/v2/admit","plugin_version":"0.1.0","opencode_version":"2.0.26","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["session.prompt","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false}}

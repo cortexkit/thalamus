@@ -74,6 +74,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-opencode host::tests::real_opencode2_private_host",
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
     "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
+    "thalamus-harness-module opencode::tests::lanes::real_opencode2_module_session",
+    # THALAMUS_PI_BIN must name the pinned 1.1.0 release executable, not its managed
+    # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
+    "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
     "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
     # Built Magic Context export, OpenCode/MC/daemon binaries and schema-100 context.db fixture;
     # every database is a scratch copy so the test cannot migrate a live shared store.

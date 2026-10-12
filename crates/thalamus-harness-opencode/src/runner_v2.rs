@@ -55,6 +55,9 @@ impl Admission for Unadmitted {
 }
 #[derive(Clone)]
 pub struct RunnerOptions {
+    /// Selects the project on session requests and the event stream, independently of
+    /// the private directory in which the host process runs.
+    pub project_root: Option<String>,
     pub admission: Arc<dyn Admission>,
     pub open_timeout: Duration,
     pub http_timeout: Duration,
@@ -66,6 +69,7 @@ pub struct RunnerOptions {
 impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
+            project_root: None,
             admission: Arc::new(Unadmitted),
             open_timeout: Duration::from_secs(30),
             http_timeout: Duration::from_secs(5),
@@ -147,7 +151,7 @@ impl Runner {
     ) -> Result<Self, RunnerError> {
         Ok(Self {
             inner: Arc::new(Inner {
-                http: http::Http::new(endpoint)?,
+                http: http::Http::new(endpoint, options.project_root.clone())?,
                 ledger,
                 currentness,
                 clock,

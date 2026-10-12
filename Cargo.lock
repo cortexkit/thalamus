@@ -1200,6 +1200,7 @@ dependencies = [
  "subc-transport",
  "thalamus-harness",
  "thalamus-harness-opencode",
+ "thalamus-harness-pi",
  "tokio",
 ]
 

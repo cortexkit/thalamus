@@ -21,6 +21,7 @@ path = "tests/support/native_fixture.rs"
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
+thalamus-harness-pi = { path = "../thalamus-harness-pi" }
 rand = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

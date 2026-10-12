@@ -22,9 +22,10 @@ pub enum Request {
 
 /// Harnesses `harness.open` can name. OpenCode's major version is a host fact the module
 /// reports, not a separate id, so both majors open as `opencode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenHarness {
+    #[default]
     Opencode,
     Pi,
 }
@@ -80,8 +81,6 @@ pub enum OpenRefusal {
     ProjectRootMissing,
     ProjectRootRelative,
     ModelInvalid,
-    /// The harness is a valid id, but this module build cannot open it yet.
-    HarnessUnavailable,
     ProjectRootMismatch(RootSource),
 }
 impl OpenRefusal {
@@ -90,7 +89,6 @@ impl OpenRefusal {
             Self::ProjectRootMissing => "project_root_missing",
             Self::ProjectRootRelative => "project_root_relative",
             Self::ModelInvalid => "model_invalid",
-            Self::HarnessUnavailable => "harness_unavailable",
             Self::ProjectRootMismatch(source) => {
                 return serde_json::json!({"ok":false,"error":"project_root_mismatch","differs_from":source})
             }
@@ -119,11 +117,6 @@ impl OpenParams {
         {
             return Err(OpenRefusal::ModelInvalid);
         }
-        // No Pi runner is wired into this module yet, so refuse Pi by name rather than
-        // opening an OpenCode host for a Pi request.
-        if self.harness == OpenHarness::Pi {
-            return Err(OpenRefusal::HarnessUnavailable);
-        }
         Ok(root.into())
     }
 }
@@ -136,11 +129,13 @@ impl OpenParams {
 #[serde(deny_unknown_fields)]
 pub struct SessionDescription {
     pub harness: HarnessIdentity,
+    pub lane: String,
     pub model: Option<OpenModel>,
     pub native_id: NativeSessionId,
     pub project_root: Option<String>,
     pub session: SessionId,
     pub turn_end_quality: Quality,
+    pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -225,7 +220,7 @@ pub struct DeliverRefusal {
 }
 
 pub fn describe() -> serde_json::Value {
-    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.interrupt"],"adapters":[crate::opencode::describe()],"admitted_adapters":0,"sessions":[]})
+    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.interrupt"],"adapters":crate::opencode::descriptions(),"admitted_adapters":0,"sessions":[]})
 }
 
 pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
@@ -290,6 +285,7 @@ pub async fn dispatch_live(
                 .open_session(
                     caller,
                     crate::opencode::OpenOptions {
+                        harness: params.harness,
                         native: params.native_id.as_ref(),
                         requires_magic_context: params.requires_magic_context,
                         scope: params.scope.as_ref(),

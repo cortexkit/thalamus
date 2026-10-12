@@ -326,6 +326,7 @@ impl Admission for TestAdmission {
 }
 fn options() -> RunnerOptions {
     RunnerOptions {
+        project_root: None,
         admission: Arc::new(TestAdmission),
         open_timeout: Duration::from_millis(100),
         http_timeout: Duration::from_millis(100),

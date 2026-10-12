@@ -167,6 +167,9 @@ impl Adapter for Runner {
             return Err(OpenSessionError::InvalidLaunchPlan);
         }
         let mut body = json!({"title": "Managed conversation"});
+        if let Some(root) = &self.inner.options.project_root {
+            body["location"] = json!({"directory":root});
+        }
         if let Some(model) = &self.inner.options.model {
             body["model"] = json!(model);
         }
@@ -183,6 +186,14 @@ impl Adapter for Runner {
             .map_err(|_| OpenSessionError::TransportUnavailable)?
             .ok_or(OpenSessionError::HostGone)?;
         let row = http::data(row).map_err(|_| OpenSessionError::TransportUnavailable)?;
+        if let Some(root) = &self.inner.options.project_root {
+            if !row["location"]["directory"]
+                .as_str()
+                .is_some_and(|actual| crate::same_project_root(root, actual))
+            {
+                return Err(OpenSessionError::ProjectRootNotApplied);
+            }
+        }
         let id = row["id"]
             .as_str()
             .filter(|id| id.starts_with("ses"))

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "lane_tests.rs"]
+mod lanes;
 use crate::tests::scratch;
 use crate::{
     core_client::{CoreError, RECEIPT_OP},
@@ -40,14 +42,18 @@ impl std::ops::Deref for Managed {
 impl Drop for Managed {
     fn drop(&mut self) {
         if let Some(manager) = self.0.take() {
-            // Even after a test panic, wait for the private host to stop. A separate runtime
-            // lets shutdown verify its PID/start identity before signalling and waiting.
+            // Waiting synchronously here stops the test runtime from polling Pi's pipes.
+            // Bound that wait so a failed assertion cannot deadlock on an in-flight RPC;
+            // dropping the retained process handles still stops any remaining children.
             let _ = std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(manager.shutdown());
+                    .block_on(async {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await;
+                    });
             })
             .join();
         }
@@ -70,7 +76,10 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     let executable = root.join("opencode");
     fs::write(
         &executable,
-        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py"),
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        ),
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -82,6 +91,8 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     let plugin = root.join("plugin.mjs");
     fs::write(&plugin, "export default async function() { return {} }").unwrap();
     Config {
+        opencode2: None,
+        pi: None,
         executable,
         plugin,
         providers: json!({}),
@@ -540,6 +551,8 @@ async fn provider_requests(port: u16) -> u64 {
 }
 fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
     Config {
+        opencode2: None,
+        pi: None,
         executable,
         plugin,
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),

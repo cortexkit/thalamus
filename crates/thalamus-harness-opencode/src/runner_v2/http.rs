@@ -15,10 +15,14 @@ use std::time::Duration;
 pub(super) struct Http {
     base: String,
     authorization: String,
+    project_root: Option<String>,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 impl Http {
-    pub fn new(endpoint: ServerEndpoint) -> Result<Self, RunnerError> {
+    pub fn new(
+        endpoint: ServerEndpoint,
+        project_root: Option<String>,
+    ) -> Result<Self, RunnerError> {
         let uri: Uri = endpoint
             .base_url
             .parse()
@@ -34,6 +38,7 @@ impl Http {
             return Err(RunnerError::InvalidEndpoint);
         }
         Ok(Self {
+            project_root,
             base: endpoint.base_url.trim_end_matches('/').into(),
             authorization: format!(
                 "Basic {}",
@@ -53,11 +58,15 @@ impl Http {
             .transpose()
             .map_err(|_| RunnerError::InvalidResponse)?
             .unwrap_or_default();
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(root) = &self.project_root {
+            request = request.header("x-opencode-directory", root);
+        }
+        let request = request
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| RunnerError::InvalidResponse)?;
         self.client
@@ -159,4 +168,84 @@ fn base64(input: &[u8]) -> String {
         });
     }
     encoded
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    #[tokio::test]
+    async fn project_directory_header_is_sent_on_every_session_request() {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let received = seen.clone();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let received = received.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        received.lock().unwrap().push((
+                            request.uri().path().to_owned(),
+                            request
+                                .headers()
+                                .get("x-opencode-directory")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned),
+                        ));
+                        async {
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from_static(b"{}"),
+                            )))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        let http = Http::new(
+            ServerEndpoint {
+                base_url: format!("http://{address}"),
+                password: "private".into(),
+            },
+            Some("/work/project-a".into()),
+        )
+        .unwrap();
+        let requests = [
+            ("POST", "/api/session"),
+            ("GET", "/api/session/ses_one"),
+            ("GET", "/api/session/active"),
+            ("GET", "/api/session/ses_one/message"),
+            ("GET", "/api/session/ses_one/message/msg_one"),
+            ("GET", "/api/session/ses_one/inbox"),
+            ("POST", "/api/session/ses_one/prompt"),
+            ("POST", "/api/session/ses_one/synthetic"),
+            ("POST", "/api/session/ses_one/interrupt"),
+            ("GET", "/api/event"),
+        ];
+        for (method, path) in requests {
+            http.request(method, path, None)
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap();
+        }
+        task.abort();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), requests.len());
+        for (path, root) in seen.iter() {
+            assert_eq!(
+                root.as_deref(),
+                Some("/work/project-a"),
+                "project directory header missing on {path}"
+            );
+        }
+    }
 }

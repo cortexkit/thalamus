@@ -23,6 +23,7 @@ async function fixture(t, decide = () => ({ result: { outcome: "completed", resu
   t.after(() => module.server.listening ? module.close() : undefined);
   const host = fakeHostV2();
   const bridge = await setupV2(host.ctx, { env: { ...envV2(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
+  await bridge.created({ type: "session.created", data: { sessionID: "ses_host" } });
   return { module, host, bridge };
 }
 

@@ -194,6 +194,14 @@ impl Adapter for Runner {
             .await
             .map_err(|_| OpenSessionError::TransportUnavailable)?
             .ok_or(OpenSessionError::HostGone)?;
+        if let Some(root) = &self.inner.options.project_root {
+            if !row["directory"]
+                .as_str()
+                .is_some_and(|actual| crate::same_project_root(root, actual))
+            {
+                return Err(OpenSessionError::ProjectRootNotApplied);
+            }
+        }
         let id = row["id"]
             .as_str()
             .filter(|id| !id.is_empty())

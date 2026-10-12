@@ -66,6 +66,7 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
   let overflow = 0;
   let failed = 0;
   let nativeReady = false;
+  const createdSessions = new Set();
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };
@@ -104,10 +105,23 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
     await within(state.pending, deadline, now);
   }
 
-  function startAdmission(sessionID) {
-    void admit(sessionID, now() + DEADLINE_MS).catch((error) => {
+  async function created(event) {
+    if (event?.type !== "session.created") return;
+    const sessionID = event?.data?.sessionID;
+    if (createdSessions.has(sessionID)) return;
+    if (createdSessions.size >= SESSION_CAPACITY) return;
+    createdSessions.add(identity(sessionID));
+    await admit(sessionID, now() + DEADLINE_MS).catch((error) => {
+      const state = sessions.get(sessionID);
+      if (state) state.failure = error;
       diagnostic("THALAMUS_ADMISSION_FAILED", "admission", undefined, error?.code);
     });
+  }
+
+  async function recordedAdmission(sessionID, deadline) {
+    const state = sessions.get(identity(sessionID));
+    if (state?.pending) await within(state.pending, deadline, now);
+    if (!state?.admitted) throw state?.failure ?? failure("not_admitted");
   }
 
   // Any failure, including a bug in this function, becomes a thrown refusal:
@@ -117,7 +131,7 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
     const deadline = now() + DEADLINE_MS;
     try {
       const { sessionID, payload } = prepare();
-      await admit(sessionID, deadline);
+      await recordedAdmission(sessionID, deadline);
       const reply = await exchange(settings, "/bridge/v2/hook", {
         ...envelope(sessionID), hook, payload,
       }, deadline, now);
@@ -137,7 +151,7 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
         const item = queue.shift();
         const deadline = now() + DEADLINE_MS;
         try {
-          await admit(item.request.session_id, deadline);
+          await recordedAdmission(item.request.session_id, deadline);
           const reply = await exchange(settings, "/bridge/v2/observe", {
             ...item.request, loss: { overflow, failed },
           }, deadline, now);
@@ -192,12 +206,11 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
   }
 
   const hooks = {
-    // session.hook("prompt"): every admitted prompt. Starts admission early so
-    // the first model step rarely waits on it.
+    // Prompts observe an existing admission; they cannot repair failed creation
+    // admission, since the runner must admit before handing over any prompt.
     prompt(event) {
       observeSafely("session.prompt", () => {
         const sessionID = event?.sessionID;
-        startAdmission(sessionID);
         return { sessionID, payload: event };
       });
     },
@@ -238,9 +251,10 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
 
   return {
     hooks,
+    created,
     async initializeNativeTools(toolDomain) {
       try {
-        const lane = await nativeToolsV2({ settings, env, now, admit: (sessionID) => admit(sessionID, now() + DEADLINE_MS) });
+        const lane = await nativeToolsV2({ settings, env, now, admit: (sessionID) => recordedAdmission(sessionID, now() + DEADLINE_MS) });
         if (lane) {
           await toolDomain.transform(lane.transform);
           nativeReady = true;
@@ -262,12 +276,24 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
 // native-tool discovery never leaves a window in which the host could send a
 // step without them.
 export async function setupV2(ctx, options) {
-  const bridge = createBridgeV2(options);
+  // OpenCode instantiates the plugin again when a prompt enters another project
+  // location. A session may already have been created by the server's initial
+  // instance, so all instances in this private, single-credential host share its
+  // recorded admissions and observation sequence; gates never admit on their own.
+  const bridge = options?.bridge ?? (options ? createBridgeV2(options) :
+    (globalThis[Symbol.for("thalamus.bridge.opencode2")] ??= createBridgeV2()));
   await ctx.session.hook("context", bridge.hooks.context);
   await ctx.tool.hook("execute.before", bridge.hooks["execute.before"]);
   await ctx.session.hook("compaction", bridge.hooks.compaction);
   await ctx.session.hook("prompt", bridge.hooks.prompt);
   await ctx.tool.hook("execute.after", bridge.hooks["execute.after"]);
   await bridge.initializeNativeTools(ctx.tool);
+  // The Promise plugin API exposes an async iterable. Subscribe before setup
+  // returns so a module-created session admits without an unfenced bootstrap prompt.
+  if (ctx.event?.subscribe) {
+    void (async () => {
+      for await (const event of ctx.event.subscribe()) await bridge.created(event);
+    })().catch(() => {});
+  }
   return bridge;
 }

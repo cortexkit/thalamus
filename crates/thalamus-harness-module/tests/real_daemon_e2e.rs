@@ -83,13 +83,17 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     assert_eq!(binary.file_name().unwrap(), "ckdev-thalamus-harness");
-    let daemon_binary = ckdev_binary(pinned_daemon::build_ck_subc());
+    let source = pinned_daemon::build_ck_subc();
+    let daemon_binary = ckdev_binary(&source);
     let wrapper = rig.join("witness.sh");
     let exit_file = rig.join("module.exit");
     let executable = rig.join("opencode");
     std::fs::write(
         &executable,
-        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py"),
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -244,10 +248,18 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     );
     let real_aft = std::env::var_os("THALAMUS_PRIVATE_AFT_BIN")
         .map(PathBuf::from)
-        .map(ckdev_binary);
+        .map(|source| {
+            let published = ckdev_binary(&source);
+            assert_ne!(
+                published, source,
+                "private AFT must be published before supervision"
+            );
+            published
+        });
     let aft_program = real_aft.clone().unwrap_or_else(|| fixture.clone());
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
-    let daemon_binary = ckdev_binary(pinned_daemon::build_ck_subc());
+    let source = pinned_daemon::build_ck_subc();
+    let daemon_binary = ckdev_binary(&source);
     let config = rig.join("config/cortexkit");
     let runtime = rig.join("runtime");
     let data = rig.join("data");
@@ -257,7 +269,10 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     let executable = rig.join("opencode");
     std::fs::write(
         &executable,
-        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py"),
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
