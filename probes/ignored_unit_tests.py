@@ -69,6 +69,9 @@ LOCAL_HOST_BINARY = {
     # every database is a scratch copy so the test cannot migrate a live shared store.
     "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
+    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
+    # with probes/opencode2/host.py's scripted model on a private port and scratch root.
+    "thalamus-harness-opencode runner_v2::live_tests::real_opencode2_runner_private_host",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY

@@ -1209,3 +1209,170 @@ target = "--lib"
 select = "expected"
 expect_red = ["native_tools::tests::missing_scope_never_falls_back_to_bare_carrier"]
 expect_message = "missing scope fell back to bare carrier"
+
+[[control]]
+id = "opencode2-context-fence-refuses-every-failure"
+guards = "On OpenCode 2 every failed model-send check throws from the context hook, so the host fails the step with zero model calls"
+file = "opencode-plugin/thalamus/bridge-v2.mjs"
+old = '''        payload: contextPayload(event?.messages),
+      }));'''
+new = '''        payload: contextPayload(event?.messages),
+      })).catch(() => {}); // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/bridge-v2.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/bridge-v2.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["every failure refuses the model step from the context hook"]
+expect_message = "the hook resolved, so the host would have proceeded"
+
+[[control]]
+id = "opencode2-tool-gate-refuses-every-failure"
+guards = "On OpenCode 2 every failed tool check throws from execute.before, so the tool returns an error and does not run"
+file = "opencode-plugin/thalamus/bridge-v2.mjs"
+old = '''          payload: { tool: identity(event?.tool), call_id: identity(event?.id), args: input },
+        };
+      });'''
+new = '''          payload: { tool: identity(event?.tool), call_id: identity(event?.id), args: input },
+        };
+      }).catch(() => {}); // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/bridge-v2.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/bridge-v2.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["every failure refuses the tool call from execute.before and leaves its input alone"]
+expect_message = "the hook resolved, so the host would have proceeded"
+
+[[control]]
+id = "opencode2-compaction-refused-while-mc-owns-history"
+guards = "On OpenCode 2 the host never summarises history that Magic Context owns"
+file = "opencode-plugin/thalamus/bridge-v2.mjs"
+old = '''if (!magicContextOwnsHistory) return;'''
+new = '''return; // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/bridge-v2.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/bridge-v2.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["compaction is refused while Magic Context owns history and left to the host otherwise"]
+expect_message = "Missing expected rejection"
+
+[[control]]
+id = "pi-context-fence-aborts-instead-of-throwing"
+guards = "A Pi context-hook refusal stops the provider request with ctx.abort(); Pi sends anyway when the handler throws"
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''try { ctx.abort(); } finally { refused(MODEL_REFUSED, "pi.context", cause); }'''
+new = '''refused(MODEL_REFUSED, "pi.context", cause); throw cause; // NON-VACUITY BREAK'''
+test_file = "pi-extension/thalamus/test/unit.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/unit.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["context fence alone aborts every failure with zero provider requests"]
+expect_message = "provider request escaped the context fence"
+
+[[control]]
+id = "pi-dispatch-fence-aborts-instead-of-throwing"
+guards = "A Pi before_provider_request refusal stops the send with ctx.abort(); Pi sends anyway when the handler throws"
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''try { ctx.abort(); } finally { refused(MODEL_REFUSED, "pi.before_provider_request", cause); }'''
+new = '''refused(MODEL_REFUSED, "pi.before_provider_request", cause); throw cause; // NON-VACUITY BREAK'''
+test_file = "pi-extension/thalamus/test/unit.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/unit.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = [
+  "dispatch fence aborts every failure before the provider request",
+  "dispatch fence aborts when no allow was recorded for this step",
+  "a refused context pass clears an earlier unconsumed allow",
+]
+expect_message = "dispatch fence sent"
+
+[[control]]
+id = "pi-dispatch-fence-needs-recorded-allow"
+guards = "A Pi provider request is sent only after this step's context pass recorded a module allow, and one allow authorizes one request"
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''if (stepID === null) throw failure("no_recorded_allow");'''
+new = '''if (false) throw failure("no_recorded_allow"); // NON-VACUITY BREAK'''
+test_file = "pi-extension/thalamus/test/unit.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/unit.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = [
+  "dispatch fence aborts when no allow was recorded for this step",
+  "a refused context pass clears an earlier unconsumed allow",
+]
+expect_message = "dispatch fence sent without a recorded allow"
+
+[[control]]
+id = "pi-tool-gate-blocks-on-failure"
+guards = "A Pi tool call runs only on an explicit module allow; every failure returns block"
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''return { block: true, reason: TOOL_REFUSED };'''
+new = '''return undefined; // NON-VACUITY BREAK'''
+test_file = "pi-extension/thalamus/test/unit.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/unit.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = [
+  "tool gate blocks every failure and runs a tool only on an explicit allow",
+  "missing launch settings keep every fence registered and refusing",
+  "refused admission sends no hook and is retried on a later step",
+]
+expect_message = "tool ran without a module allow"
+
+# OpenCode 2 runner. A 2.x host answers a repeated message ID with the stored original and a
+# 200, keeps inputs in an inbox until a step takes them, and stores each execution's outcome
+# as an `idle` history row. Each control selects the loopback test that observes its invariant.
+[[control]]
+id = "opencode2-changed-text-repeat-never-lands"
+guards = "A repeated message ID answered with other bytes is outcome_unknown, never landed"
+file = "crates/thalamus-harness-opencode/src/runner_v2.rs"
+old = "text.as_str().map(str::as_bytes) == Some(receipt.request.text.as_bytes())"
+new = "{ let _ = (text, receipt); true } /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-opencode/src/runner_v2/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner_v2::tests::repeated_id_with_changed_text_is_outcome_unknown_never_landed"]
+expect_message = "a repeated ID with changed text must never land"
+
+[[control]]
+id = "opencode2-reconnect-never-repeats-a-turn-end"
+guards = "Each stored idle row becomes exactly one turn end, so reconciling again after a stream drop repeats none"
+file = "crates/thalamus-harness-opencode/src/runner_v2/events.rs"
+old = 'state.checkpoint.idle_baseline = row["id"].as_str().map(str::to_owned);'
+new = "// NON-VACUITY BREAK: leave the idle baseline behind"
+test_file = "crates/thalamus-harness-opencode/src/runner_v2/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner_v2::tests::stream_drop_reconciles_from_history_without_a_duplicate_or_lost_turn_end"]
+expect_message = "a reconnect repeated a turn end"
+
+[[control]]
+id = "opencode2-queue-waits-for-execution-end"
+guards = "A module-held queue item stays accepted while the host execution runs and is released only after its stored end"
+file = "crates/thalamus-harness-opencode/src/runner_v2.rs"
+old = "&& (state.checkpoint.active || !state.checkpoint.reconciled)"
+new = "&& !state.checkpoint.reconciled // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/runner_v2/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner_v2::tests::queue_waits_for_execution_end_and_rechecks_at_handoff"]
+expect_message = "queued work started before execution end"
+
+[[control]]
+id = "opencode2-notices-never-send-resume-false"
+guards = "No input is admitted with resume false, which would strand it in the host inbox with no withdrawal"
+file = "crates/thalamus-harness-opencode/src/runner_v2.rs"
+old = '"resume": true,'
+new = '"resume": !notice, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-opencode/src/runner_v2/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner_v2::tests::notices_use_the_synthetic_lane_and_never_send_resume_false"]
+expect_message = "a notice was sent with resume false"

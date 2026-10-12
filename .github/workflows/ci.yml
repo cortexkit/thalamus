@@ -134,12 +134,18 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Pi bridge extension syntax and unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          node pi-extension/thalamus/check.mjs
+          node --test pi-extension/thalamus/test/unit.test.mjs
+
       - name: OpenCode bridge syntax and unit tests
         if: ${{ !cancelled() }}
         run: |
           node --version
           node opencode-plugin/thalamus/check.mjs
-          node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs
+          node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs opencode-plugin/thalamus/test/bridge-v2.test.mjs opencode-plugin/thalamus/test/native-tools-v2.test.mjs
           python3 probes/mc_import_boundary.py
           python3 -m unittest probes/test_mc_import_boundary.py
 

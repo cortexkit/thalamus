@@ -1,0 +1,412 @@
+use super::*;
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
+
+impl Runner {
+    async fn admit(
+        &self,
+        host: &HostHandle,
+        native_id: NativeSessionId,
+    ) -> Result<SessionHandle, RunnerError> {
+        let _admission = self.inner.admission_lock.lock().await;
+        if host.harness != HarnessIdentity::Opencode {
+            return Err(RunnerError::NotAdmitted);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !self.inner.options.admission.admitted(&native_id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RunnerError::NotAdmitted);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The same digest as the 1.x runner: one module session per host and native session,
+        // whichever OpenCode generation serves it.
+        let id = SessionId(format!(
+            "opencode:{:x}",
+            Sha256::digest(format!("{}\0{}", host.id.0, native_id.0).as_bytes())
+        ));
+        let handle = SessionHandle {
+            id,
+            host: host.clone(),
+            native_id,
+        };
+        let existing = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&handle.id)
+            .cloned();
+        if let Some(existing) = existing {
+            let mut state = existing.lock().await;
+            if state.checkpoint.handle != handle || state.checkpoint.status == SessionStatus::Closed
+            {
+                return Err(RunnerError::NotAdmitted);
+            }
+            self.reconcile_locked(&mut state).await?;
+            return Ok(handle);
+        }
+        let saved = self
+            .ledger()
+            .adapter_checkpoint::<Checkpoint>(CHECKPOINT_KEY, &handle.id)?;
+        let checkpoint = if let Some(mut saved) = saved {
+            if saved.handle != handle || saved.status == SessionStatus::Closed {
+                return Err(RunnerError::NotAdmitted);
+            }
+            saved.reconciled = false;
+            saved.generation += 1;
+            saved
+        } else {
+            // Executions that ended before this runner first saw the session are not its
+            // turns: start the baseline at the newest stored `idle` row.
+            let history = self.read_history(&handle, None).await?;
+            Checkpoint {
+                handle: handle.clone(),
+                sequence: 0,
+                generation: 0,
+                ingress: 0,
+                epoch: 0,
+                active: false,
+                announced: false,
+                status: SessionStatus::Uncertain,
+                reconciled: false,
+                durable_seq: 0,
+                idle_baseline: history
+                    .iter()
+                    .rev()
+                    .find(|row| row["type"] == "idle")
+                    .and_then(|row| row["id"].as_str().map(str::to_owned)),
+                anchor: None,
+            }
+        };
+        let (events, _) = broadcast::channel(256);
+        let session = Arc::new(AsyncMutex::new(Session {
+            checkpoint,
+            events,
+            pumping: false,
+        }));
+        self.inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(handle.id.clone(), session.clone());
+        let mut state = session.lock().await;
+        self.save(&state)?;
+        // A resumed session may have lost HTTP replies and stream frames. Read history, status
+        // and every unresolved message ID before allowing any accepted queue item to start.
+        self.reconcile_locked(&mut state).await?;
+        self.start_maintenance(handle.clone());
+        Ok(handle)
+    }
+
+    fn start_maintenance(&self, handle: SessionHandle) {
+        let Some(interval) = self.inner.options.maintenance_interval else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval.max(Duration::from_millis(10)));
+            loop {
+                ticks.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let runner = Runner { inner };
+                let Ok(lock) = runner.session(&handle) else {
+                    break;
+                };
+                let mut state = lock.lock().await;
+                if state.checkpoint.status == SessionStatus::Closed {
+                    break;
+                }
+                let Ok(pending) = runner.ledger().session_receipts(&handle.id) else {
+                    continue;
+                };
+                if !pending.iter().any(|r| {
+                    matches!(
+                        r.state,
+                        ReceiptState::Accepted
+                            | ReceiptState::HandedToHost
+                            | ReceiptState::OutcomeUnknown
+                    )
+                }) {
+                    continue;
+                }
+                // Expiry is independent of host reachability; a broken stream must not hold forever.
+                for receipt in &pending {
+                    if receipt.state == ReceiptState::Accepted
+                        && runner.inner.clock.now().0 > receipt.hold_deadline.0
+                    {
+                        let _ = runner.transition(
+                            &receipt.request.delivery_id,
+                            ReceiptState::NotSent {
+                                reason: NotSentReason::RecheckUnavailable,
+                            },
+                        );
+                    }
+                }
+                if runner.reconcile_locked(&mut state).await.is_ok() {
+                    let _ = runner.drain(&mut state).await;
+                }
+            }
+        });
+    }
+}
+#[async_trait]
+impl Adapter for Runner {
+    async fn open_session(
+        &self,
+        host: &HostHandle,
+        plan: &LaunchPlan,
+    ) -> Result<SessionHandle, OpenSessionError> {
+        if host.harness != HarnessIdentity::Opencode {
+            return Err(OpenSessionError::NotAdmitted);
+        }
+        if !plan.arguments.is_empty() || !plan.permission_rules.is_empty() {
+            return Err(OpenSessionError::InvalidLaunchPlan);
+        }
+        let mut body = json!({"title": "Managed conversation"});
+        if let Some(model) = &self.inner.options.model {
+            body["model"] = json!(model);
+        }
+        let row = self
+            .inner
+            .http
+            .json(
+                "POST",
+                "/api/session",
+                Some(body),
+                self.inner.options.open_timeout,
+            )
+            .await
+            .map_err(|_| OpenSessionError::TransportUnavailable)?
+            .ok_or(OpenSessionError::HostGone)?;
+        let row = http::data(row).map_err(|_| OpenSessionError::TransportUnavailable)?;
+        let id = row["id"]
+            .as_str()
+            .filter(|id| id.starts_with("ses"))
+            .ok_or(OpenSessionError::TransportUnavailable)?;
+        // A session keeps the model it was created with. If the host's stored model differs
+        // from the configured one, this is not the conversation the caller asked for.
+        if let Some(model) = &self.inner.options.model {
+            if row["model"]["id"] != model.id || row["model"]["providerID"] != model.provider_id {
+                return Err(OpenSessionError::TransportUnavailable);
+            }
+        }
+        self.admit(host, NativeSessionId(id.into()))
+            .await
+            .map_err(|error| match error {
+                RunnerError::NotAdmitted => OpenSessionError::NotAdmitted,
+                _ => OpenSessionError::TransportUnavailable,
+            })
+    }
+    async fn resume_session(
+        &self,
+        host: &HostHandle,
+        native_id: &NativeSessionId,
+    ) -> Result<SessionHandle, ResumeSessionError> {
+        if host.harness != HarnessIdentity::Opencode {
+            return Err(ResumeSessionError::NotAdmitted);
+        }
+        let row = self
+            .inner
+            .http
+            .json(
+                "GET",
+                &format!("/api/session/{}", http::segment(&native_id.0)),
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await
+            .map_err(|_| ResumeSessionError::TransportUnavailable)?
+            .ok_or(ResumeSessionError::SessionGone)?;
+        let row = http::data(row).map_err(|_| ResumeSessionError::TransportUnavailable)?;
+        if row["id"] != native_id.0 {
+            return Err(ResumeSessionError::TransportUnavailable);
+        }
+        self.admit(host, native_id.clone())
+            .await
+            .map_err(|error| match error {
+                RunnerError::NotAdmitted => ResumeSessionError::NotAdmitted,
+                _ => ResumeSessionError::TransportUnavailable,
+            })
+    }
+    async fn deliver(
+        &self,
+        session: &SessionHandle,
+        delivery_id: &DeliveryId,
+        class: DeliveryClass,
+        text: &str,
+        origin: DeliveryOrigin,
+    ) -> Result<Accepted, DeliverError> {
+        let receipt = self
+            .submit(
+                session,
+                DeliveryRequest {
+                    delivery_id: delivery_id.clone(),
+                    session: session.id.clone(),
+                    class,
+                    text: text.into(),
+                    origin,
+                    caller: DeliveryCaller::Core,
+                    hold_limit: None,
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                RunnerError::NotAdmitted => DeliverError::NotAdmitted,
+                RunnerError::Ledger(LedgerError::Refused(
+                    LedgerRefusal::DeliveryIdTextMismatch
+                    | LedgerRefusal::DeliveryIdMetadataMismatch
+                    | LedgerRefusal::CallerIdReuse,
+                )) => DeliverError::DeliveryIdReuse,
+                _ => DeliverError::TransportUnavailable,
+            })?;
+        if receipt.state == ReceiptState::OutcomeUnknown {
+            Err(DeliverError::OutcomeUnknown)
+        } else {
+            Ok(Accepted)
+        }
+    }
+    async fn compact(&self, _: &SessionHandle, _: &str) -> Result<Accepted, CompactError> {
+        Err(CompactError::CompactUnsupported)
+    }
+    async fn notify_ui(&self, _: &SessionHandle, _: &str) -> Result<Shown, NotifyUiError> {
+        // OpenCode 2 has no server-side toast.
+        Err(NotifyUiError::UiNoticeUnsupported)
+    }
+    /// OpenCode 2 reports what the interrupt did: `true` stopped a running execution, whose
+    /// `interrupted` outcome then arrives as a stored `idle` row; `false` is the truthful idle
+    /// no-op. Both are done, and neither ends a turn here.
+    async fn interrupt(&self, session: &SessionHandle, _: &str) -> Result<Done, InterruptError> {
+        let lock = self
+            .session(session)
+            .map_err(|_| InterruptError::NotAdmitted)?;
+        let state = lock.lock().await;
+        if state.checkpoint.handle != *session || state.checkpoint.status == SessionStatus::Closed {
+            return Err(InterruptError::NotAdmitted);
+        }
+        let row = self
+            .inner
+            .http
+            .json(
+                "POST",
+                &format!(
+                    "/api/session/{}/interrupt",
+                    http::segment(&session.native_id.0)
+                ),
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await
+            .map_err(|_| InterruptError::TransportUnavailable)?
+            .ok_or(InterruptError::SessionGone)?;
+        if !row["interrupted"].is_boolean() {
+            return Err(InterruptError::TransportUnavailable);
+        }
+        Ok(Done)
+    }
+    async fn read_transcript(
+        &self,
+        _: &SessionHandle,
+        _: Option<&TranscriptCursor>,
+    ) -> Result<TranscriptPage, ReadTranscriptError> {
+        // The shared projection cannot represent assistant/tool origins. Use complete history()
+        // rather than silently dropping those rows or claiming they came from a person.
+        Err(ReadTranscriptError::TranscriptPagesUnsupported)
+    }
+    async fn host_facts(&self, session: &SessionHandle) -> Result<HostFacts, HostFactsError> {
+        let lock = self
+            .session(session)
+            .map_err(|_| HostFactsError::NotAdmitted)?;
+        let state = lock.lock().await;
+        if state.checkpoint.handle != *session || state.checkpoint.status == SessionStatus::Closed {
+            return Err(HostFactsError::NotAdmitted);
+        }
+        // Overwrite only the capabilities this runner determines, with the values measured
+        // against OpenCode 2.0.26 (docs/harness-step3-opencode2.md §5). Bridge, hook, tool and
+        // history capabilities depend on the plugin and launch, so they stay as the caller
+        // verified them.
+        let mut facts = self.inner.facts.clone();
+        let capabilities = &mut facts.capabilities;
+        capabilities.runner = Capability::Host { value: true };
+        capabilities.steer = Capability::Host {
+            value: Some(LandedVia::Native),
+        };
+        capabilities.steer_interrupts_tools = Capability::Host { value: false };
+        capabilities.queue = Capability::Host {
+            value: Some(QueueMode::Emulated),
+        };
+        capabilities.start_turn_idle = Capability::Host { value: true };
+        capabilities.interrupt = Capability::Host { value: true };
+        capabilities.transcript_pages = Capability::Host { value: false };
+        capabilities.turn_end_quality = Capability::Host {
+            value: Quality::Strong,
+        };
+        capabilities.system_notice = Capability::Host {
+            value: SystemNoticeMode::Native,
+        };
+        capabilities.ui_notice = Capability::Host { value: false };
+        Ok(facts)
+    }
+    async fn close_session(&self, session: &SessionHandle) -> Result<Done, CloseSessionError> {
+        let lock = self
+            .session(session)
+            .map_err(|_| CloseSessionError::NotAdmitted)?;
+        let mut state = lock.lock().await;
+        if state.checkpoint.handle != *session || state.checkpoint.status == SessionStatus::Closed {
+            return Err(CloseSessionError::NotAdmitted);
+        }
+        let receipts = self
+            .ledger()
+            .session_receipts(&session.id)
+            .map_err(|_| CloseSessionError::TransportUnavailable)?;
+        for receipt in receipts {
+            if receipt.state == ReceiptState::HandedToHost {
+                self.unknown(&receipt)
+                    .map_err(|_| CloseSessionError::TransportUnavailable)?;
+            }
+        }
+        state.checkpoint.status = SessionStatus::Closed;
+        state.checkpoint.reconciled = false;
+        state.checkpoint.generation += 1;
+        self.save(&state)
+            .map_err(|_| CloseSessionError::TransportUnavailable)?;
+        // Closing residence never calls DELETE, which would erase the host's conversation.
+        Ok(Done)
+    }
+    async fn events(&self, session: &SessionHandle) -> Result<EventStream, EventsError> {
+        let lock = self
+            .session(session)
+            .map_err(|_| EventsError::NotAdmitted)?;
+        let mut state = lock.lock().await;
+        if state.checkpoint.handle != *session || state.checkpoint.status == SessionStatus::Closed {
+            return Err(EventsError::NotAdmitted);
+        }
+        let receiver = state.events.subscribe();
+        if !state.pumping {
+            state.pumping = true;
+            state.checkpoint.generation += 1;
+            state.checkpoint.ingress = 0;
+            let generation = state.checkpoint.generation;
+            self.save(&state)
+                .map_err(|_| EventsError::TransportUnavailable)?;
+            let runner = self.clone();
+            let handle = session.clone();
+            tokio::spawn(async move {
+                let result = runner.pump(handle.clone(), generation).await;
+                if let Ok(lock) = runner.session(&handle) {
+                    let mut state = lock.lock().await;
+                    state.pumping = false;
+                    if result.is_err() {
+                        let _ = state.events.send(Err(EventsError::TransportUnavailable));
+                    }
+                }
+            });
+        }
+        Ok(Box::pin(BroadcastStream::new(receiver).map(|result| {
+            result.unwrap_or(Err(EventsError::TransportUnavailable))
+        })))
+    }
+}
