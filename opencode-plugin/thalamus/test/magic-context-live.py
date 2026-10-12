@@ -170,11 +170,11 @@ class Flow:
         assert status == 200
         self.session = session["id"]
 
-    def spawn(self, binary, args, name, env):
+    def spawn(self, binary, args, name, env, pass_fds=()):
         log = (self.root / (name + ".log")).open("w+")
         self.logs.append(log)
         process = subprocess.Popen([str(binary), *args], cwd=self.project, env=env,
-                                   stdout=log, stderr=log, start_new_session=True)
+                                   stdout=log, stderr=log, start_new_session=True, pass_fds=pass_fds)
         self.processes.append(process)
         return process
 
@@ -230,14 +230,24 @@ class Flow:
         env = {**self.env, "XDG_DATA_HOME": str(self.root / "opencode-data"),
                "XDG_CONFIG_HOME": str(self.root / "opencode-config"), "OPENCODE_CONFIG": str(config),
                "OPENCODE_SERVER_PASSWORD": self.password, "OPENCODE_DISABLE_AUTOUPDATE": "true",
-               "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true", "THALAMUS_BRIDGE_TOKEN": self.token,
+               "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
                "THALAMUS_BRIDGE_URL": "http://127.0.0.1:%s" % self.bridge.server_port,
                "THALAMUS_OPENCODE_VERSION": version, "MAGIC_CONTEXT_STORAGE_DIR": str(self.store),
                "MAGIC_CONTEXT_CONFIG_PATH": str(self.config)}
         self.port = probe.free_port()
         assert self.port != 9999
         self.base = "http://127.0.0.1:%s" % self.port
-        self.host = self.spawn(self.opencode, ["serve", "--hostname", "127.0.0.1", "--port", str(self.port), "--print-logs"], "host", env)
+        # The bridge takes its token only from an inherited pipe, as the module's host passes
+        # it; a token in this environment would be readable by the model's shell tool.
+        token_fd, writer = os.pipe()
+        os.write(writer, self.token.encode())
+        os.close(writer)
+        env["THALAMUS_BRIDGE_TOKEN_FD"] = str(token_fd)
+        try:
+            self.host = self.spawn(self.opencode, ["serve", "--hostname", "127.0.0.1", "--port", str(self.port), "--print-logs"],
+                                   "host", env, pass_fds=(token_fd,))
+        finally:
+            os.close(token_fd)
         until(self.healthy, "private OpenCode health", 20)
 
     def healthy(self):

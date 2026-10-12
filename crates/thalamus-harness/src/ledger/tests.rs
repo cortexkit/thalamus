@@ -321,6 +321,255 @@ fn unknown_resolves_to_host_history_once_and_queues_ordered_correction() {
     assert_eq!(ledger.pending_callbacks().unwrap(), callbacks[1..]);
 }
 
+fn not_sent_for(reason: NotSentReason) -> ReceiptState {
+    ReceiptState::NotSent { reason }
+}
+/// Every reason, listed here rather than derived from the ledger, so a new reason has to be
+/// placed on one side of the `outcome_unknown` rule deliberately.
+fn every_not_sent_reason() -> Vec<NotSentReason> {
+    vec![
+        NotSentReason::RecheckUnavailable,
+        NotSentReason::NoLongerCurrent,
+        NotSentReason::AdapterRefused {
+            refusal: DeliverError::NoAdapter,
+        },
+        NotSentReason::WithdrawnByInterrupt,
+        NotSentReason::HostExitedBeforeLanding,
+    ]
+}
+
+#[test]
+fn outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing() {
+    for reason in every_not_sent_reason() {
+        let mut connection = scratch_store();
+        let mut ledger = open(&mut connection);
+        let id = DeliveryId("effect".into());
+        ledger.accept(request("effect"), Timestamp(0)).unwrap();
+        ledger
+            .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+            .unwrap();
+        ledger
+            .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
+            .unwrap();
+        let to = not_sent_for(reason.clone());
+        if reason == NotSentReason::HostExitedBeforeLanding {
+            assert_eq!(
+                ledger
+                    .transition(&id, to.clone(), Timestamp(3))
+                    .unwrap()
+                    .state,
+                to
+            );
+            let callbacks = ledger.pending_callbacks().unwrap();
+            assert_eq!(callbacks.len(), 2);
+            assert_eq!(callbacks[1].receipt.state, to);
+            assert!(
+                callbacks[1].resolution,
+                "settling an unknown outcome is a correction core must see as one"
+            );
+            // The settled delivery is terminal: no evidence reopens it.
+            for later in [landed(), ReceiptState::OutcomeUnknown, to.clone()] {
+                refused(
+                    &mut ledger,
+                    LedgerRefusal::InvalidTransition {
+                        from: to.clone(),
+                        to: later.clone(),
+                    },
+                    |l| l.transition(&id, later, Timestamp(4)),
+                );
+            }
+        } else {
+            refused(
+                &mut ledger,
+                LedgerRefusal::InvalidTransition {
+                    from: ReceiptState::OutcomeUnknown,
+                    to: to.clone(),
+                },
+                |l| l.transition(&id, to, Timestamp(3)),
+            );
+        }
+    }
+    // A landed delivery cannot be relabelled as lost with its host either.
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    ledger.transition(&id, landed(), Timestamp(2)).unwrap();
+    let to = not_sent_for(NotSentReason::HostExitedBeforeLanding);
+    refused(
+        &mut ledger,
+        LedgerRefusal::InvalidTransition {
+            from: landed(),
+            to: to.clone(),
+        },
+        |l| l.transition(&id, to, Timestamp(3)),
+    );
+}
+
+#[test]
+fn handed_over_delivery_withdrawn_by_interrupt_is_not_sent() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    let to = not_sent_for(NotSentReason::WithdrawnByInterrupt);
+    assert_eq!(
+        ledger
+            .transition(&id, to.clone(), Timestamp(2))
+            .unwrap()
+            .state,
+        to
+    );
+    let callbacks = ledger.pending_callbacks().unwrap();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].receipt.state, to);
+    assert!(!callbacks[0].resolution);
+}
+
+/// Write a delivery row in any state, bypassing `transition_in`; the trigger guards updates only.
+fn insert_raw(connection: &Connection, id: &str, state: &ReceiptState) {
+    let receipt = Receipt {
+        request: request(id),
+        state: state.clone(),
+        accepted_at: Timestamp(0),
+        hold_deadline: Timestamp(100),
+        updated_at: Timestamp(0),
+        host_metadata: None,
+    };
+    connection
+        .execute(
+            "INSERT INTO harness_delivery (id, session, state, receipt, caller_namespace, caller_id) VALUES (?1, 's', ?2, ?3, 'core', ?1)",
+            params![id, state.name(), serde_json::to_string(&receipt).unwrap()],
+        )
+        .unwrap();
+}
+/// Update a row's state straight in SQLite, so only the trigger can refuse it.
+fn update_raw(connection: &Connection, id: &str, to: &ReceiptState) -> rusqlite::Result<usize> {
+    let mut receipt: Receipt = serde_json::from_str(
+        &connection
+            .query_row(
+                "SELECT receipt FROM harness_delivery WHERE id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    receipt.state = to.clone();
+    connection.execute(
+        "UPDATE harness_delivery SET state = ?2, receipt = ?3 WHERE id = ?1",
+        params![id, to.name(), serde_json::to_string(&receipt).unwrap()],
+    )
+}
+
+#[test]
+fn migrated_trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown() {
+    let mut store = scratch_store();
+    // Start from the version-3 schema, whose trigger refused every move out of
+    // `outcome_unknown` except a host-history landing, then apply the later migrations.
+    store
+        .migrate(HARNESS_LEDGER_NAMESPACE, &MIGRATIONS[..3])
+        .unwrap();
+    let host_exited = not_sent_for(NotSentReason::HostExitedBeforeLanding);
+    store
+        .with_conn(|connection| {
+            insert_raw(connection, "before-v4", &ReceiptState::OutcomeUnknown);
+            assert!(
+                update_raw(connection, "before-v4", &host_exited).is_err(),
+                "version 3 already allowed the host-exit edge, so this test proves nothing"
+            );
+            Ok(())
+        })
+        .unwrap();
+    open(&mut store);
+    let emulated = ReceiptState::Landed {
+        via: LandedVia::Emulated,
+        evidence: LandedEvidence::EmulatedProviderCompletion {
+            request_id: RequestId("r".into()),
+        },
+    };
+    let mut states = vec![
+        ReceiptState::Accepted,
+        ReceiptState::HandedToHost,
+        landed(),
+        emulated,
+        ReceiptState::OutcomeUnknown,
+    ];
+    states.extend(every_not_sent_reason().into_iter().map(not_sent_for));
+    // The edges the trigger must admit, written out independently of its SQL text.
+    let admitted = |from: &ReceiptState, to: &ReceiptState| match (from, to) {
+        (ReceiptState::Accepted, ReceiptState::HandedToHost | ReceiptState::NotSent { .. }) => true,
+        (
+            ReceiptState::HandedToHost,
+            ReceiptState::Landed { .. }
+            | ReceiptState::NotSent { .. }
+            | ReceiptState::OutcomeUnknown,
+        ) => true,
+        (ReceiptState::OutcomeUnknown, to) => *to == landed() || *to == host_exited,
+        _ => false,
+    };
+    store
+        .with_conn(|connection| {
+            let mut row = 0;
+            for from in &states {
+                for to in &states {
+                    row += 1;
+                    let id = format!("edge-{row}");
+                    insert_raw(connection, &id, from);
+                    let result = update_raw(connection, &id, to);
+                    if admitted(from, to) {
+                        assert_eq!(result.unwrap(), 1, "trigger refused {from:?} -> {to:?}");
+                    } else {
+                        let error =
+                            result.expect_err(&format!("trigger allowed {from:?} -> {to:?}"));
+                        assert!(
+                            error.to_string().contains("harness_invalid_transition"),
+                            "{from:?} -> {to:?}: {error}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                update_raw(connection, "before-v4", &host_exited).unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn system_notice_lands_natively_with_host_history_evidence() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("notice".into());
+    let notice = request("notice");
+    assert_eq!(notice.origin, DeliveryOrigin::SystemNotice);
+    ledger.accept(notice, Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    let state = ReceiptState::Landed {
+        via: LandedVia::Native,
+        evidence: LandedEvidence::HostHistory {
+            message_id: MessageId("host-entry".into()),
+        },
+    };
+    ledger.transition(&id, state.clone(), Timestamp(2)).unwrap();
+    let callback = &ledger.pending_callbacks().unwrap()[0];
+    assert_eq!(
+        callback.receipt.request.origin,
+        DeliveryOrigin::SystemNotice
+    );
+    assert_eq!(callback.receipt.state, state);
+}
+
 #[test]
 fn hold_limits_use_the_passed_clock_default_and_explicit_limit() {
     let mut connection = scratch_store();
@@ -949,7 +1198,7 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
         store.with_conn(|connection| connection.execute_batch("CREATE TABLE steer_send (sentinel TEXT); INSERT INTO steer_send VALUES ('untouched'); PRAGMA user_version = 17;")).unwrap();
         {
             let ledger = open(&mut store);
-            assert_eq!(MIGRATIONS.len(), 3);
+            assert_eq!(MIGRATIONS.len(), 4);
             assert_eq!(HARNESS_LEDGER_NAMESPACE, "harness_ledger");
             ledger.store.with_conn(|connection| {
                 assert_eq!(connection.query_row("SELECT sentinel FROM steer_send", [], |r| r.get::<_, String>(0))?, "untouched");
@@ -976,8 +1225,8 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
     assert!(matches!(
         Ledger::open(Arc::clone(&store.store), HoldLimit(100)),
         Err(LedgerError::Refused(LedgerRefusal::SchemaAhead {
-            recorded: 4,
-            supported: 3
+            recorded: 5,
+            supported: 4
         }))
     ));
     assert_eq!(snapshot(&store), before);

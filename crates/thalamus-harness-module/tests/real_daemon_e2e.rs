@@ -324,7 +324,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
         serde_json::from_slice(&std::fs::read(&scope_evidence).unwrap()).unwrap();
     let direct = rpc(&mut stream, 0, 0, corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "direct-test")})).await;
     corr += 1;
-    let borrowed = rpc(&mut stream, direct["route_channel"].as_u64().unwrap() as u16, direct["route_epoch"].as_u64().unwrap() as u32, corr, json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+    let borrowed = rpc(&mut stream, direct["route_channel"].as_u64().unwrap() as u16, direct["route_epoch"].as_u64().unwrap() as u32, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
     corr += 1;
     assert_eq!(
         borrowed["result"]["error"], "scope_owner_mismatch",
@@ -335,14 +335,14 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     corr += 1;
     let channel = route["route_channel"].as_u64().unwrap() as u16;
     let epoch = route["route_epoch"].as_u64().unwrap() as u32;
-    let denied = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"not-carrier","epoch":1}}})).await;
+    let denied = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"not-carrier","epoch":1}}})).await;
     corr += 1;
     assert_eq!(
         denied["result"]["error"], "scope_not_carrier",
         "unlisted module admitted scoped provider route: {denied}"
     );
     assert!(!bind_evidence.exists(), "scope refusal reached the owner");
-    let allowed = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+    let allowed = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
     corr += 1;
     assert_eq!(
         allowed["result"]["ok"], true,

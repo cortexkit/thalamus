@@ -320,6 +320,7 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                                 serde_json::json!(manager.admitted_count().await);
                             description["adapters"][0]["capabilities"]["magic_context"] =
                                 serde_json::json!(manager.magic_context_admitted().await);
+                            description["sessions"] = serde_json::json!(manager.sessions().await);
                         }
                         let (status, reason, metrics) = worker_health.report();
                         if let Some(native) = metrics["components"].get("native_tools") {

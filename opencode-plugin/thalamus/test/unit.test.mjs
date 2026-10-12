@@ -160,7 +160,12 @@ for (const invalid of [
   envFor("http://127.0.0.1:0"), envFor("http://127.0.0.1:12345/path"),
   { ...envFor("http://127.0.0.1:12345"), THALAMUS_BRIDGE_TOKEN: "" },
   { ...envFor("http://127.0.0.1:12345"), THALAMUS_BRIDGE_TOKEN: "bad\nsecret" },
+  // Even the right token in the environment refuses: there the model's shell could read it.
+  { ...envFor("http://127.0.0.1:12345"), THALAMUS_BRIDGE_TOKEN: "private-test-token" },
   { ...envFor("http://127.0.0.1:12345"), THALAMUS_OPENCODE_VERSION: "" },
+  // A token descriptor that is stdio or not a number refuses.
+  { ...envFor("http://127.0.0.1:12345"), THALAMUS_BRIDGE_TOKEN_FD: "1" },
+  { ...envFor("http://127.0.0.1:12345"), THALAMUS_BRIDGE_TOKEN_FD: "three" },
 ]) {
   test(`invalid launch settings preserve the loaded refusal hooks (${JSON.stringify(invalid)})`, async () => {
     const b = createBridge({ env: invalid, report: () => {} });

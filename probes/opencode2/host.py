@@ -285,8 +285,16 @@ class Host:
         self.started = time.monotonic()
         self.argv = [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port), "--print-logs"]
         self.argv += self.extra_args
-        self.process = subprocess.Popen(self.argv, env=env, cwd=self.root / "work", stdout=log, stderr=log,
-                                        stdin=subprocess.DEVNULL, start_new_session=True)
+        # Descriptors the caller asked to hand to the server (the bridge token pipe) are
+        # inherited by this launch only and closed here once the child holds its copy.
+        pass_fds = tuple(getattr(self, "pass_fds", ()))
+        try:
+            self.process = subprocess.Popen(self.argv, env=env, cwd=self.root / "work", stdout=log, stderr=log,
+                                            stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds)
+        finally:
+            for fd in pass_fds:
+                os.close(fd)
+            self.pass_fds = ()
         while time.monotonic() - self.started < 30:
             if self.process.poll() is not None:
                 raise RuntimeError("server exited: " + self.log_path.read_text()[-3000:])

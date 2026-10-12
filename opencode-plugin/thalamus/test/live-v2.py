@@ -102,8 +102,14 @@ class LiveBridgeV2(unittest.TestCase):
 
         def env():
             value = base_env()
+            # The plugin reads its token from an inherited pipe and refuses one in the
+            # environment, where the model's shell tool could read it.
+            token_fd, writer = os.pipe()
+            os.write(writer, self.token.encode())
+            os.close(writer)
+            self.host.pass_fds = (token_fd,)
             value.update({"THALAMUS_BRIDGE_URL": "http://127.0.0.1:%d" % module_port,
-                          "THALAMUS_BRIDGE_TOKEN": self.token, "THALAMUS_OPENCODE_VERSION": "2.0.26"})
+                          "THALAMUS_BRIDGE_TOKEN_FD": str(token_fd), "THALAMUS_OPENCODE_VERSION": "2.0.26"})
             value.update(extra_env or {})
             return value
         self.host.env = env

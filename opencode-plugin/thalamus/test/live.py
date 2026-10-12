@@ -118,8 +118,14 @@ class LiveBridge(unittest.TestCase):
             "OPENCODE_DISABLE_AUTOUPDATE": "true", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
             "OPENCODE_SERVER_PASSWORD": secrets.token_hex(24),
             "THALAMUS_BRIDGE_URL": "http://127.0.0.1:%s" % self.module_port,
-            "THALAMUS_BRIDGE_TOKEN": self.token, "THALAMUS_OPENCODE_VERSION": version,
+            "THALAMUS_OPENCODE_VERSION": version,
         })
+        # The bridge takes its token only from an inherited pipe, as the module's host passes
+        # it; a token in this environment would be readable by the model's shell tool.
+        token_fd, writer = os.pipe()
+        os.write(writer, self.token.encode())
+        os.close(writer)
+        env["THALAMUS_BRIDGE_TOKEN_FD"] = str(token_fd)
         self.password = env["OPENCODE_SERVER_PASSWORD"]
         self.host_port = free_port()
         self.assertNotEqual(self.host_port, 9999)
@@ -128,7 +134,9 @@ class LiveBridge(unittest.TestCase):
         self.addCleanup(self.log.close)
         self.process = subprocess.Popen(
             [binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.host_port), "--print-logs"],
-            cwd=work, env=env, stdout=self.log, stderr=self.log, start_new_session=True)
+            cwd=work, env=env, stdout=self.log, stderr=self.log, start_new_session=True,
+            pass_fds=(token_fd,))
+        os.close(token_fd)
         self.addCleanup(self.stop_host)
         deadline = time.monotonic() + 15
         last_health = None

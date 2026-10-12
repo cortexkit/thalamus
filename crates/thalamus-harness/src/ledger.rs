@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
-pub const MIGRATION_VERSION: u32 = 3;
+pub const MIGRATION_VERSION: u32 = 4;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("schema.sql"),
@@ -17,6 +17,22 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 3,
     statements: "CREATE TABLE harness_adapter_checkpoint (adapter TEXT NOT NULL, session TEXT NOT NULL, checkpoint TEXT NOT NULL, PRIMARY KEY(adapter, session));",
+}, Migration {
+    // Replace the forward-only trigger to add exactly one edge: an `outcome_unknown`
+    // delivery may become `not_sent` only when a dead host's history proves it never
+    // landed. Every other edge is unchanged, so SQLite keeps refusing any other way out of
+    // `outcome_unknown` even if the Rust check is bypassed. Rollback consequence: a build
+    // that supports only version 3 refuses a store migrated to this version (SchemaAhead).
+    version: 4,
+    statements: "DROP TRIGGER harness_forward_only;
+CREATE TRIGGER harness_forward_only BEFORE UPDATE OF state ON harness_delivery
+WHEN NOT (
+    (OLD.state = 'accepted' AND NEW.state IN ('handed_to_host', 'not_sent')) OR
+    (OLD.state = 'handed_to_host' AND NEW.state IN ('landed', 'not_sent', 'outcome_unknown')) OR
+    (OLD.state = 'outcome_unknown' AND NEW.state = 'landed' AND json_extract(NEW.receipt, '$.state.evidence.evidence') = 'host_history') OR
+    (OLD.state = 'outcome_unknown' AND NEW.state = 'not_sent' AND json_extract(NEW.receipt, '$.state.reason.reason') = 'host_exited_before_landing')
+)
+BEGIN SELECT RAISE(ABORT, 'harness_invalid_transition'); END;",
 }];
 
 /// Milliseconds in the caller's clock domain. The ledger never reads wall time.
@@ -56,7 +72,17 @@ pub enum LandedEvidence {
 pub enum NotSentReason {
     RecheckUnavailable,
     NoLongerCurrent,
-    AdapterRefused { refusal: DeliverError },
+    AdapterRefused {
+        refusal: DeliverError,
+    },
+    /// The host was handed the delivery, then an interrupt removed it from the host's
+    /// pending queue before it reached the model. The host's withdrawal report is the
+    /// evidence that it did not land.
+    WithdrawnByInterrupt,
+    /// The host process is confirmed dead and its history after the recorded anchor does
+    /// not contain the delivery, so it can never land. This is the only reason that may
+    /// settle `outcome_unknown`.
+    HostExitedBeforeLanding,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -129,7 +155,8 @@ pub struct Callback {
     pub recipient: CallbackRecipient,
     pub receipt: Receipt,
     /// True when this callback reports host-history evidence correcting a previous
-    /// `outcome_unknown` receipt. The outbox retains that earlier receipt before this one.
+    /// `outcome_unknown` receipt: a landing found in history, or a dead host whose
+    /// history lacks the delivery. The outbox retains that earlier receipt before this one.
     pub resolution: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,6 +701,8 @@ fn transition_in(
     now: Timestamp,
 ) -> Result<Receipt> {
     let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+    // Uncertainty is settled only by host evidence: a landing found in history, or a dead
+    // host whose history lacks the delivery. Keep this list equal to the SQL trigger's.
     let allowed = matches!(
         (&receipt.state, &to),
         (
@@ -689,6 +718,8 @@ fn transition_in(
             ReceiptState::Landed {
                 evidence: LandedEvidence::HostHistory { .. },
                 ..
+            } | ReceiptState::NotSent {
+                reason: NotSentReason::HostExitedBeforeLanding
             }
         )
     );

@@ -20,13 +20,127 @@ pub enum Request {
     Deliver { params: DeliveryParams },
 }
 
-#[derive(Debug, Deserialize)]
+/// Harnesses `harness.open` can name. OpenCode's major version is a host fact the module
+/// reports, not a separate id, so both majors open as `opencode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenHarness {
+    Opencode,
+    Pi,
+}
+impl OpenHarness {
+    pub fn identity(self) -> HarnessIdentity {
+        match self {
+            Self::Opencode => HarnessIdentity::Opencode,
+            Self::Pi => HarnessIdentity::Pi,
+        }
+    }
+}
+
+/// The model a new session starts with. Fields are in alphabetical order so this struct
+/// serializes to the same bytes inside the describe reply, whose object keys are sorted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenModel {
+    pub id: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenParams {
+    pub harness: OpenHarness,
+    /// Optional only while decoding, so that a missing root gets a named refusal from
+    /// `check` instead of an anonymous decode error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<OpenModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_id: Option<NativeSessionId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_magic_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SessionScope>,
+}
+
+/// A configured project root that an open's `project_root` must equal, or the root an
+/// already-open session for the same caller was opened with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootSource {
+    MagicContext,
+    NativeTools,
+    OpenSession,
+}
+
+/// Named `harness.open` refusals, sent as `{"ok":false,"error":<name>}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRefusal {
+    ProjectRootMissing,
+    ProjectRootRelative,
+    ModelInvalid,
+    /// The harness is a valid id, but this module build cannot open it yet.
+    HarnessUnavailable,
+    ProjectRootMismatch(RootSource),
+}
+impl OpenRefusal {
+    pub fn reply(self) -> serde_json::Value {
+        let error = match self {
+            Self::ProjectRootMissing => "project_root_missing",
+            Self::ProjectRootRelative => "project_root_relative",
+            Self::ModelInvalid => "model_invalid",
+            Self::HarnessUnavailable => "harness_unavailable",
+            Self::ProjectRootMismatch(source) => {
+                return serde_json::json!({"ok":false,"error":"project_root_mismatch","differs_from":source})
+            }
+        };
+        serde_json::json!({"ok":false,"error":error})
+    }
+}
+
+impl OpenParams {
+    /// Validate what the module can judge without a host, and return the project root.
+    /// A JSON string is always UTF-8 once decoded: a non-UTF-8 root (raw invalid bytes or
+    /// a lone surrogate escape) never reaches this point, because the request decoder
+    /// refuses the whole frame as `invalid_request`.
+    pub fn check(&self) -> Result<std::path::PathBuf, OpenRefusal> {
+        let root = self
+            .project_root
+            .as_deref()
+            .ok_or(OpenRefusal::ProjectRootMissing)?;
+        if !std::path::Path::new(root).is_absolute() {
+            return Err(OpenRefusal::ProjectRootRelative);
+        }
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|model| model.provider.is_empty() || model.id.is_empty())
+        {
+            return Err(OpenRefusal::ModelInvalid);
+        }
+        // No Pi runner is wired into this module yet, so refuse Pi by name rather than
+        // opening an OpenCode host for a Pi request.
+        if self.harness == OpenHarness::Pi {
+            return Err(OpenRefusal::HarnessUnavailable);
+        }
+        Ok(root.into())
+    }
+}
+
+/// One admitted session as `harness.describe` reports it under `sessions`. Fields are in
+/// alphabetical order so serializing this struct gives the same bytes as the describe
+/// reply, whose object keys are sorted. Core reads `turn_end_quality` here: `weak` means it
+/// keeps its own quiet-period heuristics for this session, `strong` means it may drop them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDescription {
+    pub harness: HarnessIdentity,
+    pub model: Option<OpenModel>,
+    pub native_id: NativeSessionId,
+    pub project_root: Option<String>,
+    pub session: SessionId,
+    pub turn_end_quality: Quality,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -111,13 +225,17 @@ pub struct DeliverRefusal {
 }
 
 pub fn describe() -> serde_json::Value {
-    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.interrupt"],"adapters":[crate::opencode::describe()],"admitted_adapters":0})
+    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.interrupt"],"adapters":[crate::opencode::describe()],"admitted_adapters":0,"sessions":[]})
 }
 
 pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
     match request {
         Request::Describe {} => Ok(describe()),
-        Request::Open { .. } | Request::Close { .. } | Request::Interrupt { .. } => {
+        Request::Open { params } => Ok(match params.check() {
+            Err(refusal) => refusal.reply(),
+            Ok(_) => serde_json::json!({"ok":false,"error":"no_adapter"}),
+        }),
+        Request::Close { .. } | Request::Interrupt { .. } => {
             Ok(serde_json::json!({"ok":false,"error":"no_adapter"}))
         }
         Request::Deliver { params } => {
@@ -158,22 +276,39 @@ pub async fn dispatch_live(
         return Ok(serde_json::json!({"ok":false,"error":"not_admitted"}));
     };
     match request {
-        Request::Describe {} => Ok(describe()),
-        Request::Open { params } => match manager
-            .open_with_scope(
-                caller,
-                params.native_id.as_ref(),
-                params.requires_magic_context,
-                params.scope.as_ref(),
-            )
-            .await
-        {
-            Ok(session) => Ok(serde_json::json!({"ok":true,"session":session})),
-            Err(crate::opencode::Refusal::ProviderCatalogUnavailable) => Ok(
-                serde_json::json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true}),
-            ),
-            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-        },
+        Request::Describe {} => {
+            let mut description = describe();
+            description["sessions"] = serde_json::to_value(manager.sessions().await)?;
+            Ok(description)
+        }
+        Request::Open { params } => {
+            let project_root = match params.check() {
+                Ok(root) => root,
+                Err(refusal) => return Ok(refusal.reply()),
+            };
+            match manager
+                .open_session(
+                    caller,
+                    crate::opencode::OpenOptions {
+                        native: params.native_id.as_ref(),
+                        requires_magic_context: params.requires_magic_context,
+                        scope: params.scope.as_ref(),
+                        project_root: Some(&project_root),
+                        model: params.model.as_ref(),
+                    },
+                )
+                .await
+            {
+                Ok(session) => Ok(serde_json::json!({"ok":true,"session":session})),
+                Err(crate::opencode::Refusal::ProviderCatalogUnavailable) => Ok(
+                    serde_json::json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true}),
+                ),
+                Err(crate::opencode::Refusal::ProjectRootMismatch(source)) => {
+                    Ok(OpenRefusal::ProjectRootMismatch(source).reply())
+                }
+                Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
+            }
+        }
         Request::Deliver { params } => match manager.deliver(caller, params.into()).await {
             Ok(receipt) => Ok(serde_json::json!({"ok":true,"receipt":receipt})),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),

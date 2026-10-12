@@ -13,6 +13,10 @@ pub struct ProcessIdentity {
 
 pub(super) const TERM: i32 = 15;
 pub(super) const KILL: i32 = 9;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) const STOP: i32 = libc::SIGSTOP;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) const STOP: i32 = 17;
 
 pub(super) fn current_uid() -> Result<u32, HostError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -27,6 +31,11 @@ pub(super) fn current_uid() -> Result<u32, HostError> {
 
 /// Uses kernel data directly: spawning ps here can stall the lifecycle for tens of seconds.
 pub(super) fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
+    Ok(read_process(pid)?.map(|(identity, _)| identity))
+}
+
+/// A process identity together with its current parent PID.
+fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, HostError> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(HostError::IdentityMismatch(pid));
     }
@@ -54,6 +63,9 @@ pub(super) fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostErr
                 .get(i)
                 .ok_or_else(|| HostError::InvalidRecord("short proc stat".into()))
         };
+        let parent = field(1)?
+            .parse()
+            .map_err(|_| HostError::InvalidRecord("invalid parent process".into()))?;
         let group = field(2)?
             .parse()
             .map_err(|_| HostError::InvalidRecord("invalid process group".into()))?;
@@ -63,12 +75,15 @@ pub(super) fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostErr
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        Ok(Some(ProcessIdentity {
-            pid,
-            start: format!("{}:{}", boot.trim(), field(19)?),
-            group,
-            uid,
-        }))
+        Ok(Some((
+            ProcessIdentity {
+                pid,
+                start: format!("{}:{}", boot.trim(), field(19)?),
+                group,
+                uid,
+            },
+            parent,
+        )))
     }
     #[cfg(target_os = "macos")]
     {
@@ -98,12 +113,15 @@ pub(super) fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostErr
         if info.pbi_status == libc::SZOMB as u32 {
             return Ok(None);
         }
-        Ok(Some(ProcessIdentity {
-            pid,
-            start: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
-            group: info.pbi_pgid,
-            uid: info.pbi_uid,
-        }))
+        Ok(Some((
+            ProcessIdentity {
+                pid,
+                start: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+                group: info.pbi_pgid,
+                uid: info.pbi_uid,
+            },
+            info.pbi_ppid,
+        )))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -135,6 +153,96 @@ pub(super) fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = signal;
+        Err(HostError::UnsupportedPlatform)
+    }
+}
+
+/// Orders two start stamps from the same machine and boot: both platforms record two integers
+/// (macOS seconds and microseconds; Linux boot id and start ticks, where only equal boot ids
+/// compare). Anything unparsable is "not after", which excludes the process.
+fn started_after(child: &str, parent: &str) -> bool {
+    let split = |stamp: &str| -> Option<(String, u64)> {
+        let (head, tail) = stamp.rsplit_once(':')?;
+        Some((head.to_owned(), tail.parse().ok()?))
+    };
+    let (Some((child_head, child_tail)), Some((parent_head, parent_tail))) =
+        (split(child), split(parent))
+    else {
+        return false;
+    };
+    if cfg!(target_os = "macos") {
+        match (child_head.parse::<u64>(), parent_head.parse::<u64>()) {
+            (Ok(c), Ok(p)) => (c, child_tail) >= (p, parent_tail),
+            _ => false,
+        }
+    } else {
+        child_head == parent_head && child_tail >= parent_tail
+    }
+}
+
+/// The server's direct children that lead their own process group. OpenCode 2 starts each
+/// shell tool detached in a new group, so killing the server's group alone leaves those tools
+/// running under PID 1. Only children of the identity-checked, still-alive server qualify,
+/// started after it and owned by this user; the server group itself is excluded.
+pub(super) fn child_group_leaders(
+    parent: &ProcessIdentity,
+) -> Result<Vec<ProcessIdentity>, HostError> {
+    let uid = current_uid()?;
+    let mut leaders = Vec::new();
+    for pid in candidate_children(parent.pid)? {
+        // A candidate that exits or cannot be read mid-scan is not provably ours: skip it.
+        let Ok(Some((child, parent_pid))) = read_process(pid) else {
+            continue;
+        };
+        if parent_pid == parent.pid
+            && child.uid == uid
+            && child.group == child.pid
+            && child.group != parent.group
+            && started_after(&child.start, &parent.start)
+        {
+            leaders.push(child);
+        }
+    }
+    Ok(leaders)
+}
+
+/// PIDs that may be children of `parent`; each is re-read and its parent PID re-checked.
+fn candidate_children(parent: u32) -> Result<Vec<u32>, HostError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = parent;
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            if let Some(pid) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Leave headroom so children forked between the size query and the read still fit; the
+        // caller re-reads every candidate, so an overlong or zero-padded buffer is harmless.
+        let mut buffer = vec![0i32; 4096];
+        let bytes = (buffer.len() * std::mem::size_of::<i32>()) as i32;
+        let read =
+            unsafe { libc::proc_listchildpids(parent as i32, buffer.as_mut_ptr().cast(), bytes) };
+        if read < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(buffer
+            .into_iter()
+            .filter(|pid| *pid > 0)
+            .map(|pid| pid as u32)
+            .collect())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = parent;
         Err(HostError::UnsupportedPlatform)
     }
 }

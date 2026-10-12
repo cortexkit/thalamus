@@ -682,6 +682,9 @@ guards = "API and SQLite independently refuse backwards, skipped, repeated, and 
 edits = [
   { file = "crates/thalamus-harness/src/ledger.rs", old = "if !allowed {", new = "if false && !allowed { // NON-VACUITY BREAK" },
   { file = "crates/thalamus-harness/src/schema.sql", old = "WHEN NOT (", new = "WHEN 0 AND NOT ( /* NON-VACUITY BREAK */" },
+  # Ledger migration 4 recreates the trigger from this string, so a store opened today runs
+  # this copy, not the one in schema.sql; both must be broken to leave SQL unguarded.
+  { file = "crates/thalamus-harness/src/ledger.rs", old = "WHEN NOT (", new = "WHEN 0 AND NOT ( /* NON-VACUITY BREAK */" },
 ]
 test_file = "crates/thalamus-harness/src/ledger/tests.rs"
 runner = "cargo"
@@ -801,14 +804,14 @@ expect_message = "reused PID must refuse signalling"
 id = "opencode-host-unaccepted-version"
 guards = "Only measured versions in the explicit accepted set may be admitted"
 file = "crates/thalamus-harness-opencode/src/host.rs"
-old = "if !ACCEPTED_VERSIONS.contains(&version.as_str()) {"
-new = "if false && !ACCEPTED_VERSIONS.contains(&version.as_str()) { // NON-VACUITY BREAK"
+old = "match accepted_lane(version) {"
+new = "match accepted_lane(version).or(Some(HostLane::V1)) { // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
 platforms = ["linux", "macos"]
-expect_red = ["host::tests::unaccepted_version_is_refused_and_stopped"]
+expect_red = ["host::tests::unaccepted_version_is_refused_and_stopped", "host::tests::version_output_selects_lane_only_in_its_measured_form"]
 expect_message = "unaccepted version must be refused, not admitted"
 
 [[control]]
@@ -1376,3 +1379,525 @@ target = "--lib"
 select = "expected"
 expect_red = ["runner_v2::tests::notices_use_the_synthetic_lane_and_never_send_resume_false"]
 expect_message = "a notice was sent with resume false"
+
+[[control]]
+id = "opencode-host-server-version-matches-executable"
+guards = "A server whose readiness reports another version than its executable printed is refused and stopped"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "if version != handle.version {"
+new = "if false && version != handle.version { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+select = "expected"
+expect_red = ["host::tests::server_version_must_match_probed_executable"]
+expect_message = "a server reporting another version than its executable must be refused"
+
+# OpenCode 2 answers /api/info about a second before the configured plugin is listed, and runs
+# turns without a plugin that is missing or failed. Startup must poll until the bridge is active.
+[[control]]
+id = "opencode-host-v2-absent-bridge-is-not-ready"
+guards = "One /api/plugin check that finds the bridge absent never reports an OpenCode 2 host ready"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "                [] => {}"
+new = "                [] => return Ok(()), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+select = "expected"
+expect_red = ["host::tests::v2_bridge_that_appears_late_is_awaited_before_ready"]
+expect_message = "host reported ready before the bridge plugin was active"
+
+# OpenCode's shell tool inherits the server environment, so the bridge token must reach the
+# plugin only through its inherited pipe.
+[[control]]
+id = "opencode-host-bridge-token-not-in-environment"
+guards = "The bridge token never enters the OpenCode environment that the model's shell tool inherits"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = '''.env("THALAMUS_BRIDGE_TOKEN_FD", raw.to_string())'''
+new = '''.env("THALAMUS_BRIDGE_TOKEN_FD", raw.to_string()).env("THALAMUS_BRIDGE_TOKEN", &launch.token) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+select = "expected"
+expect_red = ["host::tests::bridge_token_reaches_bridge_only_through_inherited_fd"]
+expect_message = "a tool shell can read the bridge token"
+
+[[control]]
+id = "opencode-host-kill-escalation-reaps-tool-groups"
+guards = "SIGKILL escalation also kills the server's detached tool process groups instead of orphaning them"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "let _ = signal_checked(tool, identity::KILL);"
+new = "let _ = (tool, identity::KILL); // NON-VACUITY BREAK: skip the detached tool groups"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+select = "expected"
+expect_red = ["host::tests::kill_escalation_reaps_detached_tool_groups"]
+expect_message = "detached tool group outlived the server's SIGKILL"
+
+[[control]]
+id = "opencode-bridge-token-descriptor-closed-after-read"
+guards = "The plugin closes the inherited token descriptor after its one read, so later tool children cannot inherit it"
+file = "opencode-plugin/thalamus/transport.mjs"
+old = "        closeSync(fd);"
+new = "        void closeSync; // NON-VACUITY BREAK: leave the token descriptor open"
+test_file = "opencode-plugin/thalamus/test/transport.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/transport.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["token is read once from the inherited descriptor, which is then closed"]
+expect_message = "closed"
+
+# The bridge token is accepted only from its inherited pipe: a launcher that puts it back in
+# the environment, where the model's shell tool can read it, must fail instead of working.
+[[control]]
+id = "opencode-bridge-token-env-fallback-refused"
+guards = "A launch with the bridge token only in the environment refuses instead of falling back to it"
+edits = [
+  { file = "opencode-plugin/thalamus/transport.mjs", old = "const token = fd === null ? undefined : readToken(fd);", new = "const token = fd === null ? env.THALAMUS_BRIDGE_TOKEN : readToken(fd); // NON-VACUITY BREAK" },
+  { file = "opencode-plugin/thalamus/transport.mjs", old = '''if (Object.hasOwn(env, "THALAMUS_BRIDGE_TOKEN")) throw failure("bridge_token_in_environment");''', new = '''// NON-VACUITY BREAK: accept an environment token''' },
+]
+test_file = "opencode-plugin/thalamus/test/transport.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/transport.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a launch with the token only in the environment refuses"]
+expect_message = "a launch with the token only in the environment must refuse"
+
+[[control]]
+id = "harness-ledger-unknown-settles-only-on-host-exit"
+guards = "outcome_unknown may become not_sent only with host_exited_before_landing; the Rust transition check refuses every other reason by name"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = '''            } | ReceiptState::NotSent {
+                reason: NotSentReason::HostExitedBeforeLanding
+            }'''
+new = '''            } | ReceiptState::NotSent { .. } // NON-VACUITY BREAK: any reason settles an unknown outcome'''
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing", "ledger::tests::only_declared_forward_edges_are_allowed_in_api_and_sql"]
+expect_message = "expected named refusal"
+
+[[control]]
+id = "harness-ledger-trigger-unknown-settles-only-on-host-exit"
+guards = "The migrated SQLite trigger refuses outcome_unknown -> not_sent for every reason except host_exited_before_landing, even when the Rust check is bypassed"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "(OLD.state = 'outcome_unknown' AND NEW.state = 'not_sent' AND json_extract(NEW.receipt, '$.state.reason.reason') = 'host_exited_before_landing')"
+new = "(OLD.state = 'outcome_unknown' AND NEW.state = 'not_sent') -- NON-VACUITY BREAK: any reason"
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::migrated_trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown", "ledger::tests::only_declared_forward_edges_are_allowed_in_api_and_sql"]
+expect_message = "allowed"
+
+[[control]]
+id = "harness-open-refuses-relative-project-root"
+guards = "harness.open refuses a relative project_root by name instead of opening a session on it"
+file = "crates/thalamus-harness-module/src/management.rs"
+old = "if !std::path::Path::new(root).is_absolute() {"
+new = "if false { // NON-VACUITY BREAK: accept a relative root"
+test_file = "crates/thalamus-harness-module/tests/core_wire_vectors.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test core_wire_vectors"
+expect_red = ["open_refusal_vectors_are_the_module_reply_bytes"]
+expect_message = '"project_root":"work/project"'
+
+[[control]]
+id = "pi-host-bridge-token-never-in-environment"
+guards = "The bridge token reaches Pi only on an inherited pipe, never in an environment the model's shell inherits"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = ".env(BRIDGE_TOKEN_FD_ENV, token_fd.to_string())"
+new = '.env(BRIDGE_TOKEN_FD_ENV, token_fd.to_string()).env("THALAMUS_BRIDGE_TOKEN", &prepared.bridge.token) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::bridge_token_is_not_in_child_environment", "host::tests::environment_is_built_from_scratch"]
+expect_message = "bridge token in child environment"
+
+[[control]]
+id = "pi-host-bridge-token-fd-not-kept"
+guards = "The module keeps no descriptor for the token pipe once the child holds its copy"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "    drop(token_read);"
+new = "    std::mem::forget(token_read); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::bridge_token_fd_is_not_left_open_in_the_module"]
+expect_message = "the module kept a descriptor for the token pipe"
+
+[[control]]
+id = "pi-host-stop-ladder-sigterm-before-sigkill"
+guards = "The stop ladder sends SIGTERM before SIGKILL, so Pi can kill its own shell tools first"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "    if !signal(identity::TERM)? {"
+new = "    if !signal(identity::KILL)? { // NON-VACUITY BREAK: SIGKILL in place of SIGTERM"
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored", "host::tests::sweep_reaps_orphans_removes_gone_and_keeps_live_owner"]
+expect_message = "stop ladder skipped a step"
+
+[[control]]
+id = "pi-host-stop-ladder-never-straight-to-sigkill"
+guards = "Stopping Pi never begins with SIGKILL, which would orphan its shell tools"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '''    let mut step = StopStep::AlreadyGone;
+    if let Some(close) = close_stdin {'''
+new = '''    let mut step = StopStep::AlreadyGone;
+    if signal(identity::KILL)? { return Ok(StopStep::Killed); } // NON-VACUITY BREAK
+    if let Some(close) = close_stdin {'''
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::dropping_the_host_stops_the_child", "host::tests::record_is_durable_before_start_returns", "host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored", "host::tests::sweep_reaps_orphans_removes_gone_and_keeps_live_owner"]
+expect_message = "stop ladder skipped a step"
+
+[[control]]
+id = "pi-host-unaccepted-version"
+guards = "Only the measured Pi version is launched; any other version output or a failing version check is refused"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "if !output.status.success() || !ACCEPTED_VERSIONS.contains(&version.as_str()) {"
+new = "if false && !ACCEPTED_VERSIONS.contains(&version.as_str()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_private_env"]
+expect_message = "unaccepted version must be refused before spawn"
+
+[[control]]
+id = "pi-host-resume-refuses-missing-session"
+guards = "Resume refuses a session id with no session file for this project instead of letting Pi create an empty one"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "if !headers.iter().any(|cwd| cwd.as_deref() == project) {"
+new = "if false && !headers.iter().any(|cwd| cwd.as_deref() == project) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::resume_refuses_missing_session_file"]
+expect_message = "resume without a session file must refuse"
+
+[[control]]
+id = "pi-host-environment-from-scratch"
+guards = "Pi inherits nothing from the module's environment: no PI_*, provider keys, proxies, SUBC_* or bridge variables"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '''        .current_dir(&prepared.project_dir)
+        .env_clear()
+'''
+new = '''        .current_dir(&prepared.project_dir) // NON-VACUITY BREAK: inherit the module's environment
+'''
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::environment_is_built_from_scratch"]
+expect_message = "Pi inherited or lost an environment variable"
+
+[[control]]
+id = "pi-host-compaction-off-when-magic-context-owns"
+guards = "Pi's own compaction is off in the private settings while Magic Context owns history"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = 'settings["compaction"] = serde_json::json!({"enabled": false});'
+new = 'settings["compaction"] = serde_json::json!({"enabled": true}); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::private_agent_dir_holds_only_module_settings_and_models"]
+expect_message = "Magic Context owns history, so Pi's compaction must be off"
+
+[[control]]
+id = "pi-host-record-before-admission"
+guards = "A Pi child's durable record exists before start returns, so a sweep can always find it"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "if let Err(error) = persist_record(&record_path, &record) {"
+new = "if let Err(error) = Ok::<(), HostError>(()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::record_is_durable_before_start_returns", "host::tests::startup_sweeps_previous_dead_owner_before_launch"]
+expect_message = "record must be durable before start returns"
+
+[[control]]
+id = "pi-host-signals-recheck-identity"
+guards = "A reused PID or group never grants signalling authority over another process"
+file = "crates/thalamus-harness-pi/src/host/identity.rs"
+old = '''    let Some(current) = read_identity(recorded.pid)? else {
+        return Ok(false);
+    };'''
+new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::identity_checked_signal_refuses_reused_pid"]
+expect_message = "reused PID must refuse signalling"
+
+[[control]]
+id = "pi-host-sweep-foreign-record"
+guards = "A foreign module's record cannot authorize stopping a process, even with a matching kernel identity"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "if !is_our_record(&path, &record) {"
+new = "if false && !is_our_record(&path, &record) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::sweep_never_reaps_foreign_record"]
+expect_message = "foreign record must not grant kill authority"
+
+[[control]]
+id = "pi-runner-never-sends-bare-steer"
+guards = "Every Pi delivery is a prompt carrying streamingBehavior; a bare steer on an idle Pi is accepted and never runs"
+file = "crates/thalamus-harness-pi/src/rpc.rs"
+old = '''"type": "prompt",'''
+new = '''"type": (if *behavior == StreamingBehavior::Steer { "steer" } else { "prompt" }), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::wire_never_carries_bare_steer_or_follow_up"]
+expect_message = '''bare steer or follow_up on the wire'''
+
+[[control]]
+id = "pi-runner-queue-held-until-settle"
+guards = "A queue delivery stays in the module until the running Pi turn is confirmed settled"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''if receipt.request.class == DeliveryClass::Queue && !Self::idle(state) {'''
+new = '''if false && receipt.request.class == DeliveryClass::Queue && !Self::idle(state) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::queue_is_held_until_confirmed_settle_then_rechecked"]
+expect_message = '''queue delivery handed over during the run'''
+
+[[control]]
+id = "pi-runner-recheck-at-handoff"
+guards = "Currentness is rechecked immediately before a Pi handoff and a stale delivery is never sent"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''if let Some(decided) = self.recheck(&receipt).await? {'''
+new = '''if let Some(decided) = None::<Receipt> { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::queue_recheck_at_settle_refuses_stale_delivery"]
+expect_message = '''stale delivery was not refused at the handoff'''
+
+[[control]]
+id = "pi-runner-hold-expiry-without-host"
+guards = "A held Pi delivery past its hold limit becomes not_sent without any host handoff"
+file = "crates/thalamus-harness-pi/src/runner/turns.rs"
+old = '''if receipt.state == ReceiptState::Accepted && now.0 > receipt.hold_deadline.0 {'''
+new = '''if false && receipt.state == ReceiptState::Accepted { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::hold_limit_expiry_is_not_sent_without_handoff"]
+expect_message = '''held delivery outlived its hold limit'''
+
+[[control]]
+id = "pi-runner-ambiguous-text-never-lands"
+guards = "Two history entries with a delivery's exact text after its anchor leave it outcome_unknown"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''match candidates.as_slice() {'''
+new = '''match &candidates[..candidates.len().min(1)] { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::identical_text_ambiguity_stays_outcome_unknown"]
+expect_message = '''ambiguous delivery y1 landed'''
+
+[[control]]
+id = "pi-runner-twin-text-never-claims-lone-copy"
+guards = "Of two tracked Pi deliveries with the same text, neither claims a single stored copy"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''Landing::Exact(entry) if !twin => self.land(state, receipt, entry),'''
+new = '''Landing::Exact(entry) => self.land(state, receipt, entry), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::one_stored_copy_of_twin_texts_stays_outcome_unknown"]
+expect_message = '''landed on a copy it cannot own'''
+
+[[control]]
+id = "pi-runner-notice-bytes-must-match"
+guards = "A Pi notice entry with the delivery id but different bytes never counts as landed"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''text_of(&entry["content"]).as_deref() == Some(request.text.as_str())'''
+new = '''true // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::notice_with_different_bytes_stays_outcome_unknown"]
+expect_message = '''notice with different bytes landed'''
+
+[[control]]
+id = "pi-runner-unhandled-notice-not-sent"
+guards = "A notice command Pi did not handle as a command is not_sent, never left waiting"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''if notice && disposition.as_deref() != Some("handled") {'''
+new = '''if false && notice && disposition.as_deref() != Some("handled") { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::notice_command_missing_is_not_sent"]
+expect_message = '''unhandled notice command was not refused'''
+
+[[control]]
+id = "pi-runner-prompt-refusal-not-sent"
+guards = "A Pi prompt refused before acceptance records not_sent"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''if !response.success {
+            // Pi refused before accepting the prompt'''
+new = '''if false && !response.success {
+            // NON-VACUITY BREAK: Pi refused before accepting the prompt'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::prompt_refusal_is_not_sent"]
+expect_message = '''refused prompt was not recorded as not sent'''
+
+[[control]]
+id = "pi-runner-admission-before-handoff"
+guards = "No text reaches a Pi session whose bridge admission is not recorded"
+file = "crates/thalamus-harness-pi/src/runner/delivery.rs"
+old = '''.admitted(&state.checkpoint.handle.native_id)'''
+new = '''.admitted(&state.checkpoint.handle.native_id) && false // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::unadmitted_session_never_writes_prompt"]
+expect_message = '''unadmitted session accepted a handoff'''
+
+[[control]]
+id = "pi-runner-settle-waits-for-deferred-run"
+guards = "A Pi turn does not end at agent_settled while get_state shows a deferred prompt running"
+file = "crates/thalamus-harness-pi/src/runner/turns.rs"
+old = '''|| data["isStreaming"] != false'''
+new = '''|| false // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::prompt_during_settle_keeps_one_turn"]
+expect_message = '''turn ended at the first of two settles'''
+
+[[control]]
+id = "pi-runner-settle-waits-for-compaction"
+guards = "A Pi turn does not end at agent_settled while get_state shows work started after it"
+file = "crates/thalamus-harness-pi/src/runner/turns.rs"
+old = '''|| data["isCompacting"] == true'''
+new = '''|| false // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::work_after_settle_holds_turn_end_until_idle"]
+expect_message = '''turn ended while Pi was still compacting'''
+
+[[control]]
+id = "pi-runner-interrupt-clears-queue-first"
+guards = "Pi interrupt clears the host queue before abort and records what it withdrew"
+file = "crates/thalamus-harness-pi/src/runner/adapter.rs"
+old = '''.call(&state, &Command::ClearQueue)'''
+new = '''.call(&state, &Command::GetState) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::interrupt_clears_queue_then_aborts_and_resolves_withdrawn"]
+expect_message = '''abort before clear_queue'''
+
+[[control]]
+id = "pi-runner-restart-reconciles-from-anchor"
+guards = "A resumed Pi session lands swept deliveries from their recorded anchors without re-sending"
+file = "crates/thalamus-harness-pi/src/runner.rs"
+old = '''self.check_outstanding(&mut state, true).await?;'''
+new = '''// NON-VACUITY BREAK: no reconcile at attach'''
+test_file = "crates/thalamus-harness-pi/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::restart_reconciles_from_the_anchor"]
+expect_message = '''resumed runner did not land the delivery from its anchor'''
+
+[[control]]
+id = "pi-rpc-eof-fails-pending-calls"
+guards = "Pi stdout EOF fails every pending RPC call at once"
+file = "crates/thalamus-harness-pi/src/rpc.rs"
+old = '''inner.fail(outcome);'''
+new = '''let _ = outcome; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-pi/src/rpc/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["rpc::tests::eof_fails_pending_calls_and_later_calls"]
+expect_message = '''EOF left a pending call waiting'''
+
+[[control]]
+id = "pi-rpc-lf-only-framing"
+guards = "Pi RPC records split on LF only, never on a Unicode line separator inside a string"
+file = "crates/thalamus-harness-pi/src/rpc.rs"
+old = '''position(|byte| *byte == b'\n')'''
+new = '''position(|byte| *byte == b'\n' || *byte == 0xA8) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-pi/src/rpc/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["rpc::tests::unicode_line_separators_stay_inside_one_record"]
+expect_message = '''a Unicode separator split the record'''

@@ -846,7 +846,7 @@ async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
         3,
         7,
         1,
-        json!({"method":"harness.open","params":{}}),
+        json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0}}),
     )
     .await;
     assert_eq!(unbound["result"]["error"], "not_admitted");
@@ -858,7 +858,7 @@ async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
         3,
         7,
         3,
-        json!({"method":"harness.open","params":{}}),
+        json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0}}),
     )
     .await;
     assert_eq!(opened["result"]["ok"], true);
@@ -1244,7 +1244,7 @@ async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
     instance.config.native_tools.enabled = true;
     instance.native_provider = Some(owner.clone());
     let manager = Managed::new(instance);
-    let request = serde_json::from_value(json!({"method":"harness.open","params":{"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
+    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
     let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
         .await
         .unwrap();

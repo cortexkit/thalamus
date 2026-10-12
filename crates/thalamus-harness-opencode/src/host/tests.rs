@@ -44,6 +44,16 @@ impl Drop for TestHost {
 async fn start(config: HostConfig) -> Result<TestHost, HostError> {
     super::start(config).await.map(TestHost)
 }
+async fn start_managed(config: HostConfig, bridge: BridgeLaunch) -> Result<TestHost, HostError> {
+    super::start_managed(config, bridge).await.map(TestHost)
+}
+
+fn v1() -> Probed {
+    Probed {
+        version: "1.18.35".into(),
+        lane: HostLane::V1,
+    }
+}
 
 struct Fixture {
     scratch: Scratch,
@@ -132,7 +142,9 @@ async fn readiness_inventory_and_password() {
         read_identity(std::process::id()).unwrap().unwrap()
     );
     assert_eq!(persisted.module, MODULE);
-    assert_eq!(persisted.schema, 1);
+    assert_eq!(persisted.schema, 2);
+    assert_eq!(persisted.lane, Some(HostLane::V1));
+    assert_eq!((host.lane(), host.version()), (HostLane::V1, "1.18.35"));
     assert_eq!(persisted.process.group, persisted.process.pid);
     assert_eq!(
         persisted.executable,
@@ -207,9 +219,12 @@ async fn unaccepted_version_is_refused_and_stopped() {
         matches!(result.as_ref().err().map(error_cause), Some(HostError::VersionRefused(version)) if version == "1.18.36"),
         "unaccepted version must be refused, not admitted"
     );
+    // The executable's own --version answer is refused before anything is spawned; a server
+    // whose readiness reports another version is covered by
+    // server_version_must_match_probed_executable.
     assert!(
-        fixture.records().is_empty(),
-        "refused server must be stopped before removing its inventory"
+        !fixture.config.state_dir.exists() && !fixture.config.inventory_dir.exists(),
+        "an unaccepted executable must never be started"
     );
 }
 
@@ -378,6 +393,7 @@ async fn real_opencode_private_host() {
     config.executable = executable;
     let mut host = start(config).await.unwrap();
     assert_eq!(host.endpoint().health_version().await.unwrap(), "1.18.35");
+    assert_eq!((host.lane(), host.version()), (HostLane::V1, "1.18.35"));
     assert_ne!(host.record().unwrap().port, 9999);
     let wrong = ServerEndpoint {
         password: "wrong".into(),
@@ -398,7 +414,7 @@ async fn real_opencode_private_host() {
 async fn readiness_deadline_stops_failed_host() {
     let fixture = Fixture::new(serde_json::json!({"healthy": false}));
     let config = fixture.config.clone();
-    let host = tokio::task::spawn_blocking(move || prepare_spawn(config))
+    let host = tokio::task::spawn_blocking(move || prepare_spawn(config, v1()))
         .await
         .unwrap()
         .unwrap();
@@ -502,7 +518,7 @@ async fn initial_identity_read_failure_kills_and_reaps_child() {
             tx.send(actual).unwrap();
             Err(io::Error::other("injected initial identity read failure").into())
         });
-        prepare_spawn_inner(config, None, Some(reader))
+        prepare_spawn_inner(config, v1(), None, Some(reader))
     });
     let identity = rx.await.unwrap();
     let emergency = EmergencySignal(identity.clone());
@@ -633,7 +649,7 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
     fs::write(&mc.config_path, "{}").unwrap();
     let plugin = fixture.config.executable.with_file_name("plugin.mjs");
     fs::write(&plugin, "export default async () => ({});").unwrap();
-    let mut host = start_managed(
+    let mut host = super::start_managed(
         fixture.config.clone(),
         BridgeLaunch {
             plugin,
@@ -642,6 +658,8 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
             providers: serde_json::json!({}),
             magic_context: Some(mc.clone()),
             native_tools: false,
+            disabled_builtins: Vec::new(),
+            own_compaction: false,
         },
     )
     .await
@@ -674,4 +692,813 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
         mc.config_path.parent().unwrap().to_str().unwrap()
     );
     host.shutdown().await.unwrap();
+}
+
+impl Fixture {
+    /// A bridge launch in the shape each lane takes: a plugin file on V1, a directory on V2.
+    fn bridge(&self, lane: HostLane) -> BridgeLaunch {
+        let plugin = match lane {
+            HostLane::V1 => {
+                let file = self.scratch.path().join("plugin.mjs");
+                fs::write(&file, "export default async () => ({});").unwrap();
+                file
+            }
+            HostLane::V2 => {
+                let directory = self.scratch.path().join("bridge");
+                fs::create_dir_all(&directory).unwrap();
+                fs::write(directory.join("server.mjs"), "export default {};").unwrap();
+                directory
+            }
+        };
+        BridgeLaunch {
+            plugin,
+            url: "http://127.0.0.1:12345".into(),
+            token: random_token(),
+            providers: serde_json::json!({}),
+            magic_context: None,
+            native_tools: false,
+            disabled_builtins: Vec::new(),
+            own_compaction: false,
+        }
+    }
+
+    fn state_file(&self, name: &str) -> PathBuf {
+        fs::canonicalize(&self.config.state_dir).unwrap().join(name)
+    }
+}
+
+#[test]
+fn version_output_selects_lane_only_in_its_measured_form() {
+    let parse = |text: &str| parse_version_output(text).map_err(|e| e.to_string());
+    assert_eq!(
+        parse("1.18.35\n").unwrap(),
+        ("1.18.35".to_string(), HostLane::V1)
+    );
+    assert_eq!(
+        parse("opencode v2.0.26\n").unwrap(),
+        ("2.0.26".to_string(), HostLane::V2)
+    );
+    for refused in [
+        "2.0.26",
+        "opencode v1.18.35",
+        "opencode v2.0.27",
+        "1.18.36",
+        "",
+        "opencode v",
+    ] {
+        assert!(
+            parse(refused).is_err(),
+            "unaccepted version must be refused, not admitted: {refused:?}"
+        );
+    }
+    assert_eq!(accepted_lane("2.0.26"), Some(HostLane::V2));
+    assert_eq!(accepted_lane("2.0.27"), None);
+}
+
+#[tokio::test]
+async fn server_version_must_match_probed_executable() {
+    let fixture = Fixture::new(serde_json::json!({"server_version": "1.18.36"}));
+    let result = start(fixture.config.clone()).await;
+    assert!(
+        matches!(result.as_ref().err().map(error_cause), Some(HostError::VersionRefused(version)) if version == "1.18.36"),
+        "a server reporting another version than its executable must be refused"
+    );
+    assert!(fixture.records().is_empty());
+}
+
+#[tokio::test]
+async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
+    let fixture = Fixture::new(serde_json::json!({"lane": "v2", "print_password": true}));
+    let mut bridge = fixture.bridge(HostLane::V2);
+    bridge.disabled_builtins = vec!["opencode.tool.shell".into(), "opencode.tool.patch".into()];
+    bridge.own_compaction = true;
+    let mut host = start_managed(fixture.config.clone(), bridge.clone())
+        .await
+        .unwrap();
+    assert_eq!((host.lane(), host.version()), (HostLane::V2, "2.0.26"));
+    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    let wrong = ServerEndpoint {
+        password: "wrong".into(),
+        ..host.endpoint().clone()
+    };
+    assert!(matches!(
+        wrong.health_version().await,
+        Err(HostError::AuthenticationRejected)
+    ));
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(env["OPENCODE_PASSWORD"], host.endpoint().password);
+    assert!(env.get("OPENCODE_SERVER_PASSWORD").is_none());
+    assert_eq!(env["TMPDIR"], state_dir.join("tmp").to_str().unwrap());
+    assert_eq!(
+        fs::metadata(state_dir.join("tmp"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(env["OPENCODE_DISABLE_MODELS_FETCH"], "true");
+    assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "true");
+    assert_eq!(env["SHELL"], "/bin/sh");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
+    assert_eq!(
+        settings["plugin"],
+        serde_json::json!([file_uri(&fs::canonicalize(&bridge.plugin).unwrap()).unwrap()])
+    );
+    assert_eq!(settings["compaction"], serde_json::json!({"auto": false}));
+    assert_eq!(
+        settings["plugins"],
+        serde_json::json!(["-opencode.tool.shell", "-opencode.tool.patch"])
+    );
+    let record = host.record().unwrap().clone();
+    assert_eq!((record.schema, record.lane), (2, Some(HostLane::V2)));
+    let log = host.log_path().unwrap();
+    let password = host.endpoint().password.clone();
+    host.shutdown().await.unwrap();
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("server password [redacted]") && !log.contains(&password));
+    assert!(read_identity(record.process.pid).unwrap().is_none());
+    assert!(fixture.records().is_empty());
+}
+
+#[tokio::test]
+async fn v1_launch_writes_no_v2_switches() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut bridge = fixture.bridge(HostLane::V1);
+    bridge.own_compaction = true;
+    let mut host = start_managed(fixture.config.clone(), bridge.clone())
+        .await
+        .unwrap();
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
+    assert!(settings.get("compaction").is_none() && settings.get("plugins").is_none());
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(env["OPENCODE_SERVER_PASSWORD"], host.endpoint().password);
+    assert!(env.get("OPENCODE_PASSWORD").is_none());
+    host.shutdown().await.unwrap();
+
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut bridge = fixture.bridge(HostLane::V1);
+    bridge.disabled_builtins = vec!["opencode.tool.shell".into()];
+    assert!(matches!(
+        start_managed(fixture.config.clone(), bridge).await.err(),
+        Some(HostError::InvalidLaunch(_))
+    ));
+    assert!(!fixture.config.state_dir.exists(), "nothing may be spawned");
+}
+
+#[tokio::test]
+async fn v2_bridge_launch_rules_are_checked_before_spawn() {
+    let fixture = Fixture::new(serde_json::json!({"lane": "v2"}));
+    let file_plugin = Fixture::bridge(&fixture, HostLane::V1);
+    let mut bad_id = fixture.bridge(HostLane::V2);
+    bad_id.disabled_builtins = vec!["opencode.agent".into()];
+    for bridge in [file_plugin, bad_id] {
+        assert!(matches!(
+            start_managed(fixture.config.clone(), bridge).await.err(),
+            Some(HostError::InvalidLaunch(_))
+        ));
+        assert!(!fixture.config.state_dir.exists(), "nothing may be spawned");
+    }
+}
+
+#[tokio::test]
+async fn v2_bridge_that_appears_late_is_awaited_before_ready() {
+    // Mirrors the measured 2.0.26 order: /api/info answers first, built-ins are listed next,
+    // and the configured plugin turns up about a second later.
+    let fixture =
+        Fixture::new(serde_json::json!({"lane": "v2", "plugins_after": 0.2, "bridge_after": 1.2}));
+    let mut host = start_managed(fixture.config.clone(), fixture.bridge(HostLane::V2))
+        .await
+        .unwrap();
+    assert!(
+        fixture.state_file("plugin_active_served").exists(),
+        "host reported ready before the bridge plugin was active"
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v2_bridge_that_never_appears_refuses_startup() {
+    let fixture = Fixture::new(serde_json::json!({"lane": "v2", "plugin_state": "absent"}));
+    let started = Instant::now();
+    let result = start_managed_within(
+        fixture.config.clone(),
+        fixture.bridge(HostLane::V2),
+        Duration::from_secs(4),
+    )
+    .await;
+    assert!(
+        matches!(
+            result.as_ref().err().map(error_cause),
+            Some(HostError::BridgeInactive(_))
+        ),
+        "a bridge missing at the deadline must refuse startup"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(fixture.records().is_empty());
+}
+
+#[tokio::test]
+async fn v2_failed_or_foreign_bridge_refuses_startup() {
+    for options in [
+        serde_json::json!({"lane": "v2", "plugin_state": "failed"}),
+        serde_json::json!({"lane": "v2", "plugin_state": "loading"}),
+        serde_json::json!({"lane": "v2", "plugin_id": "someone-else"}),
+    ] {
+        let fixture = Fixture::new(options.clone());
+        let started = Instant::now();
+        let result = start_managed(fixture.config.clone(), fixture.bridge(HostLane::V2)).await;
+        assert!(
+            matches!(
+                result.as_ref().err().map(error_cause),
+                Some(HostError::BridgeInactive(_))
+            ),
+            "{options} must refuse startup"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "{options}");
+        assert!(fixture.records().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bridge_token_reaches_bridge_only_through_inherited_fd() {
+    for (lane, options) in [
+        (HostLane::V1, serde_json::json!({"tool_probe": true})),
+        (
+            HostLane::V2,
+            serde_json::json!({"lane": "v2", "tool_probe": true}),
+        ),
+    ] {
+        let fixture = Fixture::new(options);
+        let bridge = fixture.bridge(lane);
+        let mut host = start_managed(fixture.config.clone(), bridge.clone())
+            .await
+            .unwrap();
+        let state_dir = host.record().unwrap().state_dir.clone();
+        let tool = fs::read_to_string(state_dir.join("tool_probe.txt")).unwrap();
+        assert!(
+            tool.contains("THALAMUS_BRIDGE_TOKEN_FD=") && tool.contains("FD_READ:"),
+            "tool probe did not run: {tool}"
+        );
+        assert!(
+            !tool.contains(&bridge.token),
+            "{lane:?}: a tool shell can read the bridge token"
+        );
+        let env = fs::read_to_string(state_dir.join("captured.json")).unwrap();
+        assert!(
+            !env.contains(&bridge.token),
+            "{lane:?}: the server environment carries the bridge token"
+        );
+        let read: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_dir.join("token_read.json")).unwrap()).unwrap();
+        assert_eq!(
+            read["token"], bridge.token,
+            "{lane:?}: plugin side lost the token"
+        );
+        let record = fs::read_to_string(host.record_path().unwrap()).unwrap();
+        assert!(!record.contains(&bridge.token));
+        host.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn kill_escalation_reaps_detached_tool_groups() {
+    let fixture = Fixture::new(serde_json::json!({"ignore_term": true, "tool_group": true}));
+    let mut host = start(fixture.config.clone()).await.unwrap();
+    let pid_file = fixture.state_file("tool.pid");
+    let tool: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let identity = read_identity(tool).unwrap().unwrap();
+    assert_eq!(identity.group, tool, "fixture tool must lead its own group");
+    let emergency = EmergencySignal(identity);
+    host.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while read_identity(tool).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached tool group outlived the server's SIGKILL");
+    drop(emergency);
+}
+
+#[tokio::test]
+async fn sweep_reads_schema_one_and_two_records_only() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut host = start(fixture.config.clone()).await.unwrap();
+    let path = host.record_path().unwrap().to_path_buf();
+    let mut record = host.record().unwrap().clone();
+    record.owner.start += "-dead-owner";
+    for (schema, lane) in [(2, None), (1, Some(HostLane::V1)), (3, Some(HostLane::V2))] {
+        let malformed = HostRecord {
+            schema,
+            lane,
+            ..record.clone()
+        };
+        fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
+        assert_eq!(
+            (report.reaped, report.refused.len()),
+            (0, 1),
+            "schema {schema} with lane {lane:?} must be refused"
+        );
+    }
+    // A record written before lanes existed has schema 1 and no lane field at all.
+    let mut legacy = serde_json::to_value(&record).unwrap();
+    legacy["schema"] = 1.into();
+    legacy.as_object_mut().unwrap().remove("lane");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
+    assert_eq!((report.reaped, report.refused.len()), (1, 0));
+    assert!(read_identity(record.process.pid).unwrap().is_none());
+    host.shutdown().await.unwrap();
+}
+
+// Live tests against real OpenCode executables, run by hand on a machine that has them:
+// THALAMUS_OPENCODE_BIN names a 1.18.35 and THALAMUS_OPENCODE2_BIN a private 2.0.26
+// (`sh probes/opencode2/install.sh <dir> 2.0.26`). Each uses the loopback rig in
+// live_rig.py for both the model and the module bridge, so no model quota is spent. The
+// developer's own OpenCode usually listens on port 9999 on such a machine; each test compares
+// that listener before and after, to show it never touched or replaced it.
+
+fn live_binary(variable: &str) -> PathBuf {
+    PathBuf::from(
+        std::env::var_os(variable)
+            .unwrap_or_else(|| panic!("set {variable} to a private OpenCode executable")),
+    )
+}
+
+fn operator_listener() -> Vec<u8> {
+    Command::new("lsof")
+        .args(["-nP", "-iTCP:9999", "-sTCP:LISTEN"])
+        .output()
+        .unwrap()
+        .stdout
+}
+
+struct Rig {
+    child: Child,
+    model: u16,
+    bridge: u16,
+}
+
+impl Rig {
+    fn start(tool: &str, token: &str) -> Self {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new("python3")
+            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/host/live_rig.py"))
+            .arg(tool)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{token}").unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ports: serde_json::Value = serde_json::from_str(&line).unwrap();
+        Self {
+            child,
+            model: ports["model"].as_u64().unwrap() as u16,
+            bridge: ports["bridge"].as_u64().unwrap() as u16,
+        }
+    }
+
+    fn providers(&self) -> serde_json::Value {
+        serde_json::json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{}/v1", self.model),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}})
+    }
+
+    fn launch(&self, plugin: PathBuf, token: &str) -> BridgeLaunch {
+        BridgeLaunch {
+            plugin,
+            url: format!("http://127.0.0.1:{}", self.bridge),
+            token: token.into(),
+            providers: self.providers(),
+            magic_context: None,
+            native_tools: false,
+            disabled_builtins: Vec::new(),
+            own_compaction: false,
+        }
+    }
+
+    async fn model_requests(&self) -> Vec<serde_json::Value> {
+        let (_, body) = http(self.model, None, "GET", "/", None).await;
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        report["requests"].as_array().unwrap().clone()
+    }
+
+    async fn bridge_calls(&self) -> Vec<serde_json::Value> {
+        let (_, body) = http(self.bridge, None, "GET", "/", None).await;
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        report["calls"].as_array().unwrap().clone()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn http(
+    port: u16,
+    password: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, Vec<u8>) {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let _connection = ConnectionTask(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Host", format!("127.0.0.1:{port}"))
+        .header("Content-Type", "application/json");
+    if let Some(password) = password {
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+        request = request.header("Authorization", format!("Basic {auth}"));
+    }
+    let request = request
+        .body(http_body_util::Full::new(Bytes::from(
+            body.map(|b| b.to_string()).unwrap_or_default(),
+        )))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, bytes.to_vec())
+    })
+    .await
+    .expect("live HTTP request deadline")
+}
+
+/// A private 2.x bridge stand-in until the shipped `server.mjs` exists: the `{id, setup}`
+/// shape with the bridge's plugin id, reading its launch settings through the shipped
+/// transport.mjs and admitting each session before its first model step.
+fn v2_test_bridge(root: &Path) -> PathBuf {
+    let transport = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../opencode-plugin/thalamus/transport.mjs");
+    let transport = file_uri(&fs::canonicalize(transport).unwrap()).unwrap();
+    let directory = root.join("bridge");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("server.mjs"),
+        format!(
+            r#"import {{ randomUUID }} from "node:crypto";
+import {{ PLUGIN_VERSION, PROTOCOL_VERSION, exchange, settingsFromEnv }} from "{transport}";
+export default {{
+  id: "{V2_BRIDGE_PLUGIN_ID}",
+  async setup(ctx) {{
+    const settings = settingsFromEnv(process.env);
+    const admitted = new Set();
+    await ctx.session.hook("context", async (event) => {{
+      if (admitted.has(event.sessionID)) return;
+      const reply = await exchange(settings, "/bridge/v2/admit", {{
+        protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: event.sessionID,
+        plugin_version: PLUGIN_VERSION, opencode_version: settings.version, capabilities: {{}},
+      }}, performance.now() + 5000);
+      if (reply.decision !== "allow") throw new Error("THALAMUS_ADMISSION_REFUSED");
+      admitted.add(event.sessionID);
+    }});
+  }},
+}};
+"#
+        ),
+    )
+    .unwrap();
+    directory
+}
+
+/// Starts one turn carrying `text` in a new session.
+async fn send_turn(host: &HostHandle, text: &str) {
+    let port: u16 = host.record().unwrap().port;
+    let password = host.endpoint().password.clone();
+    match host.lane() {
+        HostLane::V1 => {
+            let (status, body) = http(
+                port,
+                Some(&password),
+                "POST",
+                "/session",
+                Some(serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let id = session["id"].as_str().unwrap().to_owned();
+            // prompt_async returns at once, like the 2.x prompt route, so both lanes are
+            // observed the same way: through the model requests the rig records.
+            let (status, body) = http(
+                port,
+                Some(&password),
+                "POST",
+                &format!("/session/{id}/prompt_async"),
+                Some(serde_json::json!({"parts":[{"type":"text","text":text}]})),
+            )
+            .await;
+            assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+        }
+        HostLane::V2 => {
+            let (status, body) = http(
+                port,
+                Some(&password),
+                "POST",
+                "/api/session",
+                Some(serde_json::json!({"title":"live"})),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let id = session["data"]["id"].as_str().unwrap().to_owned();
+            let (status, body) = http(
+                port,
+                Some(&password),
+                "POST",
+                &format!("/api/session/{id}/prompt"),
+                Some(serde_json::json!({"text":text})),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        }
+    }
+}
+
+/// The text of the first tool result the model was sent.
+async fn tool_result(rig: &Rig) -> String {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            for request in rig.model_requests().await {
+                for message in request["messages"].as_array().into_iter().flatten() {
+                    if message["role"] == "tool" {
+                        return message["content"].to_string();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no tool result reached the model")
+}
+
+/// The launch environment of `pid` as the kernel reports it to other processes
+/// (KERN_PROCARGS2 through `ps -E` on macOS, /proc/<pid>/environ on Linux).
+fn launch_environment(pid: u32) -> String {
+    if cfg!(target_os = "macos") {
+        let output = Command::new("ps")
+            .args(["-wwwE", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/environ")).unwrap())
+            .replace('\0', " ")
+    }
+}
+
+async fn token_stays_out_of_tool_shell(executable: PathBuf, lane: HostLane) {
+    let before = operator_listener();
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut config = fixture.config.clone();
+    config.executable = executable;
+    let token = random_token();
+    let (tool, plugin) = match lane {
+        HostLane::V1 => (
+            "bash",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../opencode-plugin/thalamus/index.mjs"),
+        ),
+        HostLane::V2 => ("shell", v2_test_bridge(fixture.scratch.path())),
+    };
+    let rig = Rig::start(tool, &token);
+    let mut host = start_managed(config, rig.launch(plugin, &token))
+        .await
+        .unwrap();
+    assert_eq!(host.lane(), lane);
+    send_turn(&host, "TOKEN_PROBE").await;
+    let output = tool_result(&rig).await;
+    let fd_read = output
+        .split("FD_READ:")
+        .nth(1)
+        .and_then(|rest| rest.split(":FD_END").next())
+        .unwrap_or("<missing>")
+        .to_owned();
+    let fd_stat = output
+        .split("FD_STAT:")
+        .nth(1)
+        .and_then(|rest| rest.split(":STAT_END").next())
+        .unwrap_or("<missing>")
+        .to_owned();
+    eprintln!("{lane:?} TOOL_FD_READ {fd_read:?} TOOL_FD_STAT {fd_stat:?}");
+    // (a) The probe ran in the server's environment with the descriptor number available,
+    // so its silence about the token is evidence rather than a probe that never ran.
+    assert!(
+        output.contains("THALAMUS_BRIDGE_TOKEN_FD=") && output.contains(":FD_END"),
+        "tool probe did not run as scripted: {output}"
+    );
+    assert!(
+        !output.contains(&token),
+        "{lane:?}: the model's shell tool can see the bridge token"
+    );
+    assert!(!output.contains("THALAMUS_BRIDGE_TOKEN="));
+    // (b) The server's own launch environment, as any same-user process can read it.
+    let environment = launch_environment(host.record().unwrap().process.pid);
+    eprintln!(
+        "{lane:?} LAUNCH_ENV has_fd_var={} has_token={}",
+        environment.contains("THALAMUS_BRIDGE_TOKEN_FD="),
+        environment.contains(&token)
+    );
+    assert!(
+        environment.contains("THALAMUS_BRIDGE_TOKEN_FD="),
+        "launch environment was not readable: {environment}"
+    );
+    assert!(
+        !environment.contains(&token),
+        "{lane:?}: the server's launch environment carries the bridge token"
+    );
+    // (c) Admission still reached the module with the right bearer token.
+    let calls = rig.bridge_calls().await;
+    eprintln!("{lane:?} BRIDGE_CALLS {calls:?}");
+    assert!(calls
+        .iter()
+        .any(|call| call["path"] == "/bridge/v2/admit" && call["authorized"] == true));
+    assert!(calls.iter().all(|call| call["authorized"] == true));
+    host.shutdown().await.unwrap();
+    assert!(fixture.records().is_empty());
+    assert_eq!(operator_listener(), before, "operator port 9999 changed");
+}
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE_BIN (1.18.35); local live proof with the loopback rig"]
+async fn real_opencode_bridge_token_stays_out_of_tool_shell() {
+    token_stays_out_of_tool_shell(live_binary("THALAMUS_OPENCODE_BIN"), HostLane::V1).await;
+}
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
+async fn real_opencode2_bridge_token_stays_out_of_tool_shell() {
+    token_stays_out_of_tool_shell(live_binary("THALAMUS_OPENCODE2_BIN"), HostLane::V2).await;
+}
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
+async fn real_opencode2_private_host() {
+    let before = operator_listener();
+    let executable = live_binary("THALAMUS_OPENCODE2_BIN");
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut config = fixture.config.clone();
+    config.executable = executable.clone();
+    let token = random_token();
+    let rig = Rig::start("shell", &token);
+    let mut host = start_managed(
+        config,
+        rig.launch(v2_test_bridge(fixture.scratch.path()), &token),
+    )
+    .await
+    .unwrap();
+    assert_eq!((host.lane(), host.version()), (HostLane::V2, "2.0.26"));
+    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    let record = host.record().unwrap().clone();
+    assert_eq!((record.schema, record.lane), (2, Some(HostLane::V2)));
+    assert_ne!(record.port, 9999);
+    let wrong = ServerEndpoint {
+        password: "wrong".into(),
+        ..host.endpoint().clone()
+    };
+    assert!(matches!(
+        wrong.health_version().await,
+        Err(HostError::AuthenticationRejected)
+    ));
+    // The 1.x readiness route is the unauthenticated web app on 2.x, never a health answer.
+    let (status, body) = http(record.port, None, "GET", "/global/health", None).await;
+    assert_eq!(status, 200);
+    assert!(serde_json::from_slice::<serde_json::Value>(&body).is_err());
+    host.shutdown().await.unwrap();
+    assert!(read_identity(record.process.pid).unwrap().is_none());
+    assert!(fixture.records().is_empty());
+
+    // The shipped 1.x bridge directory loads as `failed` in 2.x; startup must refuse it.
+    let mut config = fixture.config.clone();
+    config.executable = executable;
+    config.state_dir = fixture.scratch.path().join("failed-launch");
+    let legacy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus");
+    let result = start_managed(config, rig.launch(legacy, &token)).await;
+    let error = result.err().expect("a failed bridge must refuse startup");
+    eprintln!("FAILED_BRIDGE {error}");
+    assert!(matches!(error_cause(&error), HostError::BridgeInactive(_)));
+    assert!(fixture.records().is_empty());
+    assert_eq!(operator_listener(), before, "operator port 9999 changed");
+}
+
+/// Processes whose command line carries the rig's long-running tool marker.
+fn marker_processes() -> Vec<u32> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim_start().split_once(' ')?;
+            // The tool's shell and its sleep; matching whole commands keeps unrelated command
+            // lines that merely mention the marker out.
+            (command == "sleep 61.25" || command.ends_with(" -c sleep 61.25; printf SLEPT"))
+                .then(|| pid.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+struct MarkerCleanup;
+impl Drop for MarkerCleanup {
+    fn drop(&mut self) {
+        // Only processes this test started carry the marker; leave nothing behind on failure.
+        for pid in marker_processes() {
+            if let Ok(Some(identity)) = read_identity(pid) {
+                if identity.uid == current_uid().unwrap() {
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
+async fn real_opencode2_kill_escalation_reaps_tool_groups() {
+    let before = operator_listener();
+    assert!(
+        marker_processes().is_empty(),
+        "marker processes already running"
+    );
+    let _cleanup = MarkerCleanup;
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut config = fixture.config.clone();
+    config.executable = live_binary("THALAMUS_OPENCODE2_BIN");
+    let token = random_token();
+    let rig = Rig::start("shell", &token);
+    let mut host = start_managed(
+        config,
+        rig.launch(v2_test_bridge(fixture.scratch.path()), &token),
+    )
+    .await
+    .unwrap();
+    send_turn(&host, "SLEEP_TOOL").await;
+    let server = host.record().unwrap().process.clone();
+    let tools = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let found = marker_processes();
+            if !found.is_empty() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the scripted tool never started");
+    for pid in &tools {
+        let identity = read_identity(*pid).unwrap().unwrap();
+        assert_ne!(
+            identity.group, server.group,
+            "tool must run in its own group"
+        );
+    }
+    // A stopped server cannot act on SIGTERM, which forces the SIGKILL escalation path that
+    // measurement showed orphaning 2.x tool groups.
+    assert_eq!(unsafe { libc::kill(server.pid as i32, libc::SIGSTOP) }, 0);
+    host.shutdown().await.unwrap();
+    assert!(read_identity(server.pid).unwrap().is_none());
+    let left = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let left = marker_processes();
+            if left.is_empty() {
+                return left;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    eprintln!("KILL_ESCALATION tools={tools:?} left_after={left:?}");
+    assert!(left.is_ok(), "tool processes outlived the server's SIGKILL");
+    assert_eq!(operator_listener(), before, "operator port 9999 changed");
 }

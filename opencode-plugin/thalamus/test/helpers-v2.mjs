@@ -47,8 +47,14 @@ export function fakeHostV2({ builtins = ["read", "shell", "edit"] } = {}) {
   };
 }
 
+// Production reads the bridge token once from a pipe the host passes as an inherited
+// descriptor, and refuses one in the environment. Tests seed that per-process read
+// (transport.mjs's shared cache) for a descriptor number nothing here opens.
+const TEST_TOKEN_FD = 999998;
+(globalThis[Symbol.for("thalamus.bridge.inheritedToken")] ??= new Map()).set(TEST_TOKEN_FD, "private-test-token");
+
 export function envV2(url) {
-  return { THALAMUS_BRIDGE_URL: url, THALAMUS_BRIDGE_TOKEN: "private-test-token", THALAMUS_OPENCODE_VERSION: "2.0.26" };
+  return { THALAMUS_BRIDGE_URL: url, THALAMUS_BRIDGE_TOKEN_FD: String(TEST_TOKEN_FD), THALAMUS_OPENCODE_VERSION: "2.0.26" };
 }
 
 // Shapes measured on 2.0.26 (docs/harness-step3-opencode2.md section 3.7).

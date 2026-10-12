@@ -18,5 +18,6 @@ tokio = { workspace = true, features = ["process", "io-util", "sync", "time", "m
 tokio-stream = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+cortexkit-store = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

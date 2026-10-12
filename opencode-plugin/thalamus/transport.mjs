@@ -1,3 +1,5 @@
+import { closeSync, readSync } from "node:fs";
+
 export const PROTOCOL_VERSION = 2;
 export const PLUGIN_VERSION = "0.1.0";
 export const DEADLINE_MS = 1_000;
@@ -17,13 +19,63 @@ export function failure(code) {
   return error;
 }
 
-export function settingsFromEnv(env) {
+export const MAX_TOKEN_BYTES = 512;
+
+// One token read per process, shared by every copy of this module: the descriptor is closed
+// after the first read, and its number may then be reused by an unrelated file that a later
+// import must never read as a token.
+const INHERITED = Symbol.for("thalamus.bridge.inheritedToken");
+const inherited = (globalThis[INHERITED] ??= new Map());
+
+// The host passes the token through an inherited pipe, never the environment: OpenCode's
+// shell tool inherits the server's environment, so a token there is readable by any command
+// the model runs. Reading to end of file drains the pipe and closing it means no tool started
+// later can inherit the descriptor.
+export function readInheritedToken(fd) {
+  if (!inherited.has(fd)) {
+    let token = null;
+    try {
+      const chunks = [];
+      let size = 0;
+      const buffer = Buffer.alloc(MAX_TOKEN_BYTES + 1);
+      while (true) {
+        const count = readSync(fd, buffer, 0, buffer.length, null);
+        if (count === 0) break;
+        size += count;
+        if (size > MAX_TOKEN_BYTES) throw failure("invalid_launch_settings");
+        chunks.push(Buffer.from(buffer.subarray(0, count)));
+      }
+      token = Buffer.concat(chunks).toString("latin1");
+    } catch {
+      token = null;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Already closed or never open: nothing remains for a tool child to inherit.
+      }
+    }
+    inherited.set(fd, token);
+  }
+  return inherited.get(fd);
+}
+
+export function settingsFromEnv(env, { readToken = readInheritedToken } = {}) {
+  // Descriptors 0-2 are stdio, never the token pipe.
+  const fdText = env.THALAMUS_BRIDGE_TOKEN_FD;
+  const fd = typeof fdText === "string" && /^[0-9]{1,9}$/.test(fdText) && Number(fdText) >= 3
+    ? Number(fdText) : null;
+  // A named descriptor is read, and so closed, even when the launch is refused below, so a
+  // refused launch leaves no token pipe for a tool child to inherit.
+  const token = fd === null ? undefined : readToken(fd);
+  // The token is accepted only from the pipe. One in the environment means a launcher leaked it
+  // to every shell command the model runs, so that launch fails loudly instead of working.
+  if (Object.hasOwn(env, "THALAMUS_BRIDGE_TOKEN")) throw failure("bridge_token_in_environment");
   const origin = env.THALAMUS_BRIDGE_URL;
   const match = /^http:\/\/(127\.0\.0\.1|\[::1\]):([0-9]{1,5})\/?$/.exec(origin ?? "");
   if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) {
     throw failure("invalid_launch_settings");
   }
-  const token = env.THALAMUS_BRIDGE_TOKEN;
   const version = env.THALAMUS_OPENCODE_VERSION;
   if (typeof token !== "string" || !token || /\s/.test(token) || !/^[\x21-\x7e]+$/.test(token) ||
       typeof version !== "string" || !version.trim()) {

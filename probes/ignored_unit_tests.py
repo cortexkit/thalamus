@@ -64,6 +64,16 @@ CORPUS_REPLAYS = {
 LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
     "thalamus-harness-opencode host::tests::real_opencode_private_host",
+    # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35): the bridge token stays out of the
+    # model's shell tool and the server's launch environment, and the plugin still completes
+    # its admission handshake with the module, using a loopback model and bridge rig.
+    "thalamus-harness-opencode host::tests::real_opencode_bridge_token_stays_out_of_tool_shell",
+    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 from `probes/opencode2/install.sh`, never
+    # the operator's install. Readiness, auth, stop and failed-bridge refusal; the token proof
+    # above on 2.x; and SIGKILL escalation leaving no detached tool group behind.
+    "thalamus-harness-opencode host::tests::real_opencode2_private_host",
+    "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
+    "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
     "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
     # Built Magic Context export, OpenCode/MC/daemon binaries and schema-100 context.db fixture;
     # every database is a scratch copy so the test cannot migrate a live shared store.
@@ -72,6 +82,11 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
     # with probes/opencode2/host.py's scripted model on a private port and scratch root.
     "thalamus-harness-opencode runner_v2::live_tests::real_opencode2_runner_private_host",
+    # THALAMUS_PI_BIN: the installed Pi 1.1.0, on a private agent dir against the probes'
+    # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
+    "thalamus-harness-pi host::tests::real_pi_private_host",
+    # THALAMUS_PI_BIN: Pi 1.1.0 with a private agent dir; probes/pi/mock_provider.py is the model.
+    "thalamus-harness-pi runner::live_tests::real_pi_runner_delivery_turns_and_interrupt",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY

@@ -136,7 +136,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"harness_ledger":3})
+            serde_json::json!({"harness_ledger":4})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

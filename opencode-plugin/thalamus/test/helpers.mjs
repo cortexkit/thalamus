@@ -51,8 +51,14 @@ export async function fakeModule(decide = () => ({})) {
   return { ...service, requests };
 }
 
+// Production reads the bridge token once from a pipe the host passes as an inherited
+// descriptor. Tests seed that per-process read (transport.mjs's shared cache) for a descriptor
+// number nothing here opens, so the bridge gets its token without a real pipe.
+const TEST_TOKEN_FD = 999999;
+(globalThis[Symbol.for("thalamus.bridge.inheritedToken")] ??= new Map()).set(TEST_TOKEN_FD, "private-test-token");
+
 export function envFor(url) {
-  return { THALAMUS_BRIDGE_URL: url, THALAMUS_BRIDGE_TOKEN: "private-test-token", THALAMUS_OPENCODE_VERSION: "1.18.35" };
+  return { THALAMUS_BRIDGE_URL: url, THALAMUS_BRIDGE_TOKEN_FD: String(TEST_TOKEN_FD), THALAMUS_OPENCODE_VERSION: "1.18.35" };
 }
 
 export function history(sessionID = "ses_test") {

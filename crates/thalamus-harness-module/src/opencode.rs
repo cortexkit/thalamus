@@ -123,6 +123,12 @@ struct Live {
     session: SessionHandle,
     monitor: tokio::task::JoinHandle<()>,
     scope: Option<crate::management::SessionScope>,
+    /// The root the session was opened with. It is checked against the configured Magic
+    /// Context and native-tools roots and recorded, but does not yet choose the root those
+    /// lanes use; they still take theirs from module configuration.
+    project_root: Option<PathBuf>,
+    model: Option<crate::management::OpenModel>,
+    turn_end_quality: Quality,
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -153,6 +159,17 @@ pub enum Refusal {
     TransportUnavailable,
     ProviderCatalogUnavailable,
     ScopeNotCarrier,
+    ProjectRootMismatch(crate::management::RootSource),
+}
+/// Everything one open asks for. `project_root` and `model` are `None` only for in-process
+/// callers predating them; the management wire always supplies a checked root.
+#[derive(Clone, Copy, Default)]
+pub struct OpenOptions<'a> {
+    pub native: Option<&'a NativeSessionId>,
+    pub requires_magic_context: bool,
+    pub scope: Option<&'a crate::management::SessionScope>,
+    pub project_root: Option<&'a std::path::Path>,
+    pub model: Option<&'a crate::management::OpenModel>,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -215,6 +232,59 @@ impl Manager {
         requires_magic_context: bool,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<SessionHandle, Refusal> {
+        self.open_session(
+            caller,
+            OpenOptions {
+                native,
+                requires_magic_context,
+                scope,
+                ..OpenOptions::default()
+            },
+        )
+        .await
+    }
+    /// Project roots this configuration is bound to. Magic Context and native tools each
+    /// take a root from module configuration, so an open naming a different root would get
+    /// a session bound to the wrong project.
+    fn configured_roots(&self) -> Vec<(crate::management::RootSource, &std::path::Path)> {
+        use crate::management::RootSource;
+        let mut roots = Vec::new();
+        if self.config.magic_context.enabled {
+            if let Some(root) = &self.config.magic_context.project_root {
+                roots.push((RootSource::MagicContext, root.as_path()));
+            }
+        }
+        if self.config.native_tools.enabled {
+            if let Some(root) = &self.config.native_tools.project_root {
+                roots.push((RootSource::NativeTools, root.as_path()));
+            }
+        }
+        roots
+    }
+    pub async fn open_session(
+        &self,
+        caller: &str,
+        options: OpenOptions<'_>,
+    ) -> Result<SessionHandle, Refusal> {
+        let OpenOptions {
+            native,
+            requires_magic_context,
+            scope,
+            project_root,
+            model,
+        } = options;
+        if let Some(root) = project_root {
+            // `OpenParams::check` has already refused a relative root. With no configured
+            // root nothing in the session is bound to a project yet, so the root is accepted
+            // and only recorded on the session, where a reopen must repeat it.
+            if let Some((source, _)) = self
+                .configured_roots()
+                .into_iter()
+                .find(|(_, configured)| *configured != root)
+            {
+                return Err(Refusal::ProjectRootMismatch(source));
+            }
+        }
         if requires_magic_context && !self.config.magic_context.enabled {
             return Err(Refusal::UnsupportedPolicy);
         }
@@ -226,8 +296,13 @@ impl Manager {
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
         if let Some(existing) = live.as_mut() {
-            if existing.scope.as_ref() != scope {
+            if existing.scope.as_ref() != scope || existing.model.as_ref() != model {
                 return Err(Refusal::UnsupportedPolicy);
+            }
+            if existing.project_root.as_deref() != project_root {
+                return Err(Refusal::ProjectRootMismatch(
+                    crate::management::RootSource::OpenSession,
+                ));
             }
             if native.is_some_and(|id| id != &existing.session.native_id) {
                 return Err(Refusal::ResumeUnsupported);
@@ -301,6 +376,8 @@ impl Manager {
                 providers: self.config.providers.clone(),
                 magic_context,
                 native_tools: offered,
+                disabled_builtins: Vec::new(),
+                own_compaction: false,
             },
         )
         .await;
@@ -327,13 +404,17 @@ impl Manager {
             facts(),
             RunnerOptions {
                 admission: Arc::new(launch.clone()),
-                model: self
-                    .config
-                    .providers
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.split_once('/'))
-                    .map(|(provider, model)| json!({"providerID":provider,"modelID":model})),
+                // An open's model wins over the configured default; the session keeps it.
+                model: match model {
+                    Some(model) => Some(json!({"providerID":model.provider,"modelID":model.id})),
+                    None => self
+                        .config
+                        .providers
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.split_once('/'))
+                        .map(|(provider, model)| json!({"providerID":provider,"modelID":model})),
+                },
                 ..RunnerOptions::default()
             },
         )
@@ -351,6 +432,14 @@ impl Manager {
             .unwrap_or(Err(OpenSessionError::TransportUnavailable))
         {
             Ok(session) => {
+                // Read the grade once, from the runner's facts for this session, while no
+                // delivery holds the session lock; describe then never waits on host I/O.
+                // Unreadable facts report `weak`, so core keeps its own turn-end heuristics.
+                let turn_end_quality = runner
+                    .host_facts(&session)
+                    .await
+                    .map(|facts| *facts.capabilities.turn_end_quality.value())
+                    .unwrap_or(Quality::Weak);
                 launch
                     .attach(runner.clone(), session.clone())
                     .map_err(|_| Refusal::NotAdmitted)?;
@@ -402,6 +491,9 @@ impl Manager {
                     session: session.clone(),
                     monitor,
                     scope: scope.cloned(),
+                    project_root: project_root.map(std::path::Path::to_path_buf),
+                    model: model.cloned(),
+                    turn_end_quality,
                 });
                 Ok(session)
             }
@@ -517,6 +609,31 @@ impl Manager {
     }
     pub async fn magic_context_admitted(&self) -> bool {
         self.config.magic_context.enabled && self.admitted_count().await > 0
+    }
+    /// Admitted sessions for `harness.describe`. Like `admitted_count`, a slot that is busy
+    /// (for example mid-open) is skipped rather than making describe wait for a host.
+    pub async fn sessions(&self) -> Vec<crate::management::SessionDescription> {
+        let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
+        let mut sessions = Vec::new();
+        for slot in slots {
+            let Ok(live) = slot.try_lock() else { continue };
+            let Some(live) = live.as_ref() else { continue };
+            if !live.launch.admitted(&live.session.native_id) {
+                continue;
+            }
+            sessions.push(crate::management::SessionDescription {
+                harness: live.session.host.harness,
+                model: live.model.clone(),
+                native_id: live.session.native_id.clone(),
+                project_root: live
+                    .project_root
+                    .as_ref()
+                    .map(|root| root.to_string_lossy().into_owned()),
+                session: live.session.id.clone(),
+                turn_end_quality: live.turn_end_quality,
+            });
+        }
+        sessions
     }
 }
 fn facts() -> HostFacts {
