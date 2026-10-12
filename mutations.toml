@@ -1901,3 +1901,184 @@ target = "--lib"
 select = "expected"
 expect_red = ["rpc::tests::unicode_line_separators_stay_inside_one_record"]
 expect_message = '''a Unicode separator split the record'''
+
+[[control]]
+id = "claude-host-subprocess-env-scrub"
+guards = "Every isolated Claude launch scrubs module variables from model tool environments"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = '''        ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into()),'''
+new = '''        // NON-VACUITY BREAK: omit Claude's tool environment scrub'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::private_environment_is_an_allowlist_and_scrubs_tools"]
+expect_message = "launch env must contain only the explicit private allowlist, including scrub"
+
+[[control]]
+id = "claude-host-credential-in-argv"
+guards = "Claude argv and the durable argv record never contain launch credentials"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = '''        args.extend(["--append-system-prompt".into(), prompt.clone()]);'''
+new = '''        args.extend(["--append-system-prompt".into(), prompt.clone(), plan.credential.instance_token.clone()]); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+platforms = ["linux", "macos"]
+# The break also changes the exact argv and the durable record, so two other host tests
+# fail collaterally with their own messages; only the credential test names the guard.
+expect_red = ["host::tests::credentials_are_only_in_private_config_not_argv_or_records"]
+expect_message = "credential must not appear in argv"
+
+[[control]]
+id = "claude-host-term-before-kill"
+guards = "The stop ladder gives Claude SIGTERM before using SIGKILL, allowing tool cleanup"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = '''    if !signal(identity::TERM)? {'''
+new = '''    if !signal(identity::KILL)? { // NON-VACUITY BREAK: start the signal ladder at KILL'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::stop_ladder_closes_stdin_then_terms_then_kills"]
+expect_message = "stop ladder must send TERM before KILL"
+
+[[control]]
+id = "claude-host-sweep-busy-dead-owner"
+guards = "Startup stops a busy Claude orphan that survived the module owner's death before allowing resume"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = '''        if stop_recorded(&record.process, false).is_err() {'''
+new = '''        if true { // NON-VACUITY BREAK: skip the dead owner's orphan'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::sweep_reaps_busy_dead_owner_orphan"]
+expect_message = "sweep must stop a busy orphan even though its owner is dead"
+
+[[control]]
+id = "claude-protocol-unknown-types-stay-opaque"
+guards = "An unknown Claude Code frame type remains complete raw JSON instead of ending the stream"
+file = "crates/thalamus-harness-claude/src/protocol.rs"
+old = '_ => Ok(Inbound::Other(raw)),'
+new = '_ => Err(ProtocolError::InvalidFrame("NON-VACUITY BREAK: unknown frame type")),'
+test_file = "crates/thalamus-harness-claude/src/protocol/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["protocol::tests::unknown_type_is_other_with_complete_raw"]
+expect_message = "NON-VACUITY BREAK: unknown frame type"
+
+[[control]]
+id = "claude-protocol-unicode-separator-is-content"
+guards = "Literal UTF-8 U+2028 inside a JSON string is content, never a stream-json frame boundary"
+file = "crates/thalamus-harness-claude/src/protocol.rs"
+old = '''if line.contains(&b'\n') {'''
+new = '''if line.contains(&b'\n') || line.windows(3).any(|bytes| bytes == b"\xe2\x80\xa8") { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-claude/src/protocol/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["protocol::tests::unicode_line_separator_is_string_content"]
+expect_message = "more than one LF-delimited line"
+
+[[control]]
+id = "claude-runner-never-now"
+guards = "Busy steers use next, which does not cancel running tools"
+file = "crates/thalamus-harness-claude/src/runner/delivery.rs"
+old = "Some(Priority::Next)"
+new = "Some(Priority::Now) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-claude/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::control_never_now"]
+expect_message = "steer wrote cancelling priority now"
+
+[[control]]
+id = "claude-runner-early-abort-not-turn-end"
+guards = "An aborted intermediate step cannot end a turn unless the module interrupted it"
+file = "crates/thalamus-harness-claude/src/runner/turn.rs"
+old = "if abort && !self.interrupted {"
+new = "if abort && !self.interrupted && false { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-claude/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::control_early_abort_does_not_end_turn"]
+expect_message = "early aborted result ended module turn"
+
+[[control]]
+id = "claude-runner-queue-waits-for-turn-end"
+guards = "Module-held queue deliveries stay accepted until turn end and recheck currentness at handoff"
+file = "crates/thalamus-harness-claude/src/runner/delivery.rs"
+old = "receipt.request.class == DeliveryClass::Queue && self.busy()"
+new = "receipt.request.class == DeliveryClass::Queue && self.busy() && false /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-claude/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::control_queue_waits_for_turn_end_and_rechecks"]
+expect_message = "queue item released before turn end"
+
+[[control]]
+id = "claude-transcript-partial-line-is-not-a-row"
+guards = "A final JSONL line without LF supplies neither a transcript row nor landing evidence while Claude Code appends"
+file = "crates/thalamus-harness-claude/src/transcript.rs"
+old = '''let complete = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);'''
+new = "let complete = bytes.len(); // NON-VACUITY BREAK: admit a row before its LF"
+test_file = "crates/thalamus-harness-claude/src/transcript/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["transcript::tests::partial_last_line_is_not_a_row"]
+expect_message = "right: Absent"
+
+[[control]]
+id = "claude-transcript-two-carriers-conflict"
+guards = "Multiple rows identifying one delivery UUID are conflicting evidence, never a unique landed receipt"
+file = "crates/thalamus-harness-claude/src/transcript.rs"
+old = "matches.next().is_some()"
+new = "{ matches.next(); false } /* NON-VACUITY BREAK: ignore a second carrier */"
+test_file = "crates/thalamus-harness-claude/src/transcript/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["transcript::tests::two_matching_rows_conflict"]
+expect_message = "right: Conflict"
+
+[[control]]
+id = "claude-mcp-bearer-every-request"
+guards = "Every MCP request must authenticate with the per-session bearer before discovery or execution"
+file = "crates/thalamus-harness-claude/src/mcp.rs"
+old = "if !authorized {"
+new = "if false && !authorized { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-claude/src/mcp/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["mcp::tests::bearer_checked_on_every_request"]
+expect_message = "initialize"
+
+[[control]]
+id = "claude-mcp-unknown-owner-refused"
+guards = "A tool-use id still unknown after the attribution deadline must never execute under the head's scope"
+file = "crates/thalamus-harness-claude/src/mcp.rs"
+old = "return None;"
+new = 'return Some(AgentRef("head".into())); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-claude/src/mcp/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["mcp::tests::unknown_tool_use_is_refused_after_bounded_wait"]
+expect_message = "unattributable calls must be refused"

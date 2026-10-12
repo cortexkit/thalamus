@@ -1,0 +1,6 @@
+{"type":"system","subtype":"future_notice","future":{"nested":[false,null,7]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"future_block","future":42}]},"future":{"nested":[false,null,7]}}
+{"type":"user","message":{"role":"user","content":"hello"},"future":{"nested":[false,null,7]}}
+{"type":"result","subtype":"future_outcome","is_error":true,"terminal_reason":"future_reason","future":{"nested":[false,null,7]}}
+{"type":"control_request","request_id":"opaque-id","request":{"subtype":"future_ask","future":{"nested":[false,null,7]}},"future":{"nested":[false,null,7]}}
+{"type":"control_response","response":{"subtype":"error","request_id":"opaque-id","error":"refused","future":{"nested":[false,null,7]}},"future":"outer envelope is projected"}

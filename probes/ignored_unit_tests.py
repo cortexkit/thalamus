@@ -87,6 +87,15 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-pi host::tests::real_pi_private_host",
     # THALAMUS_PI_BIN: Pi 1.1.0 with a private agent dir; probes/pi/mock_provider.py is the model.
     "thalamus-harness-pi runner::live_tests::real_pi_runner_delivery_turns_and_interrupt",
+    # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and the loopback
+    # fake_provider.mjs as the model; init, idle EOF, and cleanup of a busy Claude process
+    # left orphaned after its owner died. No real provider usage or billing is consumed.
+    "thalamus-harness-claude host::tests::real_claude_private_host_init_eof_and_busy_owner_sweep",
+    # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and scrubbed tool env.
+    # Node (THALAMUS_NODE_BIN optionally overrides its path) runs the loopback model in
+    # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
+    # without spending API quota.
+    "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY

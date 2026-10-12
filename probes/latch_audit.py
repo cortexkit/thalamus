@@ -182,8 +182,37 @@ def strip_test_items(text):
         out.append("\n" * text.count("\n", removed_from, i))
 
 
+def parent_module_file(path):
+    """The file that declares `path` as a module (`mod <stem>;`), or None for a crate root."""
+    directory, base = os.path.split(path)
+    stem = os.path.splitext(base)[0]
+    if stem in {"lib", "main", "mod"} or os.path.basename(os.path.dirname(path)) == "bin":
+        return None, stem
+    if base == "mod.rs":
+        return None, stem
+    for candidate in (directory + ".rs", os.path.join(directory, "mod.rs"),
+                      os.path.join(directory, "lib.rs"), os.path.join(directory, "main.rs")):
+        if os.path.isfile(candidate):
+            return candidate, stem
+    return None, stem
+
+
+def declared_test_only(parent_text, stem):
+    """Whether `parent_text` declares module `stem` only under `#[cfg(test)]`.
+
+    A file such as `runner/tests.rs`, pulled in by `#[cfg(test)] mod tests;`, is test code
+    as a whole; nothing in it ships, so its fakes are not slots in shipped code.
+    """
+    shipped = strip_test_items(parent_text)
+    declared = re.compile(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + re.escape(stem) + r"\s*;")
+    return bool(declared.search(parent_text)) and not declared.search(shipped)
+
+
 def shipped_source(path):
-    """The file's source with its test-only items removed."""
+    """The file's source with its test-only items removed; empty for a test-only file."""
+    parent, stem = parent_module_file(path)
+    if parent is not None and declared_test_only(open(parent).read(), stem):
+        return ""
     return strip_test_items(open(path).read())
 
 
@@ -248,6 +277,15 @@ struct U {
 }
 '''
 CONTROL_SHIPPED = ["ready", "after_comment"]
+# A parent that pulls in one module file only under `#[cfg(test)]` and another always:
+# the first file is test code as a whole, the second ships.
+CONTROL_PARENT = """mod shipped_child;
+#[cfg(test)]
+mod tests;
+// #[cfg(test)] mod commented;
+mod commented;
+"""
+CONTROL_TEST_ONLY = {"tests": True, "shipped_child": False, "commented": False}
 CONTROL_LINES = {"ready": 8, "after_comment": 17}
 
 
@@ -278,6 +316,9 @@ def control_failures():
         failures.append(f"test-code removal kept {sorted(found)}, expected {CONTROL_SHIPPED}")
     elif found != CONTROL_LINES:
         failures.append(f"line numbers moved: {found}, expected {CONTROL_LINES}")
+    for stem, expected in CONTROL_TEST_ONLY.items():
+        if declared_test_only(CONTROL_PARENT, stem) != expected:
+            failures.append(f"module file {stem} read as test-only={not expected}")
     return failures
 
 
