@@ -234,7 +234,14 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
 async fn real_daemon_native_routes_require_listed_scope_carrier() {
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
     let rig = scratch::scratch("native-scope-carrier");
-    let fixture = ckdev_binary(env!("CARGO_BIN_EXE_ckdev-harness-native-fixture"));
+    let fixture = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
+    // The daemon launches this disclaimed; a path under target/ would be a fresh binary
+    // read from wherever the build lives, so require the published copy.
+    assert_ne!(
+        fixture,
+        PathBuf::from(env!("CARGO_BIN_EXE_harness-native-fixture")),
+        "the native fixture must be launched from its published ckdev copy, not target/"
+    );
     let real_aft = std::env::var_os("THALAMUS_PRIVATE_AFT_BIN")
         .map(PathBuf::from)
         .map(ckdev_binary);

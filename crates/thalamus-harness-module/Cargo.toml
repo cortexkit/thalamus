@@ -9,8 +9,13 @@ description = "Independent supervised harness control and durable callback proce
 name = "ck-thalamus-harness"
 path = "src/main.rs"
 
+# Named without the ckdev- prefix on purpose: cortexkit_test_support::ckdev_binary
+# returns a ckdev-named input unchanged instead of copying it, and the test daemon then
+# launches it disclaimed straight from target/. With target/ on a removable volume that
+# stalls on a macOS privacy check. Without the prefix, ckdev_binary publishes a
+# ckdev-harness-native-fixture copy on the internal disk.
 [[bin]]
-name = "ckdev-harness-native-fixture"
+name = "harness-native-fixture"
 path = "tests/support/native_fixture.rs"
 
 [dependencies]
