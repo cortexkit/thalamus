@@ -91,7 +91,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: b59f0859a70cd570e01a36d6a88203c6162eaceb
+          ref: 9b4fcb842716356c4352fc5d16b19f78a3fffb2e
           path: subconscious
 
       - uses: dtolnay/rust-toolchain@stable
@@ -325,7 +325,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: b59f0859a70cd570e01a36d6a88203c6162eaceb
+          ref: 9b4fcb842716356c4352fc5d16b19f78a3fffb2e
           path: subconscious
       - uses: dtolnay/rust-toolchain@stable
       - name: Mint dependency read token

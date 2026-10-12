@@ -72,11 +72,11 @@ panic = "unwind"
 # from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
-subc-protocol = "0.30.0"
-subc-transport = "0.11.0"
-subc-client-rs = "0.27.0"
-subc-os = "0.1.10"
-cortexkit-role-tool-provider = "0.6.0"
+subc-protocol = "0.31.0"
+subc-transport = "0.12.0"
+subc-client-rs = "0.28.0"
+subc-os = "0.1.15"
+cortexkit-role-tool-provider = "0.7.2"
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
 # types shared with magic-context's transform; broca-provider carries the feature-free
@@ -150,4 +150,4 @@ tokio-stream = "0.1"
 # declares different subc crate versions from those in Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "b59f0859a70cd570e01a36d6a88203c6162eaceb"
+rev = "9b4fcb842716356c4352fc5d16b19f78a3fffb2e"

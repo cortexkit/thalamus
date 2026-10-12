@@ -514,7 +514,7 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
     let provenance: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(
         provenance["daemon"]["daemon_build"]["build_git_sha"],
-        "b59f0859a70cd570e01a36d6a88203c6162eaceb"
+        "9b4fcb842716356c4352fc5d16b19f78a3fffb2e"
     );
     println!(
         "MEASURE pinned-daemon build_git_sha={}",
