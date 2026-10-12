@@ -503,8 +503,41 @@ fn descriptors_for(pipe: (u64, u64)) -> Vec<i32> {
         .collect()
 }
 
+const TOKEN_FD_CHECK_ENV: &str = "THALAMUS_PI_TEST_TOKEN_FD_ISOLATED";
+const TOKEN_FD_CHECK_TEST: &str =
+    "host::tests::bridge_token_fd_is_not_left_open_in_the_module_isolated";
+const TOKEN_FD_CHECK_DONE: &str = "isolated token descriptor check completed";
+
+#[test]
+fn bridge_token_fd_is_not_left_open_in_the_module() {
+    // Once the child closes the token pipe, its device/inode pair can be reused by pipes
+    // from parallel tests. Scan in a separate process so those pipes cannot look like a leak.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            TOKEN_FD_CHECK_TEST,
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(TOKEN_FD_CHECK_ENV, "1")
+        .output()
+        .expect("run the isolated token descriptor test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A successful exit alone could mean the exact filter matched no tests, or the body
+    // returned without scanning. Require the completion marker from the actual check.
+    assert!(
+        output.status.success() && stdout.contains(TOKEN_FD_CHECK_DONE),
+        "isolated token descriptor test failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
-async fn bridge_token_fd_is_not_left_open_in_the_module() {
+async fn bridge_token_fd_is_not_left_open_in_the_module_isolated() {
+    if std::env::var(TOKEN_FD_CHECK_ENV).as_deref() != Ok("1") {
+        return;
+    }
     // The scan must be able to see a pipe it is looking for, or an empty result is vacuous.
     let control = token_pipe(b"control").unwrap();
     let control_id = fd_identity(control.as_raw_fd()).unwrap();
@@ -522,6 +555,7 @@ async fn bridge_token_fd_is_not_left_open_in_the_module() {
         "the module kept a descriptor for the token pipe"
     );
     host.shutdown().await.unwrap();
+    println!("{TOKEN_FD_CHECK_DONE}");
 }
 
 #[tokio::test]
