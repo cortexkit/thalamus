@@ -286,13 +286,15 @@ fn two_store_files_measurement() {
     use cortexkit_store::{open_sqlite, Migration, StoreError};
     let path = rig("harness-two-stores");
     let wire_desc = descriptor(&path.join("store.db"), "default");
-    let mut harness_desc = descriptor(&path.join("harness.db"), "default");
     let wire = open_sqlite(&wire_desc).unwrap();
+    let harness_lease_desc = descriptor(&path.join("harness.db"), "default");
     assert!(matches!(
-        open_sqlite(&harness_desc),
+        open_sqlite(&harness_lease_desc),
         Err(StoreError::Lease(_))
     ));
-    harness_desc.storage_namespace = "harness".into();
+    // cortexkit-store records a database's module and namespace before checking its
+    // lease, so a rejected default-namespace open still binds harness.db to default.
+    let harness_desc = descriptor(&path.join("harness-spike.db"), "harness");
     let harness = open_sqlite(&harness_desc).unwrap();
     let wire_migration = [Migration {
         version: 1,
@@ -386,7 +388,9 @@ fn two_store_files_measurement() {
         })
         .unwrap();
     assert_eq!(recorded, ["harness_spike:1", "harness_spike:2"]);
-    // A namespace alias for the same file bypasses the live-writer admission gate.
+    // The database stores its module and namespace owner before checking the lease;
+    // a different namespace is refused for mismatched ownership even if its lease key
+    // differs.
     let alias_desc = descriptor(&path.join("store.db"), "wrong-alias");
     let alias = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "store_child", "--nocapture"])
@@ -394,7 +398,7 @@ fn two_store_files_measurement() {
             "SPLIT_STORE_DESCRIPTOR",
             serde_json::to_string(&alias_desc).unwrap(),
         )
-        .env("SPLIT_ALIAS_WRITE", "1")
+        .env("SPLIT_ALIAS_OPEN", "1")
         .output()
         .unwrap();
     assert!(
@@ -402,8 +406,19 @@ fn two_store_files_measurement() {
         "{}",
         String::from_utf8_lossy(&alias.stderr)
     );
-    assert!(String::from_utf8_lossy(&alias.stdout).contains("alias-second-process-write=committed"));
-    println!("MEASURE store same-dir/default-second-file=lease-rejected distinct-namespace-files=open leases={lease_count} fence-closure-ran=false same-file/different-namespace=open-and-write evidence={}", path.display());
+    let alias_stdout = String::from_utf8_lossy(&alias.stdout);
+    let alias_error = alias_stdout
+        .lines()
+        .find_map(|line| {
+            line.split_once("alias-second-process-open=ownership-rejected error=")
+                .map(|(_, error)| error)
+        })
+        .expect("the child reports the ownership refusal");
+    assert!(
+        alias_error.starts_with("database ownership mismatch:"),
+        "{alias_error}"
+    );
+    println!("MEASURE store same-dir/default-second-file=lease-rejected distinct-namespace-files=open leases={lease_count} fence-closure-ran=false same-file/different-namespace=refused error={alias_error} evidence={}", path.display());
 }
 
 #[test]
@@ -413,12 +428,19 @@ fn store_child() {
         return;
     };
     let desc = serde_json::from_str(&raw).unwrap();
-    if std::env::var_os("SPLIT_ALIAS_WRITE").is_some() {
-        let alias = cortexkit_store::open_sqlite(&desc).unwrap();
-        alias
-            .with_conn_fenced(|tx| tx.execute("INSERT INTO probe VALUES (3)", []))
-            .unwrap();
-        println!("alias-second-process-write=committed");
+    if std::env::var_os("SPLIT_ALIAS_OPEN").is_some() {
+        let error = match cortexkit_store::open_sqlite(&desc) {
+            Err(error @ cortexkit_store::StoreError::OwnershipMismatch { .. }) => error,
+            Err(error) => panic!("unexpected namespace-alias open error: {error}"),
+            Ok(_) => panic!("a different namespace unexpectedly opened the database"),
+        };
+        let error = error.to_string();
+        let expected = format!(
+            "database ownership mismatch: recorded owner ({:?}, {:?}), requested owner ({:?}, {:?})",
+            desc.module_id, "default", desc.module_id, desc.storage_namespace
+        );
+        assert_eq!(error, expected);
+        println!("alias-second-process-open=ownership-rejected error={error}");
         return;
     }
     assert!(matches!(
@@ -579,12 +601,12 @@ async fn real_gateway_slow_store_op_measurement() {
     assert_eq!(status["storage"]["descriptor_source"], "daemon");
     assert_eq!(status["storage"]["ok"], true);
     let wire_path = Path::new(status["storage"]["store_path"].as_str().unwrap());
-    let mut harness_desc = descriptor(&wire_path.parent().unwrap().join("harness.db"), "default");
-    assert!(matches!(
-        cortexkit_store::open_sqlite(&harness_desc),
-        Err(cortexkit_store::StoreError::Lease(_))
-    ));
-    harness_desc.storage_namespace = "harness".into();
+    // Each database records one namespace, so keep the slow-operation harness writer
+    // in a separate file from the gateway's store.
+    let harness_desc = descriptor(
+        &wire_path.parent().unwrap().join("harness-spike.db"),
+        "harness",
+    );
     let harness = cortexkit_store::open_sqlite(&harness_desc).unwrap();
     harness
         .migrate(
@@ -666,7 +688,7 @@ async fn real_gateway_slow_store_op_measurement() {
             .unwrap();
     }
     println!(
-        "MEASURE actual/harness.db fenced_writes=100 total_us={} while-store.db-locked=true",
+        "MEASURE actual/harness-spike.db fenced_writes=100 total_us={} while-store.db-locked=true",
         start.elapsed().as_micros()
     );
     let project = daemon.path.clone();
