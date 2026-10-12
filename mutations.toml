@@ -2169,3 +2169,20 @@ package = "thalamus-core"
 target = "--lib"
 expect_red = ["upstream_credential::tests::all_subscriptions_limited_registration_never_uses_platform_key"]
 expect_message = "limited subscriptions must not admit a platform key"
+
+# A Channel-2 notice counts as delivered only when the provider answered with 2xx
+# headers. Counting any response would report a notice on a 429, 529 or 5xx that the
+# model never read; Magic Context then stops re-serving it and the retried turn loses it.
+[[control]]
+id = "channel2-delivery-only-on-2xx"
+guards = "A Channel-2 notice is reported delivered only after 2xx response headers, never after a 429, 529 or 5xx"
+file = "crates/thalamus-core/src/proxy.rs"
+old = "    if (200..300).contains(&status) {"
+new = "    if true || (200..300).contains(&status) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::channel2_notice_is_not_reported_after_upstream_529"]
+expect_message = "the next transform request reported the wrong Channel-2 delivery id"

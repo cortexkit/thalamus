@@ -1609,18 +1609,20 @@ async fn forward(
         }
     }
 
-    // The one point where a notice is known to have been delivered: the provider has the
-    // request. Recorded here rather than where the notice was written, because everything
-    // between those two points can still refuse the pass -- and a notice reported delivered
-    // on a refused pass stops being re-served, which is the only way it can be lost.
-    if let Some(plan) = forward_plan.as_ref() {
-        if let (Some(directive), Some(key)) = (
-            plan.channel2_directive.as_ref(),
-            plan.resolved_scope_key.as_ref(),
-        ) {
-            state
-                .channel2_ledger
-                .record_delivered(key, &directive.directive_id);
+    // A 2xx response header is the line at which the provider accepted the request.
+    // A transport error or any 4xx/5xx (529 included) means the model never read it, so
+    // leave the notice pending to be re-served on retry. Reporting delivery on a refused
+    // pass stops re-serving the notice and is the only way it can be lost.
+    if (200..300).contains(&status) {
+        if let Some(plan) = forward_plan.as_ref() {
+            if let (Some(directive), Some(key)) = (
+                plan.channel2_directive.as_ref(),
+                plan.resolved_scope_key.as_ref(),
+            ) {
+                state
+                    .channel2_ledger
+                    .record_delivered(key, &directive.directive_id);
+            }
         }
     }
 
@@ -5102,6 +5104,146 @@ data: {"type":"message_stop"}
             "the refusal record does not name the status: {refusal}"
         );
         let _ = fs::remove_dir_all(capture_dir);
+    }
+
+    async fn assert_channel2_delivery_for_status(first_status: u16, expected_report: Option<&str>) {
+        use crate::transform::{Channel2Directive, Transform, TransformInput};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct NoticeTransform(Arc<Mutex<Vec<Option<String>>>>);
+        #[async_trait::async_trait]
+        impl Transform for NoticeTransform {
+            async fn apply(&self, input: &TransformInput) -> crate::TransformResult {
+                let report = input
+                    .channel2_ledger
+                    .as_ref()
+                    .and_then(|ledger| ledger.take_pending_report("channel2-session"));
+                self.0.lock().unwrap().push(report);
+                let mut result = crate::IdentityTransform.apply(input).await;
+                result.conversation_key = Some("channel2-session".to_string());
+                result.resolved_conversation_key = Some("channel2-session".to_string());
+                result.channel2_directive = Some(Channel2Directive {
+                    text: "channel2 notice text".to_string(),
+                    directive_id: "notice-1".to_string(),
+                });
+                result
+            }
+        }
+
+        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let bodies_for_server = Arc::clone(&upstream_bodies);
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_server = Arc::clone(&call_count);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                let bodies = Arc::clone(&bodies_for_server);
+                let calls = Arc::clone(&calls_for_server);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let bodies = Arc::clone(&bodies);
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            bodies.lock().unwrap().push(body.to_vec());
+                            let status = if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                                first_status
+                            } else {
+                                200
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Arc::new(TransformPipeline::new(Box::new(NoticeTransform(
+            Arc::clone(&reports),
+        ))));
+        let state = compaction_test_state(upstream_port);
+        *state.pipeline.write().unwrap() = Some(pipeline);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+        let request_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]}"#;
+
+        for expected_status in [first_status, 200] {
+            let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: api.anthropic.com\r\n\
+                 X-Claude-Code-Session-Id: channel2-session\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                request_body.len()
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(request_body).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+                .await
+                .expect("proxy response timed out")
+                .unwrap();
+            let response = String::from_utf8_lossy(&response);
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected_status}")),
+                "unexpected proxy response status: {response}"
+            );
+        }
+
+        assert_eq!(
+            *reports.lock().unwrap(),
+            vec![None, expected_report.map(str::to_string)],
+            "the next transform request reported the wrong Channel-2 delivery id"
+        );
+        {
+            // Scoped so the lock is released before the tasks are awaited below.
+            let upstream_bodies = upstream_bodies.lock().unwrap();
+            assert_eq!(upstream_bodies.len(), 2);
+            assert!(upstream_bodies
+                .iter()
+                .all(|body| { String::from_utf8_lossy(body).contains("channel2 notice text") }));
+        }
+
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = proxy_task.await;
+        let _ = upstream_task.await;
+    }
+
+    #[tokio::test]
+    async fn channel2_notice_is_not_reported_after_upstream_529() {
+        assert_channel2_delivery_for_status(529, None).await;
+    }
+
+    #[tokio::test]
+    async fn channel2_notice_is_not_reported_after_upstream_500() {
+        assert_channel2_delivery_for_status(500, None).await;
+    }
+
+    #[tokio::test]
+    async fn channel2_notice_is_not_reported_after_upstream_429() {
+        assert_channel2_delivery_for_status(429, None).await;
+    }
+
+    #[tokio::test]
+    async fn channel2_notice_is_reported_after_upstream_200() {
+        assert_channel2_delivery_for_status(200, Some("notice-1")).await;
     }
 
     #[tokio::test]
