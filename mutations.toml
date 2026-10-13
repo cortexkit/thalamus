@@ -272,3 +272,82 @@ package = "thalamus-core"
 target = "--lib"
 expect_red = ["thinking_binding::tests::nothing_is_applied_outside_the_qualifying_shape"]
 expect_message = "NotApplicable"
+
+# Step-lane integration controls run every cc_step_lane test through a real proxy
+# listener and a fake Magic Context, so a targeted red keeps its siblings green.
+
+[[control]]
+id = "cc-step-lane-mc-error-never-forwards-raw"
+guards = "An undocumented Magic Context error refuses the turn with zero upstream bytes instead of forwarding the client's request."
+file = "crates/thalamus-module/src/cc_step_lane.rs"
+old = 'TransformOutcome::RawOnlyFence(format!("{stage}: {code}: {message}"))'
+new = '{ let _ = (code, message); TransformOutcome::Passthrough } /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::an_unknown_mc_error_is_refused_with_zero_upstream_bytes"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane"
+
+[[control]]
+id = "cc-step-lane-notice-ack-requires-2xx"
+guards = "A notice served on a request the provider answered non-2xx stays pending; only a 2xx produces the receipt the next status reports."
+file = "crates/thalamus-module/src/cc_step_lane/delivery.rs"
+old = '''                status,
+'''
+new = '''                { let _ = status; 200 }, /* NON-VACUITY BREAK */
+'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::channel2_is_acknowledged_only_after_a_2xx"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane"
+
+[[control]]
+# Re-asking MC for a frozen message allocates new tags: later messages' tags shift,
+# so both tests that pin tag numbers across turns go red together.
+id = "cc-step-lane-frozen-answer-is-not-recomputed"
+guards = "A message whose hook answer is frozen is never hooked again; later requests replay the frozen bytes."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'if existing.is_some_and(|step| step.answer.is_some()) {'
+new = 'if existing.is_some_and(|step| step.answer.is_some()) && false /* NON-VACUITY BREAK */ {'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::a_frozen_answer_is_replayed_byte_identically", "cc_step_lane::tests::a_compaction_replacement_is_applied_through_the_hook"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane"
+
+[[control]]
+id = "cc-step-lane-managed-summary-refused"
+guards = "A managed conversation's native summary request is refused with the hook code and never reaches the provider."
+file = "crates/thalamus-core/src/proxy.rs"
+old = 'managed_summary_refusal(managed, true)'
+new = 'managed_summary_refusal(managed, false) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::a_managed_summary_request_is_refused_without_reaching_the_provider", "proxy::tests::a_configured_gateway_with_nothing_installed_refuses_turns_and_managed_summaries"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "summar"
