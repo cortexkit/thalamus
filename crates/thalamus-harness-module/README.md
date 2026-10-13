@@ -118,6 +118,44 @@ These gates follow the measured headless design; “open” is not release appro
 
 ## Verification
 
+### Agent moves and Engram's session door
+
+The module announces `agent-data/v1` with a bulk, non-agent-facing internal
+service. `agent_data.describe` declares `opencode-session`, `pi-session`, and
+`claude-code-session`; ref kinds belong in that reply, not a new manifest field.
+Only Entorhinal may invoke the participant: the daemon verifies that module's
+launch identity and stamps `reserved:entorhinal` on the route binding. Identity
+fields in a request body confer no authority.
+
+The ledger's transfer steps use Engram's `session-door` internal service as
+`reserved:thalamus-harness`. The SDK presents the daemon-issued supervised
+launch nonce to authenticate the module, not a direct or session caller:
+
+| Step | Door operation and readiness condition |
+| --- | --- |
+| prepare | Read back the previous baseline and `session.cover` it before freezing. A session's first snapshot has no previously exported bytes, so there is no prior range to cover. |
+| export | Read back any durable prefix (also after a lost reply), then append only the missing bytes with `session.admit`. Each chunk is at most `3 MiB - 17 - len("reserved:thalamus-harness")` bytes. `session.cover` must confirm the exact end is cloud-covered before export advances. |
+| import / diverged | Page `session.read` with `cutId`, starting at zero and ending exactly at the sealed `streamEnd`. Verify the manifest's SHA-256 digest before staging or comparing local state. |
+| activate / abort / release | Keep the existing lease-fenced SQLite transactions, native-copy equality checks, fork checks, and tombstones. No door handoff is performed by this participant. |
+
+Streams are named by the daemon principal, never by a caller-supplied stream
+field. Container refs remain derived from harness, verbatim project root and
+native session id: OpenCode and Pi never share a container even if their native
+ids match. `cut.*`, handoff, takeover and accept are Entorhinal's operations;
+this participant calls only `session.admit`, `session.read`, and `session.cover`.
+Native conversation files remain external data: the snapshot moves receipt and
+steer state plus the native cut check, not those files. Missing/behind native
+copies still block activation; a receiving copy that moved ahead is still a fork.
+
+**The cloud round trip is proven only against the CI fake session door.** Tests
+enforce chunk limits, per-principal streams, sealed digests and caller admission,
+and run export → cover → import → activate without calling live Engram on this
+Mac. A real cross-machine/cloud move is not proven: it needs a second enrolled
+device, which does not exist yet. `AGENT-DATA.md`'s "Door boundary deliberately
+not wired" section describes the previous implementation with no network adapter;
+this section supersedes
+that transport status, not the local activation/refusal rules.
+
 Linux gates: `cargo check --locked --workspace`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings`,
 `cargo test --locked --workspace --lib --bins`, `cargo fmt --all -- --check`.

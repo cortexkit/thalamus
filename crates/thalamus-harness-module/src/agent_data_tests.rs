@@ -421,9 +421,7 @@ fn reopen_between_staging_and_activate_and_sql_failure_never_mix_live_rows() {
 async fn internal_service_route_is_declared_and_admission_is_daemon_stamped() {
     use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget};
     use subc_transport::write_frame;
-    // Production doesn't announce the role until Engram's door is wired; this checks the
-    // shape it will announce, and that the route is served and stamped either way.
-    let manifest = crate::wire::manifest_declaring(None, true);
+    let manifest = crate::wire::manifest(None);
     assert!(manifest
         .capabilities
         .as_ref()
@@ -513,6 +511,111 @@ async fn internal_service_route_is_declared_and_admission_is_daemon_stamped() {
     .await
     .unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[test]
+fn session_door_export_cover_import_activate_round_trip() {
+    use crate::engram_door::{tests::FakeDoor, EngramDoor};
+    let fake = std::sync::Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let source = Fixture::new("session-door-round-trip-source", true);
+    let receiver = Fixture::new("session-door-round-trip-receiver", false);
+    source.call(Op::Prepare, &door).unwrap();
+    fake.lag(true);
+    error(&source, Op::Export, &door, RefusalCode::Unavailable);
+    assert_eq!(
+        source.step(),
+        "prepared",
+        "local durability is not export readiness"
+    );
+    fake.lag(false);
+    source.call(Op::Export, &door).unwrap();
+    assert_eq!(source.step(), "exported");
+    fake.publish(CUT);
+    receiver.call(Op::Import, &door).unwrap();
+    assert!(receiver.rows().is_empty());
+    receiver.messages(3);
+    error(&receiver, Op::Activate, &door, RefusalCode::LocalAdvanced);
+    assert_eq!(receiver.step(), "imported");
+    receiver.messages(2);
+    receiver.call(Op::Activate, &door).unwrap();
+    assert_eq!(receiver.rows()[0].request.delivery_id.0, "source-receipt");
+    assert_eq!(receiver.step(), "activated");
+    source.call(Op::Release, &door).unwrap();
+    assert_eq!(source.step(), "released");
+    let calls = fake.calls();
+    assert!(calls.iter().any(|(op, _)| op == "session.cover"));
+    assert!(calls
+        .iter()
+        .any(|(op, params)| op == "session.read" && params["cutId"] == CUT));
+    assert!(calls
+        .iter()
+        .all(|(op, _)| ["session.admit", "session.read", "session.cover"].contains(&op.as_str())));
+}
+
+#[test]
+fn session_door_bad_digest_never_stages_or_activates() {
+    use crate::engram_door::{tests::FakeDoor, EngramDoor};
+    let fake = std::sync::Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let source = Fixture::new("session-door-digest-source", true);
+    let receiver = Fixture::new("session-door-digest-receiver", false);
+    source.call(Op::Prepare, &door).unwrap();
+    source.call(Op::Export, &door).unwrap();
+    fake.publish(CUT);
+    fake.corrupt_digest();
+    error(&receiver, Op::Import, &door, RefusalCode::DigestMismatch);
+    assert_eq!(receiver.step(), "none");
+    assert!(receiver.rows().is_empty());
+}
+
+#[test]
+fn session_door_keeps_opencode_and_pi_containers_separate() {
+    use crate::engram_door::{tests::FakeDoor, EngramDoor};
+    let fake = std::sync::Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let pi = SessionRecord {
+        harness: HarnessIdentity::Pi,
+        native_id: NativeSessionId("same-native-id".into()),
+        project_root: "/work/project".into(),
+        lane: "rpc".into(),
+    };
+    let opencode = SessionRecord {
+        harness: HarnessIdentity::Opencode,
+        ..pi.clone()
+    };
+    let pi_ref = pi.reference().unwrap();
+    let oc_ref = opencode.reference().unwrap();
+    assert_ne!(
+        pi_ref.r#ref, oc_ref.r#ref,
+        "one principal must not mix two harnesses in a container"
+    );
+    for (reference, bytes) in [
+        (pi_ref.clone(), b"pi bytes".to_vec()),
+        (oc_ref.clone(), b"opencode bytes".to_vec()),
+    ] {
+        door.admit(&CutItem {
+            session_ref: reference.r#ref.clone(),
+            reference,
+            stream: STREAM.into(),
+            format: FORMAT.into(),
+            end_offset: bytes.len() as u64,
+            digest: digest(&bytes),
+            bytes,
+        })
+        .unwrap();
+    }
+    fake.publish(CUT);
+    let items = door
+        .read(
+            &CutId::new(CUT).unwrap(),
+            &Refs::new(vec![pi_ref.clone(), oc_ref.clone()]).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(items[0].bytes, b"pi bytes");
+    assert_eq!(items[1].bytes, b"opencode bytes");
+    assert_eq!(fake.stream(&pi_ref.r#ref, STREAM), b"pi bytes");
+    assert_eq!(fake.stream(&oc_ref.r#ref, STREAM), b"opencode bytes");
 }
 
 #[test]

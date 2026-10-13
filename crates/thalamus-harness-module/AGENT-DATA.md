@@ -79,33 +79,18 @@ not dispatched during a move. Local ledger writers refuse `SessionMoving`, namin
 the holder after release. The module does not claim to lock another program's
 native files: external activity can still create a fork, and must be re-checked.
 
-## Door boundary deliberately not wired
+## Engram's session door
 
-The local state machine and native checks are implemented; the production route
-uses `UnwiredDoor`. Non-empty prepare/export refuse `unavailable` until real
-coverage/admission is supplied; diverged/import return `cut_not_ready` until sealed
-cut reads exist. No sidecar marker or local unsealed file is substituted for a cut.
-In-process `Door` implementations in tests supply coverage, admission, and sealed
-cut bytes only to exercise the local participant. Empty ref sets need no I/O.
-
-The next Engram slice must supply one typed client for:
-
-* `session.cover`: verify every previously admitted byte prefix for each
-  `sessionRef` and `reserved:thalamus-harness` stream before prepare replies;
-* `session.admit`: idempotently admit the frozen snapshot byte prefix, preserving
-  its exact length/digest, before export advances;
-* `cut.read` plus cut-scoped `session.read`: obtain the exact ref/item set, format,
-  stream, end offset, digest and sealed bytes; lag is `cut_not_ready`. The external
-  check travels in the snapshot, identical to prepare's external entry.
-
-Engram's existing documented door accepts hex `walBytes` and frames opaque
-records (`engram/SESSION_WRITER_CONTRACT.md:292-308`,
-`engram/engram-module/src/main.rs:6518-6703`). Its current read returns cloud
-records, not cut-scoped byte ranges (`main.rs:6706-6741`); the cited sources do not
-specify `session.cover` or compatible `cut.read` fields. Producer access, coverage
-and move transaction remain gaps in `engram/AGENT_SYNC.md:351-358`. Inventing those
-wire shapes or confusing framed offsets with snapshot byte offsets would break
-this contract, so there is no production network adapter in this slice.
+Every transfer goes through Engram's session door, on the module's own
+`reserved:thalamus-harness` stream, using only `session.admit`, `session.cover` and
+cut-scoped `session.read`; the `cut.*`, handoff, takeover and accept calls belong
+to Entorhinal. Export admits the frozen snapshot in chunks within the door's
+payload cap and only reports ready once `session.cover` confirms every admitted
+byte reached the cloud. Import reads the sealed range for the move's cut and
+refuses on a digest mismatch. OpenCode and Pi sessions travel in separate
+containers. The client, its tests and what remains unproven are described in
+README.md under "Agent moves and Engram's session door": the round trip is
+proven only against the CI fake door, because no second enrolled device exists yet.
 
 ## Design references
 

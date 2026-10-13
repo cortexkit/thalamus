@@ -610,21 +610,36 @@ async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
     drainer.abort();
 }
 
-/// Until Engram's session door gives the participant a real byte path, the module must not
-/// announce agent-data/v1: Entorhinal would route moves here and retry its retryable
-/// refusals with no end, instead of refusing the move at once as participant_unavailable.
+/// Entorhinal must discover the harness's agent-data service now that exports use Engram.
 #[test]
-fn manifest_does_not_announce_agent_data_before_the_door_exists() {
+fn manifest_announces_agent_data_with_all_harness_session_types() {
     let manifest = serde_json::to_value(wire::manifest(None)).unwrap();
     let text = manifest.to_string();
     assert!(
-        !text.contains(cortexkit_role_agent_data::PROVIDES),
-        "manifest declares {}: {manifest}",
+        text.contains(cortexkit_role_agent_data::PROVIDES),
+        "manifest omits {}: {manifest}",
         cortexkit_role_agent_data::PROVIDES
     );
     assert!(
-        !text.contains(cortexkit_role_agent_data::SERVICE_ID),
-        "manifest serves {}: {manifest}",
+        text.contains(cortexkit_role_agent_data::SERVICE_ID),
+        "manifest omits service {}: {manifest}",
         cortexkit_role_agent_data::SERVICE_ID
     );
+    let root = scratch::scratch("announced-agent-data-kinds");
+    let (_, ledger) = open(&root.join("ledger.db"));
+    let principal = subc_protocol::Principal::Reserved {
+        module_id: "entorhinal".into(),
+    };
+    let described = crate::agent_data::dispatch(
+        Some(&ledger),
+        Some(&principal),
+        br#"{"method":"agent_data.describe","params":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        described["ref_kinds"],
+        serde_json::json!(["opencode-session", "pi-session", "claude-code-session"])
+    );
+    drop(ledger);
+    std::fs::remove_dir_all(root).unwrap();
 }

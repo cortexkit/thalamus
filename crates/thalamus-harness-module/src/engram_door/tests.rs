@@ -1,0 +1,344 @@
+use super::*;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Default)]
+pub(crate) struct FakeDoor {
+    state: Mutex<State>,
+}
+#[derive(Default)]
+struct State {
+    streams: BTreeMap<(String, String), Vec<u8>>,
+    cloud: BTreeMap<(String, String), u64>,
+    cuts: BTreeMap<(String, String, String), (u64, String)>,
+    calls: Vec<(String, Value)>,
+    lag: bool,
+    corrupt_digest: bool,
+    lost_admit_reply: bool,
+}
+#[derive(Clone)]
+pub(crate) struct FakeClient {
+    pub(crate) door: Arc<FakeDoor>,
+    pub(crate) principal: String,
+}
+impl FakeDoor {
+    pub(crate) fn client(self: &Arc<Self>) -> FakeClient {
+        FakeClient {
+            door: self.clone(),
+            principal: STREAM.into(),
+        }
+    }
+    // The fake orchestrator publishes a verified manifest only after cloud coverage.
+    // Participants have no cut operation on their client.
+    pub(crate) fn publish(&self, cut: &str) {
+        let mut state = self.state.lock().unwrap();
+        for ((session, principal), bytes) in state.streams.clone() {
+            assert_eq!(
+                state.cloud.get(&(session.clone(), principal.clone())),
+                Some(&(bytes.len() as u64))
+            );
+            state.cuts.insert(
+                (cut.into(), session, principal),
+                (bytes.len() as u64, digest(&bytes)),
+            );
+        }
+    }
+    pub(crate) fn lag(&self, lag: bool) {
+        self.state.lock().unwrap().lag = lag;
+    }
+    pub(crate) fn corrupt_digest(&self) {
+        self.state.lock().unwrap().corrupt_digest = true;
+    }
+    pub(crate) fn stream(&self, session: &str, principal: &str) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .streams
+            .get(&(session.into(), principal.into()))
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub(crate) fn calls(&self) -> Vec<(String, Value)> {
+        self.state.lock().unwrap().calls.clone()
+    }
+}
+fn refused(code: &str) -> DoorError {
+    DoorError { code: code.into() }
+}
+impl Client for FakeClient {
+    fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        if !self.principal.starts_with("reserved:") || method.starts_with("cut.") {
+            return Err(refused("caller_forbidden"));
+        }
+        if self.principal.len() > 64 {
+            return Err(refused("stream_label_too_long"));
+        }
+        let session = params["sessionRef"]
+            .as_str()
+            .ok_or_else(|| refused("invalid_request"))?;
+        let key = (session.to_owned(), self.principal.clone());
+        let mut state = self.door.state.lock().unwrap();
+        state.calls.push((method.into(), params.clone()));
+        match method {
+            "session.admit" => {
+                let bytes = unhex(
+                    params["bytes"]
+                        .as_str()
+                        .ok_or_else(|| refused("invalid_request"))?,
+                )
+                .map_err(|_| refused("invalid_request"))?;
+                // Compute the framed record size without the adapter's constant so a
+                // too-large chunk in the adapter is actually refused by this fake.
+                if bytes.len() + 17 + self.principal.len() > 3 * 1024 * 1024 {
+                    return Err(refused("record_too_large"));
+                }
+                if state
+                    .cuts
+                    .keys()
+                    .any(|(_, container, _)| container == session)
+                {
+                    return Err(refused("cut_pending_handoff"));
+                }
+                let stream = state.streams.entry(key.clone()).or_default();
+                if params["fromOffset"].as_u64() != Some(stream.len() as u64) {
+                    return Err(refused("offset_mismatch"));
+                }
+                stream.extend(bytes);
+                let end = stream.len() as u64;
+                if std::mem::take(&mut state.lost_admit_reply) {
+                    return Err(refused("unavailable"));
+                }
+                Ok(
+                    json!({"durableOffset":end,"cloudOffset":state.cloud.get(&key).copied().unwrap_or(0)}),
+                )
+            }
+            "session.cover" => {
+                let end = state
+                    .streams
+                    .get(&key)
+                    .ok_or_else(|| refused("not_found"))?
+                    .len() as u64;
+                if !state.lag {
+                    state.cloud.insert(key.clone(), end);
+                }
+                Ok(
+                    json!({"durableOffset":end,"cloudOffset":state.cloud.get(&key).copied().unwrap_or(0)}),
+                )
+            }
+            "session.read" => {
+                let bytes = state
+                    .streams
+                    .get(&key)
+                    .ok_or_else(|| refused("not_found"))?;
+                let cut = params.get("cutId").and_then(Value::as_str);
+                let (end, hash) = if let Some(cut) = cut {
+                    let (end, hash) = state
+                        .cuts
+                        .get(&(cut.into(), session.into(), self.principal.clone()))
+                        .ok_or_else(|| refused("not_found"))?;
+                    if state.cloud.get(&key).copied().unwrap_or(0) < *end {
+                        return Err(refused("unavailable"));
+                    }
+                    (
+                        *end,
+                        Some(if state.corrupt_digest {
+                            "0".repeat(64)
+                        } else {
+                            hash.clone()
+                        }),
+                    )
+                } else {
+                    (bytes.len() as u64, None)
+                };
+                let from = params["fromOffset"]
+                    .as_u64()
+                    .ok_or_else(|| refused("invalid_request"))?;
+                let limit = params["limit"]
+                    .as_u64()
+                    .ok_or_else(|| refused("invalid_request"))?;
+                if from > end || limit == 0 {
+                    return Err(refused("invalid_request"));
+                }
+                // Short pages deliberately ignore record boundaries.
+                let to = from.saturating_add(limit.min(1024 * 1024 + 3)).min(end);
+                let mut reply = json!({"bytes":hex(&bytes[from as usize..to as usize]),"fromOffset":from,"endOffset":to,"streamEnd":end});
+                if let Some(hash) = hash {
+                    reply["digest"] = json!(hash);
+                }
+                Ok(reply)
+            }
+            _ => Err(refused("invalid_request")),
+        }
+    }
+}
+const CUT: &str = "0123456789abcdef0123456789abcdef";
+const SESSION: &str = "abcdefabcdefabcdefabcdefabcdefab";
+fn item(bytes: Vec<u8>) -> CutItem {
+    CutItem {
+        reference: Ref::new("pi-session", SESSION),
+        session_ref: SESSION.into(),
+        stream: STREAM.into(),
+        format: FORMAT.into(),
+        end_offset: bytes.len() as u64,
+        digest: digest(&bytes),
+        bytes,
+    }
+}
+fn read(door: &dyn Door) -> Result<Vec<CutItem>, ErrorBody> {
+    door.read(
+        &CutId::new(CUT).unwrap(),
+        &Refs::new(vec![Ref::new("pi-session", SESSION)]).unwrap(),
+    )
+}
+
+#[test]
+fn door_chunks_at_exact_cap_and_imports_the_sealed_range() {
+    let fake = Arc::new(FakeDoor::default());
+    let client = fake.client();
+    let cap = 3 * 1024 * 1024 - 17 - "reserved:thalamus-harness".len();
+    assert_eq!(
+        client
+            .call(
+                "session.admit",
+                json!({"sessionRef":SESSION,"fromOffset":0,"bytes":hex(&vec![42; cap + 1])})
+            )
+            .unwrap_err()
+            .code,
+        "record_too_large"
+    );
+    assert!(fake.stream(SESSION, STREAM).is_empty());
+    let door = EngramDoor::new(client);
+    let item = item(vec![42; cap + 37]);
+    door.admit(&item).unwrap();
+    let chunks = fake
+        .calls()
+        .into_iter()
+        .filter(|(op, _)| op == "session.admit")
+        .map(|(_, p)| p)
+        .collect::<Vec<_>>();
+    assert_eq!(chunks.len(), 3); // One refused direct admit, then two adapter chunks.
+    assert_eq!(chunks[1]["bytes"].as_str().unwrap().len(), cap * 2);
+    assert_eq!(chunks[2]["fromOffset"], json!(cap));
+    fake.publish(CUT);
+    // A later local tail must not leak into a read at the sealed move point.
+    fake.state
+        .lock()
+        .unwrap()
+        .streams
+        .get_mut(&(SESSION.into(), STREAM.into()))
+        .unwrap()
+        .extend(b"later");
+    let incoming = read(&door).unwrap().remove(0);
+    assert_eq!(incoming.bytes, item.bytes);
+    assert_eq!(incoming.digest, item.digest);
+    assert!(fake.calls().iter().any(|(op, p)| op == "session.read"
+        && p["cutId"] == CUT
+        && p["fromOffset"].as_u64().unwrap() > 0));
+}
+
+#[test]
+fn door_refuses_digest_mismatch() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    door.admit(&item(b"abc".to_vec())).unwrap();
+    fake.publish(CUT);
+    assert_eq!(
+        read(&door).unwrap()[0].digest,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    fake.corrupt_digest();
+    assert_eq!(read(&door).unwrap_err().code, RefusalCode::DigestMismatch);
+}
+
+#[test]
+fn door_enforces_attested_principal_and_own_stream() {
+    let fake = Arc::new(FakeDoor::default());
+    let direct = FakeClient {
+        door: fake.clone(),
+        principal: "direct".into(),
+    };
+    for method in ["session.admit", "session.read", "session.cover"] {
+        assert_eq!(
+            direct.call(method, json!({})).unwrap_err().code,
+            "caller_forbidden"
+        );
+    }
+    let client = fake.client();
+    assert_eq!(
+        client.call("cut.seal", json!({})).unwrap_err().code,
+        "caller_forbidden"
+    );
+    let broca = FakeClient {
+        door: fake.clone(),
+        principal: "reserved:broca".into(),
+    };
+    broca
+        .call(
+            "session.admit",
+            json!({"sessionRef":SESSION,"fromOffset":0,"bytes":"616263","stream":STREAM}),
+        )
+        .unwrap();
+    assert!(fake.stream(SESSION, STREAM).is_empty());
+    assert_eq!(fake.stream(SESSION, "reserved:broca"), b"abc");
+    EngramDoor::new(client)
+        .admit(&item(b"ours".to_vec()))
+        .unwrap();
+    assert_eq!(fake.stream(SESSION, "reserved:broca"), b"abc");
+    assert_eq!(fake.stream(SESSION, STREAM), b"ours");
+    assert!(fake
+        .calls()
+        .iter()
+        .filter(|(_, p)| p["bytes"] == "6f757273")
+        .all(|(_, p)| p.get("stream").is_none()));
+}
+
+#[test]
+fn door_resumes_lost_admit_reply_without_duplicate_bytes() {
+    let fake = Arc::new(FakeDoor::default());
+    fake.state.lock().unwrap().lost_admit_reply = true;
+    let door = EngramDoor::new(fake.client());
+    let item = item(vec![13; PAYLOAD_CAP + 19]);
+    assert_eq!(
+        door.admit(&item).unwrap_err().code,
+        RefusalCode::Unavailable
+    );
+    assert_eq!(fake.stream(SESSION, STREAM).len(), PAYLOAD_CAP);
+    door.admit(&item).unwrap();
+    assert_eq!(fake.stream(SESSION, STREAM), item.bytes);
+    fake.publish(CUT);
+    assert_eq!(read(&door).unwrap()[0].bytes, item.bytes);
+}
+
+#[test]
+fn door_verifies_baseline_and_never_overwrites_a_conflicting_prefix() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    door.cover(SESSION, STREAM, b"").unwrap();
+    door.admit(&item(b"abc".to_vec())).unwrap();
+    door.cover(SESSION, STREAM, b"abc").unwrap();
+    assert_eq!(
+        door.cover(SESSION, STREAM, b"def").unwrap_err().code,
+        RefusalCode::DigestMismatch
+    );
+    assert_eq!(
+        door.admit(&item(b"different".to_vec())).unwrap_err().code,
+        RefusalCode::DigestMismatch
+    );
+    assert_eq!(fake.stream(SESSION, STREAM), b"abc");
+}
+
+#[tokio::test]
+async fn live_client_without_attestation_never_falls_back_to_direct() {
+    let client = LiveClient::new("must-not-open.connection".into(), "/unused".into(), None);
+    let code = tokio::task::spawn_blocking(move || {
+        client
+            .call("session.cover", json!({"sessionRef":SESSION}))
+            .unwrap_err()
+            .code
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, "caller_forbidden");
+}

@@ -3,7 +3,7 @@ use cortexkit_role_agent_data::{self as role, errors::*, request::Request};
 use serde::Deserialize;
 use serde_json::Value;
 use subc_protocol::Principal;
-use thalamus_harness::agent_data::UnwiredDoor;
+use thalamus_harness::agent_data::{Door, UnwiredDoor};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +16,15 @@ pub fn dispatch(
     ledger: Option<&SharedLedger>,
     principal: Option<&Principal>,
     bytes: &[u8],
+) -> Result<Value, ErrorBody> {
+    dispatch_with_door(ledger, principal, bytes, &UnwiredDoor)
+}
+
+pub fn dispatch_with_door(
+    ledger: Option<&SharedLedger>,
+    principal: Option<&Principal>,
+    bytes: &[u8],
+    door: &dyn Door,
 ) -> Result<Value, ErrorBody> {
     if !admitted(principal) {
         return Err(ErrorBody::new(
@@ -37,7 +46,7 @@ pub fn dispatch(
     let mut ledger = ledger
         .lock()
         .map_err(|_| ErrorBody::new(RefusalCode::Unavailable, "ledger mutex poisoned"))?;
-    ledger.agent_data(&request, &NativeFiles::from_home(), &UnwiredDoor)
+    ledger.agent_data(&request, &NativeFiles::from_home(), door)
 }
 pub fn admitted(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if role::caller_admitted(&format!("reserved:{module_id}")))

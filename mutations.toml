@@ -2501,17 +2501,60 @@ expect_red = ["agent_data_tests::activate_preserves_live_and_staged_state_on_loc
 expect_message = "called `Result::unwrap_err()` on an `Ok` value"
 
 [[control]]
-id = "harness-agent-data-undeclared-until-door"
-guards = "The harness module doesn't announce agent-data/v1 before Engram's door gives it a real byte path, so moves are refused at once rather than retried without end"
+id = "harness-agent-data-announced-with-door"
+guards = "Discovery includes the harness agent-data/v1 participant and all three harness session kinds"
 file = "crates/thalamus-harness-module/src/wire.rs"
-old = "const DECLARE_AGENT_DATA: bool = false;"
-new = "const DECLARE_AGENT_DATA: bool = true; // NON-VACUITY BREAK"
+old = "const DECLARE_AGENT_DATA: bool = true;"
+new = "const DECLARE_AGENT_DATA: bool = false; // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-module/src/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["tests::manifest_does_not_announce_agent_data_before_the_door_exists"]
-expect_message = "manifest declares"
+select = "expected"
+expect_red = ["tests::manifest_announces_agent_data_with_all_harness_session_types"]
+expect_message = "manifest omits"
+
+[[control]]
+id = "harness-session-door-cloud-coverage"
+guards = "Export does not advance after local durability without confirmed cloud coverage"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "        self.covered(&item.session_ref, item.end_offset)"
+new = "        Ok(()) // NON-VACUITY BREAK: report readiness before cloud coverage"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data_tests::session_door_export_cover_import_activate_round_trip"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
+
+[[control]]
+id = "harness-session-door-payload-cap"
+guards = "Every admitted chunk fits Engram's payload cap including principal-label framing"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "pub const PAYLOAD_CAP: usize = 3 * 1024 * 1024 - 17 - STREAM.len();"
+new = "pub const PAYLOAD_CAP: usize = 3 * 1024 * 1024; // NON-VACUITY BREAK: ignore record framing"
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::door_chunks_at_exact_cap_and_imports_the_sealed_range"]
+expect_message = "record_too_large"
+
+[[control]]
+id = "harness-session-door-sealed-digest"
+guards = "Cut reads verify byte contents against the digest from the sealed manifest"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "        if sealed.as_ref().is_some_and(|hash| hash != &digest(&bytes)) {"
+new = "        if false && sealed.as_ref().is_some_and(|hash| hash != &digest(&bytes)) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::door_refuses_digest_mismatch"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
 
 [[control]]
 id = "module-route-open-retries-target-unavailable"

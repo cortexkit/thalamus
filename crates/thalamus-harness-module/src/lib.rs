@@ -7,6 +7,7 @@ pub mod claude;
 mod claude_workers;
 pub mod cli;
 pub mod core_client;
+pub mod engram_door;
 pub mod gateway_client;
 pub mod health;
 mod lanes;

@@ -31,13 +31,7 @@ const QUEUE_CAPACITY: usize = 64;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-// The participant serves every agent-data/v1 op over the module's own store, but moving
-// real bytes needs Engram's session door, which has no compatible coverage or cut-scoped
-// read yet. Until it does, declaring the role would make Entorhinal route moves here and
-// retry the participant's retryable refusals with no end. Undeclared, no participant
-// declares the harness session kinds, so a move of an agent holding one is refused at once
-// as participant_unavailable, before anything is frozen. Flip this once the door is wired.
-const DECLARE_AGENT_DATA: bool = false;
+const DECLARE_AGENT_DATA: bool = true;
 
 fn agent_data_roles(declare_agent_data: bool) -> Vec<ProviderRole> {
     if !declare_agent_data {
@@ -58,8 +52,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_declaring(nonce, DECLARE_AGENT_DATA)
 }
 
-/// The manifest with agent-data/v1 announced or not, so tests can check the announced shape
-/// while production stays on `DECLARE_AGENT_DATA`.
+/// Allow tests to exercise discovery with the agent-data participant declared or omitted.
 pub(crate) fn manifest_declaring(
     nonce: Option<subc_os::LaunchNonceSource>,
     declare_agent_data: bool,
@@ -219,9 +212,16 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, drainer, manager) = match boot {
+    let (ledger, drainer, manager, door) = match boot {
         Ok((store, ledger, root)) => {
             health.storage(None);
+            let door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync> = Arc::new(
+                crate::engram_door::EngramDoor::new(crate::engram_door::LiveClient::new(
+                    connection_file_path.clone(),
+                    root.clone(),
+                    nonce.as_ref(),
+                )),
+            );
             let client = Arc::new(SubcCoreClient::new(connection_file_path, root.clone()));
             let manager = configure_opencode(
                 crate::opencode::Config::from_env(),
@@ -231,11 +231,17 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                 health.clone(),
             );
             let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
-            (Some(ledger), Some(drainer), manager)
+            (Some(ledger), Some(drainer), manager, door)
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None)
+            (
+                None,
+                None,
+                None,
+                Arc::new(thalamus_harness::agent_data::UnwiredDoor)
+                    as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+            )
         }
     };
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -247,7 +253,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_manager(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone()) => result,
+        result = serve_with_door(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     if let Some(manager) = manager {
@@ -324,6 +330,25 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
     ledger: Option<SharedLedger>,
     health: Arc<Health>,
     manager: Option<Arc<crate::opencode::Manager>>,
+) -> Result<(), Error> {
+    serve_with_door(
+        reader,
+        tx,
+        ledger,
+        health,
+        manager,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+    )
+    .await
+}
+
+pub async fn serve_with_door<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
 ) -> Result<(), Error> {
     let mut routes = std::collections::BTreeMap::<
         (u16, u32),
@@ -483,9 +508,10 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                     }
                     let shared = ledger.clone();
                     let egress = tx.clone();
+                    let door = door.clone();
                     agent_jobs.spawn(async move {
                         let bytes = frame.body.clone();
-                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch(shared.as_ref(), principal.as_ref(), &bytes)).await;
+                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_door(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref())).await;
                         let result = result.unwrap_or_else(|e| Err(cortexkit_role_agent_data::errors::ErrorBody::new(cortexkit_role_agent_data::errors::RefusalCode::Unavailable, e.to_string())));
                         let response = match result {
                             Ok(value) => reply(&frame, FrameType::Response, serde_json::json!({"result":value})),
