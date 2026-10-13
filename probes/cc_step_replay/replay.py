@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from typing import cast
 
 
 def digest(value):
@@ -181,33 +182,45 @@ def marker_count(value):
     return 0
 
 
-def http_post(addr, path, raw, headers):
+def http_post(addr, path, raw, headers, trace=None):
     client = http.client.HTTPConnection(addr, timeout=90)
     started = time.perf_counter()
     client.request('POST', path, raw, headers)
     response = client.getresponse()
     header_ms = (time.perf_counter() - started) * 1000
+    if trace is not None:
+        trace['started'] = started
     body = response.read()
     client.close()
     return response.status, body, header_ms
 
 
+class ReplayServer(http.server.ThreadingHTTPServer):
+    private: Path
+    mode: str
+    records: list
+
+
 class FakeUpstream(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
-    def log_message(self, *args):
+    def log_message(self, format, *args):
         pass
 
     def do_POST(self):
+        server = cast(ReplayServer, self.server)
+        received = time.perf_counter()
         body = self.rfile.read(int(self.headers['content-length']))
-        mode = self.server.mode
+        body_read = time.perf_counter()
+        mode = server.mode
+        trace = {'received': received, 'body_read': body_read}
         if mode == 'gateway':
-            index = len(self.server.records)
-            path = self.server.private / ('forward-%05d.json' % index)
+            index = len(server.records)
+            path = server.private / ('forward-%05d.json' % index)
             path.write_bytes(body)
             headers = list(self.headers.items())
             path.with_suffix('.headers.json').write_text(json.dumps(headers))
-            self.server.records.append((path, headers))
+            server.records.append((path, headers, trace))
         usage = max(1, len(body) // 4)
         message = {'id': 'msg_replay', 'type': 'message', 'role': 'assistant', 'model': 'claude-replay',
                    'content': [], 'stop_reason': None, 'stop_sequence': None,
@@ -229,6 +242,8 @@ class FakeUpstream(http.server.BaseHTTPRequestHandler):
         self.send_header('request-id', 'req-private-replay')
         self.send_header('content-length', str(len(sse)))
         self.end_headers()
+        if mode == 'gateway':
+            trace['headers_sent'] = time.perf_counter()
         for frame in sse.split(b'\n\n'):
             if frame:
                 self.wfile.write(frame + b'\n\n')
@@ -324,6 +339,113 @@ def store_sizes(data_home):
     return result
 
 
+def store_files(data_home):
+    result = {}
+    for module in ('thalamus', 'magic-context'):
+        root = data_home / 'cortexkit' / module
+        known = {name: (root / name).stat().st_size if (root / name).exists() else 0
+                 for name in ('store.db', 'store.db-wal', 'store.db-shm',
+                              'context.db', 'context.db-wal', 'context.db-shm')}
+        known['other_files_bytes'] = sum(path.stat().st_size for path in root.rglob('*')
+                                         if path.is_file() and str(path.relative_to(root)) not in known)
+        result[module] = known
+    return result
+
+
+def store_tables(data_home):
+    result = {}
+    for path in sorted(data_home.rglob('*.db')):
+        conn = sqlite3.connect('file:%s?mode=ro' % path, uri=True)
+        try:
+            conn.execute('BEGIN')
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            counts = {name: conn.execute('SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0]
+                      for name in tables}
+            try:
+                objects = {name: {'pages_bytes': pages, 'payload_bytes': payload, 'unused_bytes': unused}
+                           for name, pages, payload, unused in conn.execute(
+                               'SELECT name,SUM(pgsize),SUM(payload),SUM(unused) FROM dbstat GROUP BY name')}
+                available = True
+            except sqlite3.OperationalError:
+                objects, available = {}, False
+            for name, count in counts.items():
+                objects.setdefault(name, {})['rows'] = count
+            result[str(path.relative_to(data_home))] = {'dbstat_available': available, 'objects': objects}
+        finally:
+            conn.close()
+    return result
+
+
+def table_growth(before, after, turns):
+    result = {}
+    for path in sorted(before.keys() | after.keys()):
+        old, new = before.get(path, {}).get('objects', {}), after.get(path, {}).get('objects', {})
+        changes = {}
+        for name in sorted(old.keys() | new.keys()):
+            delta = {field: new.get(name, {}).get(field, 0) - old.get(name, {}).get(field, 0)
+                     for field in old.get(name, {}).keys() | new.get(name, {}).keys()}
+            if any(delta.values()):
+                changes[name] = {'delta': delta, 'per_attempted_turn': {
+                    field: round(value / turns, 3) if turns else None for field, value in delta.items()}}
+        result[path] = changes
+    return result
+
+
+def decision_rows(state_dir):
+    return [json.loads(line) for path in sorted((state_dir / 'decisions').glob('*.jsonl'))
+            for line in path.read_text().splitlines()]
+
+
+def provider_evidence(current):
+    template = (current or {}).get('lane', {}).get('status_template')
+    if template is None:
+        return {'status_template': 'absent'}
+    status = json.loads(template)
+    return {'status_template': 'persisted_answered_step', **context_evidence(status)}
+
+
+def context_evidence(status):
+    descent = status.get('descends_from')
+    return {'session_sha256': digest(status['session'].encode()) if status.get('session') else None,
+            'descends_from': bool(descent),
+            'parent_lineage_sha256': digest(descent['lineage_id'].encode())[:16] if descent else None,
+            'through_ordinal': descent.get('through_ordinal') if descent else None}
+
+
+def provider_context(data_home, lineage):
+    if lineage is None:
+        return {'provider_context': 'absent'}
+    conn = sqlite3.connect('file:%s?mode=ro' % (data_home / 'cortexkit/thalamus/store.db'), uri=True)
+    try:
+        row = conn.execute('SELECT context_json FROM cc_step_provider_context WHERE lineage_id=?', (lineage,)).fetchone()
+        return {'provider_context': 'persisted_first_write', **context_evidence(json.loads(row[0]))} if row else {
+            'provider_context': 'absent'}
+    except sqlite3.OperationalError:
+        return {'provider_context': 'table_unavailable'}
+    finally:
+        conn.close()
+
+
+def source_prefix(data_home, lineage):
+    if lineage is None:
+        return []
+    conn = sqlite3.connect('file:%s?mode=ro' % (data_home / 'cortexkit/thalamus/store.db'), uri=True)
+    try:
+        return [digest(bytes(row[0])) for row in conn.execute(
+            'SELECT ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal', (lineage,))]
+    finally:
+        conn.close()
+
+
+def retained_count(old, new):
+    count = 0
+    for a, b in zip(old, new):
+        if a != b:
+            break
+        count += 1
+    return count
+
+
 def safe_headers(meta):
     # Preserve captured session, agent, instance, beta and SDK headers. Drop
     # transport headers regenerated by the client and replace credentials: this
@@ -387,17 +509,32 @@ def attachment_refusal(live, label):
 
 
 def normal_stop_refusal(live, label, status, replay_feature):
-    if replay_feature or 200 <= status < 300:
+    if replay_feature or 200 <= status < 300 or label == 'managed_summary_requires_compaction_hook':
         return None
     field = 'last_raw_only_fence_reason' if label == 'raw_only_fence' else 'last_unavailable_reason'
     return live.get('transform', {}).get(field) or label
+
+
+def refusal_label(response):
+    try:
+        message = json.loads(response).get('error', {}).get('message')
+    except (ValueError, AttributeError):
+        message = None
+    if message == ("This conversation's context is managed, so Claude Code's own summary was not sent; "
+                   "compaction needs the Thalamus compaction hook. (managed_summary_requires_compaction_hook)"):
+        return 'managed_summary_requires_compaction_hook'
+    if b'guidance unavailable for the advertised ctx_reduce surface' in response:
+        return 'guidance_unavailable'
+    return 'raw_only_fence' if b'raw_only_fence' in response else 'unavailable'
 
 
 def refusal_fingerprint(reason):
     # Only local field-name refusals are safe text. Provider messages may contain
     # source content or identifiers, so export a fingerprint for those instead.
     local = re.fullmatch(r'[a-z_]+: ([a-z_]+): \1', reason)
-    fixed = reason == 'compaction.step: invalid_params: context_window must be known and positive'
+    fixed = reason in ('compaction.step: invalid_params: context_window must be known and positive',
+                       'compaction.step: misconfigured: native block removal requires a complete covered message',
+                       'managed_summary_requires_compaction_hook')
     return {'reason': reason if local or fixed else 'provider_diagnostic_redacted',
              'reason_bytes': len(reason.encode()), 'reason_sha256': digest(reason.encode())}
 
@@ -428,7 +565,7 @@ def replay(args):
             (private / 'bin' / name).chmod(0o700)
         bundle_path = private / 'bundle.json'
         stage_bundle(args.bundle, bundle_path, args.repo)
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeUpstream)
+        server = ReplayServer(('127.0.0.1', 0), FakeUpstream)
         server.private, server.mode, server.records = private, 'baseline', []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         upstream = '127.0.0.1:%d' % server.server_port
@@ -476,7 +613,7 @@ def replay(args):
                                                  str(private / 'project')], timeout=90)
         describe = json.loads(describe_raw)
         advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
-        summary = {'format': 3, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
+        summary = {'format': 4, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
                    'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
                    'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
                                          'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
@@ -487,6 +624,8 @@ def replay(args):
         stopped_at_refusal = False
         rewritten_before = status['transform'].get('rewritten', 0)
         initial_sizes = store_sizes(private / 'data')
+        initial_tables = store_tables(private / 'data')
+        initial_files = store_files(private / 'data')
         all_latencies = []
         validated_paths = []
         for sid, requests in corpus:
@@ -495,7 +634,8 @@ def replay(args):
                       'refusals': [], 'signed_blocks': {'thinking': 0, 'redacted_thinking': 0},
                       'signed_mismatches': [], 'input_signed_blocks': {'thinking': 0, 'redacted_thinking': 0},
                       'reduce_schemas': {}, 'markers_max': 0, 'prefix_pairs': 0,
-                      'prefix_missing': 0, 'prefix_changes': [], 'lineage_changes': [],
+                       'prefix_missing': 0, 'prefix_changes': [], 'lineage_changes': [],
+                       'expected_summary_refusals': 0, 'post_summary_transitions': [], 'managed_lineage_transitions': [],
                        'agent_requests': 0, 'agent_lineages': {}, 'side_candidates': [],
                        'turns': [], 'hook_cuts': [], 'managed_rewrites': 0, 'pass_through': 0,
                        'cache_prefix_samples': [], 'cache_prefix_shrinks': [],
@@ -506,16 +646,20 @@ def replay(args):
             corpus_hash = hashlib.sha256()
             previous_prefix = previous_view = previous_main = previous_lineage = None
             before_sizes = store_sizes(private / 'data')
+            before_tables = store_tables(private / 'data')
             latencies = []
             last_by_agent = {}
             previous_cache = {}
             previous_sources = {}
+            previous_managed = {}
+            pending_summary = {}
             known_messages = None
             for turn, (body_path, meta_path) in enumerate(requests, 1):
                 raw = body_path.read_bytes()
                 meta = json.loads(meta_path.read_bytes())
                 headers = safe_headers(meta)
                 source_root = parse_spans(raw)
+                assert isinstance(source_root.children, dict)
                 source_signed = signed_blocks(source_root)
                 for kind, blocks in source_signed.items():
                     report['input_signed_blocks'][kind] += len(blocks)
@@ -537,7 +681,9 @@ def replay(args):
                 _, _, baseline_ms = http_post(upstream, meta['path'], raw, headers)
                 server.mode = 'gateway'
                 count = len(server.records)
-                status_code, response, gateway_ms = http_post(bound, meta['path'], raw, headers)
+                decisions_before = len(decision_rows(private / 'state'))
+                loopback_trace = {}
+                status_code, response, gateway_ms = http_post(bound, meta['path'], raw, headers, loopback_trace)
                 added = gateway_ms - baseline_ms
                 latencies.append(added)
                 all_latencies.append(added)
@@ -556,6 +702,7 @@ def replay(args):
                 # the currently active fork rather than source count or row order.
                 lineage = None
                 view = None
+                current = None
                 if candidates:
                     lineage, current = candidates[-1]
                     view = current.get('lane', {}).get('applied')
@@ -579,14 +726,44 @@ def replay(args):
                                 'status': status_code, 'added_header_ms': round(added, 3),
                                'baseline_header_ms': round(baseline_ms, 3),
                                'lineage_sha256': lineage_hash, 'view_version': view_key[1],
-                                'view_sha256': (view or {}).get('sha256'), 'managed_rewrite': managed}
+                                 'view_sha256': (view or {}).get('sha256'), 'managed_rewrite': managed,
+                                 'applied_range_from': (view or {}).get('range_from'),
+                                 'applied_range_to': (view or {}).get('range_to'),
+                                 'applied_bytes': (view or {}).get('byte_length')}
+                new_decisions = decision_rows(private / 'state')[decisions_before:]
+                turn_report['plan_wall_ms'] = [row['wall_ms'] for row in new_decisions]
+                turn_report['gateway_header_ms'] = round(gateway_ms, 3)
+                provider = provider_context(private / 'data', lineage)
+                turn_report['provider_context'] = provider
+                turn_report['answered_step_status'] = provider_evidence(current)
+                old = previous_managed.get(agent)
+                transition = None
+                sources_ordered = source_prefix(private / 'data', lineage)
+                if old and old['lineage'] != lineage and lineage is not None:
+                    retained = retained_count(old['sources'], sources_ordered)
+                    transition = {'turn': turn, 'previous_turn': old['turn'],
+                                  'previous_lineage_sha256': digest(old['lineage'].encode())[:16],
+                                  'lineage_sha256': lineage_hash, 'retained_source_prefix': retained,
+                                  'kind': 'retained_prefix_switch' if retained else 'nothing_retained_fork',
+                                  'cause': 'post_native_summary_history' if agent in pending_summary else 'captured_history_divergence',
+                                  'status': status_code, 'managed_forward': managed,
+                                  'provider_session_changed': (old['provider'].get('session_sha256') != provider.get('session_sha256'))
+                                      if provider.get('session_sha256') else None,
+                                  'provider_status': provider}
+                    report['managed_lineage_transitions'].append(transition)
+                if agent in pending_summary and (managed or transition):
+                    report['post_summary_transitions'].append({
+                        'refusal_turn': pending_summary.pop(agent), 'next_lane_turn': turn,
+                        'transition': transition or {'kind': 'lineage_unchanged', 'provider_status': provider}})
                 label = None
                 if not 200 <= status_code < 300:
-                    label = 'managed_summary_requires_compaction_hook' if b'managed_summary_requires_compaction_hook' in response else (
-                        'guidance_unavailable' if b'guidance unavailable for the advertised ctx_reduce surface' in response else (
-                        'raw_only_fence' if b'raw_only_fence' in response else 'unavailable'))
+                    label = refusal_label(response)
                     report['refusals'].append({'turn': turn, 'status': status_code, 'code': safe_code(response),
-                                              'gateway_label': label})
+                                               'gateway_label': label})
+                    if label == 'managed_summary_requires_compaction_hook':
+                        report['expected_summary_refusals'] += 1
+                        report['refusals'][-1].update({'expected': True, **refusal_fingerprint(label)})
+                        pending_summary[agent] = turn
                     # Refusal bodies can include session/path details. Keep them only
                     # in the disposable 0700 directory; export HTTP status, safe_code()
                     # and the allowlisted gateway label, never raw exception bodies.
@@ -597,12 +774,17 @@ def replay(args):
                 records = server.records[count:]
                 assert len(records) <= 1, 'gateway retried or sent duplicate upstream bodies'
                 if records:
-                    forwarded_path, sent_headers = records[0]
+                    forwarded_path, sent_headers, upstream_trace = records[0]
+                    turn_report['loopback_timing_ms'] = {
+                        'client_start_to_upstream_received': round((upstream_trace['received'] - loopback_trace['started']) * 1000, 3),
+                        'upstream_body_read': round((upstream_trace['body_read'] - upstream_trace['received']) * 1000, 3),
+                        'upstream_body_read_to_headers_sent': round((upstream_trace['headers_sent'] - upstream_trace['body_read']) * 1000, 3)}
                     forwarded = forwarded_path.read_bytes()
                     turn_report['forwarded_bytes'] = len(forwarded)
                     turn_report['forwarded_sha256'] = digest(forwarded)
                     validated_paths.append(forwarded_path)
                     rendered = parse_spans(forwarded)
+                    assert isinstance(rendered.children, dict)
                     turn_report['forwarded_receipts'] = receipt_counts(rendered.value)
                     for kind, amount in turn_report['forwarded_receipts'].items():
                         report['forwarded_receipts'][kind] += amount
@@ -630,10 +812,12 @@ def replay(args):
                     report['markers_max'] = max(report['markers_max'], count_markers)
                     turn_report['markers'] = count_markers
                     if managed:
+                        previous_managed[agent] = {'turn': turn, 'lineage': lineage, 'sources': sources_ordered,
+                                                   'provider': provider}
                         ordered = cache_ordered_body(rendered)
                         previous = previous_cache.get(agent)
                         if previous:
-                            previous_turn, previous_body, previous_shared = previous
+                            previous_turn, previous_body, previous_shared = previous[:3]
                             shared = first_difference(previous_body, ordered)
                             sample = {'turn': turn, 'previous_turn': previous_turn,
                                       'shared_bytes': shared, 'previous_bytes': len(previous_body),
@@ -641,10 +825,18 @@ def replay(args):
                                       'shrinks': previous_shared is not None and shared < previous_shared}
                             report['cache_prefix_samples'].append(sample)
                             if sample['shrinks']:
-                                report['cache_prefix_shrinks'].append({**sample, 'reason': 'unexplained'})
+                                old_parts = previous[3]
+                                parts = rendered.children
+                                changed = [name for name in ('tools', 'system')
+                                           if old_parts.get(name) != (parts[name].raw() if name in parts else None)]
+                                cause = transition['cause'] if transition else (
+                                    'cacheable_' + '_and_'.join(changed) + '_bytes_changed' if changed else 'unexplained')
+                                report['cache_prefix_shrinks'].append({**sample, 'reason': cause})
                         else:
                             shared = None
-                        previous_cache[agent] = (turn, ordered, shared)
+                        previous_cache[agent] = (turn, ordered, shared, {
+                            name: rendered.children[name].raw() if name in rendered.children else None
+                            for name in ('tools', 'system')})
                     if not agent:
                         prefix = m0_prefix(rendered) if view else None
                         if prefix is None:
@@ -712,6 +904,9 @@ def replay(args):
             report['latency_p50_ms'], report['latency_p99_ms'] = percentile(latencies, .5), percentile(latencies, .99)
             after_sizes = store_sizes(private / 'data')
             report['store_growth_bytes'] = {k: after_sizes[k] - before_sizes[k] for k in after_sizes}
+            after_tables = store_tables(private / 'data')
+            report['store_table_growth'] = table_growth(before_tables, after_tables, len(report['turns']))
+            report['pending_summary_transitions'] = len(pending_summary)
             report['agent_lineages'] = {k: sorted(set(v), key=str) for k, v in report['agent_lineages'].items()}
             summary['sessions'].append(report)
             print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
@@ -730,7 +925,8 @@ def replay(args):
                                'stopped_at_refusal': stopped_at_refusal,
                                'served': sum(s['served'] for s in summary['sessions']),
                                'managed_rewrites': sum(s['managed_rewrites'] for s in summary['sessions']),
-                               'pass_through': sum(s['pass_through'] for s in summary['sessions']),
+                                'pass_through': sum(s['pass_through'] for s in summary['sessions']),
+                                'expected_summary_refusals': sum(s['expected_summary_refusals'] for s in summary['sessions']),
                                'cache_prefix_pairs': sum(len(s['cache_prefix_samples']) for s in summary['sessions']),
                                'cache_prefix_shrinks': sum(len(s['cache_prefix_shrinks']) for s in summary['sessions']),
                                'forwarded_receipts': {k: sum(s['forwarded_receipts'][k] for s in summary['sessions'])
@@ -753,6 +949,11 @@ def replay(args):
         summary['diagnostic_token_counts'] = dict(tokens)
         live = json.loads(subprocess.check_output([str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
         summary['gateway_status'] = {key: live[key] for key in ('transform', 'guidance_smoke', 'ctx_reduce', 'compaction_seen')}
+        for field in ('last_raw_only_fence_reason', 'last_unavailable_reason'):
+            reason = summary['gateway_status']['transform'].get(field)
+            if reason:
+                summary['gateway_status']['transform'][field] = refusal_fingerprint(reason)
+        summary['mid_latency'] = live.get('mid_latency')
         summary['guidance_probe'] = json.loads(subprocess.check_output(
             [str(args.control), 'guidance', str(connection), str(private / 'state'), selected[0]], timeout=90))
         decisions = collections.Counter()
@@ -762,8 +963,9 @@ def replay(args):
                 row = json.loads(line)
                 reason = row.get('reason') or ''
                 summary['decision_rows'].append({'fields': field_fingerprints(line.encode()),
-                                                 'outcome': row.get('outcome', 'unknown'),
-                                                 'exchange_id': row.get('exchange_id'),
+                                                  'outcome': row.get('outcome', 'unknown'),
+                                                  'exchange_id': row.get('exchange_id'),
+                                                  'wall_ms': row.get('wall_ms'),
                                                  **refusal_fingerprint(reason)})
                 if reason == 'setup: raw_view: raw_view':
                     decisions['raw_only_fence: setup: raw_view: raw_view'] += 1
@@ -786,6 +988,27 @@ def replay(args):
             conn = sqlite3.connect('file:%s?mode=ro' % path, uri=True)
             summary['store_table_counts'][str(path.relative_to(private / 'data'))] = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
             conn.close()
+        final_tables = store_tables(private / 'data')
+        final_files = store_files(private / 'data')
+        summary['store_tables'] = {'before': initial_tables, 'after': final_tables,
+                                  'growth': table_growth(initial_tables, final_tables, summary['overall']['requests'])}
+        summary['store_files'] = {'before': initial_files, 'after': final_files,
+                                 'growth': {module: {name: size - initial_files[module][name]
+                                                    for name, size in files.items()}
+                                            for module, files in final_files.items()}}
+        walls = [ms for session in summary['sessions'] for turn in session['turns'] if turn['managed_rewrite']
+                 for ms in turn['plan_wall_ms']]
+        summary['latency_breakdown'] = {
+            'combined_transform_plan': {'count': len(walls), 'p50_ms': percentile(walls, .5), 'p99_ms': percentile(walls, .99)},
+            'gateway_local_ms': None, 'mc_wait_ms': None,
+            'mc_calls': {kind: {phase: {'count': None, 'p50_ms': None, 'p99_ms': None}
+                               for phase in ('first_after_setup', 'steady_state')}
+                         for kind in ('compaction.setup', 'compaction.step', 'transform.hook')},
+            'missing_fields': ['decision.gateway_local_ms', 'decision.mc_wait_ms', 'rpc.method', 'rpc.elapsed_ms',
+                               'rpc.call_count', 'rpc.setup_generation', 'rpc.first_after_setup'],
+            'wall_ms_scope': 'combined_transform_and_plan_including_MC_wait_not_gateway_only',
+            'loopback_scope': 'HTTP_boundary_timestamps_not_MC_RPC_boundaries',
+            'dbstat_scope': 'allocated_pages_and_payload_per_SQLite_object_not_WAL_write_volume'}
         args.output.write_text(json.dumps(summary, indent=2) + '\n')
         print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
     finally:
