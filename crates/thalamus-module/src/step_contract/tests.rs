@@ -1,0 +1,897 @@
+//! The fake peer uses the published commons fixtures, never a production daemon.
+
+use super::*;
+use compaction::{
+    answer::StepAnswer,
+    fence::FenceState,
+    setup::SetupRequest,
+    status::StepStatus,
+    view::{FrozenView, RawPayload, ViewRef},
+};
+use std::{collections::VecDeque, sync::Mutex};
+use thalamus_core::mid::cc_step_state::{SourceMessage, ViewGeneration};
+use transform::{
+    claude_code::{ClaudeCodeCapabilities, ClaudeCodeLane, PRINCIPAL},
+    subscription::DeclareRequest,
+};
+
+fn vector(name: &str) -> Value {
+    serde_json::from_str(match name {
+        "transform" => include_str!("vectors/transform.json"),
+        "compaction" => include_str!("vectors/compaction.json"),
+        "hooks" => include_str!("vectors/hooks.json"),
+        "messages" => include_str!("vectors/messages.json"),
+        "bootstrap" => include_str!("vectors/bootstrap.json"),
+        _ => panic!("unknown fixture"),
+    })
+    .unwrap()
+}
+fn bundle() -> ClaudeCodeCapabilities {
+    serde_json::from_value(vector("transform")["bundle"].clone()).unwrap()
+}
+fn sources(status: &StepStatus) -> Vec<SourceMessage> {
+    status
+        .messages
+        .iter()
+        .map(|m| SourceMessage {
+            mid: m.mid.clone(),
+            ordinal: m.ordinal,
+            ingest: m.raw_message.as_ref().unwrap().as_bytes().to_vec(),
+            provenance: m.raw_message.as_ref().unwrap().as_bytes().to_vec(),
+        })
+        .collect()
+}
+fn status() -> StepStatus {
+    serde_json::from_value(vector("bootstrap")["final_status"].clone()).unwrap()
+}
+fn discovery(bundle: &ClaudeCodeCapabilities) -> Value {
+    let mut describe = vector("transform")["describe_base"].clone();
+    describe["majors"].as_array_mut().unwrap().push(serde_json::json!({"version":"compaction-provider/v1", "ops":["role.describe","compaction.setup","compaction.step"], "stability":"alpha"}));
+    describe["claude_code"] = serde_json::to_value(bundle).unwrap();
+    describe
+}
+fn declaration(bundle: &ClaudeCodeCapabilities) -> Value {
+    serde_json::json!({"claude_code":bundle,"subscriptions":[{"hook":"pre_user","ops":["prepend","append","replace"],"budget_ms":1500,"on_unavailable":"pass"},
+        {"hook":"post_assistant","ops":["prepend","append","replace"],"budget_ms":1500,"on_unavailable":"pass"}]})
+}
+
+type ScriptedReply = (&'static str, Result<Value, (&'static str, String)>);
+struct FakeMc {
+    replies: Mutex<VecDeque<ScriptedReply>>,
+    calls: Mutex<Vec<Value>>,
+    frozen: Mutex<Option<(FrozenView, String)>>,
+    wrong_digest: bool,
+}
+impl FakeMc {
+    fn new() -> Self {
+        Self {
+            replies: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(Vec::new()),
+            frozen: Mutex::new(None),
+            wrong_digest: false,
+        }
+    }
+    fn push(&self, method: &'static str, reply: Value) {
+        self.replies.lock().unwrap().push_back((method, Ok(reply)));
+    }
+}
+#[async_trait]
+impl StepTransport for FakeMc {
+    async fn call(
+        &self,
+        _target: RouteTarget,
+        _bind: BindIdentity,
+        body: Vec<u8>,
+        _options: CallOptions,
+    ) -> Result<Vec<u8>, CallError> {
+        assert!(body.len() < transform::claude_code::MAX_ENVELOPE_BYTES);
+        let op: Value = serde_json::from_slice(&body).unwrap();
+        self.calls.lock().unwrap().push(op.clone());
+        if op["method"] == "compaction.view.read"
+            && self
+                .replies
+                .lock()
+                .unwrap()
+                .front()
+                .map_or(true, |(method, _)| *method != "compaction.view.read")
+        {
+            let request = serde_json::from_value(op["params"].clone()).unwrap();
+            let held = self.frozen.lock().unwrap();
+            let (view, bytes) = held.as_ref().unwrap();
+            let mut selected = bundle();
+            selected.caps.view_page_bytes = 17;
+            let lane = ClaudeCodeLane::admit(PRINCIPAL, "fake-consumer", Some(selected)).unwrap();
+            let mut page = compaction::view::read_frozen_view(
+                &lane,
+                PRINCIPAL,
+                "fake-consumer",
+                view,
+                bytes,
+                &request,
+            )
+            .unwrap();
+            if self.wrong_digest {
+                if let compaction::view::ViewReadAnswer::Page { view, .. } = &mut page {
+                    view.sha256 = "0".repeat(64);
+                }
+            }
+            return Ok(serde_json::to_vec(&page).unwrap());
+        }
+        let (method, reply) = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected peer call");
+        assert_eq!(op["method"], method);
+        match reply {
+            Ok(reply) => Ok(serde_json::to_vec(&reply).unwrap()),
+            Err((code, message)) => Err(CallError::Module(subc_protocol::ErrorBody {
+                code: code.into(),
+                message,
+                detail: None,
+            })),
+        }
+    }
+}
+fn setup_answer() -> Value {
+    let mut comp = vector("compaction")["replacement"]["compaction"].clone();
+    comp["range"] = serde_json::json!({"from":0,"to":0});
+    comp["raw_view"]["view_id"] = "initial-view".into();
+    serde_json::json!({"answer":"ready","request_id":"setup","initial":comp,"stability":[{"index":0,"rank":2}]})
+}
+async fn ready(fake: Arc<FakeMc>) -> StepClient {
+    ready_with_bundle(fake, bundle()).await
+}
+async fn ready_with_bundle(fake: Arc<FakeMc>, bundle: ClaudeCodeCapabilities) -> StepClient {
+    fake.push("role.describe", discovery(&bundle));
+    fake.push("transform.declare", declaration(&bundle));
+    fake.push("compaction.setup", setup_answer());
+    let mut client = StepClient::new(
+        fake,
+        "reserved:magic-context".into(),
+        "/project".into(),
+        "s".into(),
+    );
+    let params =
+        serde_json::json!({"serializer_profile":"claude-code-anthropic","observation":"answer"})
+            .as_object()
+            .unwrap()
+            .clone();
+    client
+        .declare(
+            DeclareRequest::new(params).with_claude_code(bundle),
+            "s".into(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let plan = client.plan().unwrap();
+    let mut request = SetupRequest::new(
+        "s",
+        "claude-code",
+        "setup",
+        plan.composition.clone(),
+        "model",
+        42,
+    );
+    request.params = plan.params.clone();
+    request.claude_code = Some(plan.bundle.clone());
+    request.lineage_id = Some("l1".into());
+    request.newest = status().newest;
+    client
+        .setup(request, &sources(&status()), Duration::from_secs(2))
+        .await
+        .unwrap();
+    client
+}
+fn fence(status: &StepStatus) -> FenceState {
+    FenceState {
+        newest_request_id: status.request_id.clone(),
+        last_applied_version: status.last_applied.as_ref().map(|v| v.version),
+        newest_ordinal: status.newest.as_ref().map(|m| m.ordinal),
+        newest_deadline_ms: Some(status.now + 10000),
+    }
+}
+
+#[tokio::test]
+async fn declare_setup_and_raw_status_match_vectors() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let status = status();
+    fake.push(
+        "compaction.step",
+        serde_json::json!({"answer":"noop","request_id":status.request_id}),
+    );
+    let result = client
+        .step(
+            &status,
+            &fence(&status),
+            &sources(&status),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result.answer, StepAnswer::Noop { .. }));
+    assert!(result.view.is_none());
+    assert_eq!(result.cursor, Some(1));
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(
+        calls[1]["params"]["claude_code"],
+        vector("transform")["bundle"]
+    );
+    assert_eq!(
+        calls[2]["params"]["claude_code"],
+        calls[1]["params"]["claude_code"]
+    );
+    assert_eq!(calls[3]["params"], serde_json::to_value(status).unwrap());
+}
+
+fn request_body() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"model":"synthetic-model","max_tokens":12000,
+    "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"demo","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"result"}]}]})).unwrap()
+}
+fn make_status(
+    client: &StepClient,
+    measured_fill: Option<compaction::geometry::Fill>,
+) -> StepStatus {
+    let geometry = thalamus_core::transform::TransformGeometry {
+        usable_soft: 150000,
+        usable_hard: 200000,
+        derivation: "provider-observed".into(),
+    };
+    adapters::build_status(
+        &sources(&status()),
+        "l1",
+        client.plan().unwrap(),
+        adapters::StatusInput {
+            request_id: "r1",
+            step_id: "step1",
+            request_body: &request_body(),
+            geometry: &geometry,
+            context_window: Some(200000),
+            estimate: compaction::status::Estimate::new(100000),
+            measured_fill,
+            after_ordinal: None,
+            now: 42,
+        },
+    )
+    .unwrap()
+}
+#[tokio::test]
+async fn unmeasured_fill_is_omitted() {
+    let client = ready(Arc::new(FakeMc::new())).await;
+    let built = make_status(&client, None);
+    assert!(built.fill.is_none());
+    assert!(serde_json::to_value(&built).unwrap().get("fill").is_none());
+}
+#[tokio::test]
+async fn measured_fill_and_request_reserve_are_attributed() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let measured = compaction::geometry::Fill {
+        input_tokens: 123456,
+        basis: "measured".into(),
+        observed_request_id: Some("provider-r0".into()),
+    };
+    let built = make_status(&client, Some(measured.clone()));
+    let geometry = built.geometry.as_ref().unwrap();
+    assert_eq!(
+        (
+            geometry.usable_soft,
+            geometry.usable_hard,
+            geometry.absolute_wall
+        ),
+        (150000, 188000, 200000)
+    );
+    assert_eq!(built.output_reserve, Some(12000));
+    assert_eq!(built.mid_turn, Some(true));
+    assert_eq!(built.step_kind, "tool_step");
+    assert_eq!(built.fill, Some(measured));
+    fake.push(
+        "compaction.step",
+        serde_json::json!({"answer":"noop","request_id":"r1"}),
+    );
+    client
+        .step(
+            &built,
+            &fence(&built),
+            &sources(&status()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let sent = fake.calls.lock().unwrap().last().unwrap()["params"].clone();
+    assert_eq!(sent["geometry"]["usable_hard"], 188000);
+    assert_eq!(
+        sent["messages"][1]["raw_message"],
+        status().messages[1].raw_message.as_ref().unwrap().as_str()
+    );
+}
+#[tokio::test]
+async fn raw_hooks_are_fenced_and_preserved() {
+    let fake = Arc::new(FakeMc::new());
+    let client = ready(fake.clone()).await;
+    for (ordinal, case) in vector("hooks")["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let mut hook: transform::hook::HookCall =
+            serde_json::from_value(case["request"].clone()).unwrap();
+        hook.params = client.plan().unwrap().params.clone();
+        hook.lineage_id = Some("l1".into());
+        hook.subject_mid = Some(format!("mid-{ordinal}"));
+        hook.subject_ordinal = Some(ordinal as u64);
+        let fence = StepFence {
+            request_id: format!("hook-{ordinal}"),
+            source_mid: hook.subject_mid.clone().unwrap(),
+            input_digest: compaction::view::sha256(hook.raw_message.as_ref().unwrap().as_bytes()),
+            declaration_generation: bundle().provider_generation,
+            view: ViewGeneration {
+                compaction_id: "c1".into(),
+                version: 1,
+            },
+            parts: vec!["text-0".into()],
+        };
+        fake.push("transform.hook", serde_json::json!({"answer":"pass"}));
+        let result = client
+            .hook(&hook, &fence, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(result.fence, fence);
+        assert!(matches!(result.answer, transform::answer::HookAnswer::Pass));
+        assert_eq!(result.wire, br#"{"answer":"pass"}"#);
+        assert_eq!(
+            fake.calls.lock().unwrap().last().unwrap()["params"]["raw_message"],
+            case["request"]["raw_message"]
+        );
+        let mut wrong = fence.clone();
+        wrong.source_mid = "wrong-mid".into();
+        assert!(client
+            .hook(&hook, &wrong, Duration::from_secs(2))
+            .await
+            .is_err());
+    }
+}
+fn replacement_status() -> StepStatus {
+    let mut s = status();
+    s.request_id = "r1".into();
+    s.messages[0].mid = "m0".into();
+    s
+}
+#[tokio::test]
+async fn inline_replacement_is_exact_and_noop_does_not_create_a_view() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = replacement_status();
+    fake.push(
+        "compaction.step",
+        vector("compaction")["replacement"].clone(),
+    );
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.view.unwrap().bytes,
+        "[{\"role\":\"user\",\"content\":\"head\"}]"
+    );
+    fake.push("compaction.step", vector("compaction")["noop"].clone());
+    let mut s = s;
+    s.request_id = "r2".into();
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(result.view.is_none());
+}
+fn reference_reply(fake: &FakeMc) -> Value {
+    let mut reply = vector("compaction")["replacement"].clone();
+    let frozen: FrozenView =
+        serde_json::from_value(reply["compaction"]["raw_view"].clone()).unwrap();
+    let RawPayload::Inline { bytes } = &frozen.payload else {
+        panic!("inline fixture")
+    };
+    *fake.frozen.lock().unwrap() = Some((frozen.clone(), bytes.clone()));
+    reply["compaction"]["raw_view"]["payload"] =
+        serde_json::to_value(RawPayload::Reference { view: frozen.view }).unwrap();
+    reply
+}
+#[tokio::test]
+async fn paged_replacement_echoes_digest_and_joins_raw_bytes() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = replacement_status();
+    fake.push("compaction.step", reference_reply(&fake));
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.view.unwrap().bytes,
+        "[{\"role\":\"user\",\"content\":\"head\"}]"
+    );
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.view.read")
+            .count(),
+        2
+    );
+}
+#[tokio::test]
+async fn wrong_page_digest_is_refused() {
+    let mut fake = FakeMc::new();
+    fake.wrong_digest = true;
+    let fake = Arc::new(fake);
+    let mut client = ready(fake.clone()).await;
+    let s = replacement_status();
+    fake.push("compaction.step", reference_reply(&fake));
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await;
+    assert!(matches!(result, Err(Failure::Refused { code, .. }) if code == "digest_mismatch"));
+}
+#[tokio::test]
+async fn stale_request_version_generation_and_endpoint_are_refused() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    for (field, value, expected) in [
+        ("request", "old", "superseded_request"),
+        ("generation", "wrong", "raw_view"),
+        ("endpoint", "unknown-mid", "endpoint"),
+    ] {
+        let s = replacement_status();
+        let mut reply = vector("compaction")["replacement"].clone();
+        match field {
+            "request" => reply["request_id"] = value.into(),
+            "generation" => reply["compaction"]["raw_view"]["provider_generation"] = value.into(),
+            _ => {
+                reply["compaction"]["raw_view"]["endpoint"]["message_id"] = value.into();
+                reply["coverage"]["end_mid"] = value.into();
+                reply["coverage"]["endpoint"]["message_id"] = value.into();
+            }
+        }
+        fake.push("compaction.step", reply);
+        assert!(
+            matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await, Err(Failure::Refused { code, .. }) if code == expected)
+        );
+    }
+    let mut s = replacement_status();
+    s.last_applied = Some(compaction::status::AppliedRef {
+        compaction_id: "c1".into(),
+        version: 1,
+    });
+    fake.push(
+        "compaction.step",
+        vector("compaction")["replacement"].clone(),
+    );
+    assert!(
+        matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await, Err(Failure::Refused { code, .. }) if code == "stale_version")
+    );
+}
+
+fn publication() -> thalamus_core::mid::cc_step_state::Publication {
+    use thalamus_core::mid::cc_step_state::{DispatchState, Publication, PublicationIntent};
+    Publication {
+        intent: PublicationIntent {
+            request_id: "provider-r0".into(),
+            input_digest: "input".into(),
+            view: ViewGeneration {
+                compaction_id: "c1".into(),
+                version: 1,
+            },
+            source_mids: vec![],
+            final_messages_digest: "messages".into(),
+            envelope: b"[{\"role\":\"user\",\"content\":\"head\"}]".to_vec(),
+        },
+        envelope_digest: "ledger-framed-digest".into(),
+        answer_digests: vec![],
+        dispatch: DispatchState::Dispatched,
+    }
+}
+fn ack(status: u16) -> Option<adapters::Channel2Ack> {
+    adapters::Channel2Ack::after_headers(
+        "notice-1",
+        &bundle().provider_generation,
+        "l1",
+        "dispatch-1",
+        compaction::notice::PublishedView {
+            view_id: "view1".into(),
+            version: 1,
+        },
+        &publication(),
+        status,
+    )
+}
+#[test]
+fn channel2_5xx_never_acknowledges() {
+    assert!(ack(500).is_none());
+    assert!(ack(529).is_none());
+}
+#[test]
+fn channel2_2xx_receipt_hashes_final_wire_and_replays() {
+    let delivered = ack(200).unwrap();
+    let expected = vector("compaction")["status"]["channel2_receipt"].clone();
+    assert_eq!(serde_json::to_value(&delivered.receipt).unwrap(), expected);
+    assert_eq!(ack(204).unwrap(), delivered);
+    let mut s = status();
+    delivered.apply(&mut s);
+    assert_eq!(s.channel2_delivered_id.as_deref(), Some("notice-1"));
+    assert_eq!(s.channel2_receipt, Some(delivered.receipt));
+}
+#[test]
+fn channel2_4xx_and_missing_headers_leave_notice_pending() {
+    assert!(ack(400).is_none());
+    assert!(ack(0).is_none());
+}
+#[tokio::test]
+async fn bootstrap_receipt_matches_framed_original_digest_and_replay() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = status();
+    fake.push("compaction.step", vector("bootstrap")["answer"].clone());
+    client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    let receipt = client.bootstrap.as_ref().unwrap().clone();
+    assert_eq!(
+        receipt.source_sha256,
+        "eebbdc4cce4dd27c27653a2e95b5f461ab0decdd956aeacf99b8f09a94466cf5"
+    );
+    let mut retry = s;
+    retry.request_id = "retry".into();
+    let mut answer = vector("bootstrap")["answer"].clone();
+    answer["request_id"] = "retry".into();
+    fake.push("compaction.step", answer);
+    client
+        .step(
+            &retry,
+            &fence(&retry),
+            &sources(&retry),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.bootstrap, Some(receipt));
+}
+#[tokio::test]
+async fn bootstrap_conflicting_digest_bundle_or_incomplete_source_is_refused() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    for field in ["source_sha256", "frozen_bundle", "source_frontier"] {
+        let s = status();
+        let mut answer = vector("bootstrap")["answer"].clone();
+        match field {
+            "source_sha256" => answer["bootstrap_complete"][field] = "0".repeat(64).into(),
+            "frozen_bundle" => {
+                answer["bootstrap_complete"][field]["cache_policy_revision"] = "other".into()
+            }
+            _ => answer["bootstrap_complete"][field]["mid"] = "not-original".into(),
+        }
+        fake.push("compaction.step", answer);
+        assert!(client
+            .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+            .await
+            .is_err());
+        assert!(client.bootstrap.is_none());
+    }
+    let mut s = status();
+    s.more = true;
+    fake.push("compaction.step", vector("bootstrap")["answer"].clone());
+    assert!(client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .is_err());
+}
+#[tokio::test]
+async fn ingress_paging_has_fresh_fences_and_final_wait_is_unavailable() {
+    let fake = Arc::new(FakeMc::new());
+    let mut selected = bundle();
+    selected.caps.ingress_envelope_bytes = 2000;
+    selected.caps.single_message_bytes = 1800;
+    let mut client = ready_with_bundle(fake.clone(), selected).await;
+    let mut s = status();
+    for message in &mut s.messages {
+        message.message["content"] = "x".repeat(600).into();
+        message.raw_message = Some(serde_json::to_string(&message.message).unwrap());
+    }
+    let page = client.status_page(s.clone()).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.more);
+    fake.push("compaction.step", serde_json::json!({"answer":"wait","request_id":page.request_id,"reason":"More originals","bound_ms":1}));
+    let first = client
+        .step(&page, &fence(&page), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(first.cursor, Some(0));
+    let mut rest = s.clone();
+    rest.request_id = "page-2".into();
+    rest.messages.remove(0);
+    rest.after_ordinal = first.cursor;
+    let rest = client.status_page(rest).unwrap();
+    assert!(!rest.more);
+    assert_ne!(page.request_id, rest.request_id);
+    fake.push("compaction.step", serde_json::json!({"answer":"wait","request_id":rest.request_id,"reason":"Invalid final wait","bound_ms":1}));
+    assert!(
+        matches!(client.step(&rest, &fence(&rest), &sources(&s), Duration::from_secs(2)).await, Err(Failure::Refused {code,..}) if code == "final_page_wait")
+    );
+}
+#[tokio::test]
+async fn oversized_single_message_is_never_sent_or_truncated() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    client
+        .plan
+        .as_mut()
+        .unwrap()
+        .bundle
+        .caps
+        .single_message_bytes = 20;
+    let before = fake.calls.lock().unwrap().len();
+    assert!(
+        matches!(client.status_page(status()), Err(Failure::Terminal {code,..}) if code == "provider_message_too_large")
+    );
+    assert_eq!(fake.calls.lock().unwrap().len(), before);
+}
+#[tokio::test]
+async fn protected_and_store_lifecycle_refusals_keep_exact_classification() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = status();
+    fake.push("compaction.step", serde_json::json!({"answer":"refuse","request_id":s.request_id,"code":"window_too_small","provider_code":"protected_tool_results_over_limit","reason":"Protected results cannot fit."}));
+    let error = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.http_status(), 400);
+    assert_eq!(
+        error,
+        Failure::Terminal {
+            code: "protected_tool_results_over_limit".into(),
+            message: "Protected results cannot fit.".into()
+        }
+    );
+    for code in [
+        "store_unavailable",
+        "store_opening",
+        "store_lease_wait",
+        "store_open_failed",
+    ] {
+        fake.replies
+            .lock()
+            .unwrap()
+            .push_back(("compaction.step", Err((code, "Store unavailable".into()))));
+        assert!(
+            matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await, Err(Failure::Unavailable {code:actual,..}) if actual == code)
+        );
+    }
+}
+#[tokio::test]
+async fn unknown_error_is_retryable_but_never_forwarded() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = status();
+    fake.replies.lock().unwrap().push_back((
+        "compaction.step",
+        Err((
+            "future_refusal",
+            format!(
+                "{{\"answer\":\"noop\",\"request_id\":\"{}\"}}",
+                s.request_id
+            ),
+        )),
+    ));
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await;
+    assert!(
+        matches!(result, Err(Failure::Refused {code, retryable:true,..}) if code == "future_refusal")
+    );
+    assert!(matches!(
+        peer_failure("store_future", None, "reason"),
+        Failure::Refused {
+            retryable: true,
+            ..
+        }
+    ));
+}
+#[tokio::test]
+async fn each_role_and_view_read_refusal_is_preserved() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = status();
+    for (code, retryable) in [
+        ("window_too_small", false),
+        ("misconfigured", false),
+        ("history_unreadable", true),
+        ("provider_busy", true),
+        ("unknown", true),
+    ] {
+        fake.push("compaction.step",serde_json::json!({"answer":"refuse","request_id":s.request_id,"code":code,"reason":"No safe view"}));
+        assert!(
+            matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await, Err(Failure::Refused {code:actual,retryable:actual_retry,..}) if actual == code && actual_retry == retryable)
+        );
+    }
+    let view: ViewRef = serde_json::from_value(
+        vector("compaction")["replacement"]["compaction"]["raw_view"].clone(),
+    )
+    .unwrap();
+    for refusal in vector("compaction")["view_refusals"].as_array().unwrap() {
+        let mut reply = refusal.clone();
+        reply["request_id"] =
+            format!("view-{}-1-0", *client.request_sequence.lock().unwrap()).into();
+        fake.push("compaction.view.read", reply);
+        let failure = client
+            .read_view(&view, Instant::now() + Duration::from_secs(2))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure, Failure::local(refusal["code"].as_str().unwrap()));
+    }
+    assert_eq!(view.byte_length, 34);
+}
+#[test]
+fn capability_missing_pin_or_drift_fails_attach_by_name() {
+    let b = bundle();
+    let d = discovery(&b);
+    let transform = serde_json::from_value(d.clone()).unwrap();
+    let comp = serde_json::from_value(d).unwrap();
+    assert_eq!(
+        crate::attach_check::freeze_step_bundle(&transform, &comp, &b).unwrap(),
+        b
+    );
+    let mut missing = b.clone();
+    missing.epochs.remove("tagger");
+    assert!(crate::attach_check::freeze_step_bundle(&transform, &comp, &missing).is_err());
+    let mut drift = b;
+    drift.cache_policy_revision = "another-policy".into();
+    assert!(crate::attach_check::freeze_step_bundle(&transform, &comp, &drift).is_err());
+}
+
+#[tokio::test]
+async fn ledger_sources_feed_codec_sidecars_without_reserializing() {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use thalamus_core::mid::cc_step_state::{Scope, StepLedger};
+    let path = std::env::temp_dir().join(format!(
+        "thalamus-step-client-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let descriptor = StorageDescriptor {
+        module_id: "thalamus".into(),
+        storage_namespace: "thalamus".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.join("store.db").to_string_lossy().into_owned(),
+        },
+    };
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    let scope = Scope {
+        project: "/project".into(),
+        conversation_key: "s".into(),
+        epoch: 0,
+    };
+    let actor = ledger.actor(&scope).await.unwrap();
+    for case in vector("messages")["messages"].as_array().unwrap() {
+        let message: compaction::status::StatusMessage =
+            serde_json::from_value(case["message"].clone()).unwrap();
+        let source = SourceMessage {
+            ordinal: message.ordinal,
+            mid: message.mid,
+            ingest: message.raw_message.clone().unwrap().into_bytes(),
+            provenance: message.raw_message.unwrap().into_bytes(),
+        };
+        actor.admit(source).unwrap();
+    }
+    let client = ready(Arc::new(FakeMc::new())).await;
+    let geometry = thalamus_core::transform::TransformGeometry {
+        usable_soft: 150000,
+        usable_hard: 200000,
+        derivation: "provider-observed".into(),
+    };
+    let built = adapters::status_from_ledger(
+        &actor,
+        client.plan().unwrap(),
+        adapters::StatusInput {
+            request_id: "r1",
+            step_id: "step1",
+            request_body: &request_body(),
+            geometry: &geometry,
+            context_window: Some(200000),
+            estimate: compaction::status::Estimate::new(1),
+            measured_fill: None,
+            after_ordinal: None,
+            now: 42,
+        },
+    )
+    .unwrap();
+    for (message, case) in built
+        .messages
+        .iter()
+        .zip(vector("messages")["messages"].as_array().unwrap())
+    {
+        assert_eq!(
+            message.raw_message.as_ref().unwrap(),
+            case["message"]["raw_message"].as_str().unwrap()
+        );
+    }
+    assert_eq!(built.messages.len(), 3);
+    drop(actor);
+    drop(ledger);
+    std::fs::remove_dir_all(path).unwrap();
+}
+#[tokio::test]
+async fn geometry_vectors_and_expired_fence_refuse_before_publication() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    for case in vector("compaction")["geometry_refusals"]
+        .as_array()
+        .unwrap()
+    {
+        let mut s = status();
+        s.context_window = Some(200000);
+        s.geometry = serde_json::from_value(case["geometry"].clone()).unwrap();
+        assert!(
+            matches!(client.step(&s,&fence(&s),&sources(&s),Duration::from_secs(2)).await,Err(Failure::Refused {code,..}) if code == "geometry")
+        );
+    }
+    let s = status();
+    let mut expired = fence(&s);
+    expired.newest_deadline_ms = Some(42);
+    fake.push(
+        "compaction.step",
+        serde_json::json!({"answer":"noop","request_id":s.request_id}),
+    );
+    assert!(
+        matches!(client.step(&s,&expired,&sources(&s),Duration::from_secs(2)).await,Err(Failure::Refused {code,..}) if code == "late")
+    );
+}
+
+#[tokio::test]
+async fn changed_ingress_sidecar_or_frontier_is_refused_without_a_send() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let original = status();
+    let held = sources(&original);
+    let mut s = original.clone();
+    s.messages[0].raw_message = Some("{\"role\":\"user\",\"content\":\"edited\"}".into());
+    assert!(
+        matches!(client.step(&s,&fence(&s),&held,Duration::from_secs(2)).await,Err(Failure::Refused {code,..}) if code == "source_fence")
+    );
+    let mut s = original;
+    s.newest.as_mut().unwrap().mid = "wrong".into();
+    assert!(
+        matches!(client.step(&s,&fence(&s),&held,Duration::from_secs(2)).await,Err(Failure::Refused {code,..}) if code == "source_fence")
+    );
+    assert_eq!(fake.calls.lock().unwrap().len(), 3);
+}
+#[test]
+fn channel2_prepared_publication_is_not_delivery() {
+    let mut p = publication();
+    p.dispatch = thalamus_core::mid::cc_step_state::DispatchState::Prepared;
+    assert!(adapters::Channel2Ack::after_headers(
+        "notice-1",
+        &bundle().provider_generation,
+        "l1",
+        "dispatch-1",
+        compaction::notice::PublishedView {
+            view_id: "view1".into(),
+            version: 1
+        },
+        &p,
+        200
+    )
+    .is_none());
+}

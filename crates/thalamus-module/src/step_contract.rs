@@ -1,0 +1,618 @@
+//! Claude Code role requests over the gateway's existing daemon connection.
+//! This client checks response correlation, raw view digests and capability pins;
+//! it does not publish provider requests or persist state. Its caller must use
+//! cc_step_state::LineageActor to record requests and answers before dispatch.
+#![allow(dead_code)] // Gateway dispatch does not call this test-only client yet.
+
+use async_trait::async_trait;
+use cortexkit_role_compaction_provider as compaction;
+use cortexkit_role_step_transform_provider as transform;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subc_client_rs::{CallError, CallOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+use thalamus_core::mid::cc_step_state::StepFence;
+
+pub mod adapters;
+mod errors;
+#[cfg(test)]
+mod tests;
+mod views;
+pub use errors::{peer_failure, Failure};
+
+#[async_trait]
+pub trait StepTransport: Send + Sync {
+    async fn call(
+        &self,
+        target: RouteTarget,
+        bind: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, CallError>;
+}
+
+#[async_trait]
+impl StepTransport for SubcConsumer {
+    async fn call(
+        &self,
+        target: RouteTarget,
+        bind: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, CallError> {
+        SubcConsumer::call(self, target, bind, body, options).await
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrozenPlan {
+    pub session: String,
+    pub preset: Option<String>,
+    pub params: Map<String, Value>,
+    pub composition: Map<String, Value>,
+    pub bundle: transform::claude_code::ClaudeCodeCapabilities,
+    pub declaration: transform::subscription::Declaration,
+}
+
+pub struct HookResult {
+    pub fence: StepFence,
+    pub answer: transform::answer::HookAnswer,
+    pub wire: Vec<u8>,
+}
+
+pub struct VerifiedView {
+    pub frozen: compaction::view::FrozenView,
+    pub bytes: String,
+}
+
+pub struct StepResult {
+    pub wire: Vec<u8>,
+    pub answer: compaction::answer::StepAnswer,
+    pub view: Option<VerifiedView>,
+    pub cursor: Option<u64>,
+}
+
+pub struct SetupResult {
+    pub wire: Vec<u8>,
+    pub answer: compaction::setup::SetupAnswer,
+    pub view: VerifiedView,
+}
+
+pub struct StepClient {
+    transport: Arc<dyn StepTransport>,
+    target: RouteTarget,
+    bind: BindIdentity,
+    session: String,
+    lineage: Option<String>,
+    plan: Option<FrozenPlan>,
+    setup: Option<SetupResult>,
+    request_sequence: Mutex<u64>,
+    bootstrap: Option<compaction::bootstrap::BootstrapReceipt>,
+}
+
+impl StepClient {
+    /// Reuse the gateway's existing SubcConsumer connection: the daemon attests
+    /// its reserved:thalamus identity and binds admission to that connection.
+    /// Bundle/body fields are compatibility data, not authentication.
+    pub fn new(
+        transport: Arc<dyn StepTransport>,
+        module_id: String,
+        project_root: String,
+        session: String,
+    ) -> Self {
+        Self {
+            transport,
+            target: RouteTarget::ToolProvider { module_id },
+            bind: BindIdentity::new(project_root, "claude-code", session.clone()),
+            session,
+            lineage: None,
+            plan: None,
+            setup: None,
+            request_sequence: Mutex::new(0),
+            bootstrap: None,
+        }
+    }
+
+    pub fn plan(&self) -> Result<&FrozenPlan, Failure> {
+        self.plan
+            .as_ref()
+            .ok_or_else(|| Failure::local("undeclared_lane"))
+    }
+
+    async fn rpc<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &T,
+        cap: usize,
+        deadline: Instant,
+    ) -> Result<(R, Vec<u8>), Failure> {
+        let body = serde_json::to_vec(&transform::OpRequest::new(method, params))
+            .map_err(|_| Failure::local("encode"))?;
+        if body.len() >= cap.min(transform::claude_code::MAX_ENVELOPE_BYTES) {
+            return Err(peer_failure(
+                "provider_message_too_large",
+                None,
+                "Encoded role request exceeds the negotiated envelope cap",
+            ));
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| Failure::local("late"))?;
+        let options = CallOptions {
+            timeout: remaining,
+            ..CallOptions::default()
+        };
+        let wire = match tokio::time::timeout(
+            remaining,
+            self.transport
+                .call(self.target.clone(), self.bind.clone(), body, options),
+        )
+        .await
+        {
+            Ok(Ok(wire)) => wire,
+            Ok(Err(CallError::Module(error))) => {
+                errors::module_result(&error.code, &error.message)?
+            }
+            Ok(Err(error)) => {
+                return Err(Failure::Unavailable {
+                    code: "transport".into(),
+                    message: error.to_string(),
+                })
+            }
+            Err(_) => return Err(Failure::local("late")),
+        };
+        if Instant::now() >= deadline {
+            return Err(Failure::local("late"));
+        }
+        if wire.len() >= transform::claude_code::MAX_ENVELOPE_BYTES {
+            return Err(Failure::local("envelope_too_large"));
+        }
+        let reply = serde_json::from_slice(&wire).map_err(|_| Failure::local("invalid_reply"))?;
+        Ok((reply, wire))
+    }
+
+    pub async fn declare(
+        &mut self,
+        mut request: transform::subscription::DeclareRequest,
+        session: String,
+        budget: Duration,
+    ) -> Result<&FrozenPlan, Failure> {
+        if self.plan.is_some() {
+            return Err(Failure::local("already_declared"));
+        }
+        if session != self.session {
+            return Err(Failure::local("session"));
+        }
+        let deadline = Instant::now() + budget;
+        let expected = request
+            .claude_code
+            .as_ref()
+            .ok_or_else(|| Failure::local("claude_code"))?;
+        let (discovery, _): (Value, _) = self
+            .rpc(
+                "role.describe",
+                &serde_json::json!({}),
+                transform::claude_code::MAX_ENVELOPE_BYTES,
+                deadline,
+            )
+            .await?;
+        let step = serde_json::from_value(discovery.clone())
+            .map_err(|_| Failure::local("role.describe"))?;
+        let comp =
+            serde_json::from_value(discovery).map_err(|_| Failure::local("role.describe"))?;
+        let bundle = crate::attach_check::freeze_step_bundle(&step, &comp, expected)
+            .map_err(|_| Failure::local("claude_code"))?;
+        if request
+            .params
+            .get("serializer_profile")
+            .and_then(Value::as_str)
+            != Some(bundle.profile.as_str())
+            || request.params.get("observation").and_then(Value::as_str) != Some("answer")
+        {
+            return Err(Failure::local("params"));
+        }
+        request.claude_code = Some(bundle.clone());
+        let (declaration, _): (transform::subscription::Declaration, _) = self
+            .rpc(
+                "transform.declare",
+                &request,
+                transform::claude_code::MAX_ENVELOPE_BYTES,
+                deadline,
+            )
+            .await?;
+        if declaration.claude_code.as_ref() != Some(&bundle) || !declaration.check().is_empty() {
+            return Err(Failure::local("claude_code"));
+        }
+        self.plan = Some(FrozenPlan {
+            session,
+            preset: request.preset,
+            params: request.params,
+            composition: request.composition.unwrap_or_default(),
+            bundle,
+            declaration,
+        });
+        self.plan()
+    }
+
+    pub async fn setup(
+        &mut self,
+        request: compaction::setup::SetupRequest,
+        sources: &[thalamus_core::mid::cc_step_state::SourceMessage],
+        budget: Duration,
+    ) -> Result<&SetupResult, Failure> {
+        if self.setup.is_some() {
+            return Err(Failure::local("setup_already_recorded"));
+        }
+        let plan = self.plan()?;
+        if request.session != plan.session
+            || request.harness != "claude-code"
+            || request.claude_code.as_ref() != Some(&plan.bundle)
+            || request.preset != plan.preset
+            || request.params != plan.params
+            || request.composition != plan.composition
+        {
+            return Err(Failure::local("setup_plan_drift"));
+        }
+        let deadline = Instant::now() + budget;
+        let (answer, wire): (compaction::setup::SetupAnswer, _) = self
+            .rpc(
+                "compaction.setup",
+                &request,
+                plan.bundle.caps.ingress_envelope_bytes,
+                deadline,
+            )
+            .await?;
+        if answer.request_id() != request.request_id {
+            return Err(Failure::local("superseded_request"));
+        }
+        let initial = match &answer {
+            compaction::setup::SetupAnswer::Ready { initial, .. } => initial,
+            compaction::setup::SetupAnswer::Refuse {
+                code,
+                reason,
+                provider_code,
+                ..
+            } => {
+                return Err(peer_failure(
+                    code.as_str(),
+                    provider_code.as_deref(),
+                    reason,
+                ))
+            }
+        };
+        initial
+            .check()
+            .map_err(|_| Failure::local("range_inverted"))?;
+        let end = request
+            .newest
+            .as_ref()
+            .map_or(Some(0), |m| m.ordinal.checked_add(1))
+            .ok_or_else(|| Failure::local("range_beyond_newest"))?;
+        if initial.range.to > end {
+            return Err(Failure::local("range_beyond_newest"));
+        }
+        let view = self
+            .verify_view(
+                initial,
+                None,
+                request
+                    .lineage_id
+                    .as_deref()
+                    .ok_or_else(|| Failure::local("lineage_id"))?,
+                sources,
+                deadline,
+            )
+            .await?;
+        self.lineage = request.lineage_id.clone();
+        self.setup = Some(SetupResult { answer, view, wire });
+        Ok(self.setup.as_ref().unwrap())
+    }
+
+    pub async fn hook(
+        &self,
+        request: &transform::hook::HookCall,
+        fence: &StepFence,
+        budget: Duration,
+    ) -> Result<HookResult, Failure> {
+        let plan = self.plan()?;
+        if request.session != plan.session
+            || request.harness != "claude-code"
+            || request.preset != plan.preset
+            || request.params != plan.params
+            || request.subject_mid.as_deref() != Some(fence.source_mid.as_str())
+            || request.lineage_id != self.lineage
+            || self.setup.is_none()
+            || fence.declaration_generation != plan.bundle.provider_generation
+        {
+            return Err(Failure::local("hook_fence"));
+        }
+        request
+            .check_host_fields()
+            .map_err(|_| Failure::local("hook_fence"))?;
+        let raw = request
+            .raw_message
+            .as_deref()
+            .ok_or_else(|| Failure::local("raw_message"))?;
+        let decoded_raw = serde_json::value::RawValue::from_string(raw.to_string())
+            .map_err(|_| Failure::local("raw_message"))?;
+        let native = crate::cc_step_codec::IngestMessage::from_raw(&decoded_raw)
+            .map_err(|_| Failure::local("raw_message"))?;
+        if native.raw().get() != raw {
+            return Err(Failure::local("raw_message"));
+        }
+        if compaction::view::sha256(raw.as_bytes()) != fence.input_digest
+            || serde_json::from_str::<Value>(raw).ok().as_ref() != request.message.as_ref()
+        {
+            return Err(Failure::local("hook_fence"));
+        }
+        let declared = plan
+            .declaration
+            .subscriptions
+            .iter()
+            .find(|s| s.hook == request.subject.hook() && s.phase == request.subject.phase())
+            .ok_or_else(|| Failure::local("not_subscribed"))?;
+        let lane = transform::claude_code::ClaudeCodeLane::admit(
+            transform::claude_code::PRINCIPAL,
+            "consumer",
+            Some(plan.bundle.clone()),
+        )
+        .map_err(|_| Failure::local("claude_code"))?;
+        request
+            .validate_claude_code(&lane, transform::claude_code::PRINCIPAL, "consumer")
+            .map_err(|_| {
+                peer_failure(
+                    "provider_message_too_large",
+                    None,
+                    "Hook exceeds native lane caps",
+                )
+            })?;
+        let (answer, wire) = self
+            .rpc(
+                "transform.hook",
+                request,
+                plan.bundle.caps.hook_envelope_bytes,
+                Instant::now() + budget.min(Duration::from_millis(declared.budget_ms)),
+            )
+            .await?;
+        transform::answer::check_answer(&request.subject, &declared.ops, None, &answer)
+            .map_err(|_| Failure::local("disallowed_hook_answer"))?;
+        Ok(HookResult {
+            fence: fence.clone(),
+            answer,
+            wire,
+        })
+    }
+}
+
+impl StepClient {
+    /// Split status messages by the negotiated encoded-envelope byte cap. The
+    /// caller must persist a fresh request ID and deadline for each page so late
+    /// replies cannot publish a view. An entry that cannot fit fails the call;
+    /// no entry is truncated or sent alone over the cap.
+    pub fn status_page(
+        &self,
+        mut status: compaction::status::StepStatus,
+    ) -> Result<compaction::status::StepStatus, Failure> {
+        let bundle = &self.plan()?.bundle;
+        let messages = std::mem::take(&mut status.messages);
+        status.more = !messages.is_empty();
+        for (index, message) in messages.iter().enumerate() {
+            if compaction::status::message_bytes(message) > bundle.caps.single_message_bytes {
+                return Err(peer_failure(
+                    "provider_message_too_large",
+                    None,
+                    "Native status message exceeds the negotiated cap",
+                ));
+            }
+            status.messages.push(message.clone());
+            status.more = index + 1 < messages.len();
+            let envelope =
+                serde_json::to_vec(&compaction::OpRequest::new("compaction.step", &status))
+                    .map_err(|_| Failure::local("encode"))?;
+            if envelope.len()
+                >= bundle
+                    .caps
+                    .ingress_envelope_bytes
+                    .min(transform::claude_code::MAX_ENVELOPE_BYTES)
+            {
+                status.messages.pop();
+                status.more = true;
+                if status.messages.is_empty() {
+                    return Err(peer_failure(
+                        "provider_message_too_large",
+                        None,
+                        "Native status message cannot fit its encoded envelope",
+                    ));
+                }
+                return Ok(status);
+            }
+        }
+        status.more = false;
+        Ok(status)
+    }
+
+    pub async fn step(
+        &mut self,
+        status: &compaction::status::StepStatus,
+        fence: &compaction::fence::FenceState,
+        sources: &[thalamus_core::mid::cc_step_state::SourceMessage],
+        budget: Duration,
+    ) -> Result<StepResult, Failure> {
+        let plan = self.plan()?;
+        if status.session != plan.session
+            || status.harness != "claude-code"
+            || status.request_id != fence.newest_request_id
+            || status.newest.as_ref().map(|m| m.ordinal) != fence.newest_ordinal
+            || status.last_applied.as_ref().map(|v| v.version) != fence.last_applied_version
+            || self.setup.is_none()
+            || self.lineage.as_deref() != Some(status.lineage_id.as_str())
+            || fence.newest_ordinal == Some(u64::MAX)
+        {
+            return Err(Failure::local("request_fence"));
+        }
+        let frontier = sources.last().map(|source| compaction::status::MessageRef {
+            ordinal: source.ordinal,
+            mid: source.mid.clone(),
+        });
+        if status.newest != frontier {
+            return Err(Failure::local("source_fence"));
+        }
+        for message in &status.messages {
+            let source = sources
+                .iter()
+                .find(|source| source.mid == message.mid && source.ordinal == message.ordinal)
+                .ok_or_else(|| Failure::local("source_fence"))?;
+            if adapters::status_message(source)? != *message {
+                return Err(Failure::local("source_fence"));
+            }
+        }
+        let lane = transform::claude_code::ClaudeCodeLane::admit(
+            transform::claude_code::PRINCIPAL,
+            "consumer",
+            Some(plan.bundle.clone()),
+        )
+        .map_err(|_| Failure::local("claude_code"))?;
+        status
+            .validate_claude_code(&lane, transform::claude_code::PRINCIPAL, "consumer")
+            .map_err(|error| Failure::local(error.field))?;
+        let deadline = Instant::now() + budget;
+        let started = Instant::now();
+        let (answer, wire): (compaction::answer::StepAnswer, _) = self
+            .rpc(
+                "compaction.step",
+                status,
+                plan.bundle.caps.ingress_envelope_bytes,
+                deadline,
+            )
+            .await?;
+        let arrived = status
+            .now
+            .saturating_add(started.elapsed().as_millis() as u64);
+        let disposition = compaction::fence::dispose(fence, &answer, arrived);
+        if disposition != compaction::fence::Disposition::Act {
+            return Err(Failure::local(disposition.name()));
+        }
+        answer
+            .validate_claude_code(&lane, transform::claude_code::PRINCIPAL, "consumer")
+            .map_err(|e| Failure::local(e.field))?;
+        let (view, completion) = match &answer {
+            compaction::answer::StepAnswer::Refuse {
+                code,
+                reason,
+                provider_code,
+                ..
+            } => {
+                return Err(peer_failure(
+                    code.as_str(),
+                    provider_code.as_deref(),
+                    reason,
+                ))
+            }
+            compaction::answer::StepAnswer::Wait { .. } if !status.more => {
+                return Err(Failure::local("final_page_wait"))
+            }
+            compaction::answer::StepAnswer::Wait { .. } => (None, None),
+            compaction::answer::StepAnswer::Noop {
+                bootstrap_complete,
+                channel2_directive,
+                ..
+            } => {
+                if status.more && (bootstrap_complete.is_some() || channel2_directive.is_some()) {
+                    return Err(Failure::local("incomplete_ingress"));
+                }
+                (None, bootstrap_complete.as_deref())
+            }
+            compaction::answer::StepAnswer::CompactionMessage {
+                compaction,
+                coverage,
+                bootstrap_complete,
+                ..
+            } => {
+                if status.more {
+                    return Err(Failure::local("incomplete_ingress"));
+                }
+                (
+                    Some(
+                        self.verify_view(
+                            compaction,
+                            coverage.as_ref(),
+                            &status.lineage_id,
+                            sources,
+                            deadline,
+                        )
+                        .await?,
+                    ),
+                    bootstrap_complete.as_deref(),
+                )
+            }
+        };
+        if let Some(receipt) = completion {
+            self.validate_bootstrap(receipt, &status.lineage_id, sources)?;
+            if self
+                .bootstrap
+                .as_ref()
+                .is_some_and(|previous| previous != receipt)
+            {
+                return Err(Failure::local("bootstrap_complete"));
+            }
+            self.bootstrap = Some(receipt.clone());
+        }
+        Ok(StepResult {
+            wire,
+            answer,
+            view,
+            cursor: status
+                .messages
+                .last()
+                .map(|m| m.ordinal)
+                .or(status.after_ordinal),
+        })
+    }
+
+    fn validate_bootstrap(
+        &self,
+        receipt: &compaction::bootstrap::BootstrapReceipt,
+        lineage: &str,
+        sources: &[thalamus_core::mid::cc_step_state::SourceMessage],
+    ) -> Result<(), Failure> {
+        receipt
+            .validate(&self.plan()?.bundle)
+            .map_err(|e| Failure::local(e.field))?;
+        let initial = &self
+            .setup
+            .as_ref()
+            .ok_or_else(|| Failure::local("bootstrap_complete"))?
+            .view
+            .frozen
+            .view;
+        let messages = sources
+            .iter()
+            .map(adapters::status_message)
+            .collect::<Result<Vec<_>, _>>()?;
+        let frontier = messages.last().map(|m| compaction::status::MessageRef {
+            ordinal: m.ordinal,
+            mid: m.mid.clone(),
+        });
+        if sources
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.ordinal != i as u64)
+            || receipt.lineage_id != lineage
+            || receipt.source_frontier != frontier
+            || receipt.message_count != messages.len() as u64
+            || receipt.source_sha256
+                != compaction::bootstrap::source_sha256(&messages)
+                    .map_err(|_| Failure::local("bootstrap_complete"))?
+            || receipt.initial_view.view_id != initial.view_id
+            || receipt.initial_view.version != initial.version
+        {
+            return Err(Failure::local("bootstrap_complete"));
+        }
+        Ok(())
+    }
+}

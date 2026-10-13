@@ -33,6 +33,9 @@ pub mod deferred_command;
 pub mod descent_edge;
 pub mod failure;
 pub mod guidance;
+// Integration replaces this test-only declaration with the runtime registration.
+#[cfg(test)]
+mod hook_cut;
 pub mod identity;
 pub mod ingress;
 pub mod instance_map;

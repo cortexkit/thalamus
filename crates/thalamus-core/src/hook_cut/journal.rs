@@ -1,0 +1,139 @@
+use rusqlite::OptionalExtension;
+
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutRecord {
+    pub request_id: String,
+    pub snapshot_digest: String,
+    pub reply: ReplacementReply,
+    pub wire: String,
+    pub head: String,
+    pub head_ref: ViewRef,
+    pub range: contract::Range,
+    pub compaction_id: String,
+    pub kept: Vec<SourceMessage>,
+    pub applied: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledView {
+    pub view: ViewRef,
+    /// Exact bytes frozen by MC before issue. Send these unchanged, since the host
+    /// only installs a plain-text prefix and cannot reproduce this range view.
+    pub view_bytes: String,
+    pub range: contract::Range,
+    pub compaction_id: String,
+    pub kept: Vec<SourceMessage>,
+}
+
+pub struct CutJournal {
+    store: Arc<SqliteStore>,
+}
+
+impl CutJournal {
+    pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, String> {
+        let outcome = store
+            .migrate(NAMESPACE, MIGRATIONS)
+            .map_err(|e| e.to_string())?;
+        if outcome.store_ahead() {
+            return Err("hook cut schema ahead of binary".into());
+        }
+        Ok(Self { store })
+    }
+
+    pub fn load(&self, actor: &LineageActor<'_>) -> Result<Option<CutRecord>, String> {
+        self.store
+            .with_conn_fenced(|conn| {
+                let json: Option<String> = conn
+                    .query_row(
+                        "SELECT record_json FROM cc_hook_cut_step WHERE lineage_id=?1",
+                        [actor.lineage_id()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                json.map(|j| serde_json::from_str(&j).map_err(json_error))
+                    .transpose()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn issue(&self, actor: &LineageActor<'_>, record: CutRecord) -> Result<(), String> {
+        self.save(actor, &record)
+    }
+
+    fn save(&self, actor: &LineageActor<'_>, record: &CutRecord) -> Result<(), String> {
+        self.store
+            .with_conn_fenced(|conn| {
+                let json = serde_json::to_string(record).map_err(json_error)?;
+                conn.execute(
+                    "INSERT INTO cc_hook_cut_step (lineage_id, record_json) VALUES (?1, ?2)
+                ON CONFLICT(lineage_id) DO UPDATE SET record_json=excluded.record_json",
+                    rusqlite::params![actor.lineage_id(), json],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Run under the same actor before admitting new source messages, so the synthetic
+    /// head is never mistaken for original ingest. Receiving a hook reply does not
+    /// set `applied`: `observed` must contain the reply's messages followed by the
+    /// exact `kept` source bytes. Messages appended afterward are outside that proof.
+    pub fn recover(
+        &self,
+        actor: &LineageActor<'_>,
+        observed: &[Vec<u8>],
+    ) -> Result<Option<InstalledView>, String> {
+        let Some(mut record) = self.load(actor)? else {
+            return Ok(None);
+        };
+        let prefix_len = record.reply.messages.len();
+        let expected_len = prefix_len + record.kept.len();
+        if observed.len() < expected_len {
+            return Ok(None);
+        }
+        let host_prefix = format!(
+            "[{}]",
+            observed[..prefix_len]
+                .iter()
+                .map(|bytes| {
+                    std::str::from_utf8(bytes)
+                        .map(str::to_string)
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",")
+        );
+        if host_text(&host_prefix).ok().as_ref() != Some(&record.reply.messages)
+            || !record
+                .kept
+                .iter()
+                .zip(&observed[prefix_len..expected_len])
+                .all(|(m, bytes)| &m.ingest == bytes)
+        {
+            return Ok(None);
+        }
+        contract::check_bytes(&record.reply.view, record.wire.as_bytes())?;
+        contract::check_bytes(&record.head_ref, record.head.as_bytes())?;
+        let sources = actor.sources().map_err(|e| e.to_string())?;
+        if !record.kept.iter().all(|m| sources.contains(m)) {
+            return Err("retained source ledger mismatch".into());
+        }
+        if !record.applied {
+            record.applied = true;
+            self.save(actor, &record)?;
+        }
+        Ok(Some(InstalledView {
+            view: record.reply.view,
+            view_bytes: record.wire,
+            range: record.range,
+            compaction_id: record.compaction_id,
+            kept: record.kept,
+        }))
+    }
+}
+
+fn json_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+}

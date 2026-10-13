@@ -64,12 +64,18 @@ use thalamus_core::{
 };
 
 mod attach_check;
+// Gateway dispatch integration replaces this test-only client registration.
+#[cfg(test)]
+mod step_contract;
 // Step gateway integration replaces this test-only declaration with runtime module registration.
 #[cfg(test)]
 mod cc_step_codec;
 mod ck_map;
 mod command_client;
 mod guidance_client;
+// Integration replaces this test-only declaration with the runtime registration.
+#[cfg(test)]
+mod hook_cut_client;
 mod reduce_client;
 mod subc_transform;
 use attach_check::AttachCheck;

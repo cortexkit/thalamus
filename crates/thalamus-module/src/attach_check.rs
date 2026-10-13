@@ -124,6 +124,53 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
     }
 }
 
+/// Check both advertised role descriptions against the expected Claude Code
+/// capabilities. Every selected epoch, generation and policy must agree;
+/// changing any selected value requires declaring a new attachment.
+#[allow(dead_code)] // Runtime dispatch does not select the native lane yet.
+pub fn freeze_step_bundle(
+    transform: &cortexkit_role_step_transform_provider::describe::RoleDescribe,
+    compaction: &cortexkit_role_compaction_provider::describe::RoleDescribe,
+    expected: &cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities,
+) -> Result<cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities, String> {
+    cortexkit_role_step_transform_provider::describe::check_describe(
+        &serde_json::to_value(transform).map_err(|e| e.to_string())?,
+    )
+    .map_err(|errors| {
+        errors
+            .iter()
+            .map(|e| e.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    })?;
+    cortexkit_role_compaction_provider::describe::check_describe(
+        &serde_json::to_value(compaction).map_err(|e| e.to_string())?,
+    )
+    .map_err(|errors| {
+        errors
+            .iter()
+            .map(|e| e.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    })?;
+    expected
+        .validate()
+        .map_err(|error| error.field.to_string())?;
+    for role in ["step-transform-provider", "compaction-provider"] {
+        if expected.wire_majors.get(role).map(String::as_str) != Some("v1")
+            || expected.package_versions.get(role).map(String::as_str) != Some("0.2.0")
+        {
+            return Err(format!("claude_code: unsupported {role} wire/package pin"));
+        }
+    }
+    if transform.claude_code.as_ref() != Some(expected)
+        || compaction.claude_code.as_ref() != Some(expected)
+    {
+        return Err("claude_code: missing or unsupported frozen bundle pin".into());
+    }
+    Ok(expected.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

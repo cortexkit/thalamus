@@ -109,3 +109,140 @@ target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["cc_step_codec::tests::fifth_marker_is_never_rendered"]
 expect_message = "a fifth provider marker escaped"
+
+# Each control below injects one bug and runs all step_contract::tests.
+# Only its expect_red test should fail; every sibling test must still pass.
+
+[[control]]
+id = "cc-step-channel2-requires-2xx-headers"
+guards = "A provider 5xx response leaves Channel-2 pending instead of acknowledging delivery."
+file = "crates/thalamus-module/src/step_contract/adapters.rs"
+old = 'if !(200..300).contains(&status) {'
+new = '''// NON-VACUITY BREAK: treat server failures as successful notice dispatch.
+        if !(200..300).contains(&status) && !(500..600).contains(&status) {'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["step_contract::tests::channel2_5xx_never_acknowledges"]
+only = false
+timeout_s = 180
+build_timeout_s = 600
+
+[control.select]
+filter = "step_contract::tests"
+
+[[control]]
+id = "cc-step-unmeasured-fill-is-absent"
+guards = "An unmeasured request omits fill rather than fabricating measured zero input."
+file = "crates/thalamus-module/src/step_contract/adapters.rs"
+old = 'status.fill = input.measured_fill;'
+new = '''// NON-VACUITY BREAK: fabricate a measured zero without a response.
+    status.fill = input.measured_fill.or(Some(Fill { input_tokens: 0, basis: "measured".into(), observed_request_id: None }));'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["step_contract::tests::unmeasured_fill_is_omitted"]
+only = false
+timeout_s = 180
+build_timeout_s = 600
+
+[control.select]
+filter = "step_contract::tests"
+
+[[control]]
+id = "cc-step-view-page-must-echo-digest"
+guards = "Every replacement page echoes the frozen digest, even when its raw bytes would pass the final hash."
+file = "crates/thalamus-module/src/step_contract/views.rs"
+old = 'if echoed != *view {'
+new = '''// NON-VACUITY BREAK: accept a page whose whole-view digest echo differs.
+                    if echoed.view_id != view.view_id || echoed.version != view.version || echoed.byte_length != view.byte_length {'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["step_contract::tests::wrong_page_digest_is_refused"]
+only = false
+timeout_s = 180
+build_timeout_s = 600
+
+[control.select]
+filter = "step_contract::tests"
+
+[[control]]
+id = "cc-step-unknown-error-cannot-forward"
+guards = "An unknown ERROR remains retryable refusal, never a successful raw diagnostic reply."
+file = "crates/thalamus-module/src/step_contract/errors.rs"
+old = '''        _ => Err(Failure::Refused {
+            code: code.into(),
+            message: message.into(),
+            retryable: true,
+        }),'''
+new = '''// NON-VACUITY BREAK: forward an unknown ERROR diagnostic as a successful reply.
+        _ => Ok(message.as_bytes().to_vec()),'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["step_contract::tests::unknown_error_is_retryable_but_never_forwarded"]
+only = false
+timeout_s = 180
+build_timeout_s = 600
+
+[control.select]
+filter = "step_contract::tests"
+
+# Native hook-cut controls run the complete hook suite so a targeted red result
+# must retain its unrelated green cases. The mod proof uses the real Claude host.
+
+[[control]]
+id = "cc-hook-cut-never-snaps-partial-endpoint"
+guards = "An exact partial-message endpoint declines instead of snapping to a whole-message edge."
+file = "crates/thalamus-core/src/hook_cut.rs"
+old = 'return Err("partial message endpoint".into());'
+new = 'if endpoint.part_index >= natives[end].parts as u64 { return Err("partial message endpoint".into()); } // NON-VACUITY BREAK: snap known partial parts to the containing message end.'
+test_file = "crates/thalamus-core/src/hook_cut_step_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["hook_cut::tests::partial_endpoint_declines_without_snapping"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "hook_cut::tests"
+
+[[control]]
+id = "cc-hook-cut-checks-frozen-view-digest"
+guards = "Frozen replacement byte length and SHA-256 are checked before durable issue."
+file = "crates/thalamus-core/src/hook_cut/contract.rs"
+old = 'if view.byte_length != bytes.len() as u64 || view.sha256 != digest(bytes) {'
+new = 'if false { // NON-VACUITY BREAK: ignore frozen byte digest and length.'
+test_file = "crates/thalamus-core/src/hook_cut_step_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["hook_cut::tests::digest_is_checked_before_issue"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "hook_cut::tests"
+
+[[control]]
+id = "cc-hook-cut-errors-never-run-host-summary"
+guards = "An endpoint error returns skip rather than falling through to core compaction."
+file = "claude-plugin/thalamus/hooks/compaction-cut.ts"
+old = "return { skip: 'Thalamus compaction hook failed; compaction declined and history kept' }"
+new = 'return undefined // NON-VACUITY BREAK: let core summarization run after an endpoint error.'
+test_file = "claude-plugin/thalamus/tests/compaction-cut.test.ts"
+runner = "command"
+command = ["python3", "claude-plugin/thalamus/tests/run-mutation.py", "{test}"]
+test_count_pattern = "Ran {count} tests"
+expect_red = ["endpoint_errors_fail_closed_before_core_compaction"]
+expect_message = "CORE SUMMARY"
+platforms = ["macos"]
+timeout_s = 120

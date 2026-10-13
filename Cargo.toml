@@ -77,6 +77,11 @@ subc-transport = "0.10.0"
 subc-client-rs = "0.26.1"
 subc-os = "0.1.5"
 
+# Pin the two Claude Code role contracts together so attachment, status and
+# replacement receipts cannot use incompatible published schemas.
+cortexkit-role-step-transform-provider = "=0.2.0"
+cortexkit-role-compaction-provider = "=0.2.0"
+
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
 # types shared with magic-context's transform; broca-provider carries the feature-free
 # decoder and deterministic full-array encoder used by U0. The exact revision includes
