@@ -15,9 +15,9 @@
           "status": 503,
           "code": "overloaded_error",
           "gateway_label": "raw_only_fence",
-          "reason": "compaction.step: invalid_params: context_window must be known and positive",
-          "reason_bytes": 74,
-          "reason_sha256": "a5326647dad509048747fb4f6e3a14973bb988c4ca731f5d441359b038ec0259"
+          "reason": "compaction.step: misconfigured: native replacement has no covered original endpoint",
+          "reason_bytes": 83,
+          "reason_sha256": "926fec36245b1c4dc7514e760c3f81bca75945c6907efb5e7fbd22cd8bd676a7"
         }
       ],
       "signed_blocks": {
@@ -68,8 +68,8 @@
           "input_bytes": 313,
           "input_sha256": "5ea7fabf4ddedf7d522d0804e9f96eaa318ce2ce92c66642eea9ad0bd7197111",
           "status": 200,
-          "added_header_ms": 13.308,
-          "baseline_header_ms": 0.826,
+          "added_header_ms": 3.877,
+          "baseline_header_ms": 0.895,
           "lineage_sha256": null,
           "view_version": null,
           "view_sha256": null,
@@ -99,8 +99,8 @@
           "input_bytes": 4336,
           "input_sha256": "1d9c4410a0a79b05b38be924fc8ba4581e977eb0f4a985707b6af186549da103",
           "status": 200,
-          "added_header_ms": 1.138,
-          "baseline_header_ms": 0.601,
+          "added_header_ms": 1.444,
+          "baseline_header_ms": 0.779,
           "lineage_sha256": null,
           "view_version": null,
           "view_sha256": null,
@@ -130,8 +130,8 @@
           "input_bytes": 264378,
           "input_sha256": "fd12597dadf32e032295e9cb9a56ce68eb3944d5d5e402cf2386eeefe6a683bd",
           "status": 503,
-          "added_header_ms": 73.522,
-          "baseline_header_ms": 0.666,
+          "added_header_ms": 74.806,
+          "baseline_header_ms": 0.751,
           "lineage_sha256": "9a604f3a183fc1a5",
           "view_version": 1,
           "view_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
@@ -162,15 +162,15 @@
         }
       },
       "planned_requests": 783,
-      "latency_p50_ms": 13.308333999999977,
-      "latency_p99_ms": 73.52241699999996,
+      "latency_p50_ms": 3.8769999999999083,
+      "latency_p99_ms": 74.80612499999984,
       "store_growth_bytes": {
         "thalamus": 115360,
-        "magic-context": 214351
+        "magic-context": 366791
       }
     }
   ],
-  "bundle_sha256": "b9efba31d7d85de5603a1c091ade71dd14412f77e268ca81e290fb43e717aa24",
+  "bundle_sha256": "d8aecf4919a91b4c9290689cbb401a3e5a9874246ee072f0016638d7f8bfff7d",
   "bundle_bytes": 1027,
   "store_fixture": {
     "bytes": 1384448,
@@ -179,7 +179,7 @@
   },
   "advertised_bundle": {
     "bytes": 1027,
-    "sha256": "b9efba31d7d85de5603a1c091ade71dd14412f77e268ca81e290fb43e717aa24",
+    "sha256": "d8aecf4919a91b4c9290689cbb401a3e5a9874246ee072f0016638d7f8bfff7d",
     "matches_config_bytes": true
   },
   "mc_description": {
@@ -218,14 +218,14 @@
       "principal": "reserved:thalamus",
       "profile": "claude-code-anthropic",
       "profile_generation": "codec-sha256:48aa3d433449a187a86dd4c9ce4bdbaa8fa4450bc532d132b7d444a71ad61346",
-      "provider_generation": "key-sha256:d47f402ba247985bc49721648e67f0777263c6de4f8f592d0542df09b54e042d",
+      "provider_generation": "key-sha256:2f95653feed35d4a4745b396ba784fb5688fe5794bfb97b795533994180b2b81",
       "raw_view_read": true,
       "wire_majors": {
         "compaction-provider": "v1",
         "step-transform-provider": "v1"
       }
     },
-    "implementation_version": "ck-mc 0.1.0 (7b93e7c4c18981ebd88a4e63f302bb05260abe80) [claude-code-candidate-advertised]",
+    "implementation_version": "ck-mc 0.1.0 (a754ad2e9357f7e64eceffc05107225710caa563) [claude-code-candidate-advertised]",
     "majors": [
       {
         "ops": [
@@ -270,9 +270,9 @@
     "session_sha256": "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
     "turn": 3,
     "status": 503,
-    "reason": "compaction.step: invalid_params: context_window must be known and positive",
-    "reason_bytes": 74,
-    "reason_sha256": "a5326647dad509048747fb4f6e3a14973bb988c4ca731f5d441359b038ec0259"
+    "reason": "compaction.step: misconfigured: native replacement has no covered original endpoint",
+    "reason_bytes": 83,
+    "reason_sha256": "926fec36245b1c4dc7514e760c3f81bca75945c6907efb5e7fbd22cd8bd676a7"
   },
   "overall": {
     "requests": 3,
@@ -310,11 +310,11 @@
         "mismatches": 0
       }
     },
-    "latency_p50_ms": 13.308333999999977,
-    "latency_p99_ms": 73.52241699999996,
+    "latency_p50_ms": 3.8769999999999083,
+    "latency_p99_ms": 74.80612499999984,
     "store_growth_bytes": {
       "thalamus": 115360,
-      "magic-context": 214351
+      "magic-context": 366791
     }
   },
   "diagnostic_token_counts": {
@@ -333,7 +333,7 @@
       "binding_controls_failed": 0,
       "binding_controls_preserved": 0,
       "binding_controls_set": 0,
-      "last_raw_only_fence_reason": "compaction.step: invalid_params: context_window must be known and positive",
+      "last_raw_only_fence_reason": "compaction.step: misconfigured: native replacement has no covered original endpoint",
       "last_raw_retry_status": null,
       "last_slow_pass": null,
       "last_unavailable_reason": null,
@@ -351,7 +351,7 @@
     "guidance_smoke": {
       "detail": null,
       "enabled": true,
-      "observed_at_ms": 1791923914314,
+      "observed_at_ms": 1791927585830,
       "retries": 0
     },
     "ctx_reduce": {
@@ -385,7 +385,7 @@
       "fields": {
         "ts_ms": {
           "bytes": 13,
-          "sha256": "1088a1900913a96b75f4cca024e349ef884b0b0d249197de8e884ef5eccf1147"
+          "sha256": "1cf1e678f07a148e03c4642d4d42362b33c65cbbc87bd118198f7f6579063713"
         },
         "exchange_id": {
           "bytes": 1,
@@ -428,12 +428,12 @@
           "sha256": "e4313d1ffd09e1f800309f9ad53239bcd9d9efe7cfdfdc944b321590b548f99b"
         },
         "reason": {
-          "bytes": 76,
-          "sha256": "ff50cc7fa71381ebbddbb03ddb4249d31f75189261125b173d11d200d57a3e21"
+          "bytes": 85,
+          "sha256": "6c67f7a820b1c3bb9368d830c1fdb3c9138bb58bb85786515cfa6cef01161c8a"
         },
         "wall_ms": {
           "bytes": 2,
-          "sha256": "49d180ecf56132819571bf39d9b7b342522a2ac6d23c1418d3338251bfe469c8"
+          "sha256": "ff5a1ae012afa5d4c889c50ad427aaf545d31a4fac04ffc1c4d03d403ba4250a"
         },
         "consecutive_degrades": {
           "bytes": 1,
@@ -446,9 +446,9 @@
       },
       "outcome": "raw_only_fence",
       "exchange_id": 2,
-      "reason": "compaction.step: invalid_params: context_window must be known and positive",
-      "reason_bytes": 74,
-      "reason_sha256": "a5326647dad509048747fb4f6e3a14973bb988c4ca731f5d441359b038ec0259"
+      "reason": "compaction.step: misconfigured: native replacement has no covered original endpoint",
+      "reason_bytes": 83,
+      "reason_sha256": "926fec36245b1c4dc7514e760c3f81bca75945c6907efb5e7fbd22cd8bd676a7"
     }
   ],
   "decision_labels": {
@@ -463,7 +463,7 @@
     "cortexkit/magic-context/context.db": 136,
     "cortexkit/magic-context/store.db": 51
   },
-  "run_label": "2026-10-13-normal-identity-setup-step-context-window-fence",
+  "run_label": "2026-10-13-normal-fixed-context-window-step-covered-endpoint-fence",
   "planned_sessions": [
     {
       "session_sha256": "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
@@ -515,15 +515,16 @@
     }
   ],
   "build_attestation": {
-    "gateway_base_sha": "d5564b362792dd266ec810741fc0026b28493476",
-    "gateway_sha256": "9b509173598db0fc6537e9898af62540430f8ee43ad7d44c22fe404bb86cc797",
+    "gateway_base_sha": "88e7eedf28d5085b4e69dc50c1014a65c6d46202",
+    "gateway_sha256": "980bdbe4bf5b19fea6dedd3b895f228f46a788853537f4d8f8e76d9d497c14d0",
     "gateway_features": [
       "default"
     ],
     "replay_harness_in_feature_tree": false,
     "gateway_source_modified": false,
-    "control_sha256": "24a47e275fc83696734d4fdf3d2cd969b69b1c0f5930873d5e7c21f161918f2e",
-    "mc_sha256": "7f8429e0ade115d7c44a53aa03ebd1c5ed3303f6898653211fb77043968ef1c5",
+    "harness_source_modified": false,
+    "control_sha256": "b696e39fb86d4c2a12568861aef6396cf7ff95a1cb03421f7dfddf5c0ae17654",
+    "mc_sha256": "8247ce424cc3c93efaf65d198a2b009ff2f17845e65651b9c65ca1bd8915784f",
     "daemon_sha256": "da393f2cb894bb5fd37c95657b5a83a797db6dd7a38ec4f8e4af3cd1f031ee71",
     "cargo_version": "1.99.0",
     "rustc_version": "1.99.0",
@@ -540,8 +541,7 @@
   },
   "evidence_scope": {
     "mc_rpc_bytes": "not_captured_strict_normal_build",
-    "mc_receipt_absence": "unit_test_not_live_rpc_capture",
-    "mc_receipt_absence_test": "cc_step_lane::tests::identity_sends_no_receipts_when_bundle_does_not_support_them",
+    "mc_receipt_absence": "not_measured_live_rpc",
     "identity_view_bytes": 2,
     "identity_view_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
     "unfrozen_insertion_refusals": 0,
@@ -554,7 +554,30 @@
       "tools",
       "system",
       "messages"
-    ]
+    ],
+    "concurrent_sessions": "not_executed_sequential_refusal"
+  },
+  "concurrent_pass": {
+    "execution": "not_executed_sequential_refusal",
+    "attempted_requests": 0,
+    "latency_p50_ms": null,
+    "latency_p99_ms": null,
+    "store_growth_bytes": null,
+    "per_route_lock_concurrency": "not_measured"
+  },
+  "decision_safe_values": {
+    "exchange_id": 2,
+    "agent_class": "parent",
+    "nmsgs": 2,
+    "role_system_count": 1,
+    "fill_total": null,
+    "fill_limit": null,
+    "fill_pct": null,
+    "outcome": "raw_only_fence",
+    "reason": "compaction.step: misconfigured: native replacement has no covered original endpoint",
+    "wall_ms": 70,
+    "consecutive_degrades": 1,
+    "dropped_rows": 0
   },
   "per_session_measurements": [
     {
@@ -584,11 +607,11 @@
       "source_mid_mismatches": 0,
       "hook_cuts": 0,
       "unfrozen_insertion_refusals": 0,
-      "latency_p50_ms": 13.308333999999977,
-      "latency_p99_ms": 73.52241699999996,
+      "latency_p50_ms": 3.8769999999999083,
+      "latency_p99_ms": 74.80612499999984,
       "store_growth_bytes": {
         "thalamus": 115360,
-        "magic-context": 214351
+        "magic-context": 366791
       }
     },
     {
@@ -809,6 +832,818 @@
       "store_growth_bytes": null
     }
   ],
+  "previous_context_window_stop": {
+    "format": 3,
+    "sessions": [
+      {
+        "session_sha256": "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
+        "requests": 3,
+        "input_bytes": 269027,
+        "max_input_bytes": 264378,
+        "max_messages": 2,
+        "corpus_sha256": "1bc71a15af30ea48f73f5239b686f363ca47669671c948a6ff3e8e2694aac545",
+        "served": 2,
+        "refusals": [
+          {
+            "turn": 3,
+            "status": 503,
+            "code": "overloaded_error",
+            "gateway_label": "raw_only_fence",
+            "reason": "compaction.step: invalid_params: context_window must be known and positive",
+            "reason_bytes": 74,
+            "reason_sha256": "a5326647dad509048747fb4f6e3a14973bb988c4ca731f5d441359b038ec0259"
+          }
+        ],
+        "signed_blocks": {
+          "thinking": 0,
+          "redacted_thinking": 0
+        },
+        "signed_mismatches": [],
+        "input_signed_blocks": {
+          "thinking": 0,
+          "redacted_thinking": 0
+        },
+        "reduce_schemas": {
+          "cb6454c49346c7f8d48d1d4eff9e69d6c03a37d82ccbefcae3caa91580467dfd": {
+            "bytes": 106,
+            "top_keys": [
+              "additionalProperties",
+              "properties",
+              "required",
+              "type"
+            ],
+            "drop_keys": [
+              "type"
+            ],
+            "count": 1
+          }
+        },
+        "markers_max": 0,
+        "prefix_pairs": 0,
+        "prefix_missing": 2,
+        "prefix_changes": [],
+        "lineage_changes": [
+          {
+            "turn": 3,
+            "lineage_sha256": "9a604f3a183fc1a5"
+          }
+        ],
+        "agent_requests": 0,
+        "agent_lineages": {},
+        "side_candidates": [
+          {
+            "turn": 2,
+            "lineage_sha256": null
+          }
+        ],
+        "turns": [
+          {
+            "turn": 1,
+            "input_bytes": 313,
+            "input_sha256": "5ea7fabf4ddedf7d522d0804e9f96eaa318ce2ce92c66642eea9ad0bd7197111",
+            "status": 200,
+            "added_header_ms": 13.308,
+            "baseline_header_ms": 0.826,
+            "lineage_sha256": null,
+            "view_version": null,
+            "view_sha256": null,
+            "managed_rewrite": false,
+            "forwarded_bytes": 313,
+            "forwarded_sha256": "5ea7fabf4ddedf7d522d0804e9f96eaa318ce2ce92c66642eea9ad0bd7197111",
+            "forwarded_receipts": {
+              "bootstrap": 0,
+              "channel2": 0
+            },
+            "signed_fidelity": {
+              "thinking": {
+                "forwarded": 0,
+                "matches": 0,
+                "mismatches": 0
+              },
+              "redacted_thinking": {
+                "forwarded": 0,
+                "matches": 0,
+                "mismatches": 0
+              }
+            },
+            "markers": 0
+          },
+          {
+            "turn": 2,
+            "input_bytes": 4336,
+            "input_sha256": "1d9c4410a0a79b05b38be924fc8ba4581e977eb0f4a985707b6af186549da103",
+            "status": 200,
+            "added_header_ms": 1.138,
+            "baseline_header_ms": 0.601,
+            "lineage_sha256": null,
+            "view_version": null,
+            "view_sha256": null,
+            "managed_rewrite": false,
+            "forwarded_bytes": 8494,
+            "forwarded_sha256": "90d00dedf1cf419537d13535c840f0b6fd96027fd9291bc0d84d81f0aa97ce7e",
+            "forwarded_receipts": {
+              "bootstrap": 0,
+              "channel2": 0
+            },
+            "signed_fidelity": {
+              "thinking": {
+                "forwarded": 0,
+                "matches": 0,
+                "mismatches": 0
+              },
+              "redacted_thinking": {
+                "forwarded": 0,
+                "matches": 0,
+                "mismatches": 0
+              }
+            },
+            "markers": 0
+          },
+          {
+            "turn": 3,
+            "input_bytes": 264378,
+            "input_sha256": "fd12597dadf32e032295e9cb9a56ce68eb3944d5d5e402cf2386eeefe6a683bd",
+            "status": 503,
+            "added_header_ms": 73.522,
+            "baseline_header_ms": 0.666,
+            "lineage_sha256": "9a604f3a183fc1a5",
+            "view_version": 1,
+            "view_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "managed_rewrite": false
+          }
+        ],
+        "hook_cuts": [],
+        "managed_rewrites": 0,
+        "pass_through": 2,
+        "cache_prefix_samples": [],
+        "cache_prefix_shrinks": [],
+        "forwarded_receipts": {
+          "bootstrap": 0,
+          "channel2": 0
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": [],
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "planned_requests": 783,
+        "latency_p50_ms": 13.308333999999977,
+        "latency_p99_ms": 73.52241699999996,
+        "store_growth_bytes": {
+          "thalamus": 115360,
+          "magic-context": 214351
+        }
+      }
+    ],
+    "bundle_sha256": "b9efba31d7d85de5603a1c091ade71dd14412f77e268ca81e290fb43e717aa24",
+    "bundle_bytes": 1027,
+    "store_fixture": {
+      "bytes": 1384448,
+      "sha256": "2cbc6dd0e9f93c440ced9e1025959bdc9794f6e993c27863b48846c1622eb7dc",
+      "sqlite_user_version": 0
+    },
+    "advertised_bundle": {
+      "bytes": 1027,
+      "sha256": "b9efba31d7d85de5603a1c091ade71dd14412f77e268ca81e290fb43e717aa24",
+      "matches_config_bytes": true
+    },
+    "mc_description": {
+      "capabilities": [],
+      "claude_code": {
+        "bootstrap_complete": false,
+        "cache_policy_revision": "1",
+        "canonical_reduce": false,
+        "capability": "claude-code-step/v1",
+        "caps": {
+          "hook_envelope_bytes": 3145728,
+          "ingress_envelope_bytes": 3145728,
+          "single_message_bytes": 3145727,
+          "view_page_bytes": 3145727
+        },
+        "commons_revision": "77f10f0fcfe465e6cab567dcf1a1bf8901c54547",
+        "digest": "sha256",
+        "epochs": {
+          "codec": 1,
+          "compartment": 2,
+          "memory": 3,
+          "raw_provenance": 1,
+          "render": 3,
+          "tagger": 4
+        },
+        "exact_endpoint": "native_top_level_inclusive",
+        "guidance": false,
+        "harness": "claude-code",
+        "notice_dispatch_ack": false,
+        "observation": "answer",
+        "package_versions": {
+          "compaction-provider": "0.2.0",
+          "step-transform-provider": "0.2.0"
+        },
+        "partial_message_cut": false,
+        "principal": "reserved:thalamus",
+        "profile": "claude-code-anthropic",
+        "profile_generation": "codec-sha256:48aa3d433449a187a86dd4c9ce4bdbaa8fa4450bc532d132b7d444a71ad61346",
+        "provider_generation": "key-sha256:d47f402ba247985bc49721648e67f0777263c6de4f8f592d0542df09b54e042d",
+        "raw_view_read": true,
+        "wire_majors": {
+          "compaction-provider": "v1",
+          "step-transform-provider": "v1"
+        }
+      },
+      "implementation_version": "ck-mc 0.1.0 (7b93e7c4c18981ebd88a4e63f302bb05260abe80) [claude-code-candidate-advertised]",
+      "majors": [
+        {
+          "ops": [
+            "role.describe",
+            "tool.catalog"
+          ],
+          "stability": "alpha",
+          "version": "tool-provider/v1"
+        },
+        {
+          "ops": [
+            "role.describe",
+            "compaction.setup",
+            "compaction.step"
+          ],
+          "stability": "alpha",
+          "version": "compaction-provider/v1"
+        },
+        {
+          "ops": [
+            "role.describe",
+            "transform.declare",
+            "transform.hook"
+          ],
+          "stability": "alpha",
+          "version": "step-transform-provider/v1"
+        }
+      ],
+      "runner_groups": [
+        "transcript_reads"
+      ]
+    },
+    "usage_is_synthetic": true,
+    "outbound_validation": {
+      "checked": 2,
+      "passed": 2,
+      "failed": []
+    },
+    "normal_attach_strict": true,
+    "replay_feature": false,
+    "stop_refusal": {
+      "session_sha256": "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
+      "turn": 3,
+      "status": 503,
+      "reason": "compaction.step: invalid_params: context_window must be known and positive",
+      "reason_bytes": 74,
+      "reason_sha256": "a5326647dad509048747fb4f6e3a14973bb988c4ca731f5d441359b038ec0259"
+    },
+    "overall": {
+      "requests": 3,
+      "planned_requests": 843,
+      "planned_session_sha256": [
+        "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
+        "839d612680cc0c50ad194d1a072882ae91b47d42e0ef82bc269d52fefe9d2ba3",
+        "159d34eb958e51baae5a127fa44d863e1181d509398f0d90e54c2259c1d84cd9",
+        "fc5284fad4a90071fe78bd15e229c3f9fd47f091dc044e4e753cd1850a32d36c",
+        "2054f4bdce0df92147b87de7cf62132d26872d98de7d85a2d3f41715ac550e9d",
+        "94ec6687b377319281c051ef0f8149a322b3fb2cfdde44a30e03758482024b23",
+        "80bd156f3e4aaea161ef5f2d573cd3eba6cf907fcba7dbc0acf44548fe7bc242",
+        "4384a694e4733ac35033cb97c1617b31db4615ce23586cd8ddd8abef1dcbf2c5"
+      ],
+      "stopped_at_attach": false,
+      "stopped_at_refusal": true,
+      "served": 2,
+      "managed_rewrites": 0,
+      "pass_through": 2,
+      "cache_prefix_pairs": 0,
+      "cache_prefix_shrinks": 0,
+      "forwarded_receipts": {
+        "bootstrap": 0,
+        "channel2": 0
+      },
+      "signed_fidelity": {
+        "thinking": {
+          "forwarded": 0,
+          "matches": 0,
+          "mismatches": 0
+        },
+        "redacted_thinking": {
+          "forwarded": 0,
+          "matches": 0,
+          "mismatches": 0
+        }
+      },
+      "latency_p50_ms": 13.308333999999977,
+      "latency_p99_ms": 73.52241699999996,
+      "store_growth_bytes": {
+        "thalamus": 115360,
+        "magic-context": 214351
+      }
+    },
+    "diagnostic_token_counts": {
+      "missing or unsupported frozen bundle": 0,
+      "REPLAY ONLY": 0,
+      "setup_missing": 0,
+      "invalid_params": 0,
+      "raw_view": 0,
+      "profile_generation": 0,
+      "provider_generation": 0,
+      "principal": 9,
+      "subscription": 0
+    },
+    "gateway_status": {
+      "transform": {
+        "binding_controls_failed": 0,
+        "binding_controls_preserved": 0,
+        "binding_controls_set": 0,
+        "last_raw_only_fence_reason": "compaction.step: invalid_params: context_window must be known and positive",
+        "last_raw_retry_status": null,
+        "last_slow_pass": null,
+        "last_unavailable_reason": null,
+        "passthrough": 0,
+        "peer_refused": 0,
+        "raw_only_fence": 1,
+        "raw_retries": 0,
+        "refusals": 1,
+        "rewritten": 0,
+        "slow_passes": 0,
+        "turns_observed": 1,
+        "unavailable": 0,
+        "upstream_429": 0
+      },
+      "guidance_smoke": {
+        "detail": null,
+        "enabled": true,
+        "observed_at_ms": 1791923914314,
+        "retries": 0
+      },
+      "ctx_reduce": {
+        "armed": 0,
+        "enqueue_failed": 0,
+        "intercepted": 0,
+        "last_parse_error": null,
+        "parse_failed": 0,
+        "queue_dropped": 0,
+        "queued": 0,
+        "resolved": 0,
+        "server_duplicate": 0,
+        "server_noop": 0,
+        "server_queued": 0,
+        "tool_refused_now": false,
+        "tool_unauthorized": 0
+      },
+      "compaction_seen": 0
+    },
+    "guidance_probe": {
+      "bytes": 5898,
+      "content_hash": "c81b5cf32fe6c96130e7e0b1d50d33e70ebd01a9e3f3f97d810ea62b87ea3584",
+      "error_code": null,
+      "frame": "Response",
+      "ok": true,
+      "op": "guidance.get",
+      "preset": "full"
+    },
+    "decision_rows": [
+      {
+        "fields": {
+          "ts_ms": {
+            "bytes": 13,
+            "sha256": "1088a1900913a96b75f4cca024e349ef884b0b0d249197de8e884ef5eccf1147"
+          },
+          "exchange_id": {
+            "bytes": 1,
+            "sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"
+          },
+          "session_id": {
+            "bytes": 38,
+            "sha256": "6e624f8702bc2e53dcb5eff818298cb089b8707584632f0612c33de00173e80e"
+          },
+          "resolved_key": {
+            "bytes": 38,
+            "sha256": "6e624f8702bc2e53dcb5eff818298cb089b8707584632f0612c33de00173e80e"
+          },
+          "agent_class": {
+            "bytes": 8,
+            "sha256": "e31e1f443ba5da4f95255ccebb05e60d51a158d36f5400090fd6c43c9eb42062"
+          },
+          "nmsgs": {
+            "bytes": 1,
+            "sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"
+          },
+          "role_system_count": {
+            "bytes": 1,
+            "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+          },
+          "fill_total": {
+            "bytes": 4,
+            "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+          },
+          "fill_limit": {
+            "bytes": 4,
+            "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+          },
+          "fill_pct": {
+            "bytes": 4,
+            "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+          },
+          "outcome": {
+            "bytes": 16,
+            "sha256": "e4313d1ffd09e1f800309f9ad53239bcd9d9efe7cfdfdc944b321590b548f99b"
+          },
+          "reason": {
+            "bytes": 76,
+            "sha256": "ff50cc7fa71381ebbddbb03ddb4249d31f75189261125b173d11d200d57a3e21"
+          },
+          "wall_ms": {
+            "bytes": 2,
+            "sha256": "49d180ecf56132819571bf39d9b7b342522a2ac6d23c1418d3338251bfe469c8"
+          },
+          "consecutive_degrades": {
+            "bytes": 1,
+            "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+          },
+          "dropped_rows": {
+            "bytes": 1,
+            "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+          }
+        },
+        "outcome": "raw_only_fence",
+        "exchange_id": 2,
+        "reason": "compaction.step: invalid_params: context_window must be known and positive",
+        "reason_bytes": 74,
+        "reason_sha256": "a5326647dad509048747fb4f6e3a14973bb988c4ca731f5d441359b038ec0259"
+      }
+    ],
+    "decision_labels": {
+      "raw_only_fence": 1
+    },
+    "input_reduce_surfaces": {
+      "Absent": 51,
+      "Authorized(\"mcp__subc__magic-context_ctx_reduce\")": 792
+    },
+    "store_table_counts": {
+      "cortexkit/thalamus/store.db": 15,
+      "cortexkit/magic-context/context.db": 136,
+      "cortexkit/magic-context/store.db": 51
+    },
+    "run_label": "2026-10-13-normal-identity-setup-step-context-window-fence",
+    "planned_sessions": [
+      {
+        "session_sha256": "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
+        "requests": 783,
+        "input_bytes": 322358496,
+        "corpus_sha256": "2f52ed871a4142d17eb100161a9df0dad2651825f11e4aa25a5d6f72c1a36c04"
+      },
+      {
+        "session_sha256": "839d612680cc0c50ad194d1a072882ae91b47d42e0ef82bc269d52fefe9d2ba3",
+        "requests": 10,
+        "input_bytes": 950755,
+        "corpus_sha256": "48f7a41860750638fc5deec0e20ea2e8516b1298c31defd1092bbcad743fc952"
+      },
+      {
+        "session_sha256": "159d34eb958e51baae5a127fa44d863e1181d509398f0d90e54c2259c1d84cd9",
+        "requests": 17,
+        "input_bytes": 4362231,
+        "corpus_sha256": "e7f083bb6a02673e38817864f3426a0797b84e11586bd5375186b573dc95b1a7"
+      },
+      {
+        "session_sha256": "fc5284fad4a90071fe78bd15e229c3f9fd47f091dc044e4e753cd1850a32d36c",
+        "requests": 13,
+        "input_bytes": 2801449,
+        "corpus_sha256": "bb9ffc6ba3557241fb7988d16f4889f16ed2efee1a21a8cfbe1f746b54378c03"
+      },
+      {
+        "session_sha256": "2054f4bdce0df92147b87de7cf62132d26872d98de7d85a2d3f41715ac550e9d",
+        "requests": 4,
+        "input_bytes": 543450,
+        "corpus_sha256": "e4009bed2363cbfe4e39586147f0934f69fb7b158c5904d6ecf0cff7bd876f7d"
+      },
+      {
+        "session_sha256": "94ec6687b377319281c051ef0f8149a322b3fb2cfdde44a30e03758482024b23",
+        "requests": 4,
+        "input_bytes": 737499,
+        "corpus_sha256": "883542114bf72dcd23263bf82ca6d192c116aee2d409b905e3d7ad4276ab763d"
+      },
+      {
+        "session_sha256": "80bd156f3e4aaea161ef5f2d573cd3eba6cf907fcba7dbc0acf44548fe7bc242",
+        "requests": 3,
+        "input_bytes": 371216,
+        "corpus_sha256": "10012c4a2a55f32587cf66727fa486868b08c2c220a90246eba67973d9cf79eb"
+      },
+      {
+        "session_sha256": "4384a694e4733ac35033cb97c1617b31db4615ce23586cd8ddd8abef1dcbf2c5",
+        "requests": 9,
+        "input_bytes": 1306129,
+        "corpus_sha256": "b38e8de58b116d27699839bec320278d2206f9352f0aefe8c7607fb4aa9ad62b"
+      }
+    ],
+    "build_attestation": {
+      "gateway_base_sha": "d5564b362792dd266ec810741fc0026b28493476",
+      "gateway_sha256": "9b509173598db0fc6537e9898af62540430f8ee43ad7d44c22fe404bb86cc797",
+      "gateway_features": [
+        "default"
+      ],
+      "replay_harness_in_feature_tree": false,
+      "gateway_source_modified": false,
+      "control_sha256": "24a47e275fc83696734d4fdf3d2cd969b69b1c0f5930873d5e7c21f161918f2e",
+      "mc_sha256": "7f8429e0ade115d7c44a53aa03ebd1c5ed3303f6898653211fb77043968ef1c5",
+      "daemon_sha256": "da393f2cb894bb5fd37c95657b5a83a797db6dd7a38ec4f8e4af3cd1f031ee71",
+      "cargo_version": "1.99.0",
+      "rustc_version": "1.99.0",
+      "native_python_version": "3.9.6"
+    },
+    "isolation": {
+      "loopback_upstream": true,
+      "dummy_credential": true,
+      "sessions_serial": true,
+      "private_mode": "0700",
+      "private_corpus_stores_logs_deleted": true,
+      "staged_folders_preserved": true,
+      "input_sha256_unchanged_after_replay": true
+    },
+    "evidence_scope": {
+      "mc_rpc_bytes": "not_captured_strict_normal_build",
+      "mc_receipt_absence": "unit_test_not_live_rpc_capture",
+      "mc_receipt_absence_test": "cc_step_lane::tests::identity_sends_no_receipts_when_bundle_does_not_support_them",
+      "identity_view_bytes": 2,
+      "identity_view_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "unfrozen_insertion_refusals": 0,
+      "hook_cuts": 0,
+      "compaction_replacements_observed": 0,
+      "managed_side_subagent_continuity": "not_reached",
+      "live_cache_hits_cost": "not_measured",
+      "host_next_wire_installation": "not_measured",
+      "cache_prefix_order": [
+        "tools",
+        "system",
+        "messages"
+      ]
+    },
+    "per_session_measurements": [
+      {
+        "session_sha256": "dd2657fb1e1911d1c63beeb26cc545dd55e076247f30171adb0d8b0270b615ba",
+        "planned_requests": 783,
+        "attempted_requests": 3,
+        "execution": "stopped_at_refusal",
+        "http_200": 2,
+        "http_503": 1,
+        "managed_rewrites": 0,
+        "pass_through": 2,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": 13.308333999999977,
+        "latency_p99_ms": 73.52241699999996,
+        "store_growth_bytes": {
+          "thalamus": 115360,
+          "magic-context": 214351
+        }
+      },
+      {
+        "session_sha256": "839d612680cc0c50ad194d1a072882ae91b47d42e0ef82bc269d52fefe9d2ba3",
+        "planned_requests": 10,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      },
+      {
+        "session_sha256": "159d34eb958e51baae5a127fa44d863e1181d509398f0d90e54c2259c1d84cd9",
+        "planned_requests": 17,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      },
+      {
+        "session_sha256": "fc5284fad4a90071fe78bd15e229c3f9fd47f091dc044e4e753cd1850a32d36c",
+        "planned_requests": 13,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      },
+      {
+        "session_sha256": "2054f4bdce0df92147b87de7cf62132d26872d98de7d85a2d3f41715ac550e9d",
+        "planned_requests": 4,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      },
+      {
+        "session_sha256": "94ec6687b377319281c051ef0f8149a322b3fb2cfdde44a30e03758482024b23",
+        "planned_requests": 4,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      },
+      {
+        "session_sha256": "80bd156f3e4aaea161ef5f2d573cd3eba6cf907fcba7dbc0acf44548fe7bc242",
+        "planned_requests": 3,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      },
+      {
+        "session_sha256": "4384a694e4733ac35033cb97c1617b31db4615ce23586cd8ddd8abef1dcbf2c5",
+        "planned_requests": 9,
+        "attempted_requests": 0,
+        "execution": "not_executed_after_stop",
+        "http_200": 0,
+        "http_503": 0,
+        "managed_rewrites": 0,
+        "pass_through": 0,
+        "cache_prefix_pairs": 0,
+        "cache_prefix_shrinks": 0,
+        "signed_fidelity": {
+          "thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          },
+          "redacted_thinking": {
+            "forwarded": 0,
+            "matches": 0,
+            "mismatches": 0
+          }
+        },
+        "source_mid_comparisons": 0,
+        "source_mid_mismatches": 0,
+        "hook_cuts": 0,
+        "unfrozen_insertion_refusals": 0,
+        "latency_p50_ms": null,
+        "latency_p99_ms": null,
+        "store_growth_bytes": null
+      }
+    ]
+  },
   "previous_setup_stop": {
     "format": 2,
     "sessions": [
