@@ -2,7 +2,6 @@
 //! These helpers do not persist anything; cc_step_state::LineageActor owns that.
 
 use cortexkit_role_compaction_provider::{
-    geometry::Fill,
     notice::{DispatchReceipt, PublishedView},
     status::{Estimate, MessageRef, StatusMessage, StepStatus},
     view::sha256,
@@ -48,7 +47,6 @@ pub struct StatusInput<'a> {
     pub geometry: &'a TransformGeometry,
     pub context_window: Option<u64>,
     pub estimate: Estimate,
-    pub measured_fill: Option<Fill>,
     pub after_ordinal: Option<u64>,
     pub now: u64,
 }
@@ -111,7 +109,6 @@ pub(super) fn build_status(
     .with_output_reserve(reserve)
     .with_mid_turn(mid_turn);
     status.context_window = input.context_window;
-    status.fill = input.measured_fill;
     status.after_ordinal = input.after_ordinal;
     status.newest = sources.last().map(|source| MessageRef {
         ordinal: source.ordinal,

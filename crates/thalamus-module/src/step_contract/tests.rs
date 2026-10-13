@@ -232,10 +232,7 @@ fn request_body() -> Vec<u8> {
     "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"demo","input":{}}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"result"}]}]})).unwrap()
 }
-fn make_status(
-    client: &StepClient,
-    measured_fill: Option<compaction::geometry::Fill>,
-) -> StepStatus {
+fn make_status(client: &StepClient) -> StepStatus {
     let geometry = thalamus_core::transform::TransformGeometry {
         usable_soft: 150000,
         usable_hard: 200000,
@@ -252,7 +249,6 @@ fn make_status(
             geometry: &geometry,
             context_window: Some(200000),
             estimate: compaction::status::Estimate::new(100000),
-            measured_fill,
             after_ordinal: None,
             now: 42,
         },
@@ -261,34 +257,11 @@ fn make_status(
 }
 #[tokio::test]
 async fn unmeasured_fill_is_omitted() {
-    let client = ready(Arc::new(FakeMc::new())).await;
-    let built = make_status(&client, None);
-    assert!(built.fill.is_none());
-    assert!(serde_json::to_value(&built).unwrap().get("fill").is_none());
-}
-#[tokio::test]
-async fn measured_fill_and_request_reserve_are_attributed() {
     let fake = Arc::new(FakeMc::new());
     let mut client = ready(fake.clone()).await;
-    let measured = compaction::geometry::Fill {
-        input_tokens: 123456,
-        basis: "measured".into(),
-        observed_request_id: Some("provider-r0".into()),
-    };
-    let built = make_status(&client, Some(measured.clone()));
-    let geometry = built.geometry.as_ref().unwrap();
-    assert_eq!(
-        (
-            geometry.usable_soft,
-            geometry.usable_hard,
-            geometry.absolute_wall
-        ),
-        (150000, 188000, 200000)
-    );
-    assert_eq!(built.output_reserve, Some(12000));
-    assert_eq!(built.mid_turn, Some(true));
-    assert_eq!(built.step_kind, "tool_step");
-    assert_eq!(built.fill, Some(measured));
+    let built = make_status(&client);
+    assert!(built.fill.is_none());
+    assert!(serde_json::to_value(&built).unwrap().get("fill").is_none());
     fake.push(
         "compaction.step",
         serde_json::json!({"answer":"noop","request_id":"r1"}),
@@ -303,10 +276,58 @@ async fn measured_fill_and_request_reserve_are_attributed() {
         .await
         .unwrap();
     let sent = fake.calls.lock().unwrap().last().unwrap()["params"].clone();
-    assert_eq!(sent["geometry"]["usable_hard"], 188000);
+    assert!(
+        sent.get("fill").is_none(),
+        "unmeasured fill must stay off wire"
+    );
+}
+#[tokio::test]
+async fn measured_fill_is_refused_before_wire_and_request_reserve_is_attributed() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let measured = compaction::geometry::Fill {
+        input_tokens: 123456,
+        basis: "measured".into(),
+        observed_request_id: Some("provider-r0".into()),
+    };
+    let mut built = make_status(&client);
+    built.fill = Some(measured.clone());
+    let geometry = built.geometry.as_ref().unwrap();
     assert_eq!(
-        sent["messages"][1]["raw_message"],
-        status().messages[1].raw_message.as_ref().unwrap().as_str()
+        (
+            geometry.usable_soft,
+            geometry.usable_hard,
+            geometry.absolute_wall
+        ),
+        (150000, 188000, 200000)
+    );
+    assert_eq!(built.output_reserve, Some(12000));
+    assert_eq!(built.mid_turn, Some(true));
+    assert_eq!(built.step_kind, "tool_step");
+    assert_eq!(built.fill, Some(measured));
+    let failure = match client
+        .step(
+            &built,
+            &fence(&built),
+            &sources(&status()),
+            Duration::from_secs(2),
+        )
+        .await
+    {
+        Err(failure) => failure,
+        Ok(_) => panic!("filled status must be refused before transport"),
+    };
+    assert!(matches!(
+        failure,
+        Failure::Refused { ref code, .. } if code == "fill_not_permitted"
+    ));
+    assert!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| call["method"] != "compaction.step"),
+        "refused fill must not reach Magic Context"
     );
 }
 #[tokio::test]
@@ -811,7 +832,6 @@ async fn ledger_sources_feed_codec_sidecars_without_reserializing() {
             geometry: &geometry,
             context_window: Some(200000),
             estimate: compaction::status::Estimate::new(1),
-            measured_fill: None,
             after_ordinal: None,
             now: 42,
         },

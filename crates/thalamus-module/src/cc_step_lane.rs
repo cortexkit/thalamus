@@ -1,26 +1,26 @@
-//! The Claude Code step lane: Magic Context's (MC's) step roles on the provider wire.
+//! The Claude Code step lane uses Magic Context (MC) to decide when to compact
+//! admitted conversation history while the gateway preserves provider-bound bytes.
 //!
-//! One wire turn runs, under its conversation's lineage actor:
+//! For each managed turn, under its conversation's lineage lock:
 //!
-//! 1. native ingest: the request's `messages` are cut to transport-free bytes by
-//!    `cc_step_codec`; an installed compaction-hook head is recognised through the cut
-//!    journal and replaced by the source history it stands for;
-//! 2. identity: the legacy MID store still classifies `/clear`, rewinds and subagents
-//!    and binds deferred commands and the instance map; new messages are admitted to the
-//!    immutable step ledger with stable gateway ids;
-//! 3. hooks: each newly admitted message's subjects go through `transform.hook` once,
-//!    and the answer is frozen before anything is published, so later requests replay
-//!    the same bytes instead of asking again;
-//! 4. `compaction.step`: the status (raw messages, geometry, measured fill, the native
-//!    continuation hint, and the dispatch receipt of a context-pressure notice the
-//!    provider accepted on an earlier turn) is paged to MC, and a returned view
-//!    is verified before it is applied;
-//! 5. render: MC's view plus the surviving tail with frozen operations, cache markers
-//!    planned by the existing planner, then the gateway's outbound gate.
+//! 1. Ingest native message bytes. If a request contains a previously published
+//!    compaction-hook head, match it against the saved cut record and restore the source
+//!    history represented by that head.
+//! 2. Use the gateway's message-ID store to classify `/clear`, rewinds, and subagents;
+//!    bind deferred commands and instance identity; and admit new messages to the
+//!    immutable step ledger with stable IDs.
+//! 3. Send each newly admitted message's subjects through `transform.hook` once and
+//!    freeze each answer before publication, so later requests replay the same bytes.
+//! 4. Page raw messages, request geometry, the previous-input estimate, the native
+//!    continuation hint, and any provider-delivery receipt through `compaction.step`.
+//!    Omit `fill` until MC can verify the evidence behind that usage value, and verify
+//!    any returned view before applying it.
+//! 5. Render MC's view with the surviving messages and frozen hook edits, plan cache
+//!    markers, and validate the result before forwarding it to the provider.
 //!
-//! Every failure refuses the turn; nothing here returns the client's own request for
-//! forwarding. MC's terminal `protected_tool_results_over_limit` becomes the proxy's
-//! verbatim 400; every other refusal is a retryable 503.
+//! Every failure refuses the turn; the client's untransformed request is never
+//! forwarded as a fallback. MC's terminal `protected_tool_results_over_limit` becomes
+//! the proxy's verbatim 400; every other refusal is a retryable 503.
 
 use std::{
     collections::HashMap,

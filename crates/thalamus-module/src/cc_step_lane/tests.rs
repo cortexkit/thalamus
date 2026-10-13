@@ -324,6 +324,7 @@ async fn provider() -> Provider {
 
 struct Rig {
     mc: Arc<FakeMc>,
+    mids: Arc<MidStore>,
     usage: UsageStore,
     provider: Provider,
     proxy: tokio::task::JoinHandle<()>,
@@ -355,7 +356,7 @@ async fn rig() -> Rig {
     let lane = StepLane::new(StepLaneConfig {
         transport: Arc::clone(&mc) as Arc<dyn StepTransport>,
         module_id: "magic-context".into(),
-        mids,
+        mids: Arc::clone(&mids),
         usage_store: usage.clone(),
         commands: CommandIntegration {
             commands,
@@ -400,6 +401,7 @@ async fn rig() -> Rig {
     });
     Rig {
         mc,
+        mids,
         usage,
         provider,
         proxy,
@@ -511,6 +513,43 @@ async fn a_turn_is_ingested_hooked_and_transformed() {
         "no response has been measured yet, so no fill may be reported"
     );
     assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn measured_usage_is_not_sent_as_fill() {
+    let rig = rig().await;
+    let first = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    rig.usage.record(
+        &key,
+        thalamus_core::transform::TransformUsage {
+            current_total_input_tokens: 35_220,
+            context_limit_tokens: 200_000,
+        },
+        1,
+        1,
+        true,
+    );
+
+    let second = rig
+        .turn(
+            r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]"#,
+        )
+        .await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses.len(), 2);
+    assert!(
+        statuses[1].get("fill").is_none(),
+        "a measured prior response must not be sent as fill"
+    );
+    assert_eq!(statuses[1]["estimate"]["previous_input"], 35_220);
 }
 
 /// A frozen hook answer is replayed byte-for-byte on later requests: the earlier

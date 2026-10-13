@@ -1151,6 +1151,9 @@ async fn step(
             .unwrap_or(input.body.len() as u64 / 4);
         let mut estimate = compaction::status::Estimate::new(estimate);
         if let Some(usage) = usage {
+            // Keep the response's input-token count in `previous_input` for local fit
+            // checks. `fill` would send it to MC as trusted status, but this gateway has
+            // no request-admission, generation, or publication proof for that claim.
             estimate = estimate.with_previous_input(usage.current_total_input_tokens);
         }
         let id = request_id(&format!("{}-step", actor.lineage_id()));
@@ -1164,13 +1167,6 @@ async fn step(
                 geometry: &input.geometry,
                 context_window: None,
                 estimate,
-                // Only a fill the provider actually measured is reported; with no
-                // response yet there is no reading, and none is invented.
-                measured_fill: usage.map(|usage| compaction::geometry::Fill {
-                    input_tokens: usage.current_total_input_tokens,
-                    basis: "measured".into(),
-                    observed_request_id: None,
-                }),
                 after_ordinal: state.cursor,
                 now: now_ms(),
             },

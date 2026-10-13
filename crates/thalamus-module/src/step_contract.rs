@@ -93,6 +93,18 @@ pub struct StepClient {
     bootstrap: Option<compaction::bootstrap::BootstrapReceipt>,
 }
 
+fn reject_filled_status(status: &compaction::status::StepStatus) -> Result<(), Failure> {
+    // Magic Context (MC) treats `fill` as a request's reported input-token count. It
+    // accepts that count only with admission, generation, and publication evidence
+    // tying it to the request. The gateway lacks those proofs, so it refuses any `fill`;
+    // sending one again requires a coordinated change with MC.
+    if status.fill.is_some() {
+        Err(Failure::local("fill_not_permitted"))
+    } else {
+        Ok(())
+    }
+}
+
 impl StepClient {
     /// Reuse the gateway's existing SubcConsumer connection: the daemon attests
     /// its reserved:thalamus identity and binds admission to that connection.
@@ -397,6 +409,7 @@ impl StepClient {
         &self,
         mut status: compaction::status::StepStatus,
     ) -> Result<compaction::status::StepStatus, Failure> {
+        reject_filled_status(&status)?;
         let bundle = &self.plan()?.bundle;
         let messages = std::mem::take(&mut status.messages);
         status.more = !messages.is_empty();
@@ -442,6 +455,7 @@ impl StepClient {
         sources: &[thalamus_core::mid::cc_step_state::SourceMessage],
         budget: Duration,
     ) -> Result<StepResult, Failure> {
+        reject_filled_status(status)?;
         let plan = self.plan()?;
         if status.session != plan.session
             || status.harness != "claude-code"
@@ -581,6 +595,7 @@ impl StepClient {
         status: &compaction::status::StepStatus,
         budget: Duration,
     ) -> Result<Vec<u8>, Failure> {
+        reject_filled_status(status)?;
         let plan = self.plan()?;
         if status.session != plan.session
             || status.harness != "claude-code"

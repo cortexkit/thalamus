@@ -651,8 +651,8 @@ struct MockTransform {
     status_failures_remaining: Arc<AtomicU64>,
     /// Script retryable guidance failures independently of the epoch probe.
     guidance_failures_remaining: Arc<AtomicU64>,
-    /// Every `compaction.step` status's measured `fill`, in call order, so a test can
-    /// assert the usage the gateway reports across turns.
+    /// Each status's optional input-token `fill` value in call order, so tests can verify
+    /// that measured usage never crosses the Magic Context wire boundary.
     usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
     transform_seen: TransformCapture,
@@ -1738,23 +1738,13 @@ async fn usage_signal_across_turns(gzip: bool) {
         "expected at least 4 compaction.step calls, saw {}",
         seen.len()
     );
-    // Turn 1 (first call): no prior response, so no measured fill, by design.
+    // `fill` would publish the prior response's input-token count as MC status. It stays
+    // absent after measurement; `estimate.previous_input` below proves gateway usage
+    // tracking remains available.
     assert!(
-        seen[0].is_none(),
-        "turn 1 must report NO fill (no prior response observed), got {:?}",
-        seen[0]
+        seen.iter().all(Option::is_none),
+        "compaction.step must omit fill even with measured response usage: {seen:?}"
     );
-    // Turn 2 onward: the prior turn's message_start usage must be reported (total input
-    // = 100 + 35000 + 120 = 35220), as a measured fill, proving usage is recorded from
-    // one response and read back on the next request, independent of any compaction.
-    let turn2 = seen[1]
-        .as_ref()
-        .expect("turn 2 MUST carry the fill recorded from turn 1's response");
-    assert_eq!(
-        turn2["input_tokens"], 35220,
-        "turn 2 fill must be the prior turn's observed input tokens"
-    );
-    assert_eq!(turn2["basis"], "measured");
 
     let statuses = transform_seen.lock().unwrap();
     assert!(
@@ -1762,6 +1752,10 @@ async fn usage_signal_across_turns(gzip: bool) {
         "the first status has no previous measurement"
     );
     assert_eq!(statuses[1]["estimate"]["previous_input"], 35220);
+    assert!(
+        statuses[1].get("fill").is_none(),
+        "turn 2 must omit wire fill while retaining measured usage in its estimate"
+    );
     assert!(
         statuses[1]["geometry"]["absolute_wall"].as_u64().unwrap() > 0,
         "turn 2 must carry a positive provider wall"

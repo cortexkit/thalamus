@@ -134,22 +134,47 @@ filter = "step_contract::tests"
 
 [[control]]
 id = "cc-step-unmeasured-fill-is-absent"
-guards = "An unmeasured request omits fill rather than fabricating measured zero input."
-file = "crates/thalamus-module/src/step_contract/adapters.rs"
-old = 'status.fill = input.measured_fill;'
-new = '''// NON-VACUITY BREAK: fabricate a measured zero without a response.
-    status.fill = input.measured_fill.or(Some(Fill { input_tokens: 0, basis: "measured".into(), observed_request_id: None }));'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+guards = "An unmeasured step status refuses any fill before transport."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "status.mid_turn = Some(input.mid_turn);"
+new = '''status.fill = Some(compaction::geometry::Fill { input_tokens: 0, basis: "measured".into(), observed_request_id: None }); // NON-VACUITY BREAK
+        status.mid_turn = Some(input.mid_turn);'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::unmeasured_fill_is_omitted"]
+expect_red = ["cc_step_lane::tests::a_turn_is_ingested_hooked_and_transformed"]
 only = false
-timeout_s = 180
-build_timeout_s = 600
+timeout_s = 300
+build_timeout_s = 1800
 
 [control.select]
-filter = "step_contract::tests"
+filter = "cc_step_lane"
+
+[[control]]
+id = "cc-step-measured-fill-is-omitted"
+guards = "Measured usage stays in the gateway estimate and never crosses the Magic Context wire boundary."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "status.mid_turn = Some(input.mid_turn);"
+new = '''if let Some(usage) = usage {
+            status.fill = Some(compaction::geometry::Fill {
+                input_tokens: usage.current_total_input_tokens,
+                basis: "measured".into(),
+                observed_request_id: None,
+            });
+        }
+        status.mid_turn = Some(input.mid_turn); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::measured_usage_is_not_sent_as_fill"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane"
 
 [[control]]
 id = "cc-step-view-page-must-echo-digest"
