@@ -58,6 +58,30 @@ pub struct Channel2Directive {
     pub directive_id: String,
 }
 
+/// Observes the one provider dispatch a transform's result is used for.
+///
+/// A transform that owns durable publication state needs the exact final bytes (after
+/// guidance, the notice and the thinking-binding control) before they leave, and the
+/// provider's response status once headers arrive. Dropping the observer must release
+/// anything it holds for the send, such as a lineage permit.
+pub trait DispatchObserver: Send + Sync {
+    /// Record the exact provider-bound body. An error refuses the turn before any
+    /// byte is sent upstream.
+    fn before_dispatch(&self, final_body: &[u8]) -> Result<(), String>;
+    /// Called once with the upstream status after response headers arrive. Only a 2xx
+    /// status means the provider accepted the request.
+    fn after_headers(&self, status: u16);
+}
+
+/// Owner of a [`DispatchObserver`], so result types can stay `Debug`.
+pub struct DispatchHandle(pub Box<dyn DispatchObserver>);
+
+impl std::fmt::Debug for DispatchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchHandle").finish()
+    }
+}
+
 /// A request as seen by the transform: the raw forwarded bytes plus the extracted
 /// compaction identity. The transform reads the body to decide a rewrite; the
 /// identity scopes the downstream route + any stored state. The identity fields
@@ -132,6 +156,10 @@ pub struct TransformResult {
     pub lineage_request: Option<crate::LineageRequest>,
     /// A pressure notice to write into the request this result is for.
     pub channel2_directive: Option<Channel2Directive>,
+    /// Durable publication and delivery observer for this exact request, if the
+    /// transform keeps one. When present it, not the in-memory notice ledger, records
+    /// whether the notice above was delivered.
+    pub dispatch_observer: Option<DispatchHandle>,
 }
 
 /// The transform's exact request-local reduce-surface output state.
@@ -198,6 +226,11 @@ impl TransformOutcome {
 #[async_trait]
 pub trait Transform: Send + Sync {
     async fn apply(&self, input: &TransformInput) -> TransformResult;
+
+    /// The loopback compaction-hook endpoint this transform serves, if any.
+    fn compaction_cut(&self) -> Option<std::sync::Arc<dyn crate::hook_cut::CutEndpoint>> {
+        None
+    }
 }
 
 /// The identity transform: healthy, always declines to rewrite. This is the P1
@@ -213,6 +246,7 @@ impl Transform for IdentityTransform {
         // bare session-id key (backward-compatible).
         TransformResult {
             channel2_directive: None,
+            dispatch_observer: None,
             outcome: TransformOutcome::Passthrough,
             conversation_key: None,
             resolved_conversation_key: None,

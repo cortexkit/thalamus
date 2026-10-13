@@ -585,6 +585,9 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 /// malformed local request body is rejected with a local 4xx response. A panic or
 /// propagated `Err` here would tear down the connection with no visible reason.
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
+    if req.method() == hyper::Method::POST && req.uri().path() == COMPACTION_CUT_PATH {
+        return compaction_cut(req, &state).await;
+    }
     match forward(req, &state).await {
         Ok(resp) => resp,
         Err(ForwardError::Local(resp)) => *resp,
@@ -610,6 +613,61 @@ enum RequestBodyError {
     TooLarge { limit_bytes: usize },
     Timeout { timeout: Duration },
     Read(String),
+}
+
+/// The loopback endpoint the paired Claude Code compaction hook calls.
+pub const COMPACTION_CUT_PATH: &str = "/thalamus/v1/compaction-cut";
+
+/// Answer the compaction hook with Magic Context's exact replacement, or decline.
+///
+/// Served here and never forwarded. The listener binds only loopback addresses
+/// ([`parse_listen_addr`]), which is the endpoint's caller authentication, as it was
+/// for the hook's first protocol; the handler then binds the request to the recorded
+/// conversation itself. Every answer the hook can act on is a 200 with a JSON body. A
+/// body it cannot read is a 400, which the hook treats like any failure: it skips the
+/// compaction and keeps the host's history.
+async fn compaction_cut(req: Request<Incoming>, state: &ProxyState) -> Response<ProxyBody> {
+    let body = match collect_request_body_with_limits(
+        req.into_body(),
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(err) => return rejected_request(err),
+    };
+    let request: crate::hook_cut::CutRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(HeaderName::from_static("content-type"), "text/plain")
+                .body(ProxyBody::Fixed(Full::new(Bytes::from(format!(
+                    "thalamus could not read the compaction-cut request: {error}"
+                )))))
+                .expect("static bad-request response is always valid")
+        }
+    };
+    let endpoint = state
+        .pipeline
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .and_then(|pipeline| pipeline.compaction_cut());
+    let answer = match endpoint {
+        Some(endpoint) => endpoint.cut(request).await,
+        None => crate::hook_cut::CutResponse::decline(
+            "context management is not installed on this gateway",
+        ),
+    };
+    let body = serde_json::to_vec(&answer)
+        .unwrap_or_else(|_| br#"{"decline":"the gateway could not encode its answer"}"#.to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(HeaderName::from_static("content-type"), "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
+        .expect("static compaction-cut response is always valid")
 }
 
 /// Assemble the exact bytes bound for the provider: guidance, anchor, and any notice.
@@ -815,6 +873,28 @@ async fn forward(
                 );
             }
             return Ok(transform_unavailable("context management is not installed"));
+        }
+    }
+
+    // A conversation this gateway manages may not be summarised by the harness: the
+    // summary would replace source history with no issued hook record, so the step
+    // ledger could not keep its immutable message identities. The paired compaction hook
+    // installs Magic Context's replacement instead, so a summary request reaching here
+    // means the hook is missing or declined; refuse it (retryable) before any identity
+    // or transform work. This deliberately replaces the earlier behaviour of forwarding
+    // managed summaries raw. Unmanaged summaries (no context management configured, no
+    // project scope, or an untrusted agent) still forward byte-for-byte below.
+    if is_summary_request {
+        let managed = state.transform_required
+            && request_identity
+                .as_ref()
+                .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
+        if let Some(refusal) = crate::hook_cut::managed_summary_refusal(managed, true) {
+            state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+            if let Some(pipeline) = pipeline.as_ref() {
+                pipeline.stats().record_refusal();
+            }
+            return Ok(managed_summary_refused(refusal.code));
         }
     }
 
@@ -1168,6 +1248,26 @@ async fn forward(
             }
         }
     }
+    // A transform with durable publication state records the exact final bytes before
+    // they leave. If it cannot, the turn is refused here: nothing has been sent, and a
+    // send it could not record could never be reconciled or acknowledged.
+    let dispatch_observer = forward_plan
+        .as_mut()
+        .and_then(ForwardPlan::take_dispatch_observer);
+    let delivery_observed = dispatch_observer.is_some();
+    if let Some(observer) = dispatch_observer.as_ref() {
+        if let Err(reason) = observer.0.before_dispatch(&forward_bytes) {
+            if let Some(pipeline) = pipeline.as_ref() {
+                pipeline.stats().record_refusal();
+            }
+            if let Ok(mut sink) = state.failure.lock() {
+                sink.fail(format!("refused turn: publication intent: {reason}"));
+            }
+            return Ok(transform_unavailable(
+                "publication intent could not be recorded",
+            ));
+        }
+    }
     // Build the upstream request: forward body (raw or transformed), headers minus
     // hop-by-hop, Host recomputed for the upstream. Content-Length is restated from
     // the exact bytes we send (a transform changes the length).
@@ -1247,6 +1347,13 @@ async fn forward(
 
     let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
+    // Headers arrived, so the request reached the provider. The observer records that
+    // dispatch and acknowledges a notice only for a 2xx; dropping it right after releases
+    // the lineage it held through the send.
+    if let Some(observer) = dispatch_observer {
+        observer.0.after_headers(status);
+        drop(observer);
+    }
     // The provider refusing our array was previously recovered by re-sending the
     // harness's own. That recovery is the same substitution refused above, reached from
     // the other direction, and it is worst where it was most tempting: the array it falls
@@ -1295,7 +1402,7 @@ async fn forward(
     // leave the notice pending to be re-served on retry. Reporting delivery on a refused
     // pass stops re-serving the notice and is the only way it can be lost.
     if (200..300).contains(&status) {
-        if let Some(plan) = forward_plan.as_ref() {
+        if let Some(plan) = forward_plan.as_ref().filter(|_| !delivery_observed) {
             if let (Some(directive), Some(key)) = (
                 plan.channel2_directive.as_ref(),
                 plan.resolved_scope_key.as_ref(),
@@ -1619,6 +1726,15 @@ fn peer_refused_response(message: &str) -> Response<ProxyBody> {
         .body(ProxyBody::Fixed(Full::new(Bytes::from(body))))
         .expect("static peer-refusal response is always valid")
 }
+/// Refuse a managed conversation's native summary request (retryable 503). The code
+/// names the missing piece so an operator can tell it from a transform outage.
+fn managed_summary_refused(code: &str) -> Response<ProxyBody> {
+    overloaded_response(format!(
+        "This conversation's context is managed, so Claude Code's own summary was not sent; \
+         compaction needs the Thalamus compaction hook. ({code})"
+    ))
+}
+
 fn provider_rejected_rewrite(status: u16) -> Response<ProxyBody> {
     overloaded_response(format!("The provider received this turn and rejected the transformed request (HTTP {status}). The original request was not resent."))
 }
@@ -2500,6 +2616,7 @@ mod tests {
                 });
                 crate::TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: crate::TransformOutcome::Passthrough,
                     conversation_key: Some("sess-timeout".into()),
                     resolved_conversation_key: Some("sess-timeout".into()),
@@ -2668,6 +2785,7 @@ mod tests {
                     .into_bytes();
                 TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-count".to_string()),
                     resolved_conversation_key: Some("sess-count".to_string()),
@@ -2837,6 +2955,7 @@ mod tests {
                 let invalid = br#"{"model":"m","messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]}"#.to_vec();
                 TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: TransformOutcome::Rewritten(invalid),
                     conversation_key: Some("sess-invalid".to_string()),
                     resolved_conversation_key: Some("sess-invalid".to_string()),
@@ -2967,6 +3086,82 @@ mod tests {
         let _ = upstream_task.await;
     }
 
+    /// A summary of a managed conversation is refused before the transform runs, with the
+    /// code that names the missing compaction hook, and nothing reaches the provider.
+    #[tokio::test]
+    async fn a_managed_summary_request_is_refused_without_reaching_the_provider() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (received, upstream_task, port) = recording_upstream().await;
+        let mut state = compaction_test_state(port);
+        state.transform_required = true;
+        install_passthrough_transform(&mut state);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+
+        let body = r#"{"model":"claude-sonnet-5","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"text","text":"earlier"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Summarise the conversation. REMINDER: Do NOT call any tools."}]}]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let head = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: sess-compaction\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 503")
+                && response.contains("managed_summary_requires_compaction_hook"),
+            "a managed summary must be refused with the hook code: {response}"
+        );
+        assert!(
+            received.lock().unwrap().is_none(),
+            "a refused managed summary reached the provider"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    /// The compaction-hook endpoint is served locally and never forwarded; with no step
+    /// lane installed it declines, which the hook turns into a skip.
+    #[tokio::test]
+    async fn the_compaction_cut_endpoint_declines_without_a_lane_and_sends_nothing_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (received, upstream_task, port) = recording_upstream().await;
+        let state = compaction_test_state(port);
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
+        let body = r#"{"protocol_version":2,"session_id":"s","agent_id":null,"trigger":"auto","messages":[]}"#;
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let head = format!(
+            "POST {COMPACTION_CUT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains(r#"{"decline":"#), "{response}");
+        assert!(received.lock().unwrap().is_none());
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
     /// With nothing managing the conversation, a summary request is still forwarded.
     #[tokio::test]
     async fn a_summary_request_is_forwarded_when_no_transform_is_managing_the_conversation() {
@@ -3085,6 +3280,7 @@ mod tests {
             async fn apply(&self, _input: &TransformInput) -> TransformResult {
                 TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: TransformOutcome::Passthrough,
                     conversation_key: Some("sess-relay".to_string()),
                     resolved_conversation_key: Some("sess-relay".to_string()),
@@ -3108,6 +3304,7 @@ mod tests {
             async fn apply(&self, input: &TransformInput) -> TransformResult {
                 TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compaction".to_string()),
                     resolved_conversation_key: Some("sess-compaction".to_string()),
@@ -3468,6 +3665,7 @@ mod tests {
                     resolved_conversation_key: Some("sess-guidance".into()),
                     surface_state: crate::transform::TransformSurfaceState::Active,
                     channel2_directive: None,
+                    dispatch_observer: None,
                     row_version: None,
                     send_permit: None,
                     lineage_request: None,
@@ -3596,11 +3794,12 @@ mod tests {
     /// every earlier version of this path did: the refusal machinery lives inside the
     /// pipeline, so with no pipeline the request fell straight past it to the provider.
     ///
-    /// The summary request in the same state is the discriminating control. It must still
-    /// go through, because it bypasses the transform by design and is byte-identical
-    /// either way -- refusing it would break a request context management never handled.
+    /// An unmanaged summary request in the same state is the discriminating control. It
+    /// must still go through, because context management never handled it. A managed
+    /// summary is refused like a turn: forwarding it would let the harness replace source
+    /// history without the paired compaction hook.
     #[tokio::test]
-    async fn a_configured_gateway_with_nothing_installed_refuses_turns_but_not_summaries() {
+    async fn a_configured_gateway_with_nothing_installed_refuses_turns_and_managed_summaries() {
         use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3682,19 +3881,34 @@ mod tests {
              forwarding is the defect this test exists for"
         );
 
-        // The control: a summary request in the identical state still goes through.
+        // A summary of a conversation this gateway manages is refused too: without the
+        // paired compaction hook it would replace source history the step ledger keeps.
         let summary = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
         let summary_response = send(proxy_port, summary).await;
+        assert!(
+            summary_response.starts_with("HTTP/1.1 503")
+                && summary_response.contains("managed_summary_requires_compaction_hook"),
+            "a managed summary must be refused with the hook code: {summary_response}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a refused managed summary must send nothing upstream"
+        );
+
+        // The control: an unmanaged summary (no project scope) in the identical state
+        // still goes through byte-for-byte.
+        let unmanaged = br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
+        let unmanaged_response = send(proxy_port, unmanaged).await;
 
         assert!(
-            summary_response.starts_with("HTTP/1.1 200"),
-            "a summary request bypasses the transform and must not be refused: {}",
-            summary_response.lines().next().unwrap_or("")
+            unmanaged_response.starts_with("HTTP/1.1 200"),
+            "an unmanaged summary request bypasses the transform and must not be refused: {}",
+            unmanaged_response.lines().next().unwrap_or("")
         );
         assert_eq!(
             seen.lock().unwrap().len(),
             1,
-            "exactly the summary request should have reached the provider"
+            "exactly the unmanaged summary request should have reached the provider"
         );
 
         proxy_task.abort();
@@ -3974,6 +4188,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compact".to_string()),
                     resolved_conversation_key: Some("sess-compact".to_string()),
@@ -4354,6 +4569,7 @@ data: {"type":"message_stop"}
                     .into_bytes();
                 TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
                     resolved_conversation_key: Some("sess-retry".to_string()),
@@ -4644,11 +4860,13 @@ data: {"type":"message_stop"}
             vec![None, expected_report.map(str::to_string)],
             "the next transform request reported the wrong Channel-2 delivery id"
         );
-        let upstream_bodies = upstream_bodies.lock().unwrap();
-        assert_eq!(upstream_bodies.len(), 2);
-        assert!(upstream_bodies
-            .iter()
-            .all(|body| { String::from_utf8_lossy(body).contains("channel2 notice text") }));
+        {
+            let upstream_bodies = upstream_bodies.lock().unwrap();
+            assert_eq!(upstream_bodies.len(), 2);
+            assert!(upstream_bodies
+                .iter()
+                .all(|body| { String::from_utf8_lossy(body).contains("channel2 notice text") }));
+        }
 
         proxy_task.abort();
         upstream_task.abort();
@@ -4863,6 +5081,7 @@ data: {"type":"message_stop"}
             ) -> crate::transform::TransformResult {
                 crate::transform::TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: crate::transform::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-drift".to_string()),
                     resolved_conversation_key: Some("sess-drift".to_string()),
@@ -5626,6 +5845,7 @@ data: {"type":"message_stop"}
             async fn apply(&self, input: &crate::TransformInput) -> crate::TransformResult {
                 crate::TransformResult {
                     channel2_directive: None,
+                    dispatch_observer: None,
                     outcome: crate::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some(input.session_id.clone()),
                     resolved_conversation_key: Some(input.session_id.clone()),

@@ -50,6 +50,9 @@ pub enum ContentForm {
 pub struct IngestMessage {
     message: Box<RawValue>,
     digest: String,
+    // The lane renders raw bytes and never branches on the form; it is recorded so the
+    // codec's conformance tests can prove scalar and block content survive ingest.
+    #[cfg_attr(not(test), allow(dead_code))]
     form: ContentForm,
 }
 
@@ -87,6 +90,7 @@ impl IngestMessage {
         &self.digest
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn content_form(&self) -> ContentForm {
         self.form
     }
@@ -107,6 +111,28 @@ pub fn ingest_request(body: &[u8]) -> Result<Vec<IngestMessage>, CodecError> {
     let fields = raw::object(body.get())?;
     let messages: Vec<&RawValue> = serde_json::from_str(raw::field(&fields, "messages")?.get())?;
     messages.into_iter().map(IngestMessage::from_raw).collect()
+}
+
+/// One step of a path into a message's JSON, used to edit a single text value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathStep<'a> {
+    Member(&'a str),
+    Index(usize),
+}
+
+/// Rewrite the string at `path` (for example `content` / `2` / `text`) and keep every
+/// other byte of the message. Hook operations only ever change text, so this is the
+/// only edit the step lane makes to an admitted message.
+pub fn edit_text(
+    message: &RawValue,
+    path: &[PathStep<'_>],
+    text: &str,
+) -> Result<Box<RawValue>, CodecError> {
+    Ok(RawValue::from_string(raw::replace_string_at(
+        message.get(),
+        path,
+        text,
+    )?)?)
 }
 
 pub struct CacheRequest<'a> {

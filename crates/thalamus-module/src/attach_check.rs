@@ -23,9 +23,21 @@
 
 use serde::Deserialize;
 
-use crate::subc_transform::{
-    COMPARTMENT_RENDER_EPOCH, EXPECTED_TAGGER_EPOCH, MEMORY_RENDER_EPOCH, PROFILE_EPOCH,
-};
+/// Compatibility pins checked against Magic Context's `status` response at attach.
+/// A STRUCTURAL problem (a field absent or unparseable) means the binaries cannot agree
+/// on the format, so the lane is not installed and turns are refused; a pure VALUE
+/// difference is logged loudly but does not disable, because Magic Context
+/// self-coordinates content-only recomposition for every version bump. Change these
+/// only in a deploy coordinated with Magic Context.
+///
+/// `PROFILE_EPOCH` is the message-composition format version.
+pub const PROFILE_EPOCH: u32 = 3;
+/// Magic Context's active tagger feature set.
+pub const EXPECTED_TAGGER_EPOCH: u32 = 4;
+/// The m0 memory-block render format version.
+pub const MEMORY_RENDER_EPOCH: u32 = 3;
+/// The m0/m1 compartment render format version.
+pub const COMPARTMENT_RENDER_EPOCH: u32 = 2;
 
 /// The epochs magic-context reports on its `status` op. All four are required; a
 /// missing field deserializes to `None` and is treated as a STRUCTURAL problem.
@@ -127,7 +139,6 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
 /// Check both advertised role descriptions against the expected Claude Code
 /// capabilities. Every selected epoch, generation and policy must agree;
 /// changing any selected value requires declaring a new attachment.
-#[allow(dead_code)] // Runtime dispatch does not select the native lane yet.
 pub fn freeze_step_bundle(
     transform: &cortexkit_role_step_transform_provider::describe::RoleDescribe,
     compaction: &cortexkit_role_compaction_provider::describe::RoleDescribe,

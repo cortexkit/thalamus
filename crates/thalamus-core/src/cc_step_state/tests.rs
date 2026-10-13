@@ -453,10 +453,31 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
     MidStore::from_shared(db.clone()).unwrap();
+    // The chains the rollback binary also owns must stay exactly where it left them;
+    // registering the step lane adds only namespaces that binary has never seen.
     let before = crate::migration_chains();
+    let legacy = |chains: &[(&'static str, u32)]| {
+        chains
+            .iter()
+            .copied()
+            .filter(|(namespace, _)| {
+                matches!(*namespace, "deferred_commands" | "descent_edges" | "mid")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        legacy(&before),
+        vec![("deferred_commands", 2), ("descent_edges", 1), ("mid", 4)]
+    );
     assert_eq!(
         before,
-        vec![("deferred_commands", 2), ("descent_edges", 1), ("mid", 4)]
+        vec![
+            ("cc_hook_cut_step", 1),
+            ("cc_step_state", 2),
+            ("deferred_commands", 2),
+            ("descent_edges", 1),
+            ("mid", 4)
+        ]
     );
     StepLedger::from_shared(db.clone()).unwrap();
     assert_eq!(crate::migration_chains(), before);
@@ -485,7 +506,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 1);
+    assert_eq!(new_outcome.recorded, 2);
     assert_ne!(NAMESPACE, "mid");
 }
 

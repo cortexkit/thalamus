@@ -7,8 +7,8 @@
 pub mod assign;
 pub mod store;
 
-// The Claude Code step-contract client is not yet wired into production dispatch.
-// Compile its state implementation and recovery tests without enabling that lane.
+// The Claude Code step lane's immutable ingest and publication ledger. It shares the
+// MID store's lease but owns its own migration namespace.
 #[path = "../cc_step_state.rs"]
 pub mod cc_step_state;
 

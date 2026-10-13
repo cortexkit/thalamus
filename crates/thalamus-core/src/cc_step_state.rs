@@ -26,16 +26,29 @@ mod store;
 mod tests;
 
 pub const NAMESPACE: &str = "cc_step_state";
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    // One lineage row makes source admission, hook freezing and publication intent
-    // atomic. A separate namespace lets the previous binary still open its legacy
-    // MID, deferred-command and descent tables without seeing newer chain versions.
-    statements: "CREATE TABLE cc_step_lineage (
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        // One lineage row makes source admission, hook freezing and publication intent
+        // atomic. A separate namespace lets the previous binary still open its legacy
+        // MID, deferred-command and descent tables without seeing newer chain versions.
+        statements: "CREATE TABLE cc_step_lineage (
         lineage_id TEXT PRIMARY KEY,
         state_json TEXT NOT NULL
     );",
-}];
+    },
+    Migration {
+        version: 2,
+        // Which step lineage a conversation key currently serves. A history edit that
+        // the legacy classifier keeps under one key (a trailing edit) cannot rewrite
+        // immutable ingest, so it moves the key to a fresh lineage instead; this row
+        // remembers that move across restarts.
+        statements: "CREATE TABLE cc_step_head (
+        conversation_key TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL
+    );",
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
@@ -205,6 +218,90 @@ impl From<StoreError> for Error {
     }
 }
 
+/// Magic Context's frozen view as the gateway last applied it. `bytes` are the exact
+/// raw replacement messages served for `[range_from, range_to)`; they are never
+/// rebuilt from a host representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedView {
+    pub compaction_id: String,
+    pub version: u64,
+    pub view_id: String,
+    pub byte_length: u64,
+    pub sha256: String,
+    pub range_from: u64,
+    pub range_to: u64,
+    pub bytes: String,
+}
+
+impl AppliedView {
+    pub fn generation(&self) -> ViewGeneration {
+        ViewGeneration {
+            compaction_id: self.compaction_id.clone(),
+            version: self.version,
+        }
+    }
+}
+
+/// A view Magic Context sent that the gateway recorded but could not apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotAppliedView {
+    pub compaction_id: String,
+    pub version: u64,
+    pub reason: String,
+}
+
+/// A context-pressure notice armed by Magic Context. It is re-served on every turn
+/// until a dispatch receipt for it has been reported back and accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNotice {
+    pub directive_id: String,
+    pub text: String,
+    pub armed_at_ms: u64,
+}
+
+/// Proof that a notice reached the provider in a request the provider accepted (a
+/// 2xx response header). It is reported in the next status and cleared only after
+/// Magic Context answers that status, so a lost answer reports it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeAck {
+    pub delivered_id: String,
+    /// The role's dispatch receipt, kept as its JSON encoding so this crate does not
+    /// depend on the role schema.
+    pub receipt_json: String,
+}
+
+/// The source layout of the last provider request admitted under this lineage: an
+/// installed synthetic head followed by the sources from `first_ordinal` onward. The
+/// compaction hook aligns its transcript against exactly this, never against text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSnapshot {
+    pub prefix: Vec<Vec<u8>>,
+    pub first_ordinal: u64,
+}
+
+/// Per-lineage delivery state for the step lane, persisted with the ledger row so it
+/// shares the lineage's transaction and actor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneState {
+    /// The last ordinal Magic Context received in an answered status.
+    pub cursor: Option<u64>,
+    pub applied: Option<AppliedView>,
+    pub not_applied: Option<NotAppliedView>,
+    pub notice: Option<PendingNotice>,
+    pub notice_ack: Option<NoticeAck>,
+    pub snapshot: Option<WireSnapshot>,
+    /// The last status sent on a wire turn, without messages, so the compaction hook
+    /// reports the same geometry and usage instead of computing its own.
+    pub status_template: Option<String>,
+}
+
+/// Which lineage a conversation key currently serves (see migration 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Head {
+    pub project: String,
+    pub fork: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct LineageState {
     scope: Scope,
@@ -212,6 +309,9 @@ struct LineageState {
     sources: BTreeMap<String, SourceMessage>,
     steps: BTreeMap<String, StepRecord>,
     publications: BTreeMap<String, Publication>,
+    // Absent in rows written before the lane existed; those start with no delivery state.
+    #[serde(default)]
+    lane: LaneState,
 }
 
 impl LineageState {
@@ -222,6 +322,7 @@ impl LineageState {
             sources: BTreeMap::new(),
             steps: BTreeMap::new(),
             publications: BTreeMap::new(),
+            lane: LaneState::default(),
         }
     }
 }
@@ -236,7 +337,41 @@ pub struct StepLedger {
 pub struct LineageActor<'a> {
     ledger: &'a StepLedger,
     scope: &'a Scope,
-    _permit: tokio::sync::OwnedMutexGuard<()>,
+    _permit: Permit<'a>,
+}
+
+/// The actor either owns its permit or borrows one a [`HeldActor`] keeps, so the same
+/// edit API serves both short scoped actors and actors held through provider dispatch.
+enum Permit<'a> {
+    Owned(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>),
+    Held(#[allow(dead_code)] &'a tokio::sync::OwnedMutexGuard<()>),
+}
+
+/// An owned lineage actor. A wire turn keeps it from identity admission until the
+/// provider's response headers arrive, so a compaction hook or a concurrent turn on
+/// the same lineage cannot interleave with the send it is about to make.
+pub struct HeldActor {
+    ledger: Arc<StepLedger>,
+    scope: Scope,
+    permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl HeldActor {
+    pub fn actor(&self) -> LineageActor<'_> {
+        LineageActor {
+            ledger: &self.ledger,
+            scope: &self.scope,
+            _permit: Permit::Held(&self.permit),
+        }
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub fn ledger(&self) -> &Arc<StepLedger> {
+        &self.ledger
+    }
 }
 
 fn digest_fields(fields: &[&[u8]]) -> String {

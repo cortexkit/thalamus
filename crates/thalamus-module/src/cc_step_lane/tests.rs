@@ -1,0 +1,644 @@
+//! End-to-end proxy tests for the step lane against a fake Magic Context (MC).
+//!
+//! The fake answers the role operations with shapes taken from the published 0.2.0
+//! Claude Code vectors (`step_contract/vectors/`): the bundle, the describe/declare
+//! bases, the setup view and the compaction answer, with only request ids, lineage
+//! ids, endpoints and digests rebuilt for the live conversation. A real proxy listener
+//! forwards to a recording mock provider, so every assertion is about what reached
+//! the provider (or that nothing did).
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, Request, Response};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use subc_client_rs::{CallError, CallOptions};
+use subc_protocol::{BindIdentity, RouteTarget};
+use thalamus_core::{
+    build_upstream_client, default_connection_semaphore, empty_guidance_slot, empty_pipeline_slot,
+    empty_reduce_sink_slot, proxy::ProxyState, run_listener, CaptureSink, DecisionLog,
+    DeferredCommandStore, FailureSink, IngressAllocator, MidStore, ReduceStats,
+    ResponseObservationStore, TransformPipeline, Upstream, UsageStore,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::{Budgets, CommandIntegration, StepLane, StepLaneConfig};
+use crate::step_contract::StepTransport;
+
+fn vector(name: &str) -> Value {
+    serde_json::from_str(match name {
+        "transform" => include_str!("../step_contract/vectors/transform.json"),
+        "compaction" => include_str!("../step_contract/vectors/compaction.json"),
+        _ => panic!("unknown vector"),
+    })
+    .unwrap()
+}
+
+fn bundle() -> Value {
+    vector("transform")["bundle"].clone()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    cortexkit_role_compaction_provider::view::sha256(bytes)
+}
+
+/// What the fake answers to the next `compaction.step`.
+#[derive(Clone)]
+enum StepScript {
+    Noop,
+    Notice,
+    /// The hook-cut replacement: cover ordinals `[0, end]` with a synthetic head and
+    /// keep everything after `end`, with the handles the test's hook sends.
+    Cut {
+        end: u64,
+    },
+    RefuseProtected,
+    ModuleError(&'static str),
+}
+
+#[derive(Default)]
+struct FakeMc {
+    script: Mutex<VecDeque<StepScript>>,
+    statuses: Mutex<Vec<Value>>,
+    hooks: Mutex<Vec<Value>>,
+    hook_counter: AtomicUsize,
+    /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
+    /// gateway's own message ids.
+    mids: Mutex<Vec<(u64, String)>>,
+}
+
+impl FakeMc {
+    fn push(&self, script: StepScript) {
+        self.script.lock().unwrap().push_back(script);
+    }
+
+    fn mid(&self, ordinal: u64) -> String {
+        self.mids
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(known, _)| *known == ordinal)
+            .map(|(_, mid)| mid.clone())
+            .expect("the fake has seen this ordinal")
+    }
+
+    fn step_answer(&self, params: &Value) -> Result<Value, CallError> {
+        let request_id = params["request_id"].clone();
+        for message in params["messages"].as_array().into_iter().flatten() {
+            self.mids.lock().unwrap().push((
+                message["ordinal"].as_u64().unwrap(),
+                message["mid"].as_str().unwrap().to_string(),
+            ));
+        }
+        self.statuses.lock().unwrap().push(params.clone());
+        let script = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(StepScript::Noop);
+        Ok(match script {
+            StepScript::Noop => json!({"answer": "noop", "request_id": request_id}),
+            StepScript::Notice => {
+                let mut answer = vector("compaction")["noop"].clone();
+                answer["request_id"] = request_id;
+                answer
+            }
+            StepScript::RefuseProtected => json!({
+                "answer": "refuse",
+                "request_id": request_id,
+                "code": "window_too_small",
+                "reason": "Protected tool results exceed the context window.",
+                "provider_code": "protected_tool_results_over_limit",
+            }),
+            StepScript::ModuleError(code) => {
+                return Err(CallError::Module(subc_protocol::ErrorBody {
+                    code: code.into(),
+                    message: "a failure this gateway has never seen".into(),
+                    detail: None,
+                }))
+            }
+            StepScript::Cut { end } => {
+                let lineage = params["lineage_id"].clone();
+                let end_mid = self.mid(end);
+                let kept = self.mid(end + 1);
+                let bytes = r#"[{"role":"user","content":"summary"}]"#;
+                let view = json!({
+                    "view_id": "cut-view", "version": 2,
+                    "byte_length": bytes.len(), "sha256": sha256(bytes.as_bytes()),
+                });
+                let mut answer = vector("compaction")["replacement"].clone();
+                answer.as_object_mut().unwrap().remove("channel2_directive");
+                answer["request_id"] = request_id;
+                let compaction = &mut answer["compaction"];
+                compaction["compaction_id"] = "c2".into();
+                compaction["version"] = 2.into();
+                compaction["range"] = json!({"from": 0, "to": end + 1});
+                compaction["replacement"] = json!([{"role": "user", "content": "summary"}]);
+                let raw = &mut compaction["raw_view"];
+                for key in ["view_id", "version", "byte_length", "sha256"] {
+                    raw[key] = view[key].clone();
+                }
+                raw["lineage_id"] = lineage;
+                raw["endpoint"] = json!({"message_id": end_mid, "part_index": 0});
+                raw["payload"] = json!({"kind": "inline", "bytes": bytes});
+                raw["cut_replacement_ref"] = view;
+                raw["retained_tail"] = json!([{
+                    "endpoint": {"message_id": kept, "part_index": 0},
+                    "engine_handle": "h2",
+                }]);
+                answer["coverage"] = json!({
+                    "end_mid": end_mid, "ordinal": end,
+                    "endpoint": {"message_id": end_mid, "part_index": 0},
+                });
+                answer
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl StepTransport for FakeMc {
+    async fn call(
+        &self,
+        _target: RouteTarget,
+        _bind: BindIdentity,
+        body: Vec<u8>,
+        _options: CallOptions,
+    ) -> Result<Vec<u8>, CallError> {
+        let op: Value = serde_json::from_slice(&body).unwrap();
+        let params = &op["params"];
+        let answer = match op["method"].as_str().unwrap() {
+            "role.describe" => {
+                let mut describe = vector("transform")["describe_base"].clone();
+                describe["majors"].as_array_mut().unwrap().push(json!({
+                    "version": "compaction-provider/v1",
+                    "ops": ["role.describe", "compaction.setup", "compaction.step"],
+                    "stability": "alpha",
+                }));
+                describe["claude_code"] = bundle();
+                describe
+            }
+            "transform.declare" => json!({
+                "claude_code": bundle(),
+                "subscriptions": [
+                    {"hook": "pre_user", "ops": ["prepend", "append", "replace"],
+                     "budget_ms": 1500, "on_unavailable": "pass"},
+                    {"hook": "post_assistant", "ops": ["prepend", "append", "replace"],
+                     "budget_ms": 1500, "on_unavailable": "pass"},
+                ],
+            }),
+            "compaction.setup" => {
+                let mut initial = vector("compaction")["replacement"]["compaction"].clone();
+                initial["range"] = json!({"from": 0, "to": 0});
+                initial["raw_view"]["view_id"] = "initial-view".into();
+                initial["raw_view"]["lineage_id"] = params["lineage_id"].clone();
+                json!({
+                    "answer": "ready", "request_id": params["request_id"],
+                    "initial": initial, "stability": [{"index": 0, "rank": 2}],
+                })
+            }
+            "transform.hook" => {
+                self.hooks.lock().unwrap().push(params.clone());
+                let tag = self.hook_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                json!({"answer": "ops", "ops": [{"op": "prepend", "block": 0, "text": format!("§{tag}§ ")}]})
+            }
+            "compaction.step" => self.step_answer(params)?,
+            other => panic!("unexpected role call {other}"),
+        };
+        Ok(serde_json::to_vec(&answer).unwrap())
+    }
+}
+
+struct Wake;
+impl thalamus_core::CommandWakeSink for Wake {
+    fn wake(&self, _command_id: &str) {}
+}
+
+/// A recording provider. Each request takes the next scripted status (200 when the
+/// script is empty) and is recorded whatever it gets.
+struct Provider {
+    port: u16,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    statuses: Arc<Mutex<VecDeque<u16>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn provider() -> Provider {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let statuses = Arc::new(Mutex::new(VecDeque::new()));
+    let (seen, script) = (Arc::clone(&bodies), Arc::clone(&statuses));
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        seen.lock().unwrap().push(body.to_vec());
+                        let status = script.lock().unwrap().pop_front().unwrap_or(200);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    Provider {
+        port,
+        bodies,
+        statuses,
+        task,
+    }
+}
+
+struct Rig {
+    mc: Arc<FakeMc>,
+    provider: Provider,
+    proxy: tokio::task::JoinHandle<()>,
+    port: u16,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.proxy.abort();
+        self.provider.task.abort();
+    }
+}
+
+async fn rig() -> Rig {
+    let dir = thalamus_core::test_scratch_dir("step-lane");
+    std::fs::create_dir_all(&dir).unwrap();
+    let descriptor = cortexkit_store_types::StorageDescriptor {
+        module_id: "thalamus".into(),
+        storage_namespace: "thalamus".into(),
+        isolation: cortexkit_store_types::Isolation::Module,
+        backend: cortexkit_store_types::StorageBackend::Sqlite {
+            path: dir.join("store.db").to_string_lossy().into_owned(),
+        },
+    };
+    let mids = Arc::new(MidStore::open(&descriptor).unwrap());
+    let commands = Arc::new(DeferredCommandStore::from_shared(mids.shared_store()).unwrap());
+    let mc = Arc::new(FakeMc::default());
+    let usage = UsageStore::new();
+    let lane = StepLane::new(StepLaneConfig {
+        transport: Arc::clone(&mc) as Arc<dyn StepTransport>,
+        module_id: "magic-context".into(),
+        mids,
+        usage_store: usage.clone(),
+        commands: CommandIntegration {
+            commands,
+            wake: Arc::new(Wake),
+            response_observations: ResponseObservationStore::new(),
+        },
+        expected_bundle: serde_json::from_value(bundle()).unwrap(),
+        budgets: Budgets::default(),
+    })
+    .unwrap();
+    let provider = provider().await;
+    let upstream = Upstream::http_loopback(provider.port);
+    let state = ProxyState {
+        transform_required: true,
+        channel2_ledger: Default::default(),
+        upstream: upstream.clone(),
+        client: build_upstream_client(&upstream),
+        capture: CaptureSink::disabled(),
+        failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
+        pipeline: empty_pipeline_slot(),
+        usage_store: Some(usage),
+        instance_map: None,
+        context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
+        subagent_parse_miss: Default::default(),
+        compaction_seen: Default::default(),
+        compaction_observations: Default::default(),
+        transcript_reads_before_compaction: Default::default(),
+        transcript_reads_after_compaction: Default::default(),
+        decision_log: DecisionLog::disabled(),
+        context_1m_seen: Default::default(),
+        connection_semaphore: default_connection_semaphore(),
+        guidance: empty_guidance_slot(),
+        reduce_sink: empty_reduce_sink_slot(),
+        reduce_stats: Arc::new(ReduceStats::default()),
+        ingress_allocator: Arc::new(IngressAllocator::new()),
+    };
+    *state.pipeline.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(lane))));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy = tokio::spawn(async move {
+        let _ = run_listener(listener, state).await;
+    });
+    Rig {
+        mc,
+        provider,
+        proxy,
+        port,
+    }
+}
+
+const MAX_TOKENS: u64 = 1000;
+
+fn body(messages: &str) -> Vec<u8> {
+    format!(
+        r#"{{"model":"claude-sonnet-5","max_tokens":{MAX_TOKENS},"system":[{{"type":"text","text":"Primary working directory: /w/p"}}],"messages":{messages}}}"#
+    )
+    .into_bytes()
+}
+
+impl Rig {
+    async fn post(&self, path: &str, body: &[u8]) -> String {
+        let mut client = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+             X-Claude-Code-Session-Id: step-session\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), client.read_to_end(&mut response))
+            .await
+            .expect("the proxy answered")
+            .unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    async fn turn(&self, messages: &str) -> String {
+        self.post("/v1/messages", &body(messages)).await
+    }
+
+    fn forwarded(&self) -> Vec<Value> {
+        self.provider
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_slice(body).unwrap())
+            .collect()
+    }
+
+    fn forwarded_raw(&self) -> Vec<String> {
+        self.provider
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| String::from_utf8(body.clone()).unwrap())
+            .collect()
+    }
+}
+
+fn texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("|"),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+/// A turn is ingested, hooked, stepped and rendered: the provider receives Magic
+/// Context's head plus the turn's message carrying its hook operation, and the status
+/// carries the raw message, the reserve-adjusted geometry and the continuation hint.
+#[tokio::test]
+async fn a_turn_is_ingested_hooked_and_transformed() {
+    let rig = rig().await;
+    let response = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let forwarded = rig.forwarded();
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(texts(&forwarded[0]), vec!["head", "§1§ hello"]);
+    assert_eq!(forwarded[0]["max_tokens"], MAX_TOKENS);
+
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses.len(), 1);
+    let status = &statuses[0];
+    assert_eq!(
+        status["messages"][0]["raw_message"],
+        r#"{"role":"user","content":"hello"}"#
+    );
+    let geometry = &status["geometry"];
+    assert_eq!(
+        geometry["usable_hard"].as_u64().unwrap() + MAX_TOKENS,
+        geometry["absolute_wall"].as_u64().unwrap(),
+        "usable_hard must be the absolute wall less this request's max_tokens"
+    );
+    assert_eq!(status["output_reserve"], MAX_TOKENS);
+    assert_eq!(status["mid_turn"], false);
+    assert!(
+        status.get("fill").is_none(),
+        "no response has been measured yet, so no fill may be reported"
+    );
+    assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+}
+
+/// A frozen hook answer is replayed byte-for-byte on later requests: the earlier
+/// message is not hooked again, and its rendered bytes do not change.
+#[tokio::test]
+async fn a_frozen_answer_is_replayed_byte_identically() {
+    let rig = rig().await;
+    let first = r#"[{"role":"user","content":"hello"}]"#;
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    // The identical request again: nothing new to hook, identical provider bytes.
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    let second = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]"#;
+    assert!(rig.turn(second).await.starts_with("HTTP/1.1 200"));
+
+    let raw = rig.forwarded_raw();
+    assert_eq!(raw.len(), 3);
+    assert_eq!(
+        raw[0], raw[1],
+        "a repeated request must replay identical bytes"
+    );
+    let first_hello = r#"{"role":"user","content":"§1§ hello"}"#;
+    assert!(raw[0].contains(first_hello), "{}", raw[0]);
+    assert!(
+        raw[2].contains(first_hello),
+        "the frozen message must be replayed byte-identically: {}",
+        raw[2]
+    );
+    assert_eq!(
+        texts(&rig.forwarded()[2]),
+        vec!["head", "§1§ hello", "§2§ hi", "§3§ next"]
+    );
+    assert_eq!(
+        rig.mc.hooks.lock().unwrap().len(),
+        3,
+        "each message is hooked exactly once"
+    );
+}
+
+/// A notice served on a request the provider answered 529 stays pending and is served
+/// again; only after a 2xx does the next status acknowledge it, with its receipt.
+#[tokio::test]
+async fn channel2_is_acknowledged_only_after_a_2xx() {
+    let rig = rig().await;
+    rig.mc.push(StepScript::Notice);
+    rig.provider.statuses.lock().unwrap().extend([529, 200]);
+    let messages = r#"[{"role":"user","content":"hello"}]"#;
+    let notice = "Keep this notice until dispatched.";
+
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 529"));
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+
+    let raw = rig.forwarded_raw();
+    assert!(raw[0].contains(notice), "the notice must be served");
+    assert!(
+        raw[1].contains(notice),
+        "a notice whose request got a 529 must be served again"
+    );
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert!(
+        statuses[1].get("channel2_delivered_id").is_none(),
+        "a 529 must not acknowledge the notice: {}",
+        statuses[1]
+    );
+    assert_eq!(statuses[2]["channel2_delivered_id"], "notice-1");
+    let receipt = &statuses[2]["channel2_receipt"];
+    assert_eq!(receipt["applied_view"]["view_id"], "initial-view");
+    assert_eq!(
+        receipt["final_wire_sha256"],
+        sha256(rig.provider.bodies.lock().unwrap()[1].as_slice()),
+        "the receipt names the exact bytes the provider accepted"
+    );
+    assert!(
+        !raw[2].contains(notice),
+        "an acknowledged notice is not served again"
+    );
+}
+
+/// The compaction hook installs Magic Context's exact replacement, and the next wire
+/// turn serves the frozen view bytes plus the surviving tail, never the covered
+/// history.
+#[tokio::test]
+async fn a_compaction_replacement_is_applied_through_the_hook() {
+    let rig = rig().await;
+    let history = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]"#;
+    assert!(rig.turn(history).await.starts_with("HTTP/1.1 200"));
+
+    rig.mc.push(StepScript::Cut { end: 1 });
+    let cut = json!({
+        "protocol_version": 2, "session_id": "step-session", "agent_id": null,
+        "trigger": "manual",
+        "messages": [
+            {"role": "user", "text": "a", "tool_use_ids": [], "tool_result_ids": [], "handle": "h0"},
+            {"role": "assistant", "text": "b", "tool_use_ids": [], "tool_result_ids": [], "handle": "h1"},
+            {"role": "user", "text": "c", "tool_use_ids": [], "tool_result_ids": [], "handle": "h2"},
+        ],
+    });
+    let response = rig
+        .post(
+            "/thalamus/v1/compaction-cut",
+            &serde_json::to_vec(&cut).unwrap(),
+        )
+        .await;
+    let payload = response.split("\r\n\r\n").nth(1).unwrap();
+    // The body may arrive chunked; the JSON object starts at its first brace.
+    let answer: Value = serde_json::Deserializer::from_str(&payload[payload.find('{').unwrap()..])
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{error}: {response}"));
+    let replacement = &answer["replacement"];
+    assert_eq!(replacement["index"], 2, "{answer}");
+    assert_eq!(replacement["kept_handles"], json!(["h2"]));
+    assert_eq!(
+        replacement["messages"],
+        json!([{"role": "user", "text": "summary"}])
+    );
+    assert_eq!(rig.forwarded().len(), 1, "the hook sends nothing upstream");
+
+    // Claude Code installs the head and keeps the tail; the conversation continues.
+    let after = r#"[{"role":"user","content":"summary"},{"role":"user","content":"c"},{"role":"assistant","content":"d"},{"role":"user","content":"e"}]"#;
+    let response = rig.turn(after).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let forwarded = rig.forwarded();
+    assert_eq!(
+        texts(&forwarded[1]),
+        vec!["summary", "§3§ c", "§4§ d", "§5§ e"],
+        "the provider must see the frozen view, then the surviving tail"
+    );
+    let raw = &rig.forwarded_raw()[1];
+    assert!(
+        raw.contains(r#"[{"role":"user","content":"summary"},"#),
+        "{raw}"
+    );
+    let last = rig.mc.statuses.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last["last_applied"]["version"], 2);
+}
+
+/// A summary request for a conversation the lane manages is refused, and nothing
+/// reaches the provider.
+#[tokio::test]
+async fn a_managed_summary_request_is_refused() {
+    let rig = rig().await;
+    let summary = r#"[{"role":"user","content":[{"type":"text","text":"earlier"},{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Summarise the conversation. REMINDER: Do NOT call any tools."}]}]"#;
+    let response = rig.turn(summary).await;
+    assert!(
+        response.starts_with("HTTP/1.1 503")
+            && response.contains("managed_summary_requires_compaction_hook"),
+        "{response}"
+    );
+    assert!(
+        rig.forwarded().is_empty(),
+        "a refused summary sent bytes upstream"
+    );
+    assert!(rig.mc.statuses.lock().unwrap().is_empty());
+}
+
+/// Magic Context's terminal protected-tool refusal reaches the user verbatim as a 400,
+/// and nothing is forwarded.
+#[tokio::test]
+async fn protected_tool_results_over_limit_is_a_terminal_400() {
+    let rig = rig().await;
+    rig.mc.push(StepScript::RefuseProtected);
+    let response = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("Protected tool results exceed the context window."));
+    assert!(rig.forwarded().is_empty());
+}
+
+/// An error code Magic Context never documented refuses the turn (retryable 503) with
+/// zero bytes sent upstream: an unknown failure is never a reason to forward raw.
+#[tokio::test]
+async fn an_unknown_mc_error_is_refused_with_zero_upstream_bytes() {
+    let rig = rig().await;
+    rig.mc.push(StepScript::ModuleError("novel_failure"));
+    let response = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(
+        rig.provider.bodies.lock().unwrap().is_empty(),
+        "an unknown MC error must send zero bytes upstream"
+    );
+}

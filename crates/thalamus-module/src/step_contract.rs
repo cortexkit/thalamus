@@ -2,7 +2,6 @@
 //! This client checks response correlation, raw view digests and capability pins;
 //! it does not publish provider requests or persist state. Its caller must use
 //! cc_step_state::LineageActor to record requests and answers before dispatch.
-#![allow(dead_code)] // Gateway dispatch does not call this test-only client yet.
 
 use async_trait::async_trait;
 use cortexkit_role_compaction_provider as compaction;
@@ -572,6 +571,42 @@ impl StepClient {
                 .map(|m| m.ordinal)
                 .or(status.after_ordinal),
         })
+    }
+
+    /// Send a status the caller prepared and return Magic Context's raw answer, for
+    /// the compaction hook, whose cut adapter parses and fences the answer itself.
+    /// The status must belong to this client's session and lineage.
+    pub async fn raw_step(
+        &self,
+        status: &compaction::status::StepStatus,
+        budget: Duration,
+    ) -> Result<Vec<u8>, Failure> {
+        let plan = self.plan()?;
+        if status.session != plan.session
+            || status.harness != "claude-code"
+            || self.setup.is_none()
+            || self.lineage.as_deref() != Some(status.lineage_id.as_str())
+        {
+            return Err(Failure::local("request_fence"));
+        }
+        let lane = transform::claude_code::ClaudeCodeLane::admit(
+            transform::claude_code::PRINCIPAL,
+            "consumer",
+            Some(plan.bundle.clone()),
+        )
+        .map_err(|_| Failure::local("claude_code"))?;
+        status
+            .validate_claude_code(&lane, transform::claude_code::PRINCIPAL, "consumer")
+            .map_err(|error| Failure::local(error.field))?;
+        let (_, wire): (Value, _) = self
+            .rpc(
+                "compaction.step",
+                status,
+                plan.bundle.caps.ingress_envelope_bytes,
+                Instant::now() + budget,
+            )
+            .await?;
+        Ok(wire)
     }
 
     fn validate_bootstrap(

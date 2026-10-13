@@ -929,6 +929,8 @@ mod tests {
         MidStore::from_shared(Arc::clone(&shared)).unwrap();
         crate::DeferredCommandStore::from_shared(Arc::clone(&shared)).unwrap();
         crate::descent_edge::DescentEdgeStore::from_shared(Arc::clone(&shared)).unwrap();
+        crate::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&shared)).unwrap();
+        crate::hook_cut::CutJournal::from_shared(Arc::clone(&shared)).unwrap();
         let chains: Vec<(String, u32)> = shared
             .with_conn(|conn| {
                 let mut statement = conn.prepare(
@@ -945,8 +947,10 @@ mod tests {
         assert_eq!(
             chains,
             vec![
-                ("deferred_commands".to_string(), chains[0].1),
-                ("descent_edges".to_string(), chains[1].1),
+                ("cc_hook_cut_step".to_string(), chains[0].1),
+                ("cc_step_state".to_string(), chains[1].1),
+                ("deferred_commands".to_string(), chains[2].1),
+                ("descent_edges".to_string(), chains[3].1),
                 ("mid".to_string(), 4),
             ],
             "the MID chain must stay at 4 so an older binary can still open the store"

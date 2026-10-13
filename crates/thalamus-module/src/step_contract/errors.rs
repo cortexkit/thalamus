@@ -26,6 +26,10 @@ impl Failure {
         }
     }
 
+    /// The client's own status classification, checked by its tests. The proxy does
+    /// not use it: on the provider wire only the terminal protected-tool refusal is a
+    /// 400, so the lane maps failures itself (`cc_step_lane::failure_outcome`).
+    #[cfg(test)]
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Terminal { .. } => 400,

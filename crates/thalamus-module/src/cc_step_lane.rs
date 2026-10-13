@@ -1,0 +1,299 @@
+//! The Claude Code step lane: Magic Context's (MC's) step roles on the provider wire.
+//!
+//! One wire turn runs, under its conversation's lineage actor:
+//!
+//! 1. native ingest: the request's `messages` are cut to transport-free bytes by
+//!    `cc_step_codec`; an installed compaction-hook head is recognised through the cut
+//!    journal and replaced by the source history it stands for;
+//! 2. identity: the legacy MID store still classifies `/clear`, rewinds and subagents
+//!    and binds deferred commands and the instance map; new messages are admitted to the
+//!    immutable step ledger with stable gateway ids;
+//! 3. hooks: each newly admitted message's subjects go through `transform.hook` once,
+//!    and the answer is frozen before anything is published, so later requests replay
+//!    the same bytes instead of asking again;
+//! 4. `compaction.step`: the status (raw messages, geometry, measured fill, the native
+//!    continuation hint, and any Channel-2 receipt) is paged to MC, and a returned view
+//!    is verified before it is applied;
+//! 5. render: MC's view plus the surviving tail with frozen operations, cache markers
+//!    planned by the existing planner, then the gateway's outbound gate.
+//!
+//! Every failure refuses the turn; nothing here returns the client's own request for
+//! forwarding. MC's terminal `protected_tool_results_over_limit` becomes the proxy's
+//! verbatim 400; every other refusal is a retryable 503.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities;
+use thalamus_core::{
+    compaction_observation::CompactionObservations,
+    descent_edge::DescentEdgeStore,
+    hook_cut::{CutEndpoint, CutJournal, CutRequest, CutResponse},
+    mid::cc_step_state::StepLedger,
+    CommandWakeSink, DeferredCommandStore, MidStore, ResponseObservationStore, Transform,
+    TransformInput, TransformOutcome, TransformResult, TransformSurfaceState, UsageStore,
+};
+
+use crate::ck_map::TtlDecision;
+use crate::step_contract::{Failure, StepClient, StepTransport};
+
+mod cut;
+mod delivery;
+mod render;
+#[cfg(test)]
+mod tests;
+mod turn;
+
+/// The harness every Claude Code route and status names.
+pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
+/// The provider message codec this lane declares.
+pub const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
+
+/// Command state shared with the lane without coupling core to subc transport.
+pub struct CommandIntegration {
+    pub commands: Arc<DeferredCommandStore>,
+    pub wake: Arc<dyn CommandWakeSink>,
+    pub response_observations: ResponseObservationStore,
+}
+
+/// Role-call time limits. The hook budget is further capped by each subscription's
+/// declared `budget_ms`.
+#[derive(Debug, Clone, Copy)]
+pub struct Budgets {
+    pub attach: Duration,
+    pub hook: Duration,
+    pub step: Duration,
+    pub cut: Duration,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            attach: Duration::from_secs(30),
+            hook: Duration::from_millis(1_500),
+            // One status page; a hard fold may take a while, but a wedged peer must not
+            // hold the conversation's actor indefinitely.
+            step: Duration::from_secs(120),
+            cut: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Role calls that ran out of time, for `proxy.status`.
+#[derive(Debug, Default)]
+pub struct DeadlineStats {
+    nonemergency_trips: std::sync::atomic::AtomicU64,
+    emergency_trips: std::sync::atomic::AtomicU64,
+}
+
+impl DeadlineStats {
+    /// `(ordinary, emergency)` trips. The step lane has a single tier, so every trip
+    /// is ordinary; the pair is kept because `proxy.status` readers parse both names.
+    pub fn snapshot(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.nonemergency_trips.load(Ordering::Relaxed),
+            self.emergency_trips.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record(&self) {
+        self.nonemergency_trips
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What became of the cache lifetime on rendered turns, for `proxy.status`.
+#[derive(Debug, Default)]
+pub struct TtlStats {
+    pub authored: std::sync::atomic::AtomicU64,
+    pub provider_default: std::sync::atomic::AtomicU64,
+    pub inherited: std::sync::atomic::AtomicU64,
+    pub rejected: std::sync::atomic::AtomicU64,
+    last_rejected: Mutex<Option<String>>,
+    last_authored: Mutex<Option<String>>,
+}
+
+impl TtlStats {
+    fn record(&self, decision: TtlDecision) {
+        use std::sync::atomic::Ordering;
+        match decision {
+            TtlDecision::Authored(ttl) => {
+                self.authored.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut slot) = self.last_authored.lock() {
+                    *slot = Some(ttl.to_string());
+                }
+            }
+            TtlDecision::ProviderDefault => {
+                self.provider_default.fetch_add(1, Ordering::Relaxed);
+            }
+            TtlDecision::Inherit => {
+                self.inherited.fetch_add(1, Ordering::Relaxed);
+            }
+            TtlDecision::Rejected(reason) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut slot) = self.last_rejected.lock() {
+                    *slot = Some(reason.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn last_rejected(&self) -> Option<String> {
+        self.last_rejected.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    pub fn last_authored(&self) -> Option<String> {
+        self.last_authored.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
+/// Everything the lane's transform and its compaction-hook endpoint share.
+pub(crate) struct LaneInner {
+    transport: Arc<dyn StepTransport>,
+    module_id: String,
+    mids: Arc<MidStore>,
+    ledger: Arc<StepLedger>,
+    journal: CutJournal,
+    usage_store: UsageStore,
+    commands: CommandIntegration,
+    descent: Option<(CompactionObservations, Arc<DescentEdgeStore>)>,
+    /// The operator-selected Claude Code capability bundle. Attachment compares it with
+    /// both role descriptions; nothing here invents pin values.
+    expected_bundle: ClaudeCodeCapabilities,
+    budgets: Budgets,
+    /// One declared and set-up role client per lineage. A client is never shared
+    /// between lineages: its frozen plan and setup belong to one conversation.
+    clients: Mutex<HashMap<String, Arc<tokio::sync::Mutex<StepClient>>>>,
+    deadline_stats: Arc<DeadlineStats>,
+    ttl_stats: Arc<TtlStats>,
+}
+
+/// The lane as installed in the proxy's transform pipeline.
+pub struct StepLane {
+    inner: Arc<LaneInner>,
+}
+
+pub struct StepLaneConfig {
+    pub transport: Arc<dyn StepTransport>,
+    pub module_id: String,
+    pub mids: Arc<MidStore>,
+    pub usage_store: UsageStore,
+    pub commands: CommandIntegration,
+    pub expected_bundle: ClaudeCodeCapabilities,
+    pub budgets: Budgets,
+}
+
+impl StepLane {
+    /// Open the step ledger and cut journal on the MID store's leased handle, so all
+    /// conversation state lives in one database under one writer lease.
+    pub fn new(config: StepLaneConfig) -> Result<Self, String> {
+        let shared = config.mids.shared_store();
+        let ledger = StepLedger::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
+        let journal = CutJournal::from_shared(shared)?;
+        Ok(Self {
+            inner: Arc::new(LaneInner {
+                transport: config.transport,
+                module_id: config.module_id,
+                mids: config.mids,
+                ledger: Arc::new(ledger),
+                journal,
+                usage_store: config.usage_store,
+                commands: config.commands,
+                descent: None,
+                expected_bundle: config.expected_bundle,
+                budgets: config.budgets,
+                clients: Mutex::new(HashMap::new()),
+                deadline_stats: Arc::new(DeadlineStats::default()),
+                ttl_stats: Arc::new(TtlStats::default()),
+            }),
+        })
+    }
+
+    /// Keep the local record of lineage replacements. The step role carries no
+    /// full-array descent fields, so the hop log is retained as local evidence only.
+    pub fn with_descent(
+        mut self,
+        observations: CompactionObservations,
+        edges: Arc<DescentEdgeStore>,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.descent = Some((observations, edges));
+        }
+        self
+    }
+
+    pub fn deadline_stats(&self) -> Arc<DeadlineStats> {
+        Arc::clone(&self.inner.deadline_stats)
+    }
+
+    pub fn ttl_stats(&self) -> Arc<TtlStats> {
+        Arc::clone(&self.inner.ttl_stats)
+    }
+}
+
+#[async_trait]
+impl Transform for StepLane {
+    async fn apply(&self, input: &TransformInput) -> TransformResult {
+        turn::apply(&self.inner, input).await
+    }
+
+    fn compaction_cut(&self) -> Option<Arc<dyn CutEndpoint>> {
+        Some(Arc::new(CutHandler(Arc::clone(&self.inner))))
+    }
+}
+
+struct CutHandler(Arc<LaneInner>);
+
+#[async_trait]
+impl CutEndpoint for CutHandler {
+    async fn cut(&self, request: CutRequest) -> CutResponse {
+        cut::cut(&self.0, request).await
+    }
+}
+
+/// Map a role failure to the proxy's outcome. Only MC's terminal protected-tool
+/// refusal reaches the user as a 400; everything else, including other terminal
+/// codes, is a retryable refusal. None of these forwards the client's own request.
+pub(crate) fn failure_outcome(stage: &str, failure: Failure) -> TransformOutcome {
+    match failure {
+        Failure::Terminal { code, message } if code == "protected_tool_results_over_limit" => {
+            TransformOutcome::PeerRefused { code, message }
+        }
+        Failure::Terminal { code, message } | Failure::Unavailable { code, message } => {
+            TransformOutcome::Unavailable(format!("{stage}: {code}: {message}"))
+        }
+        Failure::Refused { code, message, .. } => {
+            TransformOutcome::RawOnlyFence(format!("{stage}: {code}: {message}"))
+        }
+    }
+}
+
+pub(crate) fn refusal(
+    outcome: TransformOutcome,
+    key: Option<String>,
+    resolved: Option<String>,
+) -> TransformResult {
+    TransformResult {
+        outcome,
+        conversation_key: key,
+        resolved_conversation_key: resolved,
+        surface_state: TransformSurfaceState::Inactive,
+        row_version: None,
+        send_permit: None,
+        lineage_request: None,
+        channel2_directive: None,
+        dispatch_observer: None,
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

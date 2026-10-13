@@ -37,7 +37,7 @@ impl StepLedger {
         let actor = LineageActor {
             ledger: self,
             scope,
-            _permit: self.permit(scope).lock_owned().await,
+            _permit: Permit::Owned(self.permit(scope).lock_owned().await),
         };
         actor.edit(|_| Ok(()))?;
         Ok(actor)
@@ -53,16 +53,125 @@ impl StepLedger {
         let actor = LineageActor {
             ledger: self,
             scope,
-            _permit: self.permit(scope).blocking_lock_owned(),
+            _permit: Permit::Owned(self.permit(scope).blocking_lock_owned()),
         };
         actor.edit(|_| Ok(()))?;
         action(&actor)
+    }
+
+    /// Like [`Self::actor`], but owned, so it can travel with a request through
+    /// provider dispatch.
+    pub async fn hold(self: &Arc<Self>, scope: Scope) -> Result<HeldActor, Error> {
+        let permit = self.permit(&scope).lock_owned().await;
+        let held = HeldActor {
+            ledger: Arc::clone(self),
+            scope,
+            permit,
+        };
+        held.actor().edit(|_| Ok(()))?;
+        Ok(held)
+    }
+
+    /// The lineage a conversation key serves now, creating its first one. A key whose
+    /// recorded project differs is refused rather than silently moved.
+    pub fn current_scope(&self, project: &str, conversation_key: &str) -> Result<Scope, Error> {
+        let head = self.head_or_insert(project, conversation_key)?;
+        Ok(Scope {
+            project: head.project,
+            conversation_key: conversation_key.to_string(),
+            epoch: head.fork,
+        })
+    }
+
+    /// The recorded head for a key, if any lineage has ever served it.
+    pub fn head(&self, conversation_key: &str) -> Result<Option<Head>, Error> {
+        Ok(self
+            .store
+            .with_conn_fenced(|conn| load_head(conn, conversation_key))?)
+    }
+
+    fn head_or_insert(&self, project: &str, conversation_key: &str) -> Result<Head, Error> {
+        self.store
+            .with_conn_fenced(|conn| {
+                if let Some(head) = load_head(conn, conversation_key)? {
+                    return Ok(if head.project == project {
+                        Ok(head)
+                    } else {
+                        Err(Refusal::ScopeMismatch)
+                    });
+                }
+                let head = Head {
+                    project: project.to_string(),
+                    fork: 0,
+                };
+                save_head(conn, conversation_key, &head)?;
+                Ok(Ok(head))
+            })?
+            .map_err(Error::Refused)
+    }
+
+    /// Move a key to a fresh lineage after its served history diverged from immutable
+    /// ingest. Only the lineage the caller observed may be moved, so two racing turns
+    /// cannot fork twice for one divergence.
+    pub fn fork(&self, from: &Scope) -> Result<Scope, Error> {
+        self.store
+            .with_conn_fenced(|conn| {
+                let Some(head) = load_head(conn, &from.conversation_key)? else {
+                    return Ok(Err(Refusal::ScopeMismatch));
+                };
+                if head.project != from.project || head.fork != from.epoch {
+                    return Ok(Err(Refusal::ScopeMismatch));
+                }
+                let Some(fork) = head.fork.checked_add(1) else {
+                    return Ok(Err(Refusal::ExhaustedOrdinal));
+                };
+                let head = Head {
+                    project: head.project,
+                    fork,
+                };
+                save_head(conn, &from.conversation_key, &head)?;
+                Ok(Ok(Scope {
+                    project: head.project,
+                    conversation_key: from.conversation_key.clone(),
+                    epoch: fork,
+                }))
+            })?
+            .map_err(Error::Refused)
     }
 }
 
 impl LineageActor<'_> {
     pub fn lineage_id(&self) -> String {
         self.scope.lineage_id()
+    }
+
+    pub fn scope(&self) -> &Scope {
+        self.scope
+    }
+
+    pub fn lane(&self) -> Result<LaneState, Error> {
+        self.edit(|state| Ok(state.lane.clone()))
+    }
+
+    /// Edit the lane state in the lineage's own transaction. A refusal leaves it
+    /// unchanged.
+    pub fn update_lane<T>(
+        &self,
+        action: impl FnOnce(&mut LaneState) -> Result<T, Refusal>,
+    ) -> Result<T, Error> {
+        self.edit(|state| action(&mut state.lane))
+    }
+
+    /// Drop every publication except `keep`. A publication holds the whole provider
+    /// envelope, and the row is rewritten on every edit, so finished ones must not
+    /// accumulate for the life of the conversation.
+    pub fn retire_publications_except(&self, keep: &str) -> Result<(), Error> {
+        self.edit(|state| {
+            state
+                .publications
+                .retain(|request_id, _| request_id == keep);
+            Ok(())
+        })
     }
 
     fn edit<T>(
@@ -372,6 +481,29 @@ fn save(conn: &rusqlite::Connection, state: &LineageState) -> rusqlite::Result<(
         "INSERT INTO cc_step_lineage (lineage_id, state_json) VALUES (?1, ?2)
          ON CONFLICT(lineage_id) DO UPDATE SET state_json = excluded.state_json",
         rusqlite::params![state.scope.lineage_id(), encoded],
+    )?;
+    Ok(())
+}
+
+fn load_head(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<Head>> {
+    let encoded: Option<String> = conn
+        .query_row(
+            "SELECT state_json FROM cc_step_head WHERE conversation_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|encoded| serde_json::from_str(&encoded).map_err(json_error))
+        .transpose()
+}
+
+fn save_head(conn: &rusqlite::Connection, key: &str, head: &Head) -> rusqlite::Result<()> {
+    let encoded = serde_json::to_string(head).map_err(json_error)?;
+    conn.execute(
+        "INSERT INTO cc_step_head (conversation_key, state_json) VALUES (?1, ?2)
+         ON CONFLICT(conversation_key) DO UPDATE SET state_json = excluded.state_json",
+        rusqlite::params![key, encoded],
     )?;
     Ok(())
 }

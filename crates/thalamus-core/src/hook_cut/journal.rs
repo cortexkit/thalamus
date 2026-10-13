@@ -25,6 +25,9 @@ pub struct InstalledView {
     pub range: contract::Range,
     pub compaction_id: String,
     pub kept: Vec<SourceMessage>,
+    /// How many leading request messages are the installed synthetic head, so the
+    /// caller can separate them from source messages without matching text.
+    pub prefix_len: usize,
 }
 
 pub struct CutJournal {
@@ -125,6 +128,7 @@ impl CutJournal {
             self.save(actor, &record)?;
         }
         Ok(Some(InstalledView {
+            prefix_len,
             view: record.reply.view,
             view_bytes: record.wire,
             range: record.range,

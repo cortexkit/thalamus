@@ -219,3 +219,33 @@ pub(super) fn mark_block(raw: &str, index: usize, policy: &Value) -> Result<Stri
     output.replace_range(start..start + block.get().len(), &marked);
     Ok(output)
 }
+
+/// Replace one JSON string value inside a message, leaving every other byte as it was.
+/// `path` names object members and array indices from the message root; the value at
+/// its end must be a string. Only that value is re-encoded, so neighbouring signed
+/// blocks keep their exact spelling.
+pub(super) fn replace_string_at(
+    raw: &str,
+    path: &[super::PathStep<'_>],
+    text: &str,
+) -> Result<String, CodecError> {
+    let Some((step, rest)) = path.split_first() else {
+        let current: Value = serde_json::from_str(raw)?;
+        if !current.is_string() {
+            return Err(CodecError("edited value is not a string".into()));
+        }
+        return Ok(serde_json::to_string(text)?);
+    };
+    let child: &RawValue = match step {
+        super::PathStep::Member(name) => field(&object(raw)?, name)?,
+        super::PathStep::Index(index) => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw)?;
+            items
+                .get(*index)
+                .copied()
+                .ok_or_else(|| CodecError("edited block index out of range".into()))?
+        }
+    };
+    let replaced = replace_string_at(child.get(), rest, text)?;
+    Ok(replace_value(raw, child, &replaced))
+}

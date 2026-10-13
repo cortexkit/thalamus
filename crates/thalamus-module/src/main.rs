@@ -21,8 +21,9 @@
 //! Configuration is env-driven (a config-file layer lands later):
 //!   AIPROXY_LISTEN       listen spec (bare port or host:port), default 127.0.0.1:8378
 //!   AIPROXY_CAPTURE_DIR  request/response dump dir; capture disabled when unset
-//!   AIPROXY_RESPONSE_DUMP_DIR  opt-in: raw magic-context TransformResponse bytes +
-//!                        parsed coverage_ordinal per pass (a boundary-diagnostic)
+//!   AIPROXY_CC_STEP_BUNDLE  path to the operator-selected Claude Code step capability
+//!                        bundle (JSON). Without it the step lane cannot attach and
+//!                        managed turns are refused.
 //!   AIPROXY_STATE_DIR    dir for the durable failure-state file. Defaults to
 //!                        <data-home>/cortexkit/<module id>/aiproxy-state, which is
 //!                        the path a deployed gateway uses, so a harness that spawns
@@ -59,26 +60,21 @@ use thalamus_core::{
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
     run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
     FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidLatencyStats,
-    MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, RowVersionTracker,
-    TransformPipeline, TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
+    MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, TransformPipeline,
+    TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
 };
 
 mod attach_check;
-// Gateway dispatch integration replaces this test-only client registration.
-#[cfg(test)]
-mod step_contract;
-// Step gateway integration replaces this test-only declaration with runtime module registration.
-#[cfg(test)]
 mod cc_step_codec;
+mod cc_step_lane;
 mod ck_map;
 mod command_client;
 mod guidance_client;
-// Integration replaces this test-only declaration with the runtime registration.
-#[cfg(test)]
 mod hook_cut_client;
 mod reduce_client;
-mod subc_transform;
+mod step_contract;
 use attach_check::AttachCheck;
+use cc_step_lane::{CommandIntegration, DeadlineStats, StepLane, HARNESS_CLAUDE_CODE};
 use command_client::spawn_command_worker;
 use guidance_client::{GuidanceCache, GuidanceSmoke};
 use reduce_client::{spawn_reduce_sink, ReduceEnqueueSink};
@@ -94,7 +90,6 @@ use subc_protocol::{
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
-use subc_transform::{CommandIntegration, DeadlineStats, SubcTransform, HARNESS_CLAUDE_CODE};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
@@ -374,7 +369,9 @@ struct ModuleConfig {
     module_id: String,
     listen: String,
     capture_dir: Option<PathBuf>,
-    response_dump_dir: Option<PathBuf>,
+    /// The operator-selected Claude Code capability bundle, compared with Magic
+    /// Context's role descriptions at attach.
+    step_bundle: Option<PathBuf>,
     state_dir: PathBuf,
     upstream_override: Option<String>,
     /// The module id of the compaction transform to route to (a ToolProvider,
@@ -402,7 +399,7 @@ impl ModuleConfig {
         let capture_dir = std::env::var_os("AIPROXY_CAPTURE_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let response_dump_dir = std::env::var_os("AIPROXY_RESPONSE_DUMP_DIR")
+        let step_bundle = std::env::var_os("AIPROXY_CC_STEP_BUNDLE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let state_dir = std::env::var_os("AIPROXY_STATE_DIR")
@@ -432,7 +429,7 @@ impl ModuleConfig {
             module_id,
             listen,
             capture_dir,
-            response_dump_dir,
+            step_bundle,
             state_dir,
             upstream_override,
             transform_target,
@@ -468,9 +465,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let _ = thalamus_core::private_fs::create_private_dir_all(&config.state_dir);
     let _ = thalamus_core::private_fs::create_private_dir_all(config.state_dir.join("decisions"));
     if let Some(dir) = &config.capture_dir {
-        let _ = thalamus_core::private_fs::create_private_dir_all(dir);
-    }
-    if let Some(dir) = &config.response_dump_dir {
         let _ = thalamus_core::private_fs::create_private_dir_all(dir);
     }
     if let Some(parent) = config.failure_state_path().parent() {
@@ -544,7 +538,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let compaction_seen = Arc::new(AtomicU64::new(0));
     let transcript_reads_before_compaction = Arc::new(AtomicU64::new(0));
     let transcript_reads_after_compaction = Arc::new(AtomicU64::new(0));
-    let row_versions = thalamus_core::RowVersionTracker::default();
     let ingress_allocator = Arc::new(IngressAllocator::new());
     let lineage_cohort = LineageCohort::new();
     let response_observations = ResponseObservationStore::with_cohort(lineage_cohort.clone());
@@ -671,7 +664,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         &guidance_slot,
         &reduce_sink_slot,
         usage_store.clone(),
-        row_versions.clone(),
         response_observations,
         compaction_observations,
     )
@@ -726,6 +718,9 @@ enum ValueLeg {
     /// The attach-time epoch check found a STRUCTURAL mismatch (magic-context speaks a
     /// render format this build cannot reason about) → transform deliberately disabled.
     AttachEpochMismatch,
+    /// No usable operator-selected Claude Code step bundle, so the step lane cannot
+    /// compare Magic Context's role descriptions and is not installed.
+    StepBundleInvalid,
 }
 
 /// A transform-install failure carrying its value-leg CLASS, so the caller records the
@@ -765,6 +760,7 @@ impl ValueLeg {
             ValueLeg::StoreBootFailed => "store_boot_failed",
             ValueLeg::ConsumerConnectFailed => "consumer_connect_failed",
             ValueLeg::AttachEpochMismatch => "attach_epoch_mismatch",
+            ValueLeg::StepBundleInvalid => "step_bundle_invalid",
         }
     }
 }
@@ -870,7 +866,7 @@ struct StatusView {
     /// Filled alongside `transform_stats`: the per-tier transform deadline-trip
     /// counters. `None` when no transform is configured.
     deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
-    ttl_stats: Mutex<Option<Arc<crate::subc_transform::TtlStats>>>,
+    ttl_stats: Mutex<Option<Arc<crate::cc_step_lane::TtlStats>>>,
     /// The instance-token → conversation-key map (shared with the serve loop), read
     /// by the `session.resolve` management op. `None` when no transform is configured.
     instance_map: Option<InstanceMap>,
@@ -1296,7 +1292,6 @@ async fn module_loop<R>(
     guidance_slot: &GuidanceSlot,
     reduce_sink_slot: &ReduceSinkSlot,
     usage_store: Option<UsageStore>,
-    row_versions: RowVersionTracker,
     response_observations: ResponseObservationStore,
     compaction_observations: CompactionObservations,
 ) -> Result<(), ModuleError>
@@ -1353,7 +1348,6 @@ where
             mids,
             usage_for_transform,
             Arc::clone(&status.reduce_stats),
-            row_versions.clone(),
             PipelineCommandState {
                 commands,
                 response_observations: response_observations.clone(),
@@ -1568,13 +1562,12 @@ async fn install_pipeline(
     mids: Arc<MidStore>,
     usage_store: UsageStore,
     reduce_stats: Arc<ReduceStats>,
-    row_versions: RowVersionTracker,
     command_state: PipelineCommandState,
 ) -> Result<
     (
         TransformPipeline,
         Arc<DeadlineStats>,
-        Arc<crate::subc_transform::TtlStats>,
+        Arc<crate::cc_step_lane::TtlStats>,
         Arc<GuidanceCache>,
         GuidanceSmoke,
         Arc<ReduceEnqueueSink>,
@@ -1687,26 +1680,32 @@ async fn install_pipeline(
             None
         }
     };
-    let mut transform = SubcTransform::new(
-        Arc::clone(&consumer),
-        target.to_string(),
+    let expected_bundle = read_step_bundle(config).map_err(|message| InstallFailure {
+        leg: ValueLeg::StepBundleInvalid,
+        message,
+        attach_check: Some(attach.clone()),
+    })?;
+    let lane = StepLane::new(cc_step_lane::StepLaneConfig {
+        transport: Arc::clone(&consumer) as Arc<dyn step_contract::StepTransport>,
+        module_id: target.to_string(),
         mids,
         usage_store,
-        row_versions,
-        CommandIntegration {
+        commands: CommandIntegration {
             commands,
             wake: command_wake,
             response_observations,
         },
-    );
+        expected_bundle,
+        budgets: cc_step_lane::Budgets::default(),
+    })
+    .map_err(|message| InstallFailure {
+        leg: ValueLeg::StoreBootFailed,
+        message: format!("open the step ledger: {message}"),
+        attach_check: Some(attach.clone()),
+    })?;
+    let mut transform = lane;
     if let Some(edges) = descent_edges {
         transform = transform.with_descent(compaction_observations, edges);
-    }
-    // Opt-in raw TransformResponse capture (the coverage_ordinal MC returns per pass),
-    // enabled by AIPROXY_RESPONSE_DUMP_DIR. Separate knob from AIPROXY_CAPTURE_DIR so a
-    // diagnostic drive can capture responses without turning on full wire capture.
-    if let Some(dir) = &config.response_dump_dir {
-        transform = transform.with_response_dump(dir.clone());
     }
     // Capture the deadline-trip counters before boxing the transform behind
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
@@ -1724,6 +1723,27 @@ async fn install_pipeline(
     ))
 }
 
+/// Read the operator-selected capability bundle named by `AIPROXY_CC_STEP_BUNDLE`.
+/// It is configuration, not a value this build invents: attachment compares the whole
+/// bundle with both role descriptions and refuses any difference.
+fn read_step_bundle(
+    config: &ModuleConfig,
+) -> Result<cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities, String> {
+    let path = config
+        .step_bundle
+        .as_ref()
+        .ok_or("AIPROXY_CC_STEP_BUNDLE is not set; the step lane cannot attach")?;
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("read step bundle {}: {error}", path.display()))?;
+    let bundle: cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities =
+        serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse step bundle {}: {error}", path.display()))?;
+    bundle
+        .validate()
+        .map_err(|error| format!("step bundle {}: invalid {}", path.display(), error.field))?;
+    Ok(bundle)
+}
+
 fn log_attach_check(check: &AttachCheck) {
     match check {
         AttachCheck::ValueSkew(diffs) => tracing::warn!(
@@ -1733,10 +1753,10 @@ fn log_attach_check(check: &AttachCheck) {
         AttachCheck::Ok => tracing::info!(
             target: "attach",
             "epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
-            subc_transform::PROFILE_EPOCH,
-            subc_transform::EXPECTED_TAGGER_EPOCH,
-            subc_transform::MEMORY_RENDER_EPOCH,
-            subc_transform::COMPARTMENT_RENDER_EPOCH,
+            attach_check::PROFILE_EPOCH,
+            attach_check::EXPECTED_TAGGER_EPOCH,
+            attach_check::MEMORY_RENDER_EPOCH,
+            attach_check::COMPARTMENT_RENDER_EPOCH,
         ),
         AttachCheck::Unreachable(_) | AttachCheck::Structural(_) => {}
     }
@@ -2959,7 +2979,7 @@ mod tests {
             module_id: "thalamus".into(),
             listen: "127.0.0.1:0".into(),
             capture_dir: None,
-            response_dump_dir: None,
+            step_bundle: None,
             state_dir,
             upstream_override: None,
             transform_target: None,
@@ -3592,10 +3612,10 @@ mod tests {
 
     fn matching_status() -> Vec<u8> {
         serde_json::to_vec(&json!({"epochs": {
-            "profile_epoch": subc_transform::PROFILE_EPOCH,
-            "tagger_epoch": subc_transform::EXPECTED_TAGGER_EPOCH,
-            "memory_render_epoch": subc_transform::MEMORY_RENDER_EPOCH,
-            "compartment_render_epoch": subc_transform::COMPARTMENT_RENDER_EPOCH,
+            "profile_epoch": attach_check::PROFILE_EPOCH,
+            "tagger_epoch": attach_check::EXPECTED_TAGGER_EPOCH,
+            "memory_render_epoch": attach_check::MEMORY_RENDER_EPOCH,
+            "compartment_render_epoch": attach_check::COMPARTMENT_RENDER_EPOCH,
         }}))
         .unwrap()
     }
@@ -3740,7 +3760,7 @@ mod tests {
     async fn deferred_epoch_value_skew_keeps_pipeline_installed() {
         let (status, pipeline) = recheck_fixture();
         let mut response: serde_json::Value = serde_json::from_slice(&matching_status()).unwrap();
-        response["epochs"]["profile_epoch"] = json!(subc_transform::PROFILE_EPOCH + 1);
+        response["epochs"]["profile_epoch"] = json!(attach_check::PROFILE_EPOCH + 1);
         let mut task = spawn_attach_recheck(
             &AttachCheck::Unreachable("store_opening".into()),
             Arc::clone(&status),

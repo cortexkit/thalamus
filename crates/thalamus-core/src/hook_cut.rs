@@ -145,6 +145,15 @@ pub fn managed_summary_refusal(managed: bool, is_summary: bool) -> Option<Summar
     })
 }
 
+/// The loopback `POST /thalamus/v1/compaction-cut` handler a transform serves. The
+/// implementation resolves the conversation from the request's session and agent,
+/// acquires the same lineage actor ordinary wire turns use, and answers with a
+/// replacement or a decline; it never chooses a cut itself.
+#[async_trait]
+pub trait CutEndpoint: Send + Sync {
+    async fn cut(&self, request: CutRequest) -> CutResponse;
+}
+
 pub struct CompactionCutService {
     pub journal: CutJournal,
     pub source: Arc<dyn CompactionSource>,

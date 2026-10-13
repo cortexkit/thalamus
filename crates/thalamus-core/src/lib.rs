@@ -33,9 +33,7 @@ pub mod deferred_command;
 pub mod descent_edge;
 pub mod failure;
 pub mod guidance;
-// Integration replaces this test-only declaration with the runtime registration.
-#[cfg(test)]
-mod hook_cut;
+pub mod hook_cut;
 pub mod identity;
 pub mod ingress;
 pub mod instance_map;
@@ -140,6 +138,11 @@ pub fn migration_chains() -> Vec<(&'static str, u32)> {
             highest(descent_edge::MIGRATIONS),
         ),
         (mid::store::MID_NAMESPACE, highest(mid::store::MIGRATIONS)),
+        (
+            mid::cc_step_state::NAMESPACE,
+            highest(mid::cc_step_state::MIGRATIONS),
+        ),
+        (hook_cut::NAMESPACE, highest(hook_cut::MIGRATIONS)),
     ];
     chains.sort();
     chains
