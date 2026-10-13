@@ -381,8 +381,12 @@ fn start_credential_daemon() -> (Daemon, PathBuf) {
         "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
     );
     let rig = common::unique_temp_dir("credential-real-daemon");
-    std::fs::create_dir_all(rig.join("config/cortexkit")).unwrap();
-    std::fs::create_dir_all(rig.join("runtime")).unwrap();
+    // Connection-file publication rejects group-writable ancestors. Use the
+    // shared private-directory helper rather than inheriting the runner's umask.
+    common::create_private_dir_all(&rig).unwrap();
+    common::create_private_dir_all(&rig.join("config/cortexkit")).unwrap();
+    common::create_private_dir_all(&rig.join("runtime")).unwrap();
+    common::create_private_dir_all(&rig.join("data")).unwrap();
     let built = std::env::current_exe().unwrap();
     let exe = cortexkit_test_support::ckdev_binary(&built);
     assert_ne!(
@@ -429,6 +433,7 @@ fn start_credential_daemon() -> (Daemon, PathBuf) {
         .env("SUBC_PORT", "0")
         .stdout(log.try_clone().unwrap())
         .stderr(log);
+    common::set_test_child_umask(&mut command);
     let child = command.spawn().unwrap();
     let group = child.id();
     (Daemon { child, group }, rig)
