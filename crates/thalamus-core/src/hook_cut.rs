@@ -456,6 +456,13 @@ fn native(bytes: &[u8]) -> Result<NativeMessage, String> {
 
 /// Whole-message-only translation is deliberately strict. A repeated text/tool match,
 /// missing engine handle or partial native group is not enough evidence to erase history.
+///
+/// The hook's transcript may run past the admitted snapshot: at compaction it normally
+/// ends with the latest assistant reply (and sometimes that reply's tool results),
+/// which no provider request has carried yet. Those trailing entries are kept verbatim
+/// as tail with their engine handles. Everything the snapshot holds must align by
+/// position, and everything up to the endpoint must align uniquely, because that is
+/// what the cut removes. An endpoint the snapshot does not hold declines.
 fn exact_index(
     snapshot: &Snapshot,
     hook: &[HookMessage],
@@ -476,19 +483,24 @@ fn exact_index(
     if endpoint.part_index.checked_add(1) != Some(natives[end].parts as u64) {
         return Err("partial message endpoint".into());
     }
-    if hook.len() != natives.len() {
+    if hook.len() < natives.len() {
         return Err("partial hook message group".into());
     }
     let mut handles = HashSet::new();
-    for (h, n) in hook.iter().zip(&natives) {
-        if h.handle.is_empty()
-            || !handles.insert(&h.handle)
-            || !matches_native(h, n)
-            || natives
-                .iter()
-                .filter(|other| matches_native(h, other))
-                .count()
-                != 1
+    if hook
+        .iter()
+        .any(|h| h.handle.is_empty() || !handles.insert(&h.handle))
+    {
+        return Err("ambiguous transcript alignment".into());
+    }
+    for (position, (h, n)) in hook.iter().zip(&natives).enumerate() {
+        if !matches_native(h, n)
+            || (position <= end
+                && natives
+                    .iter()
+                    .filter(|other| matches_native(h, other))
+                    .count()
+                    != 1)
         {
             return Err("ambiguous transcript alignment".into());
         }
@@ -517,10 +529,12 @@ fn exact_index(
         return Err("mid signed/tool run endpoint".into());
     }
     let index = end + 1;
-    if natives[index..]
+    // The retained tail, including entries past the snapshot, must not answer a tool
+    // call the cut removes.
+    if hook[index..]
         .iter()
-        .flat_map(|n| &n.results)
-        .any(|id| !natives[index..].iter().any(|n| n.calls.contains(id)))
+        .flat_map(|h| &h.tool_result_ids)
+        .any(|id| !hook[index..].iter().any(|h| h.tool_use_ids.contains(id)))
     {
         return Err("retained tail crosses tool arc".into());
     }

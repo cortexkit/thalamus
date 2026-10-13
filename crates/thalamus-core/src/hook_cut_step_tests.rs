@@ -571,3 +571,110 @@ fn repeated_alignment_signed_partial_groups_and_opaque_head_decline() {
     assert!(host_text(r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"new","signature":"new"}]}]"#).is_err());
     assert!(host_text(r#"[{"role":"user","content":"head","unknown":true}]"#).is_err());
 }
+
+fn hook_entry(
+    role: &str,
+    text: &str,
+    calls: &[&str],
+    results: &[&str],
+    handle: &str,
+) -> HookMessage {
+    HookMessage {
+        role: role.into(),
+        text: text.into(),
+        tool_use_ids: calls.iter().map(|id| id.to_string()).collect(),
+        tool_result_ids: results.iter().map(|id| id.to_string()).collect(),
+        handle: handle.into(),
+    }
+}
+
+/// At compaction Claude Code's transcript normally ends with the latest assistant reply,
+/// sometimes followed by that reply's tool results, none of which a provider request has
+/// carried yet. Those entries are not admitted, so they cannot align with the snapshot;
+/// they must stay verbatim in the kept tail with their engine handles, and the cut must
+/// still happen at MC's exact endpoint.
+#[tokio::test]
+async fn unadmitted_trailing_reply_and_tool_result_stay_as_tail() {
+    let trailers = [
+        vec![hook_entry("assistant", "latest reply", &[], &[], "h6")],
+        vec![
+            hook_entry("assistant", "", &["t9"], &[], "h6"),
+            hook_entry("user", "", &[], &["t9"], "h7"),
+        ],
+    ];
+    for trailing in trailers {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store(&dir);
+        let ledger = StepLedger::from_shared(db.clone()).unwrap();
+        let scope = scope();
+        let actor = ledger.actor(&scope).await.unwrap();
+        let snapshot = snapshot(&scope, messages());
+        let mut request = request(&snapshot);
+        admit(&actor, &snapshot).await;
+        let (service, _) = service(db, replacement(&snapshot, &request, 3, 0));
+        let expected_kept: Vec<String> = ["h4", "h5"]
+            .into_iter()
+            .map(String::from)
+            .chain(trailing.iter().map(|entry| entry.handle.clone()))
+            .collect();
+        request.messages.extend(trailing);
+        let CutResponse::Replacement { replacement: reply } = service
+            .cut(&actor, &snapshot, &request, &call(&snapshot))
+            .await
+        else {
+            panic!("a transcript ending past the admitted snapshot must still cut")
+        };
+        assert_eq!(reply.index, 4, "the cut stays at MC's exact endpoint");
+        assert_eq!(reply.kept_handles, expected_kept);
+        assert_eq!(reply.endpoint.message_id, snapshot.messages[3].mid);
+    }
+}
+
+/// The trailing entries never relax the admitted part: a changed admitted message, an
+/// endpoint the snapshot does not hold, or a trailing tool result answering a removed
+/// call still declines.
+#[tokio::test]
+async fn trailing_entries_do_not_relax_the_admitted_alignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(&dir);
+    let ledger = StepLedger::from_shared(db.clone()).unwrap();
+    let scope = scope();
+    let actor = ledger.actor(&scope).await.unwrap();
+    let snapshot = snapshot(&scope, messages());
+    let base = request(&snapshot);
+    admit(&actor, &snapshot).await;
+
+    let mut changed = base.clone();
+    changed.messages[2].tool_result_ids = vec!["other".into()];
+    changed
+        .messages
+        .push(hook_entry("assistant", "latest", &[], &[], "h6"));
+    let mut crossing = base.clone();
+    crossing
+        .messages
+        .push(hook_entry("user", "", &[], &["t1"], "h6"));
+    for request in [changed, crossing] {
+        let (service, _) = service(db.clone(), replacement(&snapshot, &base, 3, 0));
+        assert!(matches!(
+            service
+                .cut(&actor, &snapshot, &request, &call(&snapshot))
+                .await,
+            CutResponse::Decline { .. }
+        ));
+        assert!(service.journal.load(&actor).unwrap().is_none());
+    }
+
+    let mut unknown = base.clone();
+    unknown
+        .messages
+        .push(hook_entry("assistant", "latest", &[], &[], "h6"));
+    assert!(exact_index(
+        &snapshot,
+        &unknown.messages,
+        &Endpoint {
+            message_id: "not-admitted".into(),
+            part_index: 0,
+        }
+    )
+    .is_err());
+}
