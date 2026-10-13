@@ -752,10 +752,10 @@ fn serve_last_view(
 }
 
 /// Proof that an unchanged request fits: the conversation's last provider-measured
-/// usage, scaled to this request's size, plus a 10% margin, within the provider wall
-/// less this request's output reserve. With no measurement there is no proof. Magic
-/// Context's hosted fit check is not in the published Rust roles, so this is the
-/// gateway's own estimate.
+/// usage, scaled to this request's size, plus a 10% margin, must be within `usable_hard`
+/// less this request's `max_tokens`. With no measurement there is no proof. Magic
+/// Context ships its fit check only in its JavaScript host adapter, not in the Rust
+/// role crates this gateway uses, so this is the gateway's own estimate.
 fn fits_window(lane: &LaneInner, input: &TransformInput, key: &str) -> bool {
     let Some(max_tokens) = serde_json::from_slice::<Value>(&input.body)
         .ok()

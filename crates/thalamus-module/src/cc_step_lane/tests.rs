@@ -733,9 +733,9 @@ async fn a_truncated_request_keeps_its_lineage_and_a_continued_edit_forks() {
 const HELLO: &str = r#"[{"role":"user","content":"hello"}]"#;
 const HELLO_NEXT: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]"#;
 
-/// Magic Context did not answer a step (an outage, or an answer the fence does not
-/// apply): an append past the last view's range is served as that view plus the new
-/// tail, instead of a 503.
+/// Magic Context did not answer a step usably (an outage, or a stale view the role
+/// client's request fence rejects): an append past the last view's range is served as
+/// that view plus the new tail, instead of a 503.
 #[tokio::test]
 async fn an_unanswered_step_serves_the_last_view_for_an_append() {
     for failure in [

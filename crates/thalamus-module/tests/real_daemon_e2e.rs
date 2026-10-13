@@ -1480,8 +1480,8 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
         "the harness's own array reached the provider while the transform was down"
     );
 
-    // Both outcomes stay visible: the fallback as a rewrite, the refusal as an
-    // unavailable turn somebody was told about.
+    // Both outcomes show on the proxy status counters: the last-view fallback counts as
+    // `rewritten`, and the refused change as `unavailable` and as a refusal.
     let status_deg = proxy_status(&mut consumer, route_channel, 6).await;
     assert_eq!(
         status_deg["transform"]["rewritten"], 2,

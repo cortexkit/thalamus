@@ -276,8 +276,9 @@ impl LineageActor<'_> {
             }) {
                 return Ok(Err(Refusal::InvalidImport));
             }
-            // Re-imports are idempotent, but importing after fresh admissions is not a
-            // way to lower the allocation floor or overwrite a source.
+            // Re-imports are idempotent. An import whose high-water mark is below the
+            // lineage's `next_ordinal` (messages were admitted since) is refused, so an
+            // import can never lower `next_ordinal` or overwrite a source.
             if state.next_ordinal > next {
                 return Ok(Err(Refusal::InvalidImport));
             }
