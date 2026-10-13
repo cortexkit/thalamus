@@ -150,4 +150,4 @@ tokio-stream = "0.1"
 # declares different subc crate versions from those in Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "9b4fcb842716356c4352fc5d16b19f78a3fffb2e"
+rev = "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
