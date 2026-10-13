@@ -351,3 +351,61 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "summar"
+
+[[control]]
+id = "cc-hook-cut-trailing-tail-needs-no-alignment"
+guards = "A transcript ending past the admitted snapshot (the latest reply, its tool results) still cuts; only admitted entries must align."
+file = "crates/thalamus-core/src/hook_cut.rs"
+old = 'if hook.len() < natives.len() {'
+new = 'if hook.len() != natives.len() /* NON-VACUITY BREAK */ {'
+test_file = "crates/thalamus-core/src/hook_cut_step_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["hook_cut::tests::unadmitted_trailing_reply_and_tool_result_stay_as_tail"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "hook_cut::tests"
+
+[[control]]
+id = "cc-step-lane-unanswered-step-serves-last-view"
+guards = "When Magic Context does not answer a step, an append past the last view's range is served from that view instead of refused."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''Err(Stop(outcome, LastView::Admissible)) => {
+            drop(client);'''
+new = '''Err(Stop(outcome, LastView::Admissible)) if false /* NON-VACUITY BREAK */ => {
+            drop(client);'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::an_unanswered_step_serves_the_last_view_for_an_append"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane"
+
+[[control]]
+id = "cc-step-lane-side-request-never-forks"
+guards = "A side request (prior array with its last message replaced) is served against the existing lineage without forking or re-bootstrapping it."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''    let side_request =
+        known.len() >= 2 &&'''
+new = '''    let side_request = false /* NON-VACUITY BREAK */ &&
+        known.len() >= 2 &&'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::a_side_request_is_served_without_forking_the_lineage"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane"
