@@ -34,7 +34,13 @@ impl Drop for Daemon {
         let _ = self.child.wait();
     }
 }
-async fn rpc(stream: &mut TcpStream, channel: u16, epoch: u32, corr: u64, body: Value) -> Value {
+async fn rpc_frame(
+    stream: &mut TcpStream,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Value,
+) -> (FrameType, Vec<u8>) {
     write_frame(
         stream,
         &Frame::build(
@@ -58,18 +64,75 @@ async fn rpc(stream: &mut TcpStream, channel: u16, epoch: u32, corr: u64, body: 
             if frame.header.corr == corr
                 && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
             {
-                assert_eq!(
-                    frame.header.ty,
-                    FrameType::Response,
-                    "{}",
-                    String::from_utf8_lossy(&frame.body)
-                );
-                return serde_json::from_slice(&frame.body).unwrap();
+                return (frame.header.ty, frame.body);
             }
         }
     })
     .await
     .expect("correlated daemon reply")
+}
+async fn rpc(stream: &mut TcpStream, channel: u16, epoch: u32, corr: u64, body: Value) -> Value {
+    let (frame_type, body) = rpc_frame(stream, channel, epoch, corr, body).await;
+    assert_eq!(
+        frame_type,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn route_open(
+    stream: &mut TcpStream,
+    corr: &mut u64,
+    request: Value,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let mut last_reply = "<no reply yet>".to_owned();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (frame_type, body) =
+            match timeout(remaining, rpc_frame(stream, 0, 0, *corr, request.clone())).await {
+                Ok(reply) => reply,
+                Err(_) => {
+                    return Err(format!(
+                        "route.open did not become available before its 60 s deadline; \
+                     last reply: {last_reply}"
+                    ));
+                }
+            };
+        last_reply = format!("{frame_type:?} {}", String::from_utf8_lossy(&body));
+        match frame_type {
+            FrameType::Response => {
+                return serde_json::from_slice(&body).map_err(|error| {
+                    format!("invalid route.open response ({error}); {last_reply}")
+                });
+            }
+            FrameType::Error => {
+                let error: Value = serde_json::from_slice(&body).map_err(|error| {
+                    format!("invalid route.open Error body ({error}); {last_reply}")
+                })?;
+                if error["code"] != "target_unavailable" {
+                    return Err(format!("route.open failed; last reply: {last_reply}"));
+                }
+            }
+            ty => {
+                return Err(format!(
+                    "unexpected route.open frame {ty:?}; last reply: {last_reply}"
+                ))
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "route.open target remained unavailable through its 60 s deadline; \
+                 last reply: {last_reply}"
+            ));
+        }
+        *corr = corr.checked_add(1).ok_or_else(|| {
+            format!("route.open correlation id overflow; last reply: {last_reply}")
+        })?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 async fn wait_for_file(path: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -192,14 +255,14 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.into(),
     };
-    let route = rpc(
+    let route = route_open(
         &mut consumer,
-        0,
-        0,
-        corr,
+        &mut corr,
         json!({"op":"route.open","target":target,"identity":identity}),
+        deadline,
     )
-    .await;
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     corr += 1;
     let result = rpc(
         &mut consumer,
@@ -333,6 +396,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
         .await
         .unwrap();
     let mut corr = 10;
+    let deadline = Instant::now() + Duration::from_secs(60);
     timeout(Duration::from_secs(60), async {
         loop {
             let catalog = rpc(&mut stream, 0, 0, corr, json!({"op":"catalog.list"})).await;
@@ -353,7 +417,9 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     .expect("private modules did not register");
     let scope_owner: Value =
         serde_json::from_slice(&std::fs::read(&scope_evidence).unwrap()).unwrap();
-    let direct = rpc(&mut stream, 0, 0, corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "direct-test")})).await;
+    let direct = route_open(&mut stream, &mut corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "direct-test")}), deadline)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     corr += 1;
     let borrowed = rpc(&mut stream, direct["route_channel"].as_u64().unwrap() as u16, direct["route_epoch"].as_u64().unwrap() as u32, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
     corr += 1;
@@ -362,7 +428,9 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
         "direct caller borrowed core's scope"
     );
     assert!(!bind_evidence.exists());
-    let route = rpc(&mut stream, 0, 0, corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "scope-test"),"consumer_identity":scope_owner["consumer_identity"]})).await;
+    let route = route_open(&mut stream, &mut corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "scope-test"),"consumer_identity":scope_owner["consumer_identity"]}), deadline)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     corr += 1;
     let channel = route["route_channel"].as_u64().unwrap() as u16;
     let epoch = route["route_epoch"].as_u64().unwrap() as u32;
@@ -480,4 +548,103 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     .await;
     assert_eq!(closed["result"]["ok"], true);
     println!("private pinned daemon: real_aft={}; scope_not_carrier refused before bind; listed reserved harness carrier admitted catalog and read execution", real_aft.is_some());
+}
+
+#[cfg(test)]
+mod route_open_retry_tests {
+    use super::*;
+
+    async fn scripted_daemon(
+        replies: Vec<(FrameType, Value)>,
+    ) -> (TcpStream, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).await.unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut requests = 0;
+            for (frame_type, body) in replies {
+                let request = read_frame(&mut stream)
+                    .await
+                    .unwrap()
+                    .expect("test client stays connected");
+                requests += 1;
+                let frame = Frame::build(
+                    frame_type,
+                    Flags::new(false, Priority::Interactive, false),
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    serde_json::to_vec(&body).unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut stream, &frame).await.unwrap();
+            }
+            requests
+        });
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn route_open_retries_target_unavailable_then_succeeds() {
+        let (mut client, server) = scripted_daemon(vec![
+            (
+                FrameType::Error,
+                json!({
+                    "code": "target_unavailable",
+                    "message": "module has no live forwarding connection",
+                }),
+            ),
+            (
+                FrameType::Response,
+                json!({ "route_channel": 12, "route_epoch": 3 }),
+            ),
+        ])
+        .await;
+        let mut corr = 40;
+
+        let route = route_open(
+            &mut client,
+            &mut corr,
+            json!({"op":"route.open"}),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(route["route_channel"], 12);
+        assert_eq!(route["route_epoch"], 3);
+        assert_eq!(server.await.unwrap(), 2, "route.open was not retried once");
+    }
+
+    #[tokio::test]
+    async fn route_open_does_not_retry_other_error_codes() {
+        let (mut client, server) = scripted_daemon(vec![(
+            FrameType::Error,
+            json!({ "code": "unknown_method", "message": "not a route error" }),
+        )])
+        .await;
+        let mut corr = 50;
+
+        let error = route_open(
+            &mut client,
+            &mut corr,
+            json!({"op":"route.open"}),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.contains("unknown_method"),
+            "last reply missing: {error}"
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            1,
+            "non-target errors must fail immediately"
+        );
+    }
 }

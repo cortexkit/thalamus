@@ -266,17 +266,82 @@ pub async fn route_open(
     session: &str,
     corr: u64,
 ) -> Route {
-    let frame = control_rpc(stream, corr, json_route_open(project_root, session)).await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "route.open should succeed: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    Route {
-        channel: value["route_channel"].as_u64().unwrap() as u16,
-        epoch: value["route_epoch"].as_u64().unwrap() as u32,
+    route_open_until(
+        stream,
+        project_root,
+        session,
+        corr,
+        Instant::now() + CORRELATED_REPLY_TIMEOUT,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+async fn route_open_until(
+    stream: &mut TcpStream,
+    project_root: &Path,
+    session: &str,
+    mut corr: u64,
+    deadline: Instant,
+) -> Result<Route, String> {
+    let request = json_route_open(project_root, session);
+    let mut last_reply = "<no reply yet>".to_owned();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let frame = match timeout(remaining, control_rpc(stream, corr, request.clone())).await {
+            Ok(frame) => frame,
+            Err(_) => {
+                return Err(format!(
+                    "route.open did not become available before {CORRELATED_REPLY_TIMEOUT:?}; \
+                     last reply: {last_reply}"
+                ));
+            }
+        };
+        last_reply = format!(
+            "{:?} {}",
+            frame.header.ty,
+            String::from_utf8_lossy(&frame.body)
+        );
+        match frame.header.ty {
+            FrameType::Response => {
+                let value: Value = serde_json::from_slice(&frame.body).map_err(|error| {
+                    format!("invalid route.open response ({error}); {last_reply}")
+                })?;
+                let channel = value["route_channel"].as_u64().ok_or_else(|| {
+                    format!("route.open response has no route_channel; {last_reply}")
+                })?;
+                let epoch = value["route_epoch"].as_u64().ok_or_else(|| {
+                    format!("route.open response has no route_epoch; {last_reply}")
+                })?;
+                return Ok(Route {
+                    channel: channel as u16,
+                    epoch: epoch as u32,
+                });
+            }
+            FrameType::Error => {
+                let error: Value = serde_json::from_slice(&frame.body).map_err(|parse_error| {
+                    format!("invalid route.open Error body ({parse_error}); {last_reply}")
+                })?;
+                if error["code"] != "target_unavailable" {
+                    return Err(format!("route.open failed; last reply: {last_reply}"));
+                }
+            }
+            ty => {
+                return Err(format!(
+                    "unexpected route.open frame {ty:?}; last reply: {last_reply}"
+                ))
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "route.open target remained unavailable through {CORRELATED_REPLY_TIMEOUT:?}; \
+                 last reply: {last_reply}"
+            ));
+        }
+        corr = corr.checked_add(1).ok_or_else(|| {
+            format!("route.open correlation id overflow; last reply: {last_reply}")
+        })?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -367,6 +432,109 @@ pub async fn raw_route_frame(
             route.channel,
             skipped.len(),
             skipped.join(", ")
+        );
+    }
+}
+
+#[cfg(test)]
+mod route_open_retry_tests {
+    use super::*;
+
+    async fn scripted_consumer(
+        replies: Vec<(FrameType, Value)>,
+    ) -> (TcpStream, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).await.unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut requests = 0;
+            for (frame_type, body) in replies {
+                let request = read_frame(&mut stream)
+                    .await
+                    .unwrap()
+                    .expect("test client stays connected");
+                requests += 1;
+                let frame = Frame::build(
+                    frame_type,
+                    Flags::new(false, Priority::Interactive, false),
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    serde_json::to_vec(&body).unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut stream, &frame).await.unwrap();
+            }
+            requests
+        });
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn route_open_retries_target_unavailable_then_succeeds() {
+        let (mut client, server) = scripted_consumer(vec![
+            (
+                FrameType::Error,
+                serde_json::json!({
+                    "code": "target_unavailable",
+                    "message": "module has no live forwarding connection",
+                }),
+            ),
+            (
+                FrameType::Response,
+                serde_json::json!({ "route_channel": 12, "route_epoch": 3 }),
+            ),
+        ])
+        .await;
+
+        let result = route_open_until(
+            &mut client,
+            Path::new("/project"),
+            "retry-test",
+            40,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "route.open did not retry target_unavailable: {result:?}"
+        );
+        let route = result.unwrap();
+
+        assert_eq!(route.channel, 12);
+        assert_eq!(route.epoch, 3);
+        assert_eq!(server.await.unwrap(), 2, "route.open was not retried once");
+    }
+
+    #[tokio::test]
+    async fn route_open_does_not_retry_other_error_codes() {
+        let (mut client, server) = scripted_consumer(vec![(
+            FrameType::Error,
+            serde_json::json!({ "code": "unknown_method", "message": "not a route error" }),
+        )])
+        .await;
+
+        let error = route_open_until(
+            &mut client,
+            Path::new("/project"),
+            "no-retry-test",
+            50,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.contains("unknown_method"),
+            "last reply missing: {error}"
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            1,
+            "non-target errors must fail immediately"
         );
     }
 }

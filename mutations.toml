@@ -2469,3 +2469,17 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["tests::manifest_does_not_announce_agent_data_before_the_door_exists"]
 expect_message = "manifest declares"
+
+[[control]]
+id = "module-route-open-retries-target-unavailable"
+guards = "A listed module's target_unavailable route.open reply is retried until forwarding is live, while other errors fail immediately"
+file = "crates/thalamus-module/tests/common/mod.rs"
+old = '                if error["code"] != "target_unavailable" {'
+new = '                if true { // NON-VACUITY BREAK: refuse the retryable startup reply'
+test_file = "crates/thalamus-module/tests/real_daemon_e2e.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test real_daemon_e2e"
+select = "expected"
+expect_red = ["common::route_open_retry_tests::route_open_retries_target_unavailable_then_succeeds"]
+expect_message = "route.open did not retry target_unavailable"

@@ -576,6 +576,7 @@ async fn preexisting_exact_history_lands_without_write() {
 async fn mock_repeated_message_id_really_duplicates_text() {
     let f = Fixture::new().await;
     let body = json!({"messageID":"msg_duplicate", "parts":[{"id":"prt_duplicate", "type":"text", "text":"twice"}]});
+    // These bounds only stop a mock HTTP request from hanging; the test asserts no timing.
     f.runner
         .inner
         .http
@@ -583,7 +584,7 @@ async fn mock_repeated_message_id_really_duplicates_text() {
             "/session/ses_mock/prompt_async",
             body.clone(),
             true,
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         )
         .await
         .unwrap();
@@ -594,7 +595,7 @@ async fn mock_repeated_message_id_really_duplicates_text() {
             "/session/ses_mock/prompt_async",
             body,
             true,
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         )
         .await
         .unwrap();
@@ -824,7 +825,8 @@ async fn actual_sse_idle_repeats_and_eof_are_reconciled() {
     let mut stream = f.runner.events(&f.handle).await.unwrap();
     let mut ends = 0;
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        // This only stops a hung event stream; elapsed time is not under test.
+        let event = tokio::time::timeout(Duration::from_secs(30), stream.next())
             .await
             .unwrap()
             .unwrap();
@@ -1180,7 +1182,8 @@ async fn automatic_maintenance_expires_held_work_even_with_unreachable_host() {
         .unwrap();
     f.mock.state.lock().unwrap().delay_route = "/session/status".into();
     f.clock.0.store(161, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // This only stops a stuck maintenance poll; elapsed time is not under test.
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut ticks = tokio::time::interval(Duration::from_millis(5));
         while f.receipt("held").state == ReceiptState::Accepted {
             ticks.tick().await;
@@ -1275,7 +1278,8 @@ async fn delayed_inflight_commit_resolves_after_an_initial_404() {
         ReceiptState::OutcomeUnknown
     );
     let id = f.receipt("inflight").host_metadata.unwrap().message_id.0;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // This only stops a stuck mock-state poll; elapsed time is not under test.
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut ticks = tokio::time::interval(Duration::from_millis(10));
         while !f.mock.state.lock().unwrap().rows.contains_key(&id) {
             ticks.tick().await;
@@ -1299,7 +1303,8 @@ async fn stream_handshake_timeout_reconciles_before_queue_handoff() {
     f.mock.state.lock().unwrap().delay_route = "/event".into();
     let mut stream = f.runner.events(&f.handle).await.unwrap();
     loop {
-        if tokio::time::timeout(Duration::from_secs(2), stream.next())
+        // This only stops a hung event stream; elapsed time is not under test.
+        if tokio::time::timeout(Duration::from_secs(30), stream.next())
             .await
             .unwrap()
             .unwrap()

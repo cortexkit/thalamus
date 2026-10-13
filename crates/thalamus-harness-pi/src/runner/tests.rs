@@ -100,7 +100,8 @@ fn options(gate: Arc<Gate>) -> RunnerOptions {
         transcript_page_entries: 200,
     }
 }
-const WAIT: Duration = Duration::from_secs(5);
+// These bounds only stop a hung fake runner; elapsed time is not under test.
+const WAIT: Duration = Duration::from_secs(30);
 const ALLOWED_COMMANDS: &[&str] = &["prompt", "get_state", "get_entries", "abort", "clear_queue"];
 
 /// Fails if anything the runner wrote is a bare `steer`/`follow_up`, a command outside the

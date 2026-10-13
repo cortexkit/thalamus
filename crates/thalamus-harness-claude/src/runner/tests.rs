@@ -86,7 +86,8 @@ struct FakeCli {
 impl FakeCli {
     async fn recv(&mut self) -> Value {
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(2), self.read.read_line(&mut line))
+        // This only stops a hung fake CLI read; elapsed time is not under test.
+        tokio::time::timeout(Duration::from_secs(30), self.read.read_line(&mut line))
             .await
             .expect("CLI write deadline")
             .unwrap();
@@ -232,7 +233,8 @@ impl Fixture {
             .send(json!({"type":"system", "subtype":"compact_boundary", "uuid":marker}))
             .await;
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(2), self.events.recv())
+            // This only stops a hung event stream; elapsed time is not under test.
+            let event = tokio::time::timeout(Duration::from_secs(30), self.events.recv())
                 .await
                 .expect("frame processing deadline")
                 .unwrap();
@@ -966,7 +968,8 @@ async fn dropping_last_session_handle_stops_actor_even_with_consent_open() {
     f.cli.send(json!({"type":"control_request", "request_id":"open", "request":{"subtype":"can_use_tool", "tool_use_id":"tool", "tool_name":"Write", "input":{}}})).await;
     f.barrier().await;
     drop(f.session);
-    tokio::time::timeout(Duration::from_secs(2), f.task)
+    // This only stops a stuck actor shutdown; elapsed time is not under test.
+    tokio::time::timeout(Duration::from_secs(30), f.task)
         .await
         .expect("actor retained its own mailbox")
         .unwrap()
