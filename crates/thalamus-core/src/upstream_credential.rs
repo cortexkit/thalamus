@@ -15,6 +15,7 @@ use hyper::HeaderMap;
 
 mod headers;
 mod registry;
+pub mod shape;
 pub use headers::{merge_betas, DUMMY_API_KEY, OAUTH_BETA};
 pub use registry::MemoryInstanceRegistry;
 pub fn has_harness_dummy(headers: &HeaderMap) -> bool {

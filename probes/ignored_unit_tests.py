@@ -62,6 +62,11 @@ CORPUS_REPLAYS = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
+    # requests with new empty HOME/config directories and a private Thalamus plugin
+    # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
+    # No operator ~/.claude, production gateway, or provider quota.
+    "thalamus-core upstream_credential::shape::tests::real_claude_dummy_key_native_shape_recording",
     # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
     # private HOME/config and the loopback fake provider; no production gateway or quota.
     "thalamus-harness-module claude::tests::real_claude_module_session",

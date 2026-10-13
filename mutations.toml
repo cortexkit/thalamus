@@ -2756,3 +2756,49 @@ target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["gateway_tests::registered_turn_secret_scan_covers_echo_capture_logs_decisions_and_status"]
 expect_message = "credential leaked into"
+
+[[control]]
+id = "credential-native-identity-not-substring"
+guards = "Registered OAuth identity is the complete fixture-verified block text, not a substring"
+file = "crates/thalamus-core/src/upstream_credential/shape.rs"
+old = 'identity.text != SDK_IDENTITY'
+new = '!identity.text.contains(SDK_IDENTITY) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-core/src/upstream_credential/shape/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::shape::tests::identity_substring_is_not_native_identity"]
+expect_message = "UnverifiedNativeShape"
+
+[[control]]
+id = "credential-native-billing-required"
+guards = "Registered OAuth cannot accept a missing native billing block by inserting one"
+file = "crates/thalamus-core/src/upstream_credential/shape.rs"
+old = 'let request: ShapeBody = serde_json::from_slice(body).ok()?;'
+new = '''let mut request: ShapeBody = serde_json::from_slice(body).ok()?;
+            if serde_json::from_str::<IdentityBlock>(request.system.first()?.get()).is_ok_and(|identity| identity.text == SDK_IDENTITY) {
+                request.system.insert(0, RawValue::from_string(r#"{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.291.abc; cc_entrypoint=sdk-cli;"}"#.into()).ok()?); // NON-VACUITY BREAK
+            }'''
+test_file = "crates/thalamus-core/src/upstream_credential/shape/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::shape::tests::missing_billing_block_is_refused"]
+expect_message = "UnverifiedNativeShape"
+
+[[control]]
+id = "credential-unregistered-bypasses-native-validator"
+guards = "Unregistered user-owned requests never reach the native OAuth shape validator"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = 'return Ok(RequestPlan::Passthrough(request.headers.clone()));'
+new = '''self.services.shape.validate(AuthKind::AnthropicOAuth, request.body)?; // NON-VACUITY BREAK
+                return Ok(RequestPlan::Passthrough(request.headers.clone()));'''
+test_file = "crates/thalamus-core/src/upstream_credential/shape/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::shape::tests::unregistered_traffic_never_reaches_native_validator"]
+expect_message = "unregistered traffic reached the native validator"

@@ -157,7 +157,7 @@ pub async fn connect(config: ClientConfig) -> Result<Arc<GatewayCredentials>, Cr
         clock: Arc::new(WallClock),
         credentials: clients.vault.clone(),
         router: clients.routing.clone(),
-        shape: Arc::new(RejectUnverifiedShape),
+        shape: Arc::new(shape::VerifiedNativeShape),
         header_timeout_ms: timeout,
     }));
     Ok(Arc::new(GatewayCredentials {
