@@ -199,18 +199,13 @@ async fn registered_upstream_timeout_uses_gateway_timeout_refusal() {
     state.credentials = Arc::new(std::sync::RwLock::new(Some(gateway)));
     let (proxy, port) = spawn_proxy(state).await;
 
-    let ordinary = tokio::time::timeout(
-        Duration::from_secs(30),
-        send(port, "/v1/messages", false),
-    )
-    .await
-    .expect("ordinary upstream timeout response did not complete");
-    let registered = tokio::time::timeout(
-        Duration::from_secs(30),
-        send(port, "/v1/messages", true),
-    )
-    .await
-    .expect("registered upstream timeout response did not complete");
+    let ordinary = tokio::time::timeout(Duration::from_secs(30), send(port, "/v1/messages", false))
+        .await
+        .expect("ordinary upstream timeout response did not complete");
+    let registered =
+        tokio::time::timeout(Duration::from_secs(30), send(port, "/v1/messages", true))
+            .await
+            .expect("registered upstream timeout response did not complete");
     assert!(ordinary.starts_with(b"HTTP/1.1 504"));
     assert!(
         registered.starts_with(b"HTTP/1.1 504"),
@@ -256,12 +251,9 @@ async fn registered_turn_without_available_credential_keeps_credential_refusal()
     state.credentials = Arc::new(std::sync::RwLock::new(Some(gateway)));
     let (proxy, port) = spawn_proxy(state).await;
 
-    let response = tokio::time::timeout(
-        Duration::from_secs(30),
-        send(port, "/v1/messages", true),
-    )
-    .await
-    .expect("credential refusal response did not complete");
+    let response = tokio::time::timeout(Duration::from_secs(30), send(port, "/v1/messages", true))
+        .await
+        .expect("credential refusal response did not complete");
     assert!(response.starts_with(b"HTTP/1.1 503"));
     assert!(
         String::from_utf8_lossy(&response).contains("upstream_credential_unavailable"),
@@ -332,6 +324,219 @@ async fn refused_registered_turn_never_reaches_any_upstream_endpoint() {
     proxy.abort();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn refused_registered_large_upload_receives_complete_503_without_reset() {
+    let (state, gateway, _, upstream, calls) = setup().await;
+    register(&gateway).await;
+    gateway
+        .registry
+        .report_admission(
+            "harness",
+            b"launch-token",
+            "session",
+            AdmissionStatus::Refused,
+        )
+        .await
+        .unwrap();
+    let (proxy, port) = spawn_proxy(state).await;
+    for path in ["/v1/messages", "/v1/messages/count_tokens", "/v1/other"] {
+        let response = tokio::time::timeout(Duration::from_secs(5), send_large_upload(port, path))
+            .await
+            .expect("refused upload did not complete");
+        assert!(response.starts_with(b"HTTP/1.1 503"));
+        assert_complete_refusal(&response, "upstream_credential_unavailable");
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    proxy.abort();
+    upstream.abort();
+}
+
+async fn send_large_upload(port: u16, path: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // One write queues more than Hyper's initial read buffer. A server that
+    // drops this body on admission refusal leaves TCP bytes unread on close.
+    let body = vec![b' '; 64 * 1024];
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: upstream\r\nX-Ck-Instance: launch-token\r\nX-Claude-Code-Session-Id: session\r\nX-Api-Key: {DUMMY_API_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&body);
+    stream.write_all(&request).await.unwrap();
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("refused upload must deliver its response without a connection reset");
+    response
+}
+
+fn assert_complete_refusal(response: &[u8], reason: &str) {
+    let boundary = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .expect("refusal response headers are incomplete");
+    let headers = std::str::from_utf8(&response[..boundary]).unwrap();
+    let headers: Vec<_> = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .collect();
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let body = &response[boundary + 4..];
+    if let Some((_, length)) = content_length {
+        assert_eq!(
+            body.len(),
+            length.trim().parse::<usize>().unwrap(),
+            "refusal response body is truncated"
+        );
+    }
+    let chunked = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.trim().eq_ignore_ascii_case("chunked")
+    });
+    let decoded = if chunked {
+        decode_complete_chunks(body)
+    } else {
+        body.to_vec()
+    };
+    let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(json["type"], "error");
+    assert_eq!(json["error"]["type"], "overloaded_error");
+    assert_eq!(
+        json["error"]["message"],
+        format!("This turn was not sent. Retry later. ({reason})")
+    );
+}
+
+fn decode_complete_chunks(mut remaining: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::new();
+    loop {
+        let boundary = remaining
+            .windows(2)
+            .position(|bytes| bytes == b"\r\n")
+            .expect("refusal chunk header is incomplete");
+        let size = usize::from_str_radix(std::str::from_utf8(&remaining[..boundary]).unwrap(), 16)
+            .unwrap();
+        remaining = &remaining[boundary + 2..];
+        if size == 0 {
+            assert_eq!(remaining, b"\r\n", "refusal chunk terminator is incomplete");
+            return decoded;
+        }
+        assert!(remaining.len() >= size + 2, "refusal chunk is incomplete");
+        decoded.extend_from_slice(&remaining[..size]);
+        assert_eq!(&remaining[size..size + 2], b"\r\n");
+        remaining = &remaining[size + 2..];
+    }
+}
+
+#[tokio::test]
+async fn early_refusals_wait_for_upload_and_never_forward() {
+    // Run the five absence checks together, keeping their total wait near five
+    // seconds rather than adding one full response deadline per refusal kind.
+    let mut uploads = Vec::new();
+    for refusal in ["admission", "dummy", "tls", "shape", "credential"] {
+        uploads.push(tokio::spawn(refused_upload_waits_for_body(refusal)));
+    }
+    for upload in uploads {
+        upload.await.unwrap();
+    }
+}
+
+async fn refused_upload_waits_for_body(refusal: &str) {
+    let (mut state, gateway, vault, upstream, calls) = setup().await;
+    let reason = match refusal {
+        "dummy" => {
+            state.credentials = Arc::new(std::sync::RwLock::new(None));
+            "upstream_credential_unavailable"
+        }
+        "tls" => {
+            state.upstream.scheme = "https".into();
+            state.client = build_upstream_client_with_root_loader(
+                &state.upstream,
+                rustls::RootCertStore::empty,
+            );
+            "upstream TLS unavailable: no usable native CA roots"
+        }
+        _ => {
+            register(&gateway).await;
+            let status = if refusal == "admission" {
+                AdmissionStatus::Refused
+            } else {
+                AdmissionStatus::Admitted
+            };
+            gateway
+                .registry
+                .report_admission("harness", b"launch-token", "session", status)
+                .await
+                .unwrap();
+            if refusal == "credential" {
+                vault.available_credentials.store(0, Ordering::SeqCst);
+                vault.now_ms.store(100_000, Ordering::SeqCst);
+            }
+            if refusal == "shape" {
+                "unverified_native_shape"
+            } else {
+                "upstream_credential_unavailable"
+            }
+        }
+    };
+    let (proxy, port) = spawn_proxy(state).await;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Withhold most of a valid-length upload, so this also checks the read
+    // ordering on kernels that happen to deliver an early response without RST.
+    let body = if refusal == "credential" {
+        BODY.to_vec()
+    } else {
+        vec![b' '; 64 * 1024]
+    };
+    let headers = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: upstream\r\nX-Ck-Instance: launch-token\r\nX-Claude-Code-Session-Id: session\r\nX-Api-Key: {DUMMY_API_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream.write_all(&body[..1]).await.unwrap();
+    // Give an incorrect early responder the same deadline as the completed
+    // upload below; a brief scheduling delay is not evidence of body reading.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
+            .await
+            .is_err(),
+        "early refusal was sent before upload completed: {refusal}"
+    );
+    stream.write_all(&body[1..]).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("slow refused upload did not complete")
+        .expect("slow refused upload must not reset the connection");
+    assert!(response.starts_with(b"HTTP/1.1 503"), "{refusal}");
+    assert_complete_refusal(&response, reason);
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "{refusal} reached upstream"
+    );
+    proxy.abort();
+    upstream.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_registered_large_upload_receives_complete_503_without_reset() {
+    let (state, gateway, vault, upstream, calls) = setup().await;
+    register(&gateway).await;
+    let gets_before_upload = vault.gets.load(Ordering::SeqCst);
+    let (proxy, port) = spawn_proxy(state).await;
+    let response = send_large_upload(port, "/v1/messages").await;
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert_complete_refusal(&response, "upstream_credential_unavailable");
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(vault.gets.load(Ordering::SeqCst), gets_before_upload);
+    proxy.abort();
+    upstream.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn timed_out_registered_turn_never_forwards_and_late_admission_allows_retry() {
     let (state, gateway, vault, upstream, calls) = setup().await;

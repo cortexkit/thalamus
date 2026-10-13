@@ -5,6 +5,49 @@
 # Cargo rows observe their selected target; the nightly broad audit observes the package.
 
 [[control]]
+id = "early-refusal-reads-upload-before-response"
+guards = "Early admission refusal reads the bounded upload before closing, preserving the complete 503 and never dispatching upstream"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''    let request_stamp = state.ingress_allocator.allocate();
+    let (parts, body) = req.into_parts();'''
+new = '''    let request_stamp = state.ingress_allocator.allocate();
+    let (parts, body) = req.into_parts();
+    let early_credentials = state.credentials.read().ok().and_then(|slot| slot.clone());
+    if let Some(credentials) = early_credentials {
+        if let Err(error) = credentials.registry.await_admission(&parts.headers).await {
+            return Ok(credential_refused(error)); // NON-VACUITY BREAK: abandon unread upload
+        }
+    }'''
+test_file = "crates/thalamus-core/src/proxy/credential_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::credential_tests::early_refusals_wait_for_upload_and_never_forward"]
+expect_message = "early refusal was sent before upload completed: admission"
+
+[[control]]
+id = "early-refusal-no-reset-on-macos"
+guards = "On macOS an early refusal sent before the upload is read surfaces as ECONNRESET, so the client never sees the 503; Linux delivers the response first, so this proof runs on macOS only"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''    let request_stamp = state.ingress_allocator.allocate();
+    let (parts, body) = req.into_parts();'''
+new = '''    let request_stamp = state.ingress_allocator.allocate();
+    let (parts, body) = req.into_parts();
+    let early_credentials = state.credentials.read().ok().and_then(|slot| slot.clone());
+    if let Some(credentials) = early_credentials {
+        if let Err(error) = credentials.registry.await_admission(&parts.headers).await {
+            return Ok(credential_refused(error)); // NON-VACUITY BREAK: abandon unread upload
+        }
+    }'''
+test_file = "crates/thalamus-core/src/proxy/credential_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+platforms = ["macos"]
+expect_red = ["proxy::tests::credential_tests::refused_registered_large_upload_receives_complete_503_without_reset"]
+expect_message = "Connection reset by peer"
+
+[[control]]
 id = "native-tls-roots-refusal-never-dispatches"
 guards = "Missing native CA roots refuse every turn with retryable 503 before any upstream transport bytes"
 file = "crates/thalamus-core/src/proxy.rs"

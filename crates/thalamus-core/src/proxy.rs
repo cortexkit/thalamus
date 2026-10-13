@@ -997,13 +997,24 @@ async fn forward(
     req: Request<Incoming>,
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
+    let request_stamp = state.ingress_allocator.allocate();
+    let (parts, body) = req.into_parts();
+    // Read even a refused upload before returning its response. Dropping Incoming
+    // with unread TCP data can reset the connection and hide the refusal from the
+    // client. The same size cap and total read timeout bound every upload.
+    let body_bytes = collect_request_body_with_limits(
+        body,
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await
+    .map_err(|err| ForwardError::Local(Box::new(rejected_request(err))))?;
+
     if let Some(reason) = state.client.unavailable_reason() {
         return Ok(overloaded_response(format!(
             "This turn was not sent. Retry later. ({reason})"
         )));
     }
-    let request_stamp = state.ingress_allocator.allocate();
-    let (parts, body) = req.into_parts();
     let credentials = state.credentials.read().ok().and_then(|slot| slot.clone());
     let registered = if let Some(credentials) = &credentials {
         match credentials.registry.await_admission(&parts.headers).await {
@@ -1032,17 +1043,6 @@ async fn forward(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| parts.uri.path().to_string());
-
-    // Buffer the request body verbatim (self-contained Anthropic request), but
-    // bound the local upload by size and total read time so a loopback client
-    // cannot OOM or stall the proxy.
-    let body_bytes = collect_request_body_with_limits(
-        body,
-        request_body_limit_bytes(),
-        REQUEST_BODY_READ_TIMEOUT,
-    )
-    .await
-    .map_err(|err| ForwardError::Local(Box::new(rejected_request(err))))?;
 
     // Capture the inbound request (headers in wire order). Sensitive values are
     // redacted in the capture copy only; forwarding uses `parts.headers` verbatim.
