@@ -3,8 +3,8 @@
 //! The step lane renders raw native bytes, but its cache-marker planner is this one:
 //! `cc_step_codec::render` decodes a temporary CK view of the finished messages, asks
 //! [`apply_cc_cache_markers`] where the anchors go, and splices markers into the raw
-//! bytes. The TTL decision and marker policy live here for the same reason. Identity
-//! fingerprints and transport stripping moved to the native codec.
+//! bytes. The TTL decision and marker policy live here too, because the planner needs
+//! them. Identity fingerprints and transport stripping are the native codec's job.
 
 use broca_ck::{CkMessage, ContentKind, Role};
 use broca_provider::cache_markers::{plan_markers, MarkerViewMessage};

@@ -55,8 +55,9 @@ fn sha256(bytes: &[u8]) -> String {
 enum StepScript {
     Noop,
     Notice,
-    /// The hook-cut replacement: cover ordinals `[0, end]` with a synthetic head and
-    /// keep everything after `end`, with the handles the test's hook sends.
+    /// The compaction-hook replacement: cover ordinals `[0, end]` with a synthetic head
+    /// and keep everything after `end`. The kept message's engine handle is `h2`, the
+    /// handle the test's hook request gives that message.
     Cut {
         end: u64,
     },
@@ -640,5 +641,36 @@ async fn an_unknown_mc_error_is_refused_with_zero_upstream_bytes() {
     assert!(
         rig.provider.bodies.lock().unwrap().is_empty(),
         "an unknown MC error must send zero bytes upstream"
+    );
+}
+
+/// A request that is an exact prefix of admitted history (a re-sent, truncated array)
+/// is served from the same lineage, cut at its own length; an edited last message
+/// cannot overwrite admitted bytes and moves the conversation to a fresh lineage.
+#[tokio::test]
+async fn a_truncated_request_keeps_its_lineage_and_an_edit_forks() {
+    let rig = rig().await;
+    let full = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]"#;
+    let truncated = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#;
+    let edited = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"x"}]"#;
+    assert!(rig.turn(full).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(truncated).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(edited).await.starts_with("HTTP/1.1 200"));
+
+    let forwarded = rig.forwarded();
+    assert_eq!(texts(&forwarded[1]), vec!["head", "§1§ a", "§2§ b"]);
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(
+        statuses[0]["lineage_id"], statuses[1]["lineage_id"],
+        "a truncated re-send must not start a new lineage"
+    );
+    assert_ne!(
+        statuses[1]["lineage_id"], statuses[2]["lineage_id"],
+        "an edited message must move to a fresh lineage, not overwrite admitted bytes"
+    );
+    assert!(
+        texts(&forwarded[2]).iter().any(|text| text.ends_with(" x")),
+        "{:?}",
+        texts(&forwarded[2])
     );
 }

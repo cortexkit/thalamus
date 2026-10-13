@@ -12,7 +12,8 @@
 //!    and the answer is frozen before anything is published, so later requests replay
 //!    the same bytes instead of asking again;
 //! 4. `compaction.step`: the status (raw messages, geometry, measured fill, the native
-//!    continuation hint, and any Channel-2 receipt) is paged to MC, and a returned view
+//!    continuation hint, and the dispatch receipt of a context-pressure notice the
+//!    provider accepted on an earlier turn) is paged to MC, and a returned view
 //!    is verified before it is applied;
 //! 5. render: MC's view plus the surviving tail with frozen operations, cache markers
 //!    planned by the existing planner, then the gateway's outbound gate.
@@ -75,8 +76,9 @@ impl Default for Budgets {
         Self {
             attach: Duration::from_secs(30),
             hook: Duration::from_millis(1_500),
-            // One status page; a hard fold may take a while, but a wedged peer must not
-            // hold the conversation's actor indefinitely.
+            // Per `compaction.step` call, on wire turns and in the compaction hook: a hard
+            // fold may take a while, but a wedged peer must not hold the conversation's
+            // actor indefinitely.
             step: Duration::from_secs(120),
             cut: Duration::from_secs(120),
         }
@@ -162,8 +164,9 @@ pub(crate) struct LaneInner {
     usage_store: UsageStore,
     commands: CommandIntegration,
     descent: Option<(CompactionObservations, Arc<DescentEdgeStore>)>,
-    /// The operator-selected Claude Code capability bundle. Attachment compares it with
-    /// both role descriptions; nothing here invents pin values.
+    /// The operator-selected Claude Code capability bundle (generations, epochs, caps).
+    /// At attach it must equal what both the step-transform and compaction roles
+    /// describe; the gateway never substitutes its own values.
     expected_bundle: ClaudeCodeCapabilities,
     budgets: Budgets,
     /// One declared and set-up role client per lineage. A client is never shared
@@ -214,8 +217,8 @@ impl StepLane {
         })
     }
 
-    /// Keep the local record of lineage replacements. The step role carries no
-    /// full-array descent fields, so the hop log is retained as local evidence only.
+    /// Keep the local descent log of lineage replacements. The step role has no field
+    /// that carries this history, so the log is kept for local diagnosis only.
     pub fn with_descent(
         mut self,
         observations: CompactionObservations,
@@ -256,8 +259,8 @@ impl CutEndpoint for CutHandler {
     }
 }
 
-/// Map a role failure to the proxy's outcome. Only MC's terminal protected-tool
-/// refusal reaches the user as a 400; everything else, including other terminal
+/// Map a role failure to the proxy's outcome. Only Magic Context's terminal
+/// `protected_tool_results_over_limit` refusal reaches the user as a 400; everything else, including other terminal
 /// codes, is a retryable refusal. None of these forwards the client's own request.
 pub(crate) fn failure_outcome(stage: &str, failure: Failure) -> TransformOutcome {
     match failure {

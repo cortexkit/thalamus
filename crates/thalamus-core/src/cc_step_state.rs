@@ -40,9 +40,9 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         // Which step lineage a conversation key currently serves. A history edit that
-        // the legacy classifier keeps under one key (a trailing edit) cannot rewrite
-        // immutable ingest, so it moves the key to a fresh lineage instead; this row
-        // remembers that move across restarts.
+        // the MID store keeps under one conversation key (a trailing edit) cannot rewrite
+        // immutable ingest, so the key is pointed at a fresh lineage instead; this row
+        // persists that mapping across restarts.
         statements: "CREATE TABLE cc_step_head (
         conversation_key TEXT PRIMARY KEY,
         state_json TEXT NOT NULL
@@ -271,8 +271,10 @@ pub struct NoticeAck {
 }
 
 /// The source layout of the last provider request admitted under this lineage: an
-/// installed synthetic head followed by the sources from `first_ordinal` onward. The
-/// compaction hook aligns its transcript against exactly this, never against text.
+/// installed synthetic head (`prefix`, Magic Context's text a compaction hook put in
+/// Claude Code's transcript) followed by the sources from `first_ordinal` onward. The
+/// compaction hook aligns its transcript against this layout; matching message text
+/// instead could pick the wrong one of two identical messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireSnapshot {
     pub prefix: Vec<Vec<u8>>,
@@ -295,7 +297,8 @@ pub struct LaneState {
     pub status_template: Option<String>,
 }
 
-/// Which lineage a conversation key currently serves (see migration 2).
+/// Which lineage (project and fork number) a conversation key currently serves; stored
+/// in `cc_step_head`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub project: String,

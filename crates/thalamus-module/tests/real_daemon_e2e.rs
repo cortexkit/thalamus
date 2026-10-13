@@ -254,8 +254,8 @@ async fn start_real_daemon_running(
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::fs::create_dir_all(&data_home).unwrap();
-    // The operator-selected step bundle: the published vector's, which the mock MC
-    // advertises, so attachment compares equal.
+    // The operator-selected step bundle: the same one `step_bundle()` returns and the
+    // mock Magic Context advertises, so the attach-time comparison finds them equal.
     let bundle_path = rig.join("cc-step-bundle.json");
     std::fs::write(&bundle_path, serde_json::to_vec(&step_bundle()).unwrap()).unwrap();
 
@@ -640,8 +640,9 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 
 /// A mock Magic Context speaking the Claude Code step roles (`role.describe`,
 /// `transform.declare`, `compaction.setup`, `transform.hook`, `compaction.step`) with
-/// the published 0.2.0 vector bundle. Once a lineage has two messages, every step FOLDS
-/// ordinal 0 into one synthetic `SUMMARY` message through a frozen raw view and keeps
+/// the capability bundle from the role crates' published test vector ([`step_bundle`]).
+/// Once a lineage has two messages, every step FOLDS ordinal 0 into one synthetic
+/// `SUMMARY` message (sent as exact raw replacement bytes with their digest) and keeps
 /// the rest as the surviving tail. Hooks answer `pass`, so tail bytes are unchanged.
 /// An `unavailable` flag flips every role call to an outage Error frame.
 struct MockTransform {
@@ -1122,7 +1123,8 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
 fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
-        // Claude Code always sends it, and the step status derives usable_hard from it.
+        // Claude Code always sends max_tokens; the step status reports the usable input
+        // ceiling as the provider wall less this output reserve.
         "max_tokens": 32000,
         "tools": [],
         "system": [
@@ -1163,7 +1165,8 @@ fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
         .collect();
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
-        // Claude Code always sends it, and the step status derives usable_hard from it.
+        // Claude Code always sends max_tokens; the step status reports the usable input
+        // ceiling as the provider wall less this output reserve.
         "max_tokens": 32000,
         "tools": [],
         "system": [
@@ -1786,7 +1789,8 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
     }));
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
-        // Claude Code always sends it, and the step status derives usable_hard from it.
+        // Claude Code always sends max_tokens; the step status reports the usable input
+        // ceiling as the provider wall less this output reserve.
         "max_tokens": 32000,
         "tools": [],
         "system": [
@@ -1804,7 +1808,8 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
 fn cc_native_parent_request_body(project_root: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
-        // Claude Code always sends it, and the step status derives usable_hard from it.
+        // Claude Code always sends max_tokens; the step status reports the usable input
+        // ceiling as the provider wall less this output reserve.
         "max_tokens": 32000,
         "tools": [],
         "system": [
@@ -1909,7 +1914,8 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     // request upserts the NEW key, and session.resolve follows to it.
     let cleared_body = serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
-        // Claude Code always sends it, and the step status derives usable_hard from it.
+        // Claude Code always sends max_tokens; the step status reports the usable input
+        // ceiling as the provider wall less this output reserve.
         "max_tokens": 32000,
         "tools": [],
         "system": [

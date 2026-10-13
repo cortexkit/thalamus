@@ -32,7 +32,7 @@ use serde::Deserialize;
 ///
 /// `PROFILE_EPOCH` is the message-composition format version.
 pub const PROFILE_EPOCH: u32 = 3;
-/// Magic Context's active tagger feature set.
+/// The tagger feature-set epoch Magic Context must report (a value skew is logged).
 pub const EXPECTED_TAGGER_EPOCH: u32 = 4;
 /// The m0 memory-block render format version.
 pub const MEMORY_RENDER_EPOCH: u32 = 3;

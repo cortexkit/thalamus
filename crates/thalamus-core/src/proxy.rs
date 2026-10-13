@@ -621,8 +621,7 @@ pub const COMPACTION_CUT_PATH: &str = "/thalamus/v1/compaction-cut";
 /// Answer the compaction hook with Magic Context's exact replacement, or decline.
 ///
 /// Served here and never forwarded. The listener binds only loopback addresses
-/// ([`parse_listen_addr`]), which is the endpoint's caller authentication, as it was
-/// for the hook's first protocol; the handler then binds the request to the recorded
+/// ([`parse_listen_addr`]), which is the endpoint's caller authentication; the handler then binds the request to the recorded
 /// conversation itself. Every answer the hook can act on is a 200 with a JSON body. A
 /// body it cannot read is a 400, which the hook treats like any failure: it skips the
 /// compaction and keeps the host's history.
@@ -1348,8 +1347,9 @@ async fn forward(
     let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
     // Headers arrived, so the request reached the provider. The observer records that
-    // dispatch and acknowledges a notice only for a 2xx; dropping it right after releases
-    // the lineage it held through the send.
+    // dispatch and records the context-pressure notice as delivered only for a 2xx.
+    // It holds the conversation lineage's lock through the send; dropping it releases
+    // the next turn or compaction hook waiting on that lineage.
     if let Some(observer) = dispatch_observer {
         observer.0.after_headers(status);
         drop(observer);

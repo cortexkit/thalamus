@@ -74,8 +74,9 @@ async fn try_cut(lane: &LaneInner, request: &CutRequest) -> Result<CutResponse, 
         .last()
         .map(|source| source.ordinal)
         .ok_or("no admitted source history")?;
-    // A status without messages is only truthful when Magic Context already has the
-    // frontier; wire turns always drain it, so anything else is declined.
+    // A status that carries no messages is only accurate if Magic Context has already
+    // received every admitted message (the cursor is at the frontier). Wire turns always
+    // page the status up to the frontier, so any other cursor declines.
     if state.cursor != Some(frontier) {
         return Err("compaction status is not drained to the frontier".into());
     }

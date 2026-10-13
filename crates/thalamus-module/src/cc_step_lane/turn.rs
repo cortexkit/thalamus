@@ -41,7 +41,8 @@ fn sha256(bytes: &[u8]) -> String {
     compaction::view::sha256(bytes)
 }
 
-/// A turn that stopped, with the conversation key known so far.
+/// Why a turn stopped. The caller attaches whatever conversation key it had resolved
+/// by then, so refusals are still attributed to the right conversation in diagnostics.
 struct Stop(TransformOutcome);
 
 impl From<Failure> for Stop {
@@ -270,8 +271,9 @@ fn original_messages(body: &[u8]) -> Option<Vec<&RawValue>> {
         .map(|envelope| envelope.messages)
 }
 
-/// Keep the local hop log for a lineage the legacy classifier replaced. The step role
-/// starts the new lineage fresh, so the hop is local evidence, not a wire claim.
+/// Record, in the local descent log, the hop from a lineage the MID store replaced to
+/// its successor. The step role starts the new lineage fresh and is never told about the
+/// link, so this log is the only record of it, kept for diagnosis.
 fn record_hop(
     lane: &LaneInner,
     input: &TransformInput,
@@ -381,7 +383,11 @@ async fn run(
         .zip(&logical)
         .take_while(|(source, bytes)| &source.ingest == *bytes)
         .count();
-    if matched < known.len() {
+    // A request that is an exact prefix of admitted history (Claude Code re-sending a
+    // truncated array, as its side requests and rewinds do) needs no new lineage: it is
+    // served from the same sources, cut at its own length. Only a real divergence forks.
+    let truncated = matched == logical.len() && matched < known.len();
+    if matched < known.len() && !truncated {
         if installed.is_some() {
             return Err(fence(
                 "installed hook view no longer matches source history",
@@ -396,7 +402,9 @@ async fn run(
     // Re-derive the layout from the request itself against the admitted pins. This is
     // the snapshot the compaction hook will align with, so it is proven here rather
     // than assumed from the bookkeeping above.
-    let pins = sources
+    // Sources this request actually carries; later admitted ones are not served on it.
+    let carried = &sources[..logical.len()];
+    let pins = carried
         .iter()
         .filter(|source| source.ordinal >= first_ordinal)
         .map(adapters::source_message)
@@ -404,7 +412,9 @@ async fn run(
     let layout = crate::hook_cut_client::pinned_snapshot(&input.body, snapshot_prefix.len(), &pins)
         .map_err(|error| fence(format!("wire layout: {error}")))?;
 
-    // Remember the wire layout for the compaction hook, and adopt a newer installed view.
+    // Remember the wire layout (installed head, first source ordinal) for the compaction
+    // hook, and make a view the hook installed (recovered above from the cut journal) the
+    // lineage's applied view if it is newer than the one it has.
     held.actor()
         .update_lane(|lane_state| {
             lane_state.snapshot = Some(thalamus_core::mid::cc_step_state::WireSnapshot {
@@ -448,7 +458,7 @@ async fn run(
     run_hooks(lane, &held, &client, &sources).await?;
     let notice = step(lane, input, &held, &mut client, key, &sources).await?;
     let lane_state = held.actor().lane().map_err(ledger_error)?;
-    let (bytes, served) = render_turn(lane, input, &held, &lane_state, &sources)?;
+    let (bytes, served) = render_turn(lane, input, &held, &lane_state, &sources, carried.len())?;
     let applied = lane_state
         .applied
         .clone()
@@ -481,8 +491,10 @@ async fn run(
         outcome: TransformOutcome::Rewritten(bytes),
         conversation_key: Some(key.to_string()),
         resolved_conversation_key: Some(key.to_string()),
-        // The lane serves tagged output whenever the request advertises the authorized
-        // reduce tool; the proxy pairs that with full guidance and response interception.
+        // Active only when the request advertises the authorized ctx_reduce tool. On an
+        // Active surface the proxy sends the full guidance variant and watches the
+        // response for ctx_reduce calls; otherwise it sends the no-reduce variant and
+        // watches nothing.
         surface_state: if input.tool_present {
             TransformSurfaceState::Active
         } else {
@@ -603,8 +615,9 @@ async fn client_for(
         range_to: initial.range.to,
         bytes: setup.view.bytes.clone(),
     };
-    // Setup is recorded before any provider send. A lineage that already applied a
-    // newer view keeps it: setup's initial view never moves a lineage backwards.
+    // Record setup's initial view before any provider send: the first render serves it,
+    // and a send must never rest on a view the ledger does not hold. A lineage that
+    // already applied a newer view keeps it; setup never moves a lineage backwards.
     held.actor()
         .update_lane(|state| {
             if state.applied.is_none() {
@@ -745,7 +758,9 @@ async fn run_hooks(
                     if matches!(&failure, Failure::Refused { code, .. } if code == "late") {
                         lane.deadline_stats.record();
                     }
-                    // A terminal refusal is never swallowed by a pass policy.
+                    // A terminal refusal always refuses the turn, even when the hook's
+                    // `on_unavailable` policy is `pass`; so does a `refuse` policy. Any other
+                    // failure freezes the message unavailable and the turn continues.
                     if matches!(failure, Failure::Terminal { .. })
                         || declared.effective_on_unavailable()
                             == transform::subscription::OnUnavailable::Refuse
@@ -864,7 +879,9 @@ async fn step(
             }
             None => None,
         };
-        // Template for the compaction hook: same geometry and usage, no messages.
+        // Template for the compaction hook: the same geometry and usage, but no messages
+        // and no notice receipt. A hook status runs after this page drained the messages,
+        // and a receipt is reported once, by the wire turn that owns it.
         let mut template = status.clone();
         template.messages.clear();
         template.more = false;
@@ -1012,8 +1029,8 @@ fn view_messages(view: &AppliedView) -> Result<Vec<IngestMessage>, String> {
         .collect()
 }
 
-/// Render one source with its frozen hook answer replayed. Returns the bytes and
-/// whether a frozen answer exists for it.
+/// Render one source with its frozen hook answer replayed, if it has one; a source
+/// without one is served exactly as admitted.
 fn render_source(
     source: &SourceMessage,
     frozen: Option<&FrozenAnswer>,
@@ -1056,6 +1073,7 @@ fn render_turn(
     held: &HeldActor,
     state: &LaneState,
     sources: &[SourceMessage],
+    carried: usize,
 ) -> Result<(Vec<u8>, Vec<String>), Stop> {
     let applied = state
         .applied
@@ -1066,7 +1084,12 @@ fn render_turn(
     let steps = held.actor().steps().map_err(ledger_error)?;
     let mut tail = Vec::new();
     let mut served = Vec::new();
-    for source in &sources[applied.range_to as usize..] {
+    if applied.range_to as usize > carried {
+        return Err(fence(
+            "the applied view covers messages this request does not carry",
+        ));
+    }
+    for source in &sources[applied.range_to as usize..carried] {
         let frozen = steps
             .iter()
             .find(|step| step.fence.source_mid == source.mid)
