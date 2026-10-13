@@ -164,6 +164,11 @@ jobs:
       # rather than testing. Building it once here turns every in-test build into a
       # cache hit. The command deliberately matches the one the test runs, so both
       # resolve identically and share the same artifacts.
+      # The subc daemon refuses to publish its connection file under a directory another
+      # user could write to. Avrea's runner image ships ~/.local/share group-writable (0775),
+      # which a real home never is, and the real-daemon tests keep their runs below it.
+      - name: Make the runner's data home owner-writable only
+        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
       - name: Pre-build the supervisor the daemon tests spawn
         if: ${{ !cancelled() }}
         run: cargo build --locked --bin ck-subc
@@ -382,6 +387,11 @@ jobs:
       # for every replay session and again after every mutant build: every row and every
       # local `ckdev-mutate check` would then need the subconscious checkout, for an
       # artifact no thalamus mutation can change.
+      # The subc daemon refuses to publish its connection file under a directory another
+      # user could write to. Avrea's runner image ships ~/.local/share group-writable (0775),
+      # which a real home never is, and the real-daemon tests keep their runs below it.
+      - name: Make the runner's data home owner-writable only
+        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
       - name: Pre-build the supervisor the daemon tests spawn
         run: cargo build --locked --bin ck-subc
         working-directory: subconscious
