@@ -759,6 +759,30 @@ async fn an_unanswered_step_serves_the_last_view_for_an_append() {
     }
 }
 
+/// A busy or transiently failing MC supplies no replacement view. An append may
+/// use the last managed view plus its compatible new messages, but the gateway
+/// must never retry by sending the original, unmanaged transcript to the provider.
+#[tokio::test]
+async fn transient_and_provider_busy_serve_the_last_view_for_an_append() {
+    for code in ["transient", "provider_busy"] {
+        let rig = rig().await;
+        assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+        rig.mc.push(StepScript::ModuleError(code));
+        let response = rig.turn(HELLO_NEXT).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{code}: {response}");
+        let forwarded = rig.forwarded();
+        assert_eq!(forwarded.len(), 2, "one dispatch per turn, no raw retry");
+        assert_eq!(
+            texts(&forwarded[1]),
+            vec!["head", "§1§ hello", "§2§ hi", "§3§ next"],
+            "{code}: retain the managed head and append the compatible tail"
+        );
+        assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+        let statuses = rig.mc.statuses.lock().unwrap().clone();
+        assert_eq!(statuses[2]["messages"].as_array().unwrap().len(), 2);
+    }
+}
+
 /// With Magic Context down, a change inside the range the last view covered cannot be
 /// served from any view: it is refused retryably and nothing reaches the provider.
 #[tokio::test]

@@ -60,7 +60,8 @@ impl From<Failure> for Stop {
 }
 
 /// A role call that failed. Only failures that mean Magic Context did not answer this
-/// step in time (an outage, a timeout, a late, superseded or stale answer, or a wait
+/// step in time (an outage, a busy provider, a transient error, a timeout, a late,
+/// superseded or stale answer, or a wait
 /// on the final page) may fall back to the last view. An explicit refusal, an
 /// integrity failure on an answer, and an error code this gateway does not know all
 /// refuse the turn.
@@ -70,7 +71,9 @@ fn role_stop(stage: &str, failure: Failure) -> Stop {
         Failure::Refused { code, .. }
             if matches!(
                 code.as_str(),
-                "late"
+                "transient"
+                    | "provider_busy"
+                    | "late"
                     | "superseded_request"
                     | "stale_version"
                     | "range_inverted"

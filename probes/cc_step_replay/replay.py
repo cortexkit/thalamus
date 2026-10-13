@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""Replay private Claude Code captures; only allowlisted aggregate fields leave /tmp."""
+import argparse
+import collections
+import hashlib
+import http.client
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def percentile(values, fraction):
+    return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
+
+
+# JSON's decoder returns character offsets. Translate to bytes before comparing
+# signed blocks, so escaped strings and non-ASCII text are measured on the wire.
+class Span:
+    def __init__(self, text, start, end, value, children=None):
+        self.text, self.start, self.end, self.value = text, start, end, value
+        self.children = children
+
+    def raw(self):
+        return self.text[self.start:self.end].encode()
+
+
+def parse_spans(raw):
+    text = raw.decode()
+    decoder = json.JSONDecoder()
+
+    def parse(pos):
+        while text[pos].isspace():
+            pos += 1
+        start = pos
+        if text[pos] == '{':
+            children = {}
+            pos += 1
+            while True:
+                while text[pos].isspace():
+                    pos += 1
+                if text[pos] == '}':
+                    pos += 1
+                    break
+                key, pos = decoder.raw_decode(text, pos)
+                while text[pos].isspace():
+                    pos += 1
+                assert text[pos] == ':'
+                child, pos = parse(pos + 1)
+                children[key] = child
+                while text[pos].isspace():
+                    pos += 1
+                if text[pos] == ',':
+                    pos += 1
+                else:
+                    assert text[pos] == '}'
+            return Span(text, start, pos, {k: v.value for k, v in children.items()}, children), pos
+        if text[pos] == '[':
+            children = []
+            pos += 1
+            while True:
+                while text[pos].isspace():
+                    pos += 1
+                if text[pos] == ']':
+                    pos += 1
+                    break
+                child, pos = parse(pos)
+                children.append(child)
+                while text[pos].isspace():
+                    pos += 1
+                if text[pos] == ',':
+                    pos += 1
+                else:
+                    assert text[pos] == ']'
+            return Span(text, start, pos, [v.value for v in children], children), pos
+        value, pos = decoder.raw_decode(text, pos)
+        return Span(text, start, pos, value), pos
+
+    span, end = parse(0)
+    assert not text[end:].strip()
+    return span
+
+
+def signed_blocks(root):
+    found = {'thinking': [], 'redacted_thinking': []}
+    for message in root.children.get('messages', Span('', 0, 0, [], [])).children:
+        content = message.children.get('content')
+        if content and isinstance(content.children, list):
+            for block in content.children:
+                if isinstance(block.value, dict) and block.value.get('type') in found:
+                    found[block.value['type']].append(block.raw())
+    return found
+
+
+def m0_prefix(root):
+    # m0 anchors the first MC-supplied history message. Its last cacheable block
+    # ends the prefix measured for cache stability. System/tool cache_control
+    # breakpoints occur earlier in the envelope and are not this history anchor.
+    messages = root.children.get('messages')
+    if not messages or not messages.children:
+        return None
+    content = messages.children[0].children.get('content')
+    if not content or not isinstance(content.children, list):
+        return None
+    cacheable = [b for b in content.children if isinstance(b.value, dict)
+                 and b.value.get('type') in ('text', 'tool_use', 'tool_result')]
+    if not cacheable or 'cache_control' not in cacheable[-1].value:
+        return None
+    block = cacheable[-1]
+    return root.text[:block.end].encode()
+
+
+def first_difference(left, right):
+    return next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), min(len(left), len(right)))
+
+
+def marker_count(value):
+    if isinstance(value, dict):
+        return int('cache_control' in value) + sum(marker_count(v) for k, v in value.items()
+                                                  if k not in ('input', 'cache_control'))
+    if isinstance(value, list):
+        return sum(marker_count(v) for v in value)
+    return 0
+
+
+def http_post(addr, path, raw, headers):
+    client = http.client.HTTPConnection(addr, timeout=90)
+    started = time.perf_counter()
+    client.request('POST', path, raw, headers)
+    response = client.getresponse()
+    header_ms = (time.perf_counter() - started) * 1000
+    body = response.read()
+    client.close()
+    return response.status, body, header_ms
+
+
+class FakeUpstream(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['content-length']))
+        mode = self.server.mode
+        if mode == 'gateway':
+            index = len(self.server.records)
+            path = self.server.private / ('forward-%05d.json' % index)
+            path.write_bytes(body)
+            headers = list(self.headers.items())
+            path.with_suffix('.headers.json').write_text(json.dumps(headers))
+            self.server.records.append((path, headers))
+        usage = max(1, len(body) // 4)
+        message = {'id': 'msg_replay', 'type': 'message', 'role': 'assistant', 'model': 'claude-replay',
+                   'content': [], 'stop_reason': None, 'stop_sequence': None,
+                   'usage': {'input_tokens': usage, 'output_tokens': 1,
+                             'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}
+        events = [('message_start', {'type': 'message_start', 'message': message}),
+                  ('content_block_start', {'type': 'content_block_start', 'index': 0,
+                                           'content_block': {'type': 'text', 'text': ''}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 0,
+                                           'delta': {'type': 'text_delta', 'text': 'OK'}}),
+                  ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+                  ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn',
+                                                                     'stop_sequence': None},
+                                     'usage': {'output_tokens': 2}}),
+                  ('message_stop', {'type': 'message_stop'})]
+        sse = ''.join('event: %s\ndata: %s\n\n' % (name, json.dumps(data)) for name, data in events).encode()
+        self.send_response(200)
+        self.send_header('content-type', 'text/event-stream')
+        self.send_header('request-id', 'req-private-replay')
+        self.send_header('content-length', str(len(sse)))
+        self.end_headers()
+        for frame in sse.split(b'\n\n'):
+            if frame:
+                self.wfile.write(frame + b'\n\n')
+                self.wfile.flush()
+
+
+def load_inventory(root):
+    groups = collections.defaultdict(list)
+    for path in root.glob('*-req-meta.json'):
+        try:
+            meta = json.loads(path.read_bytes())
+            headers = {k.lower(): v for k, v in dict(meta['headers']).items()}
+            sid = headers.get('x-claude-code-session-id')
+            body = path.with_name(path.name.replace('-req-meta.json', '-req-body'))
+            if not sid or not body.exists() or meta['method'] != 'POST':
+                continue
+            raw = body.read_bytes()
+            obj = json.loads(raw)
+            if not isinstance(obj.get('messages'), list):
+                continue
+            groups[sid].append({'meta': path, 'body': body, 'timestamp': meta['received_at_ms'],
+                                'size': len(raw), 'messages': len(obj['messages']),
+                                'agent': headers.get('x-claude-code-agent-id'),
+                                'thinking': b'"thinking"' in raw})
+        except (KeyError, ValueError, OSError, TypeError):
+            continue
+    for requests in groups.values():
+        requests.sort(key=lambda r: (r['timestamp'], r['meta'].name))
+    return groups
+
+
+def select_sessions(groups, count):
+    selected = []
+    def add(sid):
+        if sid not in selected:
+            selected.append(sid)
+    ranked = sorted(groups, key=lambda sid: max(r['size'] for r in groups[sid]), reverse=True)
+    add(ranked[0])
+    for sid in ranked:
+        if any(r['agent'] for r in groups[sid]):
+            add(sid)
+    for sid in ranked:
+        if len(groups[sid]) > 2 and any(r['thinking'] for r in groups[sid]):
+            add(sid)
+        if len(selected) >= count:
+            return selected[:count]
+    for sid in ranked:
+        add(sid)
+    return selected[:count]
+
+
+def conversation_matches(key, sid, agent):
+    parts = key.split('\u241f')
+    return parts[0] == sid and (len(parts) <= 2 if agent is None else len(parts) == 3 and parts[1] == agent)
+
+
+def conversation_epoch(key):
+    parts = key.split('\u241f')
+    return int(parts[-1]) if len(parts) > 1 else 0
+
+
+def snapshot(data_home):
+    path = data_home / 'cortexkit/thalamus/store.db'
+    if not path.exists():
+        return {}
+    conn = sqlite3.connect('file:%s?mode=ro' % path, uri=True)
+    try:
+        rows = conn.execute('SELECT lineage_id,state_json FROM cc_step_lineage').fetchall()
+        return {key: json.loads(value) for key, value in rows}
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        conn.close()
+
+
+def store_sizes(data_home):
+    result = {}
+    for module in ('thalamus', 'magic-context'):
+        root = data_home / 'cortexkit' / module
+        result[module] = sum(path.stat().st_size for path in root.rglob('*') if path.is_file())
+    return result
+
+
+def safe_headers(meta):
+    # Preserve captured session, agent, instance, beta and SDK headers. Drop
+    # transport headers regenerated by the client and replace credentials: this
+    # loopback server needs no real secrets and records every forwarded header.
+    return {k: ('private-replay-not-a-key' if k.lower() in ('authorization', 'x-api-key') else v)
+            for k, v in dict(meta['headers']).items()
+            if k.lower() not in ('host', 'content-length', 'connection', 'accept-encoding')}
+
+
+def cut_transcript(raw):
+    messages = json.loads(raw)['messages']
+    result = []
+    for index, message in enumerate(messages):
+        blocks = message.get('content', [])
+        blocks = [{'type': 'text', 'text': blocks}] if isinstance(blocks, str) else blocks
+        result.append({'role': message['role'],
+                       'text': '\n'.join(b.get('text', '') for b in blocks if b.get('type') == 'text'),
+                       'tool_use_ids': [b['id'] for b in blocks if b.get('type') == 'tool_use'],
+                       'tool_result_ids': [b['tool_use_id'] for b in blocks if b.get('type') == 'tool_result'],
+                       'handle': 'replay-h%d' % index})
+    return result
+
+
+def safe_code(body):
+    try:
+        obj = json.loads(body)
+        value = obj.get('error', {})
+        value = value.get('code') or value.get('type') or obj.get('code') or 'unknown'
+        return value if re.fullmatch('[A-Za-z0-9_.-]{1,100}', str(value)) else 'non-token-code'
+    except (ValueError, AttributeError):
+        return 'non-json'
+
+
+def replay(args):
+    os.umask(0o077)
+    private = Path(tempfile.mkdtemp(prefix='cc-step-replay-', dir='/tmp'))
+    processes = []
+    server = None
+    try:
+        groups = load_inventory(args.captures)
+        selected = select_sessions(groups, args.sessions)
+        corpus = []
+        for sid in selected:
+            requests = []
+            for index, entry in enumerate(groups[sid]):
+                name = '%s-%04d' % (digest(sid.encode())[:16], index)
+                body = private / (name + '-body')
+                meta = private / (name + '-meta.json')
+                shutil.copyfile(entry['body'], body)
+                shutil.copyfile(entry['meta'], meta)
+                requests.append((body, meta))
+            corpus.append((sid, requests))
+        for name in ('config/cortexkit', 'runtime', 'data', 'state', 'bin', 'home', 'project'):
+            (private / name).mkdir(parents=True, exist_ok=True)
+        for name, source in [('ckdev-subc', args.daemon), ('ckdev-mc', args.mc), ('ckdev-thalamus', args.gateway)]:
+            shutil.copyfile(source, private / 'bin' / name)
+            (private / 'bin' / name).chmod(0o700)
+        bundle = (json.loads(args.bundle.read_bytes()) if args.bundle else
+                  json.loads((args.repo / 'crates/thalamus-module/src/step_contract/vectors/transform.json').read_text())['bundle'])
+        bundle_path = private / 'bundle.json'
+        bundle_path.write_text(json.dumps(bundle))
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeUpstream)
+        server.private, server.mode, server.records = private, 'baseline', []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        upstream = '127.0.0.1:%d' % server.server_port
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_'))}
+        env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
+                    'XDG_RUNTIME_DIR': str(private / 'runtime'), 'XDG_DATA_HOME': str(private / 'data'),
+                    'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
+        provision = subprocess.run(['bun', 'run', 'packages/cli/src/index.ts', 'doctor', 'store', 'init'],
+                                   cwd=args.mc_source, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if provision.returncode:
+            raise RuntimeError('offline MC store provisioning failed: ' + provision.stderr.decode(errors='replace')[:500])
+        context_db = private / 'data/cortexkit/magic-context/context.db'
+        if not context_db.exists():
+            raise RuntimeError('MC doctor did not provision the private context.db')
+        config = {'version': 1, 'storage': {'backend': 'sqlite', 'data_home': str(private / 'data')},
+                  'modules': {
+                      'magic-context': {'program': str(private / 'bin/ckdev-mc'), 'args': [],
+                                        'env': {'MAGIC_CONTEXT_STORAGE_DIR': str(private / 'data/cortexkit/magic-context')}},
+                      'thalamus': {'program': str(private / 'bin/ckdev-thalamus'), 'reserved': True, 'args': [],
+                                   'env': {'AIPROXY_LISTEN': '127.0.0.1:0', 'AIPROXY_CAPTURE_DIR': str(private / 'gateway-captures'),
+                                           'AIPROXY_STATE_DIR': str(private / 'state'), 'AIPROXY_UPSTREAM_HTTP': upstream,
+                                           'CK_LOG': 'debug',
+                                           'AIPROXY_TRANSFORM_TARGET': 'magic-context',
+                                           'AIPROXY_CC_STEP_BUNDLE': str(bundle_path)}}}}
+        (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
+        log = open(private / 'daemon.log', 'wb')
+        daemon = subprocess.Popen([str(private / 'bin/ckdev-subc')], env=env, stdout=log, stderr=log,
+                                  start_new_session=True)
+        processes.append(daemon)
+        connection = private / 'runtime/subc-connection.json'
+        deadline = time.monotonic() + 60
+        while not connection.exists():
+            if daemon.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError('private daemon failed to start; no corpus escaped')
+            time.sleep(0.05)
+        status = json.loads(subprocess.check_output([str(args.control), 'status', str(connection),
+                                                     str(private / 'project')], timeout=150))
+        bound = status['bound_addr']
+        describe = json.loads(subprocess.check_output([str(args.control), 'describe', str(connection),
+                                                       str(private / 'project')], timeout=90))
+        summary = {'format': 1, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
+                   'mc_description': describe, 'usage_is_synthetic': True,
+                   'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
+                   'replay_feature': args.replay_feature}
+        initial_sizes = store_sizes(private / 'data')
+        all_latencies = []
+        validated_paths = []
+        for sid, requests in corpus:
+            report = {'session_sha256': digest(sid.encode()), 'requests': len(requests), 'input_bytes': 0,
+                      'max_input_bytes': 0, 'max_messages': 0, 'corpus_sha256': '', 'served': 0,
+                      'refusals': [], 'signed_blocks': {'thinking': 0, 'redacted_thinking': 0},
+                      'signed_mismatches': [], 'input_signed_blocks': {'thinking': 0, 'redacted_thinking': 0},
+                      'reduce_schemas': {}, 'markers_max': 0, 'prefix_pairs': 0,
+                      'prefix_missing': 0, 'prefix_changes': [], 'lineage_changes': [],
+                      'agent_requests': 0, 'agent_lineages': {}, 'side_candidates': [],
+                      'turns': [], 'hook_cuts': []}
+            corpus_hash = hashlib.sha256()
+            previous_prefix = previous_view = previous_main = previous_lineage = None
+            before_sizes = store_sizes(private / 'data')
+            latencies = []
+            last_by_agent = {}
+            known_messages = None
+            for turn, (body_path, meta_path) in enumerate(requests, 1):
+                raw = body_path.read_bytes()
+                meta = json.loads(meta_path.read_bytes())
+                headers = safe_headers(meta)
+                source_root = parse_spans(raw)
+                source_signed = signed_blocks(source_root)
+                for kind, blocks in source_signed.items():
+                    report['input_signed_blocks'][kind] += len(blocks)
+                for tool in source_root.children.get('tools', Span('', 0, 0, [], [])).children:
+                    if tool.value.get('name') == 'mcp__subc__magic-context_ctx_reduce':
+                        schema = tool.children['input_schema']
+                        report['reduce_schemas'].setdefault(digest(schema.raw()), {
+                            'bytes': len(schema.raw()), 'top_keys': sorted(schema.value),
+                            'drop_keys': sorted(schema.value.get('properties', {}).get('drop', {})), 'count': 0})['count'] += 1
+                agent = headers.get('x-claude-code-agent-id')
+                report['agent_requests'] += bool(agent)
+                report['input_bytes'] += len(raw)
+                report['max_input_bytes'] = max(report['max_input_bytes'], len(raw))
+                obj = json.loads(raw)
+                report['max_messages'] = max(report['max_messages'], len(obj['messages']))
+                corpus_hash.update(hashlib.sha256(raw).digest())
+                corpus_hash.update(hashlib.sha256(meta_path.read_bytes()).digest())
+                server.mode = 'baseline'
+                _, _, baseline_ms = http_post(upstream, meta['path'], raw, headers)
+                server.mode = 'gateway'
+                count = len(server.records)
+                status_code, response, gateway_ms = http_post(bound, meta['path'], raw, headers)
+                added = gateway_ms - baseline_ms
+                latencies.append(added)
+                all_latencies.append(added)
+                state = snapshot(private / 'data')
+                candidates = [(lid, value) for lid, value in state.items()
+                              if conversation_matches(value['scope']['conversation_key'], sid, agent)]
+                key = max((value['scope']['conversation_key'] for _, value in candidates),
+                          key=conversation_epoch, default=sid)
+                # This candidate is provisional: forks after a rewind can have fewer
+                # sources than older forks. The cc_step_head row in store.db selects
+                # the currently active fork rather than source count or row order.
+                lineage = None
+                view = None
+                if candidates:
+                    lineage, current = candidates[-1]
+                    view = current.get('lane', {}).get('applied')
+                db = private / 'data/cortexkit/thalamus/store.db'
+                if db.exists():
+                    conn = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
+                    try:
+                        heads = conn.execute('SELECT state_json FROM cc_step_head WHERE conversation_key=?', (key,)).fetchall()
+                        if heads:
+                            head = json.loads(heads[0][0])
+                            for lid, current in candidates:
+                                if current['scope']['epoch'] == head.get('fork'):
+                                    lineage, view = lid, current.get('lane', {}).get('applied')
+                    except sqlite3.OperationalError:
+                        pass
+                    finally:
+                        conn.close()
+                lineage_hash = digest(lineage.encode())[:16] if lineage else None
+                view_key = (view or {}).get('view_id'), (view or {}).get('version')
+                turn_report = {'turn': turn, 'input_bytes': len(raw), 'input_sha256': digest(raw),
+                               'status': status_code, 'added_header_ms': round(added, 3),
+                               'baseline_header_ms': round(baseline_ms, 3),
+                               'lineage_sha256': lineage_hash, 'view_version': view_key[1],
+                               'view_sha256': (view or {}).get('sha256')}
+                if not 200 <= status_code < 300:
+                    label = 'managed_summary_requires_compaction_hook' if b'managed_summary_requires_compaction_hook' in response else (
+                        'guidance_unavailable' if b'guidance unavailable for the advertised ctx_reduce surface' in response else (
+                        'raw_only_fence' if b'raw_only_fence' in response else 'unavailable'))
+                    report['refusals'].append({'turn': turn, 'status': status_code, 'code': safe_code(response),
+                                              'gateway_label': label})
+                    # Refusal bodies can include session/path details. Keep them only
+                    # in the disposable 0700 directory; export HTTP status, safe_code()
+                    # and the allowlisted gateway label, never raw exception bodies.
+                    (private / ('refusal-%s-%04d.json' % (report['session_sha256'][:16], turn))).write_bytes(response)
+                else:
+                    report['served'] += 1
+                records = server.records[count:]
+                assert len(records) <= 1, 'gateway retried or sent duplicate upstream bodies'
+                if records:
+                    forwarded_path, sent_headers = records[0]
+                    forwarded = forwarded_path.read_bytes()
+                    turn_report['forwarded_bytes'] = len(forwarded)
+                    turn_report['forwarded_sha256'] = digest(forwarded)
+                    validated_paths.append(forwarded_path)
+                    rendered = parse_spans(forwarded)
+                    wire_signed = signed_blocks(rendered)
+                    for kind, source_blocks in source_signed.items():
+                        report['signed_blocks'][kind] += len(source_blocks)
+                        # MC compaction can replace earlier messages, removing signed
+                        # blocks there. Surviving blocks must remain byte-identical and
+                        # in source order; unchanged views also forbid unexplained loss.
+                        remaining = iter(source_blocks)
+                        for block in wire_signed[kind]:
+                            if not any(original == block for original in remaining):
+                                report['signed_mismatches'].append({'turn': turn, 'kind': kind})
+                                break
+                        if not (view or {}).get('range_to', 0) and source_blocks != wire_signed[kind]:
+                            report['signed_mismatches'].append({'turn': turn, 'kind': kind, 'reason': 'loss_without_coverage'})
+                        elif view_key == previous_view and len(source_blocks) != len(wire_signed[kind]):
+                            report['signed_mismatches'].append({'turn': turn, 'kind': kind, 'reason': 'unexplained_loss'})
+                    count_markers = marker_count(rendered.value)
+                    report['markers_max'] = max(report['markers_max'], count_markers)
+                    turn_report['markers'] = count_markers
+                    if not agent:
+                        prefix = m0_prefix(rendered) if view else None
+                        if prefix is None:
+                            report['prefix_missing'] += 1
+                        elif previous_prefix is not None:
+                            report['prefix_pairs'] += 1
+                            if prefix != previous_prefix:
+                                report['prefix_changes'].append({'turn': turn,
+                                    'starts_at_byte': first_difference(previous_prefix, prefix),
+                                    'previous_turn': previous_main,
+                                    'reason': 'view_or_epoch_change' if view_key != previous_view or lineage != previous_lineage else 'unexplained'})
+                        previous_prefix, previous_view = prefix, view_key
+                        previous_main, previous_lineage = turn, lineage
+                if agent:
+                    report['agent_lineages'].setdefault(digest(agent.encode())[:16], []).append(lineage_hash)
+                else:
+                    if report['turns'] and lineage_hash != report['turns'][-1]['lineage_sha256']:
+                        report['lineage_changes'].append({'turn': turn, 'lineage_sha256': lineage_hash})
+                    messages = obj['messages']
+                    if known_messages and len(messages) <= len(known_messages):
+                        shared = 0
+                        for a, b in zip(messages, known_messages):
+                            if a != b:
+                                break
+                            shared += 1
+                        if shared == len(messages) or (len(messages) == len(known_messages) and shared + 1 == len(messages)):
+                            report['side_candidates'].append({'turn': turn, 'lineage_sha256': lineage_hash})
+                    if known_messages is None or len(messages) > len(known_messages):
+                        known_messages = messages
+                report['turns'].append(turn_report)
+                last_by_agent[agent] = (raw, headers)
+            for agent, (raw, headers) in last_by_agent.items():
+                cut = {'protocol_version': 2, 'session_id': sid, 'agent_id': agent,
+                       'trigger': 'manual', 'messages': cut_transcript(raw)}
+                status_code, response, elapsed = http_post(bound, '/thalamus/v1/compaction-cut',
+                                                         json.dumps(cut).encode(), {'content-type': 'application/json'})
+                answer = json.loads(response)
+                decline = answer.get('decline')
+                report['hook_cuts'].append({'agent_sha256': digest(agent.encode())[:16] if agent else None,
+                                           'status': status_code, 'replacement': 'replacement' in answer,
+                                           'elapsed_ms': round(elapsed, 3),
+                                           'decline': decline if isinstance(decline, str) and re.fullmatch('[A-Za-z0-9_ .:/-]{1,160}', decline) else bool(decline)})
+            report['corpus_sha256'] = corpus_hash.hexdigest()
+            report['latency_p50_ms'], report['latency_p99_ms'] = percentile(latencies, .5), percentile(latencies, .99)
+            after_sizes = store_sizes(private / 'data')
+            report['store_growth_bytes'] = {k: after_sizes[k] - before_sizes[k] for k in after_sizes}
+            report['agent_lineages'] = {k: sorted(set(v), key=str) for k, v in report['agent_lineages'].items()}
+            summary['sessions'].append(report)
+            print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
+        validation = subprocess.run([str(args.control), 'validate'],
+                                    input=''.join(str(p) + '\n' for p in validated_paths).encode(),
+                                    stdout=subprocess.PIPE, check=True)
+        results = [json.loads(row) for row in validation.stdout.splitlines()]
+        summary['outbound_validation'] = {'checked': len(results), 'passed': sum(r['valid'] for r in results),
+                                           'failed': [i for i, r in enumerate(results) if not r['valid']]}
+        summary['overall'] = {'requests': sum(s['requests'] for s in summary['sessions']),
+                              'served': sum(s['served'] for s in summary['sessions']),
+                              'latency_p50_ms': percentile(all_latencies, .5),
+                              'latency_p99_ms': percentile(all_latencies, .99),
+                              'store_growth_bytes': {k: v - initial_sizes[k] for k, v in store_sizes(private / 'data').items()}}
+        # Export counts of fixed diagnostic strings, not log text: daemon logs
+        # can include session identities, local paths and raw provider error text.
+        tokens = collections.Counter()
+        for path in private.rglob('*.log'):
+            text = path.read_text(errors='replace')
+            for token in ('missing or unsupported frozen bundle', 'REPLAY ONLY', 'setup_missing',
+                          'invalid_params', 'raw_view', 'profile_generation', 'provider_generation',
+                          'principal', 'subscription'):
+                tokens[token] += text.count(token)
+        summary['diagnostic_token_counts'] = dict(tokens)
+        live = json.loads(subprocess.check_output([str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
+        summary['gateway_status'] = {key: live[key] for key in ('transform', 'guidance_smoke', 'ctx_reduce', 'compaction_seen')}
+        summary['guidance_probe'] = json.loads(subprocess.check_output(
+            [str(args.control), 'guidance', str(connection), str(private / 'state'), selected[0]], timeout=90))
+        decisions = collections.Counter()
+        for path in (private / 'state/decisions').glob('*.jsonl'):
+            for line in path.read_text().splitlines():
+                row = json.loads(line)
+                reason = row.get('reason', '')
+                if reason == 'attach: claude_code: claude_code':
+                    decisions['raw_only_fence: attach: claude_code: claude_code'] += 1
+                elif 'guidance unavailable for the advertised ctx_reduce surface' in reason:
+                    decisions['guidance unavailable for the advertised ctx_reduce surface'] += 1
+                elif 'context_db_missing' in reason:
+                    decisions['context_db_missing'] += 1
+                else:
+                    decisions[row.get('outcome', 'unknown')] += 1
+        summary['decision_labels'] = dict(decisions)
+        schema_paths = [body for _, requests in corpus for body, _ in requests]
+        classified = subprocess.run([str(args.control), 'validate'], input=''.join(str(p) + '\n' for p in schema_paths).encode(),
+                                    stdout=subprocess.PIPE, check=True)
+        summary['input_reduce_surfaces'] = dict(collections.Counter(json.loads(row)['reduce_surface']
+                                               for row in classified.stdout.splitlines()))
+        summary['store_table_counts'] = {}
+        for path in (private / 'data').rglob('*.db'):
+            conn = sqlite3.connect('file:%s?mode=ro' % path, uri=True)
+            summary['store_table_counts'][str(path.relative_to(private / 'data'))] = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            conn.close()
+        args.output.write_text(json.dumps(summary, indent=2) + '\n')
+        print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
+    finally:
+        for child in processes:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait(timeout=5)
+                except ProcessLookupError:
+                    pass
+        if server:
+            server.shutdown()
+            server.server_close()
+        shutil.rmtree(private)
+        print('private corpus, forwarded bodies, stores and logs deleted', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument('--captures', type=Path, default=Path.home() / '.local/share/cortexkit/thalamus/aiproxy-dump')
+    parser.add_argument('--daemon', type=Path, required=True)
+    parser.add_argument('--mc', type=Path, required=True)
+    parser.add_argument('--mc-source', type=Path, required=True, help='Read-only pinned MC source for offline doctor store init')
+    parser.add_argument('--gateway', type=Path, required=True)
+    parser.add_argument('--control', type=Path, required=True)
+    parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--replay-feature', action='store_true')
+    parser.add_argument('--bundle', type=Path, help='Actual advertised bundle; omit only for the authorized vector-bundle replay')
+    replay(parser.parse_args())

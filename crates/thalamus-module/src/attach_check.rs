@@ -174,6 +174,16 @@ pub fn freeze_step_bundle(
             return Err(format!("claude_code: unsupported {role} wire/package pin"));
         }
     }
+    // Debug replay can use the configured Claude Code bundle when both provider
+    // roles omit theirs. Advertised mismatches still refuse; release builds cannot
+    // compile this feature because unadvertised capabilities are not trustworthy.
+    #[cfg(feature = "replay-harness")]
+    if transform.claude_code.is_none() && compaction.claude_code.is_none() {
+        tracing::warn!(
+            "REPLAY ONLY: MC advertises no Claude Code bundle; using the configured bundle"
+        );
+        return Ok(expected.clone());
+    }
     if transform.claude_code.as_ref() != Some(expected)
         || compaction.claude_code.as_ref() != Some(expected)
     {
@@ -182,9 +192,37 @@ pub fn freeze_step_bundle(
     Ok(expected.clone())
 }
 
+#[cfg(all(feature = "replay-harness", not(debug_assertions)))]
+compile_error!("replay-harness is debug-only and must never be built for release");
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unadvertised_step_bundle_refuses_without_replay_feature() {
+        let transform: serde_json::Value =
+            serde_json::from_str(include_str!("step_contract/vectors/transform.json")).unwrap();
+        let mut compaction = transform["describe_base"].clone();
+        compaction["majors"][0]["version"] = "compaction-provider/v1".into();
+        compaction["majors"][0]["ops"] = serde_json::json!([
+            "role.describe",
+            "compaction.setup",
+            "compaction.step",
+            "compaction.view.read"
+        ]);
+        let expected = serde_json::from_value(transform["bundle"].clone()).unwrap();
+        let transform = serde_json::from_value(transform["describe_base"].clone()).unwrap();
+        let compaction = serde_json::from_value(compaction).unwrap();
+        let result = freeze_step_bundle(&transform, &compaction, &expected);
+        if cfg!(feature = "replay-harness") {
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .contains("missing or unsupported frozen bundle"));
+        }
+    }
 
     // Build a status body with explicit epoch values.
     fn body(profile: &str, tagger: &str, memory: &str, compartment: &str) -> Vec<u8> {

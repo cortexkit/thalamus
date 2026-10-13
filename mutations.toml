@@ -409,3 +409,39 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "cc_step_lane"
+
+[[control]]
+id = "cc-replay-bundle-bypass-is-not-production"
+guards = "A normal build refuses an unadvertised bundle; only the debug replay feature can bypass absence."
+file = "crates/thalamus-module/src/attach_check.rs"
+old = '#[cfg(feature = "replay-harness")]'
+new = '// NON-VACUITY BREAK: compile the replay bypass into normal builds.'
+test_file = "crates/thalamus-module/src/attach_check.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["attach_check::tests::unadvertised_step_bundle_refuses_without_replay_feature"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "attach_check::tests"
+
+[[control]]
+id = "cc-step-transient-serves-last-view"
+guards = "A transient MC error can serve a managed last view for an append without a raw retry."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '"transient"'
+new = '"transient_disabled" /* NON-VACUITY BREAK: refuse a transient outage. */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::transient_and_provider_busy_serve_the_last_view_for_an_append"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane::tests"

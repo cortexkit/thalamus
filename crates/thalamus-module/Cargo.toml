@@ -9,6 +9,12 @@ description = "The thalamus subc module: manages conversation context and prompt
 name = "ck-thalamus"
 path = "src/main.rs"
 
+[features]
+default = []
+# Debug-only replay against MC builds that omit the Claude Code bundle.
+# attach_check.rs rejects release builds so this admission exception cannot ship.
+replay-harness = []
+
 [dependencies]
 thalamus-core = { path = "../thalamus-core" }
 subc-protocol = { workspace = true }
