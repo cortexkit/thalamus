@@ -188,7 +188,34 @@ pub enum CredentialError {
 
 impl CredentialError {
     pub fn public_reason(self) -> &'static str {
-        "upstream_credential_unavailable"
+        // Every variant is listed so a new refusal cannot inherit the generic reason silently.
+        match self {
+            Self::UnverifiedNativeShape => "unverified_native_shape",
+            Self::InvalidRegistration
+            | Self::RegistrationConflict
+            | Self::OwnerMismatch
+            | Self::IdentityMismatch
+            | Self::RegistrationExpired
+            | Self::DummyWithoutRegistration
+            | Self::Unavailable
+            | Self::Connectivity
+            | Self::NotFound
+            | Self::NeedsReauth
+            | Self::CorruptRecord
+            | Self::AccountMismatch
+            | Self::FreshnessUnsatisfied
+            | Self::InvalidHeader
+            | Self::UnsupportedVersion
+            | Self::AllAccountsLimited
+            | Self::RoutingDenied
+            | Self::UnsafeReplay
+            | Self::StaleGeneration
+            | Self::VersionUnchanged
+            | Self::StaticKeyRejected
+            | Self::AuthRetryExhausted
+            | Self::AdmissionRefused
+            | Self::AdmissionTimeout => "upstream_credential_unavailable",
+        }
     }
 
     pub fn http_status(self) -> u16 {

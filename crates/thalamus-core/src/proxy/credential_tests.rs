@@ -6,10 +6,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const SECRET: &str = "synthetic-proxy-secret-scan-sentinel";
 const BODY: &[u8] =
     br#"{ "model":"claude-fixture", "messages":[{"role":"user","content":"hello"}] }"#;
-struct Clock;
+struct Clock(Arc<AtomicU64>);
 impl crate::upstream_credential::Clock for Clock {
     fn now_ms(&self) -> u64 {
-        0
+        self.0.load(Ordering::SeqCst)
     }
 }
 #[derive(Default)]
@@ -18,11 +18,16 @@ struct Vault {
     gets: AtomicUsize,
     reports: AtomicUsize,
     version: AtomicU64,
+    available_credentials: AtomicUsize,
+    now_ms: Arc<AtomicU64>,
 }
 #[async_trait::async_trait]
 impl CredentialProvider for Vault {
     async fn roster(&self) -> Result<Vec<AccountCandidate>, CredentialError> {
         self.rosters.fetch_add(1, Ordering::SeqCst);
+        if self.available_credentials.load(Ordering::SeqCst) == 0 {
+            return Ok(Vec::new());
+        }
         Ok(vec![AccountCandidate {
             credential_id: "oauth".into(),
             account_id: Some("subscription".into()),
@@ -34,13 +39,16 @@ impl CredentialProvider for Vault {
         }])
     }
     async fn get_scoped(&self, _: &str, _: u64) -> Result<CredentialLease, CredentialError> {
+        if self.available_credentials.load(Ordering::SeqCst) == 0 {
+            return Err(CredentialError::Unavailable);
+        }
         self.gets.fetch_add(1, Ordering::SeqCst);
         Ok(CredentialLease {
             credential_id: "oauth".into(),
             account_id: "subscription".into(),
             auth_kind: AuthKind::AnthropicOAuth,
             record_version: self.version.load(Ordering::SeqCst),
-            expires_at_ms: Some(3_600_000),
+            expires_at_ms: Some(1_060_001),
             authorized_at_ms: 0,
             secret: SecretBytes::new(SECRET.as_bytes().to_vec()),
         })
@@ -92,13 +100,21 @@ impl CredentialDispatchProvider for Dispatches {
     }
 }
 fn gateway() -> (Arc<GatewayCredentials>, Arc<Vault>) {
-    let vault = Arc::new(Vault::default());
+    gateway_with_header_timeout(120_000)
+}
+fn gateway_with_header_timeout(header_timeout_ms: u64) -> (Arc<GatewayCredentials>, Arc<Vault>) {
+    let now_ms = Arc::new(AtomicU64::new(0));
+    let vault = Arc::new(Vault {
+        available_credentials: AtomicUsize::new(1),
+        now_ms: now_ms.clone(),
+        ..Vault::default()
+    });
     let registry = Arc::new(MemoryInstanceRegistry::new(RegistryServices {
-        clock: Arc::new(Clock),
+        clock: Arc::new(Clock(now_ms)),
         credentials: vault.clone(),
         router: Arc::new(Router),
         shape: Arc::new(Shape),
-        header_timeout_ms: 120_000,
+        header_timeout_ms,
     }));
     (
         Arc::new(GatewayCredentials {
@@ -157,6 +173,105 @@ async fn setup() -> (
     let (gateway, vault) = gateway();
     state.credentials = Arc::new(std::sync::RwLock::new(Some(gateway.clone())));
     (state, gateway, vault, task, calls)
+}
+
+#[tokio::test]
+async fn registered_upstream_timeout_uses_gateway_timeout_refusal() {
+    let _timeout_lock = UPSTREAM_HEADER_TIMEOUT_TEST_LOCK.lock().await;
+    let _timeout_setting = EnvSetting::set(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
+    let (upstream_port, upstream, calls) = mock_upstream(true, |_| async {
+        std::future::pending::<Result<Response<Full<Bytes>>, Infallible>>().await
+    })
+    .await;
+    let mut state = test_proxy_state(upstream_port);
+    let (gateway, _) = gateway();
+    register(&gateway).await;
+    gateway
+        .registry
+        .report_admission(
+            "harness",
+            b"launch-token",
+            "session",
+            AdmissionStatus::Admitted,
+        )
+        .await
+        .unwrap();
+    state.credentials = Arc::new(std::sync::RwLock::new(Some(gateway)));
+    let (proxy, port) = spawn_proxy(state).await;
+
+    let ordinary = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(port, "/v1/messages", false),
+    )
+    .await
+    .expect("ordinary upstream timeout response did not complete");
+    let registered = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(port, "/v1/messages", true),
+    )
+    .await
+    .expect("registered upstream timeout response did not complete");
+    assert!(ordinary.starts_with(b"HTTP/1.1 504"));
+    assert!(
+        registered.starts_with(b"HTTP/1.1 504"),
+        "registered timeout did not use HTTP 504: {}",
+        String::from_utf8_lossy(&registered)
+    );
+    let response_body = |response: &[u8]| {
+        String::from_utf8_lossy(response)
+            .split_once("\r\n\r\n")
+            .expect("HTTP response had no body separator")
+            .1
+            .to_owned()
+    };
+    assert_eq!(response_body(&registered), response_body(&ordinary));
+    assert!(response_body(&registered).contains("thalamus upstream timeout:"));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    proxy.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn registered_turn_without_available_credential_keeps_credential_refusal() {
+    let (upstream_port, upstream, calls) = mock_upstream(true, |_| async {
+        Ok(Response::new(Full::new(Bytes::from_static(b"ok"))))
+    })
+    .await;
+    let mut state = test_proxy_state(upstream_port);
+    let (gateway, vault) = gateway_with_header_timeout(1_000_000);
+    register(&gateway).await;
+    gateway
+        .registry
+        .report_admission(
+            "harness",
+            b"launch-token",
+            "session",
+            AdmissionStatus::Admitted,
+        )
+        .await
+        .unwrap();
+    vault.available_credentials.store(0, Ordering::SeqCst);
+    vault.now_ms.store(100_000, Ordering::SeqCst);
+    state.credentials = Arc::new(std::sync::RwLock::new(Some(gateway)));
+    let (proxy, port) = spawn_proxy(state).await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(port, "/v1/messages", true),
+    )
+    .await
+    .expect("credential refusal response did not complete");
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert!(
+        String::from_utf8_lossy(&response).contains("upstream_credential_unavailable"),
+        "missing credential reason in response: {}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    proxy.abort();
+    upstream.abort();
 }
 
 #[tokio::test]

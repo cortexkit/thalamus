@@ -1377,3 +1377,16 @@ async fn unregistered_traffic_does_not_queue_behind_registration_warmup() {
     provider.release.notify_one();
     task.await.unwrap();
 }
+
+#[test]
+fn unverified_native_shape_has_its_own_retryable_public_reason() {
+    assert_eq!(
+        CredentialError::UnverifiedNativeShape.public_reason(),
+        "unverified_native_shape"
+    );
+    assert_eq!(CredentialError::UnverifiedNativeShape.http_status(), 503);
+    assert_eq!(
+        CredentialError::Connectivity.public_reason(),
+        "upstream_credential_unavailable"
+    );
+}

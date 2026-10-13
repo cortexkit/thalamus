@@ -2709,6 +2709,37 @@ expect_red = ["proxy::tests::credential_tests::unregistered_turn_is_byte_identic
 expect_message = "unregistered turn consulted credential roster"
 
 [[control]]
+id = "registered-upstream-timeout-uses-gateway-refusal"
+guards = "An upstream header timeout for a registered session uses the ordinary 504 refusal"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''        Err(_) => {
+            return Err(ForwardError::Upstream(format!(
+                "upstream response headers timed out after {}s waiting on {}",
+                timeout.as_secs(),
+                state.upstream.host
+            )));
+        }'''
+new = '''        Err(_) => {
+            if registered {
+                return Ok(credential_refused(
+                    crate::upstream_credential::CredentialError::Connectivity, // NON-VACUITY BREAK
+                ));
+            }
+            return Err(ForwardError::Upstream(format!(
+                "upstream response headers timed out after {}s waiting on {}",
+                timeout.as_secs(),
+                state.upstream.host
+            )));
+        }'''
+test_file = "crates/thalamus-core/src/proxy/credential_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::credential_tests::registered_upstream_timeout_uses_gateway_timeout_refusal"]
+expect_message = "registered timeout did not use HTTP 504"
+
+[[control]]
 id = "registered-exchanges-never-capture-provider-secret-echo"
 guards = "Production registered requests and upstream echo responses use a disabled capture sink"
 file = "crates/thalamus-core/src/proxy.rs"

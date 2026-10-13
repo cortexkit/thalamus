@@ -1645,22 +1645,12 @@ async fn forward(
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
-            if registered {
-                return Ok(credential_refused(
-                    crate::upstream_credential::CredentialError::Connectivity,
-                ));
-            }
             return Err(ForwardError::Upstream(format!(
                 "upstream request to {}: {e}",
                 state.upstream.host
             )));
         }
         Err(_) => {
-            if registered {
-                return Ok(credential_refused(
-                    crate::upstream_credential::CredentialError::Connectivity,
-                ));
-            }
             return Err(ForwardError::Upstream(format!(
                 "upstream response headers timed out after {}s waiting on {}",
                 timeout.as_secs(),
@@ -1690,10 +1680,18 @@ async fn forward(
             .await
             {
                 Ok(Ok(response)) => response,
-                _ => {
-                    return Ok(credential_refused(
-                        crate::upstream_credential::CredentialError::Connectivity,
-                    ))
+                Ok(Err(error)) => {
+                    return Err(ForwardError::Upstream(format!(
+                        "upstream request to {}: {error}",
+                        state.upstream.host
+                    )))
+                }
+                Err(_) => {
+                    return Err(ForwardError::Upstream(format!(
+                        "upstream response headers timed out after {}s waiting on {}",
+                        timeout.as_secs(),
+                        state.upstream.host
+                    )))
                 }
             };
             if let Some(dispatch) = credential_dispatch.as_mut() {
@@ -2495,6 +2493,9 @@ pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
 
 #[cfg(test)]
 mod tests {
+    static UPSTREAM_HEADER_TIMEOUT_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     mod credential_tests {
         include!("proxy/credential_tests.rs");
     }
@@ -2949,6 +2950,7 @@ mod tests {
     async fn upstream_header_timeout_returns_gateway_timeout_not_hang() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _timeout_lock = UPSTREAM_HEADER_TIMEOUT_TEST_LOCK.lock().await;
         struct TrackingTransform(crate::ResponseObservationStore);
 
         #[async_trait::async_trait]
