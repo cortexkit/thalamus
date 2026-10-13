@@ -1331,8 +1331,9 @@ async fn guidance_recheck_recovers_from_store_opening_and_transforms_later_turn(
 }
 
 /// The module's consumer routes to a real transform over subc. Healthy output is
-/// forwarded; when the transform cannot produce an array the turn is refused rather than
-/// served from the harness's own.
+/// forwarded. With the transform down, an append past the last view is served from that
+/// view, and a change inside its range is refused rather than served from the harness's
+/// own array.
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() {
@@ -1440,18 +1441,38 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
         status_rw["attach_epoch_check"]
     );
 
-    // Now flip the transform UNAVAILABLE. A conversation that has been folded knows only
-    // the projection we served it, so forwarding the harness's own array would silently
-    // substitute a different conversation: no overlay tags, no history block, and content
-    // the agent removed restored. The turn is refused instead.
+    // Now flip the transform UNAVAILABLE. Magic Context's last-view rule applies: a
+    // request that only appends past the folded range (here, the identical request) is
+    // served from the last applied view, so a restarting MC does not turn every turn into
+    // a 503. The provider sees the folded array, never the harness's own.
     unavailable.store(true, Ordering::SeqCst);
     *upstream_record.lock().unwrap() = None;
-    let refused = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body).await)
+    let served = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body).await)
+        .into_owned();
+    assert!(
+        served.starts_with("HTTP/1.1 200"),
+        "an append past the last view must be served from that view: {}",
+        served.lines().next().unwrap_or("")
+    );
+    let fallback = upstream_record
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the last view must reach the provider");
+    assert!(
+        is_full_array(&fallback),
+        "the provider must receive the last folded view, not the harness's own array"
+    );
+
+    // A request that changes history inside the folded range needs Magic Context; with it
+    // down, the turn is refused and nothing reaches the provider.
+    let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
+    *upstream_record.lock().unwrap() = None;
+    let refused = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body2).await)
         .into_owned();
     assert!(
         refused.starts_with("HTTP/1.1 503"),
-        "a turn with no transform must be refused rather than served from the harness's \
-         own array: {}",
+        "a change inside the covered range with the transform down must be refused: {}",
         refused.lines().next().unwrap_or("")
     );
     assert!(
@@ -1459,43 +1480,19 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
         "the harness's own array reached the provider while the transform was down"
     );
 
-    // The same holds for a request this session has never seen. An earlier form of this
-    // rule exempted conversations with no fold yet; that is wrong, because the guidance
-    // variant differs between the transform path and a raw forward, so even a first pass
-    // would be served a different system prompt than every later one.
-    //
-    // A second refusal on the same session also shows that refusals compose: they arrive
-    // in runs, because refusing is what makes the harness retry. It does NOT prove the
-    // guards were released, which was the first claim written here -- an unavailable
-    // transform never acquired a permit, so there is nothing for this arm to leak. The
-    // release is proven where a permit actually exists, over a rewrite fenced by the
-    // outbound gate, in a_rewrite_the_provider_would_reject_is_not_sent_to_the_provider.
-    let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
-    *upstream_record.lock().unwrap() = None;
-    let refused2 = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body2).await)
-        .into_owned();
-    assert!(
-        refused2.starts_with("HTTP/1.1 503"),
-        "an unseen request with the transform down must also be refused: {}",
-        refused2.lines().next().unwrap_or("")
-    );
-    assert!(
-        upstream_record.lock().unwrap().is_none(),
-        "a never-folded request was still forwarded raw"
-    );
-
-    // Both refusals stay visible: as degrades, and as turns somebody was told about.
+    // Both outcomes stay visible: the fallback as a rewrite, the refusal as an
+    // unavailable turn somebody was told about.
     let status_deg = proxy_status(&mut consumer, route_channel, 6).await;
     assert_eq!(
-        status_deg["transform"]["rewritten"], 1,
-        "still exactly one rewrite"
+        status_deg["transform"]["rewritten"], 2,
+        "the healthy turn and the last-view turn"
     );
     assert_eq!(
-        status_deg["transform"]["unavailable"], 2,
-        "both degrades counted as unavailable"
+        status_deg["transform"]["unavailable"], 1,
+        "the refused change counted as unavailable"
     );
     assert_eq!(
-        status_deg["transform"]["refusals"], 2,
+        status_deg["transform"]["refusals"], 1,
         "a refused turn must be visible on the status surface"
     );
 
