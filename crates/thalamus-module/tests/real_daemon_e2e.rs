@@ -254,6 +254,10 @@ async fn start_real_daemon_running(
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::fs::create_dir_all(&data_home).unwrap();
+    // The operator-selected step bundle: the published vector's, which the mock MC
+    // advertises, so attachment compares equal.
+    let bundle_path = rig.join("cc-step-bundle.json");
+    std::fs::write(&bundle_path, serde_json::to_vec(&step_bundle()).unwrap()).unwrap();
 
     // A top-level storage section makes the daemon resolve a MANAGED sqlite
     // descriptor to <data_home>/cortexkit/<module_id>/store.db and deliver it in
@@ -276,6 +280,7 @@ async fn start_real_daemon_running(
                     "AIPROXY_STATE_DIR": rig.join("state"),
                     "AIPROXY_UPSTREAM_HTTP": format!("127.0.0.1:{upstream_port}"),
                     "AIPROXY_TRANSFORM_TARGET": transform_target.unwrap_or(""),
+                    "AIPROXY_CC_STEP_BUNDLE": bundle_path,
                 }
             }
         }
@@ -633,21 +638,25 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 // to a mock transform module, forwards its output, and degrades correctly when
 // the transform goes down.
 
-/// A mock magic-context transform speaking the v2 wire: parse the TransformRequest,
-/// FOLD the first submitted message into one synthetic summary and keep the rest as
-/// the verbatim tail (echoing their `ck` unchanged so the proxy's tripwire passes),
-/// and return a TransformResponse. An `unavailable` flag flips it to an Error frame.
+/// A mock Magic Context speaking the Claude Code step roles (`role.describe`,
+/// `transform.declare`, `compaction.setup`, `transform.hook`, `compaction.step`) with
+/// the published 0.2.0 vector bundle. Once a lineage has two messages, every step FOLDS
+/// ordinal 0 into one synthetic `SUMMARY` message through a frozen raw view and keeps
+/// the rest as the surviving tail. Hooks answer `pass`, so tail bytes are unchanged.
+/// An `unavailable` flag flips every role call to an outage Error frame.
 struct MockTransform {
     unavailable: Arc<AtomicBool>,
     /// Startup status probes that mimic Magic Context opening its store after boot.
     status_failures_remaining: Arc<AtomicU64>,
     /// Script retryable guidance failures independently of the epoch probe.
     guidance_failures_remaining: Arc<AtomicU64>,
-    /// Every request's `usage` field, in call order, so a test can assert the usage
-    /// values the proxy actually sends to the transform across turns.
+    /// Every `compaction.step` status's measured `fill`, in call order, so a test can
+    /// assert the usage the gateway reports across turns.
     usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
     transform_seen: TransformCapture,
+    /// Each lineage's ordinal-0 status message, so a later page can still fold it.
+    first_messages: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
 }
 
 #[async_trait]
@@ -686,6 +695,11 @@ impl ModuleHandler for MockTransform {
             return HandlerOutcome::Response(
                 serde_json::to_vec(&serde_json::json!({ "ok": true, "queued": 1 })).unwrap(),
             );
+        }
+        if let Some(method) = req.get("method").and_then(|method| method.as_str()) {
+            if let Some(answer) = self.role_answer(method, &req["params"]) {
+                return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
+            }
         }
         // Dispatch on the op kind. The proxy makes three kinds of call on this route:
         // an attach-time `status` (epoch compatibility read), a `guidance.get` (per
@@ -781,100 +795,159 @@ impl ModuleHandler for MockTransform {
             }
             _ => {}
         }
-        self.usage_seen
-            .lock()
-            .unwrap()
-            .push(req.get("usage").cloned());
-        self.transform_seen.lock().unwrap().push(req.clone());
-        let echo = req.get("full_array_fingerprint").cloned();
-        let msgs = req["messages"].as_array().cloned().unwrap_or_default();
-        // Fewer than 2 messages means no fold, but the full-array contract still
-        // returns every CK message. The full-array path applies healthy output on every pass because
-        // tags and queued reductions can change bytes without a new fold.
-        if msgs.len() < 2 {
-            let ck_out = msgs.iter().map(|message| message["ck"].clone()).collect();
-            return HandlerOutcome::Response(
-                serde_json::to_vec(&transform_response(
-                    echo,
-                    None,
-                    Some(ck_out),
-                    req["tool_present"].as_bool().unwrap_or(false),
+        HandlerOutcome::Error {
+            code: "unknown_method".into(),
+            message: format!("mock Magic Context does not serve {req}"),
+        }
+    }
+}
+
+/// The published Claude Code capability bundle the gateway is configured with.
+fn step_bundle() -> serde_json::Value {
+    let transform: serde_json::Value =
+        serde_json::from_str(include_str!("../src/step_contract/vectors/transform.json")).unwrap();
+    transform["bundle"].clone()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// A frozen raw view in the published shape, serving `bytes` for its range.
+fn raw_view(
+    lineage: &serde_json::Value,
+    view_id: &str,
+    version: u64,
+    endpoint: serde_json::Value,
+    bytes: &str,
+) -> serde_json::Value {
+    let bundle = step_bundle();
+    serde_json::json!({
+        "view_id": view_id,
+        "version": version,
+        "byte_length": bytes.len(),
+        "sha256": sha256_hex(bytes.as_bytes()),
+        "profile": bundle["profile"],
+        "profile_generation": bundle["profile_generation"],
+        "provider_generation": bundle["provider_generation"],
+        "lineage_id": lineage,
+        "endpoint": endpoint,
+        "payload": { "kind": "inline", "bytes": bytes },
+    })
+}
+
+impl MockTransform {
+    /// Answer one step-role call, or `None` for an operation that is not a step role.
+    fn role_answer(&self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+        let answer = match method {
+            "role.describe" => {
+                let transform: serde_json::Value = serde_json::from_str(include_str!(
+                    "../src/step_contract/vectors/transform.json"
                 ))
-                .unwrap(),
+                .unwrap();
+                let mut describe = transform["describe_base"].clone();
+                describe["majors"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "version": "compaction-provider/v1",
+                        "ops": ["role.describe", "compaction.setup", "compaction.step"],
+                        "stability": "alpha",
+                    }));
+                describe["claude_code"] = step_bundle();
+                describe
+            }
+            "transform.declare" => serde_json::json!({
+                "claude_code": step_bundle(),
+                "subscriptions": [
+                    {"hook": "pre_user", "ops": ["prepend", "append", "replace"],
+                     "budget_ms": 1500, "on_unavailable": "pass"},
+                    {"hook": "post_assistant", "ops": ["prepend", "append", "replace"],
+                     "budget_ms": 1500, "on_unavailable": "pass"},
+                ],
+            }),
+            "compaction.setup" => serde_json::json!({
+                "answer": "ready",
+                "request_id": params["request_id"],
+                "initial": {
+                    "compaction_id": "setup",
+                    "version": 1,
+                    "range": {"from": 0, "to": 0},
+                    "replacement": [],
+                    "raw_view": raw_view(
+                        &params["lineage_id"],
+                        "initial-view",
+                        1,
+                        serde_json::json!({"message_id": "setup", "part_index": 0}),
+                        "[]",
+                    ),
+                },
+            }),
+            "transform.hook" => serde_json::json!({"answer": "pass"}),
+            "compaction.step" => {
+                self.usage_seen
+                    .lock()
+                    .unwrap()
+                    .push(params.get("fill").cloned());
+                self.transform_seen.lock().unwrap().push(params.clone());
+                self.fold(params)
+            }
+            _ => return None,
+        };
+        Some(answer)
+    }
+
+    /// Fold ordinal 0 once the lineage holds two messages; otherwise answer noop.
+    fn fold(&self, status: &serde_json::Value) -> serde_json::Value {
+        let request_id = &status["request_id"];
+        let newest = status["newest"]["ordinal"].as_u64();
+        let first = status["messages"]
+            .as_array()
+            .and_then(|messages| messages.iter().find(|m| m["ordinal"] == 0))
+            .cloned()
+            .or_else(|| {
+                self.first_messages
+                    .lock()
+                    .unwrap()
+                    .get(status["lineage_id"].as_str().unwrap_or_default())
+                    .cloned()
+            });
+        if let Some(first) = first.as_ref() {
+            self.first_messages.lock().unwrap().insert(
+                status["lineage_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                first.clone(),
             );
         }
-        // Fold message[0]; keep [1..] as the verbatim tail (echo their ck).
-        let coverage = msgs[0]["ordinal"].as_u64();
-        let mut ck_out = vec![synthetic_summary_ck()];
-        for m in &msgs[1..] {
-            ck_out.push(m["ck"].clone());
+        let (Some(newest), Some(first)) = (newest, first) else {
+            return serde_json::json!({"answer": "noop", "request_id": request_id});
+        };
+        if newest < 1 {
+            return serde_json::json!({"answer": "noop", "request_id": request_id});
         }
-        HandlerOutcome::Response(
-            serde_json::to_vec(&transform_response(
-                echo,
-                coverage,
-                Some(ck_out),
-                req["tool_present"].as_bool().unwrap_or(false),
-            ))
-            .unwrap(),
-        )
-    }
-}
-
-/// A synthetic summary CkMessage as JSON, built from the real broca_ck type so it
-/// deserializes back into a CkMessage with `meta.synthetic == true` in the proxy.
-fn synthetic_summary_ck() -> serde_json::Value {
-    use broca_ck::{CkMessage, ContentBlock, ContentKind, HarnessMeta, Role};
-    let msg = CkMessage {
-        role: Role::User,
-        content: vec![ContentBlock {
-            kind: ContentKind::Text {
-                text: "SUMMARY".to_string(),
+        let native: serde_json::Value =
+            serde_json::from_str(first["raw_message"].as_str().unwrap()).unwrap();
+        let parts = native["content"].as_array().map_or(1, Vec::len) as u64;
+        let mid = first["mid"].clone();
+        let endpoint = serde_json::json!({"message_id": mid, "part_index": parts - 1});
+        let version = status["last_applied"]["version"].as_u64().unwrap_or(1) + 1;
+        let bytes = r#"[{"role":"user","content":[{"type":"text","text":"SUMMARY"}]}]"#;
+        serde_json::json!({
+            "answer": "compaction_message",
+            "request_id": request_id,
+            "compaction": {
+                "compaction_id": format!("fold-{version}"),
+                "version": version,
+                "range": {"from": 0, "to": 1},
+                "replacement": [{"role": "user", "content": [{"type": "text", "text": "SUMMARY"}]}],
+                "raw_view": raw_view(&status["lineage_id"], &format!("fold-view-{version}"), version, endpoint.clone(), bytes),
             },
-            provider_extras: Default::default(),
-        }],
-        origin: None,
-        provider_extras: Default::default(),
-        meta: HarnessMeta {
-            synthetic: true,
-            ..Default::default()
-        },
-    };
-    serde_json::to_value(&msg).unwrap()
-}
-
-/// Build a minimal v2 TransformResponse JSON (only the fields the proxy reads plus
-/// the required ones; diagnostics filled with benign values).
-fn transform_response(
-    full_array_fingerprint: Option<serde_json::Value>,
-    coverage_ordinal: Option<u64>,
-    ck_messages: Option<Vec<serde_json::Value>>,
-    tool_present: bool,
-) -> serde_json::Value {
-    let boundary_id = coverage_ordinal
-        .map(|ordinal| format!("ccm-{ordinal}#0"))
-        .unwrap_or_default();
-    let mut resp = serde_json::json!({
-        "status": "ok",
-        "served_from": "transform",
-        "action": if coverage_ordinal.is_some() { "FOLD" } else { "PASSTHROUGH" },
-        "boundary_id": boundary_id,
-        "reconcile_pending": false,
-        "version": 1,
-        "row_version": 1,
-        "surface_state": if tool_present { "active" } else { "inactive" },
-        "committed": coverage_ordinal.is_some(),
-    });
-    if let Some(fp) = full_array_fingerprint {
-        resp["full_array_fingerprint"] = fp;
+            "coverage": {"end_mid": mid, "ordinal": 0, "endpoint": endpoint},
+        })
     }
-    if let Some(c) = coverage_ordinal {
-        resp["coverage_ordinal"] = serde_json::json!(c);
-    }
-    if let Some(ck) = ck_messages {
-        resp["ck_messages"] = serde_json::json!(ck);
-    }
-    resp
 }
 
 fn mock_transform_manifest() -> ModuleManifest {
@@ -955,6 +1028,7 @@ fn spawn_mock_transform_full(
             usage_seen: Arc::clone(&usage_seen),
             reduce_seen: Arc::clone(&reduce_seen),
             transform_seen: Arc::clone(&transform_seen),
+            first_messages: Arc::default(),
         },
     );
     (unavailable, usage_seen, reduce_seen, transform_seen)
@@ -984,6 +1058,7 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
             usage_seen: Arc::default(),
             reduce_seen: Arc::default(),
             transform_seen: Arc::default(),
+            first_messages: Arc::default(),
         },
     );
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -1047,6 +1122,8 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
 fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        // Claude Code always sends it, and the step status derives usable_hard from it.
+        "max_tokens": 32000,
         "tools": [],
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root}") }
@@ -1086,6 +1163,8 @@ fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
         .collect();
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        // Claude Code always sends it, and the step status derives usable_hard from it.
+        "max_tokens": 32000,
         "tools": [],
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root}") }
@@ -1182,6 +1261,7 @@ async fn guidance_recheck_recovers_from_store_opening_and_transforms_later_turn(
             usage_seen: Arc::default(),
             reduce_seen: Arc::default(),
             transform_seen: Arc::clone(&transforms),
+            first_messages: Arc::default(),
         },
     );
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -1655,51 +1735,39 @@ async fn usage_signal_across_turns(gzip: bool) {
     let seen = usage_seen.lock().unwrap().clone();
     assert!(
         seen.len() >= 4,
-        "expected at least 4 transform calls, saw {}",
+        "expected at least 4 compaction.step calls, saw {}",
         seen.len()
     );
-    // Turn 1 (first call): no prior response → usage absent, by design.
+    // Turn 1 (first call): no prior response, so no measured fill, by design.
     assert!(
         seen[0].is_none(),
-        "turn 1 must carry NO usage (no prior response observed), got {:?}",
+        "turn 1 must report NO fill (no prior response observed), got {:?}",
         seen[0]
     );
-    // Turn 2 onward: the prior turn's message_start usage must be present (total_input
-    // = 100 + 35000 + 120 = 35220). The value matches the recorded usage and the
-    // configured context limit (default 200000), proving usage is recorded from one
-    // response and read back on the next request — independent of any compaction.
+    // Turn 2 onward: the prior turn's message_start usage must be reported (total input
+    // = 100 + 35000 + 120 = 35220), as a measured fill, proving usage is recorded from
+    // one response and read back on the next request, independent of any compaction.
     let turn2 = seen[1]
         .as_ref()
-        .expect("turn 2 MUST carry the usage recorded from turn 1's response");
+        .expect("turn 2 MUST carry the fill recorded from turn 1's response");
     assert_eq!(
-        turn2["current_total_input_tokens"], 35220,
-        "turn 2 usage must be the prior turn's observed input tokens"
+        turn2["input_tokens"], 35220,
+        "turn 2 fill must be the prior turn's observed input tokens"
     );
-    assert!(
-        turn2["context_limit_tokens"].as_u64().unwrap() > 0,
-        "turn 2 usage must carry a positive context limit"
-    );
+    assert_eq!(turn2["basis"], "measured");
 
-    let transform_requests = transform_seen.lock().unwrap();
+    let statuses = transform_seen.lock().unwrap();
     assert!(
-        transform_requests[0]
-            .get("prev_response_completed_at_ms")
-            .is_none(),
-        "the first actual transform request must omit an unknown predecessor completion"
+        statuses[0]["estimate"].get("previous_input").is_none(),
+        "the first status has no previous measurement"
     );
-    let first_observed = transform_requests[0]["request_observed_at_ms"]
-        .as_u64()
-        .expect("the actual transform request must carry its ingress timestamp");
-    let previous_completed = transform_requests[1]["prev_response_completed_at_ms"]
-        .as_u64()
-        .expect("the next actual transform request must carry the completed predecessor");
-    let second_observed = transform_requests[1]["request_observed_at_ms"]
-        .as_u64()
-        .expect("the next actual transform request must carry its ingress timestamp");
-    assert!(first_observed > 0);
-    assert!(previous_completed > 0);
-    assert!(second_observed >= previous_completed);
-    drop(transform_requests);
+    assert_eq!(statuses[1]["estimate"]["previous_input"], 35220);
+    assert!(
+        statuses[1]["geometry"]["absolute_wall"].as_u64().unwrap() > 0,
+        "turn 2 must carry a positive provider wall"
+    );
+    assert!(statuses[0]["now"].as_u64().unwrap() > 0);
+    drop(statuses);
 
     let _ = std::fs::remove_dir_all(&project_root);
 }
@@ -1718,6 +1786,8 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
     }));
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        // Claude Code always sends it, and the step status derives usable_hard from it.
+        "max_tokens": 32000,
         "tools": [],
         "system": [
             { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.187.94f; cc_entrypoint=sdk-cli; cc_is_subagent=true;" },
@@ -1734,6 +1804,8 @@ fn cc_subagent_request_body(project_root: &str, turn: usize) -> Vec<u8> {
 fn cc_native_parent_request_body(project_root: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        // Claude Code always sends it, and the step status derives usable_hard from it.
+        "max_tokens": 32000,
         "tools": [],
         "system": [
             { "type": "text", "text": "billing metadata" },
@@ -1837,6 +1909,8 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     // request upserts the NEW key, and session.resolve follows to it.
     let cleared_body = serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
+        // Claude Code always sends it, and the step status derives usable_hard from it.
+        "max_tokens": 32000,
         "tools": [],
         "system": [
             { "type": "text", "text": format!("- Primary working directory: {project_root_s}") }
