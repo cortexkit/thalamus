@@ -50,6 +50,9 @@ KNOWN_VERDICT_LATCHES = {
 # Slots that hold a live state rewritten on every transition, keyed by file and name
 # because the name alone ("control") says nothing about whether it latches.
 LIVE_STATES = {
+    ("crates/thalamus-harness-module/src/claude.rs", "gateway"): "published opt-in "
+    "gateway client, not a cached availability verdict; every registration, admission "
+    "report and renewal performs a bounded RPC and failures stop that child",
     ("crates/thalamus-harness-module/src/health.rs", "control"): "daemon connection "
     "state: set true on connect and false on disconnect, never held after it changes",
     ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "

@@ -2,6 +2,7 @@
 //! successful reads prove reserved attestation rather than a direct-client shortcut.
 
 use super::*;
+use cortexkit_test_support::ckdev_binary;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -43,6 +44,25 @@ impl ModuleHandler for FixtureService {
         BindDecision::accept()
     }
     async fn on_hello_ack(&self, _: &subc_protocol::ModuleHelloAckBody) {
+        if self.role == "thalamus-harness" {
+            let connection = self.connection.clone();
+            let result = self.result.clone();
+            let scenario = tokio::spawn(async move {
+                gateway_scenarios(connection, result.parent().unwrap().to_owned()).await;
+            });
+            let result = self.result.clone();
+            tokio::spawn(async move {
+                if scenario.await.is_ok() {
+                    std::fs::write(result, b"gateway lifecycle passed").unwrap();
+                } else {
+                    std::fs::write(
+                        result.with_extension("failed"),
+                        b"gateway scenario failed; inspect harness fixture stderr",
+                    )
+                    .unwrap();
+                }
+            });
+        }
         if self.role == "thalamus" {
             let connection = self.connection.clone();
             let result = self.result.clone();
@@ -65,6 +85,12 @@ impl ModuleHandler for FixtureService {
             };
         }
         let req: Value = serde_json::from_slice(&body).unwrap();
+        if std::env::var_os("CREDENTIAL_GATEWAY_RIG").is_some() {
+            self.vault
+                .clock
+                .0
+                .store(upstream_credential::WallClock.now_ms(), Ordering::SeqCst);
+        }
         let reply = if self.role == "claustrum" {
             self.vault.reply(req)
         } else {
@@ -369,7 +395,7 @@ impl Drop for Daemon {
     }
 }
 
-fn start_credential_daemon() -> (Daemon, PathBuf) {
+fn start_credential_daemon(gateway: bool) -> (Daemon, PathBuf) {
     let root = pinned_daemon::subconscious_root();
     let actual = std::process::Command::new("git")
         .args(["-C", root.to_str().unwrap(), "rev-parse", "HEAD"])
@@ -415,6 +441,14 @@ fn start_credential_daemon() -> (Daemon, PathBuf) {
     for role in ["claustrum", "prefrontal-routing", "thalamus"] {
         modules.insert(role.into(),json!({"program":wrapper,"reserved":true,"args":[],"env":{"CREDENTIAL_FIXTURE_ROLE":role,"CREDENTIAL_FIXTURE_RIG":rig}}));
     }
+    if gateway {
+        for role in ["claustrum", "prefrontal-routing"] {
+            modules.get_mut(role).unwrap()["env"]["CREDENTIAL_GATEWAY_RIG"] = json!("1");
+        }
+        modules.insert("thalamus-harness".into(), json!({"program":wrapper,"reserved":true,"args":[],"env":{"CREDENTIAL_FIXTURE_ROLE":"thalamus-harness","CREDENTIAL_FIXTURE_RIG":rig}}));
+        let executable = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
+        modules.insert("thalamus".into(),json!({"program":executable,"reserved":true,"args":[],"env":{"AIPROXY_UPSTREAM_CREDENTIALS":"1","AIPROXY_UPSTREAM_HTTP":"127.0.0.1:9","AIPROXY_TRANSFORM_TARGET":"","AIPROXY_LISTEN":"127.0.0.1:0","AIPROXY_STATE_DIR":rig.join("gateway/aiproxy-state"),"AIPROXY_CAPTURE_DIR":rig.join("gateway/captures")}}));
+    }
     std::fs::write(
         rig.join("config/cortexkit/subc.jsonc"),
         serde_json::to_vec(&json!({"version":1,"modules":modules})).unwrap(),
@@ -442,7 +476,7 @@ fn start_credential_daemon() -> (Daemon, PathBuf) {
 #[tokio::test]
 #[ignore = "requires the pinned Mac private daemon rig"]
 async fn credential_real_daemon_reserved_clients() {
-    let (daemon, rig) = start_credential_daemon();
+    let (daemon, rig) = start_credential_daemon(false);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     while !rig.join("complete").exists() {
         assert!(
@@ -467,7 +501,7 @@ async fn credential_real_daemon_reserved_clients() {
 #[tokio::test]
 #[ignore = "requires the pinned Mac private daemon rig"]
 async fn credential_real_daemon_cleanup_after_failure() {
-    let (daemon, rig) = start_credential_daemon();
+    let (daemon, rig) = start_credential_daemon(false);
     let pid = daemon.child.id();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     while !rig.join("complete").exists() {
@@ -539,4 +573,103 @@ fn scan_no_secret(path: &Path) {
             );
         }
     }
+}
+
+async fn gateway_scenarios(connection: PathBuf, rig: PathBuf) {
+    use thalamus_harness_module::gateway_client::{GatewayClient, LiveGateway};
+    let client = LiveGateway::from_environment(connection.clone(), rig.clone()).unwrap();
+    let params = json!({"instance_token":"registered-daemon-token","native_session_id":"registered-daemon-session","credential_source":"claustrum","provider":"anthropic","harness":"claude-code","model":"claude-fixture","lifetime_ms":120000});
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if client
+                .call("instance.register", params.clone())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("harness attested registration never succeeded");
+    let identity = json!({"instance_token":"registered-daemon-token","native_session_id":"registered-daemon-session"});
+    let mut renewal = identity.clone();
+    renewal["lifetime_ms"] = json!(120000);
+    client
+        .call("instance.renew", renewal.clone())
+        .await
+        .unwrap();
+    let mut admission = identity.clone();
+    admission["status"] = json!("admitted");
+    client
+        .call("instance.admission", admission.clone())
+        .await
+        .unwrap();
+    admission["status"] = json!("refused");
+    client.call("instance.admission", admission).await.unwrap();
+    assert!(client.call("instance.renew", renewal).await.is_err());
+    client.call("instance.unregister", identity).await.unwrap();
+    let status = client.call("proxy.status", json!({})).await.unwrap();
+    assert_eq!(status["upstream_credentials"], "native_shape_unverified");
+    std::fs::write(
+        rig.join("proxy-status.json"),
+        serde_json::to_vec(&status).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Mac private daemon rig"]
+async fn gateway_real_daemon_harness_attested_registration() {
+    let (daemon, rig) = start_credential_daemon(true);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if rig.join("complete.failed").exists() {
+                panic!("gateway driver failed; evidence at {}", rig.display());
+            }
+            if rig.join("complete").exists() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "gateway registration fixture failed; evidence at {}",
+            rig.display()
+        )
+    });
+    // This negative caller runs outside the supervised harness process, where
+    // default client options cannot inherit the harness's launch nonce.
+    let direct = subc_client_rs::SubcConsumer::connect(
+        &rig.join("runtime/subc-connection.json"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let denied = direct
+        .call(
+            subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "thalamus".into(),
+            },
+            subc_protocol::BindIdentity::new(rig.clone(), "thalamus-harness", "spoofed"),
+            serde_json::to_vec(&json!({"method":"instance.register","params":{}})).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Some("unauthorized_caller"));
+    assert!(rig.join("proxy-status.json").exists());
+    assert!(
+        common::daemon_has_logged(&rig.join("data")),
+        "requires active daemon log sink"
+    );
+    drop(daemon);
+    scan_no_secret(&rig);
+    eprintln!(
+        "gateway attested registration evidence retained at {}",
+        rig.display()
+    );
 }

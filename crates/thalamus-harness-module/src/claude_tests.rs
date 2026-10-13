@@ -152,6 +152,7 @@ async fn wait_json(path: &Path) -> Value {
 fn config_gateway_requires_numeric_loopback_authority() {
     let root = scratch("claude-gateway-config");
     let mut config = Config {
+        gateway_registration: false,
         executable: root.join("claude"),
         mod_dir: root.clone(),
         gateway_url: "http://127.0.0.1:12345".into(),
@@ -477,4 +478,249 @@ impl Drop for Process {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[derive(Default)]
+struct FakeGateway {
+    calls: StdMutex<Vec<(String, Value)>>,
+    fail_register: bool,
+    fail_unregister: bool,
+    process_root: PathBuf,
+}
+#[async_trait]
+impl crate::gateway_client::GatewayClient for FakeGateway {
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, crate::gateway_client::GatewayError> {
+        if method == "instance.register" {
+            assert!(
+                !self.process_root.exists()
+                    || fs::read_dir(&self.process_root).unwrap().next().is_none(),
+                "registration must precede host launch"
+            );
+        }
+        self.calls.lock().unwrap().push((method.into(), params));
+        if (self.fail_register && method == "instance.register")
+            || (self.fail_unregister && method == "instance.unregister")
+        {
+            Err(crate::gateway_client::GatewayError)
+        } else {
+            Ok(json!({"expires_at_ms":120000}))
+        }
+    }
+}
+impl FakeGateway {
+    async fn wait(&self, op: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some((_, params)) = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(method, _)| method == op)
+                {
+                    return params.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gateway operation never arrived")
+    }
+}
+fn registered_manager(f: &Fixture, fail_register: bool) -> (Manager, Arc<FakeGateway>) {
+    let root = f.root.join("registered-harness");
+    create_private_dir_all(&root).unwrap();
+    let manager = Manager::new(
+        Config {
+            executable: f.root.join("claude"),
+            mod_dir: f.root.join("plugin"),
+            gateway_url: "http://127.0.0.1:12345".into(),
+            model: default_model(),
+            gateway_registration: false,
+        },
+        root.clone(),
+        f.ledger.clone(),
+        Arc::new(Core),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let gateway = Arc::new(FakeGateway {
+        process_root: root.join("processes"),
+        fail_register,
+        ..Default::default()
+    });
+    manager.use_gateway_for_tests(gateway.clone());
+    (manager, gateway)
+}
+async fn open_registered(manager: &Manager, f: &Fixture) -> Result<SessionHandle, Refusal> {
+    manager
+        .open(
+            "caller",
+            OpenOptions {
+                project_root: Some(&f.project),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+}
+#[tokio::test]
+async fn gateway_register_precedes_launch_and_admission_precedes_unregister_after_exit() {
+    let f = Fixture::new();
+    let (manager, gateway) = registered_manager(&f, false);
+    let session = open_registered(&manager, &f).await.unwrap();
+    let registration = gateway.wait("instance.register").await;
+    assert_eq!(registration["native_session_id"], session.native_id.0);
+    assert_eq!(registration["model"], default_model());
+    assert_eq!(registration["credential_source"], "claustrum");
+    assert!(registration.get("account_pool").is_none());
+    manager
+        .deliver(
+            "caller",
+            thalamus_harness::ledger::DeliveryRequest {
+                delivery_id: DeliveryId("registered-prompt".into()),
+                session: session.id.clone(),
+                class: DeliveryClass::Steer,
+                origin: DeliveryOrigin::Person,
+                text: "hello".into(),
+                caller: thalamus_harness::ledger::DeliveryCaller::Core,
+                hold_limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway.wait("instance.admission").await["status"],
+        "admitted"
+    );
+    manager.close("caller", &session.id).await.unwrap();
+    assert_eq!(
+        gateway.wait("instance.unregister").await["instance_token"],
+        registration["instance_token"]
+    );
+    assert!(
+        fs::read_dir(f.root.join("registered-harness/processes"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "unregister follows confirmed exit"
+    );
+}
+#[tokio::test]
+async fn gateway_registration_failure_never_spawns_a_host() {
+    let f = Fixture::new();
+    let (manager, gateway) = registered_manager(&f, true);
+    assert_eq!(
+        open_registered(&manager, &f).await,
+        Err(Refusal::HostUnavailable)
+    );
+    assert_eq!(gateway.calls.lock().unwrap().len(), 1);
+    assert!(!f.root.join("registered-harness/processes").exists());
+}
+#[tokio::test]
+async fn gateway_reports_refused_init_before_stopping_and_unregistering() {
+    let f = Fixture::new();
+    let (manager, gateway) = registered_manager(&f, false);
+    fs::write(f.project.join("bad-init"), "").unwrap();
+    let session = open_registered(&manager, &f).await.unwrap();
+    manager
+        .deliver(
+            "caller",
+            thalamus_harness::ledger::DeliveryRequest {
+                delivery_id: DeliveryId("bad-registered-prompt".into()),
+                session: session.id.clone(),
+                class: DeliveryClass::Steer,
+                origin: DeliveryOrigin::Person,
+                text: "BAD_INIT".into(),
+                caller: thalamus_harness::ledger::DeliveryCaller::Core,
+                hold_limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway.wait("instance.admission").await["status"],
+        "refused"
+    );
+    gateway.wait("instance.unregister").await;
+    manager.close("caller", &session.id).await.unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn gateway_launch_renewal_preserves_identity_and_never_requests_platform_keys() {
+    let gateway = Arc::new(FakeGateway::default());
+    let launch = crate::gateway_client::Launch::register(
+        gateway.clone(),
+        "token".into(),
+        "session".into(),
+        "model",
+    )
+    .await
+    .unwrap();
+    tokio::time::advance(crate::gateway_client::RENEW_INTERVAL).await;
+    launch.renew().await.unwrap();
+    launch.admission(false).await.unwrap();
+    launch.unregister().await.unwrap();
+    let calls = gateway.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>(),
+        vec![
+            "instance.register",
+            "instance.renew",
+            "instance.admission",
+            "instance.unregister"
+        ]
+    );
+    for (_, params) in calls.iter() {
+        assert_eq!(params["instance_token"], "token");
+        assert_eq!(params["native_session_id"], "session");
+        assert!(params.get("account_pool").is_none());
+    }
+}
+
+#[tokio::test]
+async fn gateway_registration_is_renewed_while_an_idle_host_lives() {
+    let f = Fixture::new();
+    let (manager, gateway) = registered_manager(&f, false);
+    let session = open_registered(&manager, &f).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(crate::gateway_client::RENEW_INTERVAL).await;
+    tokio::time::resume();
+    let renewed = gateway.wait("instance.renew").await;
+    assert_eq!(renewed["native_session_id"], session.native_id.0);
+    assert_eq!(renewed["lifetime_ms"], 120000);
+    manager.close("caller", &session.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_unregister_failure_does_not_skip_confirmed_exit_cleanup() {
+    let f = Fixture::new();
+    let (manager, _) = registered_manager(&f, false);
+    let gateway = Arc::new(FakeGateway {
+        fail_unregister: true,
+        process_root: f.root.join("registered-harness/processes"),
+        ..Default::default()
+    });
+    manager.use_gateway_for_tests(gateway.clone());
+    let session = open_registered(&manager, &f).await.unwrap();
+    assert_eq!(
+        manager.close("caller", &session.id).await,
+        Err(CloseSessionError::TransportUnavailable)
+    );
+    gateway.wait("instance.unregister").await;
+    let roots: Value = serde_json::from_slice(
+        &fs::read(f.root.join("registered-harness/claude-workers/roots.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        roots["roots"][0]["state"], "done",
+        "gateway outage must not keep a confirmed-exited worker active"
+    );
+    assert!(fs::read_dir(f.root.join("registered-harness/processes"))
+        .unwrap()
+        .next()
+        .is_none());
 }

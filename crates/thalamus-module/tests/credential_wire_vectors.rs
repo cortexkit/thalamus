@@ -294,6 +294,15 @@ async fn prepare(
     session: &str,
     agent: Option<&str>,
 ) -> RegisteredRequest {
+    registry
+        .report_admission(
+            "reserved:thalamus-harness",
+            format!("token-{session}").as_bytes(),
+            session,
+            AdmissionStatus::Admitted,
+        )
+        .await
+        .unwrap();
     match registry
         .prepare(OutboundRequest {
             headers: &headers(session, agent),

@@ -1323,6 +1323,7 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "thalamus-core",
+ "thalamus-harness-module",
  "thalamus-test-procinfo",
  "tokio",
  "tokio-stream",

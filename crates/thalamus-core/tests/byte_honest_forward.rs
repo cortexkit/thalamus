@@ -140,6 +140,7 @@ async fn spawn_proxy(
     let capture_dir = thalamus_core::test_scratch_dir("bh");
     std::fs::create_dir_all(&capture_dir).unwrap();
     let state = ProxyState {
+        credentials: Arc::new(std::sync::RwLock::new(None)),
         transform_required: false,
         channel2_ledger: Default::default(),
         upstream: Upstream::http_loopback(upstream_port),

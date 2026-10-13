@@ -10,6 +10,8 @@ use std::{
 };
 use thalamus_core::upstream_credential::{Clock, CredentialError};
 
+#[path = "upstream_credential/gateway.rs"]
+pub mod gateway;
 #[path = "upstream_credential/policy.rs"]
 pub mod policy;
 #[path = "upstream_credential/routing.rs"]

@@ -2655,3 +2655,73 @@ platforms = ["linux"]
 select = "expected"
 expect_red = ["opencode::tests::lanes::fixture_executable_writer_is_not_owned_by_the_test_runner"]
 expect_message = "test runner owns an executable fixture descriptor"
+
+[[control]]
+id = "registered-provider-request-holds-until-init-admission"
+guards = "A registered launch cannot write to the provider before the attested init admission"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = '''                    AdmissionStatus::Pending => {
+                        admission
+                            .changed()
+                            .await
+                            .map_err(|_| CredentialError::Unavailable)?;
+                    }'''
+new = '''                    AdmissionStatus::Pending => return Ok(true), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/upstream_credential/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::tests::registered_requests_wait_for_admission"]
+expect_message = "registered request forwarded before admission"
+
+[[control]]
+id = "instance-rpcs-require-daemon-harness-principal"
+guards = "Only reserved thalamus-harness can register, renew, report admission or unregister"
+file = "crates/thalamus-module/src/upstream_credential/gateway.rs"
+old = "if !authorized(principal) {"
+new = "if false && !authorized(principal) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/gateway_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["gateway_tests::instance_management_requires_exact_daemon_harness_principal"]
+expect_message = "non-harness caller accepted"
+
+[[control]]
+id = "unregistered-proxy-traffic-never-consults-credential-roster"
+guards = "Ordinary Claude Code forwards byte-identically without a credential lookup or admission wait"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = '''        let Some(entry) = entry else {
+            return Ok(false);
+        };'''
+new = '''        let Some(entry) = entry else {
+            self.bounded(self.services.credentials.roster()).await?; // NON-VACUITY BREAK
+            return Ok(false);
+        };'''
+test_file = "crates/thalamus-core/src/proxy/credential_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::credential_tests::unregistered_turn_is_byte_identical_to_legacy_and_never_looks_up_credentials"]
+expect_message = "unregistered turn consulted credential roster"
+
+[[control]]
+id = "registered-exchanges-never-capture-provider-secret-echo"
+guards = "Production registered requests and upstream echo responses use a disabled capture sink"
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''    let capture = if registered {
+        CaptureSink::disabled()
+    } else {'''
+new = '''    let capture = if registered {
+        state.capture.clone() // NON-VACUITY BREAK
+    } else {'''
+test_file = "crates/thalamus-module/src/gateway_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["gateway_tests::registered_turn_secret_scan_covers_echo_capture_logs_decisions_and_status"]
+expect_message = "credential leaked into"

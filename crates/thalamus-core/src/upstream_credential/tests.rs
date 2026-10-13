@@ -219,10 +219,21 @@ impl Rig {
     }
 
     async fn register(&self, pool: AccountPool) -> RegistrationReceipt {
-        self.registry
+        let receipt = self
+            .registry
             .register(registration("token-a", "session-a", pool))
             .await
-            .unwrap()
+            .unwrap();
+        self.registry
+            .report_admission(
+                "attested-harness",
+                b"token-a",
+                "session-a",
+                AdmissionStatus::Admitted,
+            )
+            .await
+            .unwrap();
+        receipt
     }
 
     async fn prepare(&self, headers: &HeaderMap) -> RequestPlan {
@@ -1162,4 +1173,207 @@ async fn session_permit_serializes_subagents_and_rechecks_expiry_after_waiting()
         next.await.unwrap(),
         RequestPlan::Refused(CredentialError::RegistrationExpired)
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn registered_requests_wait_for_admission() {
+    use std::{future::Future, task::Poll};
+    let rig = Rig::new().await;
+    rig.registry
+        .register(registration(
+            "token-a",
+            "session-a",
+            AccountPool::AnthropicSubscriptions,
+        ))
+        .await
+        .unwrap();
+    let headers = native_headers();
+    let mut waiting = Box::pin(rig.registry.await_admission(&headers));
+    std::future::poll_fn(|cx| {
+        assert!(
+            matches!(waiting.as_mut().poll(cx), Poll::Pending),
+            "registered request forwarded before admission"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    rig.registry
+        .report_admission(
+            "attested-harness",
+            b"token-a",
+            "session-a",
+            AdmissionStatus::Admitted,
+        )
+        .await
+        .unwrap();
+    assert_eq!(waiting.await, Ok(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_wait_starts_at_first_request_and_late_admission_releases_retry() {
+    let rig = Rig::new().await;
+    rig.registry
+        .register(registration(
+            "token-a",
+            "session-a",
+            AccountPool::AnthropicSubscriptions,
+        ))
+        .await
+        .unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(90)).await;
+    let headers = native_headers();
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        rig.registry.await_admission(&headers).await,
+        Err(CredentialError::AdmissionTimeout)
+    );
+    assert_eq!(
+        started.elapsed(),
+        std::time::Duration::from_millis(ADMISSION_WAIT_MS)
+    );
+    rig.registry
+        .report_admission(
+            "attested-harness",
+            b"token-a",
+            "session-a",
+            AdmissionStatus::Admitted,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.registry.await_admission(&headers).await, Ok(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_refusal_releases_waiter_and_renewal_never_reopens_it() {
+    use std::{future::Future, task::Poll};
+    let rig = Rig::new().await;
+    rig.registry
+        .register(registration(
+            "token-a",
+            "session-a",
+            AccountPool::AnthropicSubscriptions,
+        ))
+        .await
+        .unwrap();
+    let headers = native_headers();
+    let mut waiting = Box::pin(rig.registry.await_admission(&headers));
+    std::future::poll_fn(|cx| {
+        assert!(matches!(waiting.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+    })
+    .await;
+    rig.registry
+        .report_admission(
+            "attested-harness",
+            b"token-a",
+            "session-a",
+            AdmissionStatus::Refused,
+        )
+        .await
+        .unwrap();
+    assert_eq!(waiting.await, Err(CredentialError::AdmissionRefused));
+    assert_eq!(
+        rig.registry
+            .renew("attested-harness", b"token-a", "session-a", 120_000)
+            .await,
+        Err(CredentialError::AdmissionRefused)
+    );
+    rig.registry
+        .report_admission(
+            "attested-harness",
+            b"token-a",
+            "session-a",
+            AdmissionStatus::Admitted,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.registry.await_admission(&headers).await,
+        Err(CredentialError::AdmissionRefused)
+    );
+}
+
+#[tokio::test]
+async fn registration_renewal_and_unregister_do_not_wait_for_stream_lock() {
+    let rig = Rig::new().await;
+    rig.register(AccountPool::AnthropicSubscriptions).await;
+    let headers = native_headers();
+    let request = registered(rig.prepare(&headers).await);
+    rig.clock.advance(90_000);
+    assert_eq!(
+        rig.registry
+            .renew("attested-harness", b"token-a", "session-a", 120_000)
+            .await,
+        Ok(210_000)
+    );
+    rig.registry
+        .unregister("attested-harness", b"token-a")
+        .await
+        .unwrap();
+    assert_eq!(
+        request.headers().unwrap_err(),
+        CredentialError::RegistrationExpired
+    );
+}
+
+#[tokio::test]
+async fn unregistered_traffic_does_not_queue_behind_registration_warmup() {
+    use std::{future::Future, task::Poll};
+    struct BlockingRoster {
+        vault: Arc<FakeVault>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl CredentialProvider for BlockingRoster {
+        async fn roster(&self) -> Result<Vec<AccountCandidate>, CredentialError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.vault.roster().await
+        }
+        async fn get_scoped(&self, id: &str, ttl: u64) -> Result<CredentialLease, CredentialError> {
+            self.vault.get_scoped(id, ttl).await
+        }
+        async fn report_auth_failure(&self, r: AuthFailureReport) -> Result<(), CredentialError> {
+            self.vault.report_auth_failure(r).await
+        }
+    }
+    let rig = Rig::new().await;
+    let provider = Arc::new(BlockingRoster {
+        vault: rig.vault.clone(),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let registry = Arc::new(MemoryInstanceRegistry::new(RegistryServices {
+        clock: rig.clock.clone(),
+        credentials: provider.clone(),
+        router: rig.router.clone(),
+        shape: Arc::new(FakeShape),
+        header_timeout_ms: 120000,
+    }));
+    let registering = registry.clone();
+    let task = tokio::spawn(async move {
+        registering
+            .register(registration(
+                "token-a",
+                "session-a",
+                AccountPool::AnthropicSubscriptions,
+            ))
+            .await
+            .unwrap()
+    });
+    provider.started.notified().await;
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", HeaderValue::from_static("user-owned"));
+    let mut ordinary = Box::pin(registry.await_admission(&headers));
+    std::future::poll_fn(|cx| {
+        assert!(
+            matches!(ordinary.as_mut().poll(cx), Poll::Ready(Ok(false))),
+            "ordinary traffic queued behind a vault lookup"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    provider.release.notify_one();
+    task.await.unwrap();
 }

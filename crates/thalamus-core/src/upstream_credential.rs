@@ -17,6 +17,9 @@ mod headers;
 mod registry;
 pub use headers::{merge_betas, DUMMY_API_KEY, OAUTH_BETA};
 pub use registry::MemoryInstanceRegistry;
+pub fn has_harness_dummy(headers: &HeaderMap) -> bool {
+    headers::has_dummy(headers)
+}
 
 #[cfg(test)]
 mod tests;
@@ -25,6 +28,15 @@ pub const REGISTRATION_TTL_MS: u64 = 120_000;
 pub const TOMBSTONE_TTL_MS: u64 = 600_000;
 pub const AUTHORIZATION_TTL_MS: u64 = 60_000;
 pub const VAULT_BUDGET_MS: u64 = 5_000;
+pub const ADMISSION_WAIT_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionStatus {
+    Pending,
+    Admitted,
+    Refused,
+    Unregistered,
+}
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
@@ -170,6 +182,8 @@ pub enum CredentialError {
     VersionUnchanged,
     StaticKeyRejected,
     AuthRetryExhausted,
+    AdmissionRefused,
+    AdmissionTimeout,
 }
 
 impl CredentialError {
@@ -354,6 +368,7 @@ pub struct RegistrationReceipt {
 /// The guard serializes head/subagent requests and survives retries and streaming.
 pub struct RegisteredRequest {
     guard: tokio::sync::OwnedMutexGuard<registry::SessionState>,
+    registration: Arc<registry::RegistrationState>,
     headers: HeaderMap,
     auth_retry_used: bool,
     clock: Arc<dyn Clock>,
@@ -370,7 +385,7 @@ impl RegisteredRequest {
     /// Only the outbound builder should consume these sensitive values.
     pub fn headers(&self) -> Result<&HeaderMap, CredentialError> {
         let now = self.clock.now_ms();
-        if self.guard.revoked || now >= self.guard.expires_at_ms {
+        if self.registration.revoked() || now >= self.registration.expires_at_ms() {
             return Err(CredentialError::RegistrationExpired);
         }
         if !self
@@ -442,4 +457,27 @@ pub struct RegistryServices {
     pub router: Arc<dyn AccountRouter>,
     pub shape: Arc<dyn NativeShapeGate>,
     pub header_timeout_ms: u64,
+}
+
+/// Routing reserves capacity for one provider request; the separate Claustrum
+/// lease authorizes use of its credential. A dispatch keeps that reservation until
+/// the response ends. Implementations observe only quota headers and finish on
+/// drop, including local failures before any response arrives.
+pub trait CredentialDispatch: Send + Sync {
+    fn observe(&mut self, status: u16, headers: &HeaderMap);
+}
+
+#[async_trait]
+pub trait CredentialDispatchProvider: Send + Sync {
+    async fn admit(
+        &self,
+        binding: &AccountBinding,
+        model: &str,
+        input_bytes: u64,
+    ) -> Result<Box<dyn CredentialDispatch>, CredentialError>;
+}
+
+pub struct GatewayCredentials {
+    pub registry: Arc<MemoryInstanceRegistry>,
+    pub dispatch: Arc<dyn CredentialDispatchProvider>,
 }

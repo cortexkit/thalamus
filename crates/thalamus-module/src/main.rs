@@ -66,12 +66,15 @@ use thalamus_core::{
 mod attach_check;
 mod ck_map;
 mod command_client;
+#[cfg(test)]
+mod gateway_tests;
 mod guidance_client;
 mod hook_cut_client;
 mod reduce_client;
 mod subc_transform;
-// Compiled but not installed: before using these clients, the proxy must verify
-// that the daemon-authenticated harness registered its launch token and session.
+// Credential clients install only with explicit opt-in. The daemon must identify
+// the launch-management caller as reserved:thalamus-harness; a request-body caller
+// name is not authority. This check works even without a Magic Context transform.
 #[allow(dead_code)]
 mod upstream_credential;
 use attach_check::AttachCheck;
@@ -366,6 +369,7 @@ fn default_state_dir(module_id: &str) -> PathBuf {
 }
 
 struct ModuleConfig {
+    upstream_credentials: bool,
     connection_file_path: PathBuf,
     module_id: String,
     listen: String,
@@ -424,6 +428,8 @@ impl ModuleConfig {
             .filter(|&v| v > 0)
             .unwrap_or(thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS);
         Ok(Self {
+            upstream_credentials: std::env::var("AIPROXY_UPSTREAM_CREDENTIALS")
+                .is_ok_and(|value| value == "1"),
             connection_file_path,
             module_id,
             listen,
@@ -551,6 +557,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let compaction_observations = CompactionObservations::new();
     let upstream_client = build_upstream_client(&upstream);
     let upstream_unavailable_reason = upstream_client.unavailable_reason();
+    let credential_slot = Arc::new(std::sync::RwLock::new(None));
     let proxy_state = ProxyState {
         // A configured transform is a promise this gateway made about every turn it
         // serves. Recorded separately from whether one is currently installed, so a
@@ -561,6 +568,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         client: upstream_client,
         upstream,
         capture: capture.clone(),
+        credentials: credential_slot.clone(),
         failure: Arc::clone(&failure),
         pipeline: Arc::clone(&pipeline_slot),
         usage_store: usage_store.clone(),
@@ -607,6 +615,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     });
 
     let status = Arc::new(StatusView {
+        credentials: credential_slot,
         upstream_unavailable_reason,
         listen: config.listen.clone(),
         bound_addr,
@@ -772,6 +781,7 @@ impl ValueLeg {
 struct ManagementCallers {
     // The u16 channel key bounds this map to 65,536 entries even if GOODBYE is lost.
     routes: BTreeMap<u16, String>,
+    principals: BTreeMap<(u16, u32), Principal>,
     requests: u64,
     callers: BTreeMap<String, BTreeMap<String, u64>>,
 }
@@ -806,6 +816,8 @@ impl ManagementCallers {
 }
 
 struct StatusView {
+    credentials:
+        Arc<std::sync::RwLock<Option<Arc<thalamus_core::upstream_credential::GatewayCredentials>>>>,
     /// Missing usable CA certificates in the platform's native store block upstream
     /// TLS. Health names the same cause as turn refusals, without asking supervision
     /// to restart a responsive listener that cannot provision those certificates.
@@ -1135,6 +1147,7 @@ impl StatusView {
             });
         let management = self.management_callers();
         json!({
+            "upstream_credentials": if self.credentials.read().is_ok_and(|slot| slot.is_some()) { "native_shape_unverified" } else { "disabled_or_unavailable" },
             "management_requests": management.requests,
             "management_callers": management.callers,
             "listen": self.listen,
@@ -1313,6 +1326,23 @@ where
     let ack = expect_hello_ack_bounded(read_half, writer_done, HELLO_ACK_TIMEOUT)
         .await
         .map_err(|e| record_and_wrap(failure, format!("HELLO_ACK handshake: {e}")))?;
+
+    if config.upstream_credentials {
+        let timeout = thalamus_core::proxy::configured_upstream_header_timeout_ms();
+        let client_config = upstream_credential::ClientConfig {
+            connection_file: config.connection_file_path.clone(),
+            project_root: config.state_dir.clone(),
+            binding_file: config.state_dir.join("credential-bindings.json"),
+            allow_anthropic_platform: false,
+            header_timeout_ms: timeout,
+        };
+        match upstream_credential::gateway::connect(client_config).await {
+            Ok(gateway) => *status.credentials.write().unwrap() = Some(gateway),
+            Err(_) => {
+                tracing::warn!("upstream credential clients unavailable; module launches refused")
+            }
+        }
+    }
 
     // The HELLO_ACK carries the managed storage descriptor. Open and migrate the MID
     // sidecar under the daemon-issued single-writer lease. A failure disables only the
@@ -2138,6 +2168,10 @@ async fn handle_frame(
         FrameType::Goodbye => {
             status
                 .management_callers()
+                .principals
+                .retain(|(channel, _), _| *channel != frame.header.channel);
+            status
+                .management_callers()
                 .routes
                 .remove(&frame.header.channel);
             Ok(true)
@@ -2156,10 +2190,16 @@ async fn handle_frame(
             status
                 .management_callers()
                 .record(frame.header.channel, method);
+            let principal = status
+                .management_callers()
+                .principals
+                .get(&(frame.header.channel, frame.header.epoch))
+                .cloned();
             let writer = writer.clone();
             let status = Arc::clone(status);
             tokio::spawn(async move {
-                let _ = handle_status_request(frame, &writer, &status).await;
+                let _ =
+                    handle_status_request_with_principal(frame, &writer, &status, principal).await;
             });
             Ok(true)
         }
@@ -2202,8 +2242,17 @@ async fn handle_control_request(
         ModuleControlRequest::RouteBind {
             route_channel,
             principal,
+            epoch,
             ..
         } => {
+            let mut callers = status.management_callers();
+            callers
+                .principals
+                .retain(|(channel, _), _| *channel != route_channel);
+            if let Some(principal) = principal.clone() {
+                callers.principals.insert((route_channel, epoch), principal);
+            }
+            drop(callers);
             status
                 .management_callers()
                 .routes
@@ -2341,10 +2390,11 @@ fn enqueue_session_command(
     }))
 }
 
-async fn handle_status_request(
+async fn handle_status_request_with_principal(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     status: &Arc<StatusView>,
+    principal: Option<Principal>,
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     // Replies ride the SAME binding as the request: echo the request frame's
@@ -2370,6 +2420,22 @@ async fn handle_status_request(
     };
 
     let result = match request.method.as_str() {
+        method if upstream_credential::gateway::OPS.contains(&method) => {
+            let gateway = status.credentials.read().ok().and_then(|slot| slot.clone());
+            match upstream_credential::gateway::manage(
+                gateway,
+                principal.as_ref(),
+                method,
+                request.params,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(code) => {
+                    return send_route_error(writer, ver, channel, epoch, corr, code, code).await
+                }
+            }
+        }
         PROXY_STATUS_OP => status.snapshot(),
         SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
             Ok(v) => v,
@@ -2521,6 +2587,26 @@ fn manifest(module_id: &str, nonce_source: Option<subc_os::LaunchNonceSource>) -
                 },
                 ManagementOperation {
                     name: SESSION_COMMAND_ENQUEUE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: "instance.register".into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: "instance.renew".into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: "instance.admission".into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: "instance.unregister".into(),
                     kind: ManagementOperationKind::Mutate,
                     description: None,
                 },
@@ -2768,9 +2854,10 @@ mod tests {
         );
     }
 
-    fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
+    pub(super) fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
         let dir = thalamus_core::test_scratch_dir("health");
         StatusView {
+            credentials: Arc::new(std::sync::RwLock::new(None)),
             upstream_unavailable_reason: None,
             listen: "127.0.0.1:0".into(),
             bound_addr: "127.0.0.1:0".into(),
@@ -2826,7 +2913,7 @@ mod tests {
         assert_eq!(principal_label(None), "unattested");
     }
 
-    async fn management_frame(
+    pub(super) async fn management_frame(
         status: &Arc<StatusView>,
         channel: u16,
         body: serde_json::Value,
@@ -2993,6 +3080,7 @@ mod tests {
     fn test_config(label: &str) -> ModuleConfig {
         let state_dir = thalamus_core::test_scratch_dir(&format!("config-{label}"));
         ModuleConfig {
+            upstream_credentials: false,
             connection_file_path: PathBuf::from("/tmp/subc.json"),
             module_id: "thalamus".into(),
             listen: "127.0.0.1:0".into(),
@@ -3922,6 +4010,7 @@ mod tests {
         let proxy_task = tokio::spawn(run_listener(
             listener,
             ProxyState {
+                credentials: Arc::new(std::sync::RwLock::new(None)),
                 client: build_upstream_client(&upstream),
                 upstream,
                 capture: CaptureSink::disabled(),

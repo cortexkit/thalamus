@@ -37,6 +37,8 @@ use uuid::Uuid;
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub gateway_registration: bool,
     pub executable: PathBuf,
     pub mod_dir: PathBuf,
     pub gateway_url: String,
@@ -259,6 +261,7 @@ struct Live {
 }
 type Slot = Arc<Mutex<Option<Live>>>;
 pub struct Manager {
+    gateway: RwLock<Option<Arc<dyn crate::gateway_client::GatewayClient>>>,
     config: Config,
     root: PathBuf,
     ledger: SharedLedger,
@@ -278,6 +281,14 @@ impl Manager {
         health: Arc<Health>,
     ) -> Result<Self, Error> {
         config.check()?;
+        let gateway = if config.gateway_registration {
+            Some(Arc::new(crate::gateway_client::LiveGateway::from_process(
+                root.clone(),
+            )?)
+                as Arc<dyn crate::gateway_client::GatewayClient>)
+        } else {
+            None
+        };
         let workers = Arc::new(StdMutex::new(super::claude_workers::Workers::open(&root)?));
         let (ready, started) = tokio::sync::watch::channel(None);
         let maintenance_workers = workers.clone();
@@ -324,6 +335,7 @@ impl Manager {
             }
         });
         Ok(Self {
+            gateway: RwLock::new(gateway),
             config,
             root,
             ledger,
@@ -334,6 +346,10 @@ impl Manager {
             started,
             collector: StdMutex::new(Some(collector)),
         })
+    }
+    #[cfg(test)]
+    fn use_gateway_for_tests(&self, gateway: Arc<dyn crate::gateway_client::GatewayClient>) {
+        *self.gateway.write().unwrap() = Some(gateway);
     }
     async fn startup(&self) -> Result<(), Refusal> {
         let mut started = self.started.clone();
@@ -453,6 +469,29 @@ impl Manager {
             .create()
             .map_err(|_| Refusal::TransportUnavailable)?;
         let id = Uuid::new_v4();
+        let instance_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let gateway = self.gateway.read().unwrap().clone();
+        let launch = match gateway {
+            Some(gateway) => match crate::gateway_client::Launch::register(
+                gateway,
+                instance_token.clone(),
+                id.to_string(),
+                &model.id,
+            )
+            .await
+            {
+                Ok(launch) => Some(launch),
+                Err(_) => {
+                    let _ = self
+                        .workers
+                        .lock()
+                        .unwrap()
+                        .done(&worker.worker_id, crate::now());
+                    return Err(Refusal::HostUnavailable);
+                }
+            },
+            None => None,
+        };
         let plan = host::LaunchPlan {
             executable: self.config.executable.clone(),
             project_root: project.into(),
@@ -479,16 +518,19 @@ impl Manager {
             .collect(),
             append_system_prompt: None,
             gateway_url: self.config.gateway_url.clone(),
-            credential: host::LaunchCredential::opaque_instance(format!(
-                "{}{}",
-                Uuid::new_v4().simple(),
-                Uuid::new_v4().simple()
-            ))
-            .map_err(|_| Refusal::HostUnavailable)?,
+            credential: host::LaunchCredential::opaque_instance(instance_token)
+                .map_err(|_| Refusal::HostUnavailable)?,
         };
         let child = match host::start_worker(plan, worker.path.clone()).await {
             Ok(child) => child,
             Err(_) => {
+                if let Some(launch) = &launch {
+                    // A start error does not prove child exit. Report refused so
+                    // provider requests cannot use the warmed credential, but keep
+                    // the token/session registration until expiry or recovery
+                    // confirms that any partially launched child is gone.
+                    let _ = launch.admission(false).await;
+                }
                 let _ = self
                     .workers
                     .lock()
@@ -506,6 +548,7 @@ impl Manager {
             mcp,
             carrier,
             child,
+            launch,
             &mut slot,
         )
         .await
@@ -521,6 +564,7 @@ impl Manager {
         mcp: mcp::McpServer,
         carrier: Arc<Carrier>,
         child: host::HostChild,
+        launch: Option<Arc<crate::gateway_client::Launch>>,
         slot: &mut Option<Live>,
     ) -> Result<SessionHandle, Refusal> {
         let session = SessionHandle {
@@ -545,7 +589,11 @@ impl Manager {
             .register_agent_session(&session.id, &record, Some(&path))
             .is_err()
         {
-            let _ = host::stop(child).await;
+            if host::stop(child).await.is_ok() {
+                if let Some(launch) = &launch {
+                    let _ = launch.unregister().await;
+                }
+            }
             let _ = self
                 .workers
                 .lock()
@@ -574,12 +622,18 @@ impl Manager {
         let init_model = model.id.clone();
         let init_health = self.health.clone();
         let init_caller = caller.to_owned();
+        let init_launch = launch.clone();
         let pipe = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
                     if value["type"] == "system" && value["subtype"] == "init" {
-                        if !valid_init(&value, &init_model) {
+                        let valid = valid_init(&value, &init_model);
+                        let reported = match &init_launch {
+                            Some(launch) => launch.admission(valid).await.is_ok(),
+                            None => true,
+                        };
+                        if !valid || !reported {
                             init_admission.allowed.store(false, Ordering::Release);
                             init_health
                                 .bridge_for(&init_caller, Some("Claude init refused".into()));
@@ -621,6 +675,10 @@ impl Manager {
         let monitor_caller = caller.to_owned();
         let workers = self.workers.clone();
         let monitor_carrier = carrier.clone();
+        let mut renewals = tokio::time::interval_at(
+            tokio::time::Instant::now() + crate::gateway_client::RENEW_INTERVAL,
+            crate::gateway_client::RENEW_INTERVAL,
+        );
         let monitor = tokio::spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_secs(1));
             let result = loop {
@@ -638,11 +696,29 @@ impl Manager {
                     }
                     _ = ticks.tick() => {
                         if !monitor_admission.initialized.load(Ordering::Acquire) && monitor_admission.first.lock().unwrap().as_ref().is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(30)) { monitor_stop.notify_one(); }
-                        monitor_health.session_for(&monitor_caller, json!({"harness":"claude-code","lane":"stream-json","turn_end_quality":"weak","liveness":format!("{:?}",monitor_runner.liveness()).to_lowercase(),"credentials":"unwired"}));
+                        monitor_health.session_for(&monitor_caller, json!({"harness":"claude-code","lane":"stream-json","turn_end_quality":"weak","liveness":format!("{:?}",monitor_runner.liveness()).to_lowercase(),"credentials":if launch.is_some() { "gateway-registered" } else { "disabled" }}));
+                    }
+                    _ = renewals.tick(), if launch.is_some() => {
+                        if launch.as_ref().unwrap().renew().await.is_err() {
+                            monitor_admission.allowed.store(false, Ordering::Release);
+                            monitor_health.bridge_for(&monitor_caller, Some("gateway registration renewal failed".into()));
+                            monitor_stop.notify_one();
+                        }
                     }
                 }
             };
             monitor_admission.allowed.store(false, Ordering::Release);
+            let unregister = match &launch {
+                Some(launch) if result.is_ok() => launch
+                    .unregister()
+                    .await
+                    .map_err(|_| "gateway unregister failed".to_owned()),
+                Some(launch) => {
+                    let _ = launch.admission(false).await;
+                    Ok(())
+                }
+                None => Ok(()),
+            };
             let _ = monitor_runner.host_exited().await;
             if let Some(lane) = &monitor_carrier.lane {
                 lane.close().await;
@@ -654,7 +730,7 @@ impl Manager {
                 .unwrap()
                 .done(&worker.worker_id, crate::now())
                 .map_err(|_| "worker done write failed".to_owned())?;
-            result
+            result.and(unregister)
         });
         let description = crate::management::SessionDescription {
             harness: HarnessIdentity::ClaudeCode,
@@ -818,7 +894,7 @@ fn valid_init(init: &Value, model: &str) -> bool {
             .is_none_or(|s| s.as_array().is_some_and(Vec::is_empty))
 }
 pub fn describe() -> Value {
-    json!({"harness":"claude-code","lane":"stream-json","version":host::ACCEPTED[0],"capabilities":{"runner":true,"bridge":true,"steer":"native","steer_interrupts_tools":false,"queue":"emulated","start_turn_idle":true,"interrupt":true,"turn_end_quality":"weak","system_notice":"emulated","ui_notice":false,"tools":"mcp","transcript_pages":false,"tool_loading":"unverified","wire_only":["history_transform","cache_markers","outbound_validation"]},"limits":{"sessions_per_caller":1,"cross_launch_resume":false,"credentials":"unwired","init_admission":"deferred"}})
+    json!({"harness":"claude-code","lane":"stream-json","version":host::ACCEPTED[0],"capabilities":{"runner":true,"bridge":true,"steer":"native","steer_interrupts_tools":false,"queue":"emulated","start_turn_idle":true,"interrupt":true,"turn_end_quality":"weak","system_notice":"emulated","ui_notice":false,"tools":"mcp","transcript_pages":false,"tool_loading":"unverified","wire_only":["history_transform","cache_markers","outbound_validation"]},"limits":{"sessions_per_caller":1,"cross_launch_resume":false,"credentials":"gateway-registration-opt-in","init_admission":"gateway-held-when-registered"}})
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ tracing = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

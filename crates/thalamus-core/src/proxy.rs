@@ -243,6 +243,11 @@ fn upstream_response_header_timeout() -> Duration {
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT)
 }
+pub fn configured_upstream_header_timeout_ms() -> u64 {
+    upstream_response_header_timeout()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1), the two we
 /// always recompute (`host`, `content-length`), and the proxy-internal instance
@@ -430,6 +435,11 @@ pub struct ProxyState {
     pub upstream: Upstream,
     pub client: UpstreamClient,
     pub capture: CaptureSink,
+    /// Gateway-owned authentication for module-launched Claude Code sessions.
+    /// Empty unless credential substitution is explicitly enabled in module config;
+    /// installation does not depend on the Magic Context transform being available.
+    pub credentials:
+        Arc<std::sync::RwLock<Option<Arc<crate::upstream_credential::GatewayCredentials>>>>,
     pub failure: Arc<Mutex<FailureSink>>,
     /// The transform-or-current-raw pipeline, behind a
     /// shared slot filled AFTER the module's HELLO_ACK (the pipeline needs the
@@ -993,9 +1003,29 @@ async fn forward(
         )));
     }
     let request_stamp = state.ingress_allocator.allocate();
-    let exchange_id = state.capture.next_exchange();
-
     let (parts, body) = req.into_parts();
+    let credentials = state.credentials.read().ok().and_then(|slot| slot.clone());
+    let registered = if let Some(credentials) = &credentials {
+        match credentials.registry.await_admission(&parts.headers).await {
+            Ok(registered) => registered,
+            Err(error) => return Ok(credential_refused(error)),
+        }
+    } else {
+        if crate::upstream_credential::has_harness_dummy(&parts.headers) {
+            return Ok(credential_refused(
+                crate::upstream_credential::CredentialError::DummyWithoutRegistration,
+            ));
+        }
+        false
+    };
+    // Select before write_request and retain this sink through retries and streaming.
+    // Registered responses can echo provider secrets in either headers or bodies.
+    let capture = if registered {
+        CaptureSink::disabled()
+    } else {
+        state.capture.clone()
+    };
+    let exchange_id = capture.next_exchange();
     let method = parts.method.clone();
     let path = parts
         .uri
@@ -1024,7 +1054,7 @@ async fn forward(
     );
     let capture_req_headers = header_pairs_for_capture(&parts.headers);
     if let Some(id) = exchange_id {
-        state.capture.write_request(
+        capture.write_request(
             &RequestMeta {
                 exchange_id: id,
                 method: method.as_str(),
@@ -1493,7 +1523,57 @@ async fn forward(
     // RFC 9110 §7.6.1: headers named in the `Connection` header are themselves
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
-    let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
+    let mut credential_request = if registered {
+        use crate::upstream_credential::{InstanceRegistry, OutboundRequest, RequestPlan};
+        let beta = anthropic_beta_override
+            .as_ref()
+            .and_then(|value| value.to_str().ok());
+        let additional: Vec<_> = beta.into_iter().collect();
+        match credentials
+            .as_ref()
+            .expect("registered boundary")
+            .registry
+            .prepare(OutboundRequest {
+                headers: &parts.headers,
+                path: &path,
+                body: &forward_bytes,
+                additional_betas: &additional,
+            })
+            .await
+        {
+            RequestPlan::Registered(request) => Some(request),
+            RequestPlan::Refused(error) => return Ok(credential_refused(error)),
+            RequestPlan::Passthrough(_) => {
+                return Ok(credential_refused(
+                    crate::upstream_credential::CredentialError::IdentityMismatch,
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let mut credential_dispatch = if let Some(request) = &credential_request {
+        let model = messages_body
+            .as_ref()
+            .and_then(|body| body.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match credentials
+            .as_ref()
+            .expect("registered boundary")
+            .dispatch
+            .admit(request.binding(), model, forward_bytes.len() as u64)
+            .await
+        {
+            Ok(dispatch) => Some(dispatch),
+            Err(error) => return Ok(credential_refused(error)),
+        }
+    } else {
+        None
+    };
+    let build_upstream = |body: Bytes,
+                          registered: Option<&crate::upstream_credential::RegisteredRequest>|
+     -> Result<Request<Full<Bytes>>, ForwardError> {
         // Capture the exact bytes going upstream (post-transform, post-guidance) when
         // capture is enabled — the only on-disk view of the outbound wire.
         //
@@ -1501,25 +1581,37 @@ async fn forward(
         // runs once and the file keeps its ordinary name. What marks a rejected body is
         // written where the refusal is decided, since only there is the verdict known.
         if let Some(id) = exchange_id {
-            state.capture.write_forwarded(id, &body);
+            capture.write_forwarded(id, &body);
         }
         let mut builder = Request::builder().method(method.clone()).uri(format!(
             "{}://{}{}",
             state.upstream.scheme, state.upstream.host, path
         ));
-        for (name, value) in parts.headers.iter() {
-            if should_strip_request_header(name.as_str(), &connection_nominated) {
+        let headers = match registered {
+            Some(request) => request
+                .headers()
+                .map_err(|error| ForwardError::Local(Box::new(credential_refused(error))))?,
+            None => &parts.headers,
+        };
+        for (name, value) in headers.iter() {
+            if registered.is_none()
+                && should_strip_request_header(name.as_str(), &connection_nominated)
+            {
                 continue;
             }
             // A replacement value covers every `anthropic-beta` line the client sent.
-            if anthropic_beta_override.is_some()
+            if registered.is_none()
+                && anthropic_beta_override.is_some()
                 && name.as_str().eq_ignore_ascii_case("anthropic-beta")
             {
                 continue;
             }
             builder = builder.header(name, value);
         }
-        if let Some(beta) = anthropic_beta_override.as_ref() {
+        if let Some(beta) = anthropic_beta_override
+            .as_ref()
+            .filter(|_| registered.is_none())
+        {
             builder = builder.header("anthropic-beta", beta.clone());
         }
         builder = builder.header(
@@ -1542,20 +1634,33 @@ async fn forward(
     // rewrite is not re-sent, so this always describes the bytes a later token estimate
     // is anchored on.
     let forwarded_bytes_len = forward_bytes.len() as u64;
-    let upstream_resp = match tokio::time::timeout(
+    let mut upstream_resp = match tokio::time::timeout(
         timeout,
-        state.client.request(build_upstream(forward_bytes.clone())?),
+        state.client.request(build_upstream(
+            forward_bytes.clone(),
+            credential_request.as_ref(),
+        )?),
     )
     .await
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
+            if registered {
+                return Ok(credential_refused(
+                    crate::upstream_credential::CredentialError::Connectivity,
+                ));
+            }
             return Err(ForwardError::Upstream(format!(
                 "upstream request to {}: {e}",
                 state.upstream.host
             )));
         }
         Err(_) => {
+            if registered {
+                return Ok(credential_refused(
+                    crate::upstream_credential::CredentialError::Connectivity,
+                ));
+            }
             return Err(ForwardError::Upstream(format!(
                 "upstream response headers timed out after {}s waiting on {}",
                 timeout.as_secs(),
@@ -1563,6 +1668,47 @@ async fn forward(
             )));
         }
     };
+    if let Some(dispatch) = credential_dispatch.as_mut() {
+        dispatch.observe(upstream_resp.status().as_u16(), upstream_resp.headers());
+    }
+    if upstream_resp.status() == StatusCode::UNAUTHORIZED {
+        if let Some(request) = credential_request.as_mut() {
+            let registry = &credentials.as_ref().expect("registered boundary").registry;
+            if let Err(error) = registry
+                .reread_after_401(request, &path, &forward_bytes)
+                .await
+            {
+                return Ok(credential_refused(error));
+            }
+            // The retry uses identical validated body bytes and the same fenced account.
+            upstream_resp = match tokio::time::timeout(
+                timeout,
+                state
+                    .client
+                    .request(build_upstream(forward_bytes.clone(), Some(request))?),
+            )
+            .await
+            {
+                Ok(Ok(response)) => response,
+                _ => {
+                    return Ok(credential_refused(
+                        crate::upstream_credential::CredentialError::Connectivity,
+                    ))
+                }
+            };
+            if let Some(dispatch) = credential_dispatch.as_mut() {
+                dispatch.observe(upstream_resp.status().as_u16(), upstream_resp.headers());
+            }
+            if upstream_resp.status() == StatusCode::UNAUTHORIZED {
+                let error = registry
+                    .reread_after_401(request, &path, &forward_bytes)
+                    .await
+                    .err()
+                    .unwrap_or(crate::upstream_credential::CredentialError::AuthRetryExhausted);
+                return Ok(credential_refused(error));
+            }
+        }
+    }
 
     let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
@@ -1589,7 +1735,7 @@ async fn forward(
         // exactly the pass whose bytes are worth having, since the provider rejected them
         // and nothing else on disk holds a copy.
         if let Some(id) = exchange_id {
-            state.capture.mark_forwarded_rejected(id, status);
+            capture.mark_forwarded_rejected(id, status);
         }
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(
@@ -1695,7 +1841,7 @@ async fn forward(
         .and_then(ForwardPlan::take_lineage_request);
     let tee = TeeBody::new(
         resp_body,
-        state.capture.clone(),
+        capture,
         exchange_id,
         resp_parts.status.as_u16(),
         resp_headers,
@@ -1705,6 +1851,9 @@ async fn forward(
             lineage: lineage_request,
         },
     );
+    let mut tee = tee;
+    tee.credential_request = credential_request;
+    tee.credential_dispatch = credential_dispatch;
 
     let mut response = Response::builder().status(resp_parts.status);
     let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
@@ -1925,6 +2074,13 @@ fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
     overloaded_response(message)
 }
 
+fn credential_refused(error: crate::upstream_credential::CredentialError) -> Response<ProxyBody> {
+    overloaded_response(format!(
+        "This turn was not sent. Retry later. ({})",
+        error.public_reason()
+    ))
+}
+
 /// Serve a terminal configuration refusal without changing the peer's message.
 fn peer_refused_response(message: &str) -> Response<ProxyBody> {
     let body = serde_json::json!({
@@ -2043,6 +2199,8 @@ pub struct TeeBody<B = Incoming> {
     reduce_record: Option<ReduceRecord>,
     /// Exactly-once terminal ownership for requests that resolved a lineage.
     lineage_request: Option<LineageRequest>,
+    credential_request: Option<crate::upstream_credential::RegisteredRequest>,
+    credential_dispatch: Option<Box<dyn crate::upstream_credential::CredentialDispatch>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2097,6 +2255,8 @@ impl<B> TeeBody<B> {
             delivered_since_yield: 0,
             reduce_record: records.reduce,
             lineage_request: records.lineage,
+            credential_request: None,
+            credential_dispatch: None,
         }
     }
 
@@ -2335,6 +2495,9 @@ pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
 
 #[cfg(test)]
 mod tests {
+    mod credential_tests {
+        include!("proxy/credential_tests.rs");
+    }
 
     /// Guidance is appended and the anchor follows it, still inside the provider's budget.
     ///
@@ -3926,6 +4089,7 @@ mod tests {
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
+            credentials: Arc::new(std::sync::RwLock::new(None)),
             failure: Arc::new(Mutex::new(FailureSink::open(
                 temp_capture_dir("proxy-state").join("f.json"),
             ))),

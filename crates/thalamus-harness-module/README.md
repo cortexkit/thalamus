@@ -11,6 +11,7 @@ named by `THALAMUS_HARNESS_CONFIG`:
     "executable": "/opt/homebrew/bin/claude",
     "mod_dir": "/absolute/path/to/claude-plugin/thalamus",
     "gateway_url": "http://127.0.0.1:8378",
+    "gateway_registration": true,
     "model": "claude-sonnet-4-5"
   }
 }
@@ -23,11 +24,43 @@ There is one session per authenticated caller across all adapters. Cross-launch
 resume and `requires_magic_context` remain named refusals, not claims of managed
 history. The unchanged gateway transforms outgoing model history and the mod
 installs compaction cuts; the harness module does not duplicate either mechanism.
-No real credential acquisition, registration, renewal or unregistration is wired
-here. Claude receives only the fixed dummy API key and random `x-ck-instance`
-launch identity; real provider access is not activated by enabling this section.
-Use a loopback fake provider for verification until the credential/admission gates
-below are complete.
+Gateway ownership is a separate opt-in: `gateway_registration` defaults to false,
+and the gateway installs its clients only with `AIPROXY_UPSTREAM_CREDENTIALS=1`.
+With both enabled, the harness registers before spawning, reports admitted/refused
+after validating `system:init`, renews every 30 seconds (120-second lifetime), and
+unregisters only after confirmed child exit. Registration or renewal failure stops
+admission; no provider secret is returned to the harness. Claude receives only the
+fixed dummy API key and random `x-ck-instance` launch identity.
+
+The gateway exposes `instance.register`, `instance.renew`, `instance.admission`
+and `instance.unregister` only to daemon-attested `reserved:thalamus-harness`:
+the supervising daemon verifies the module's launch nonce and stamps the route's
+principal. A caller name in a request body or a Claude Code header cannot grant
+that identity. Register carries `instance_token`, `native_session_id`, `credential_source:
+"claustrum"`, `provider: "anthropic"`, `harness: "claude-code"`, `model`, and
+`lifetime_ms`. Renew carries the two identity fields and `lifetime_ms`; admission
+carries the identity fields and `status: "admitted" | "refused"`; unregister
+carries the identity fields. Tokens are indexed by digest, not persisted or logged;
+nonsecret account affinity remains in the gateway's binding journal. Expired and
+unregistered identities retain bounded tombstones, and orphan dummy keys are
+refused even before startup restores any registration.
+
+Pending provider requests wait at most 30 seconds per request, not from session
+open. A timeout returns 503 `upstream_credential_unavailable`; a late admission can
+release a retry. Explicit refusal is sticky and renewal cannot reopen it. Ordinary
+unregistered traffic has no admission wait, credential lookup, or auth adaptation.
+Registered exchanges disable production captures before any request write, including
+provider echo bodies/headers and error branches; ordinary captures remain enabled.
+
+**Real subscription Messages sends still return 503.** Production uses
+`RejectUnverifiedShape` until a captured native OAuth request establishes Claude
+Code's subscription-compatible identity/billing system-prefix layout, and its
+reviewed validator lands in a separate privacy-sensitive slice. Successful exchange tests inject an
+explicit fake-shape gate, fake Claustrum and fake routing; they do not authorize a
+real subscription send. The gateway's real Claustrum read grant is an activation
+prerequisite, not granted by this implementation. Background registration selects
+only Claude subscriptions. Platform registration is not built: a later additive
+field must require explicit operator opt-in; paid API keys never serve as overflow.
 
 The host copies only our mod into private launch state, clears inherited env,
 uses private HOME/config/TMPDIR, disables settings sources and built-in plugins,
@@ -72,14 +105,14 @@ These gates follow the measured headless design; “open” is not release appro
 | --- | --- |
 | Version pin and stream-json conformance | **Done (implementation/unit):** exact 2.1.291 gate, protocol goldens and scripted runner tests. **Open:** re-run the measured CLI probe/goldens on every version bump. |
 | Admin-managed policy settings | **Open:** detect/document MDM and managed-settings policy under settings-sources isolation on a managed machine. Init refuses an explicitly reported nonempty setting source, extra plugins/MCP servers or wrong model. |
-| Secrets / gateway credentials | **Done (launch):** dummy-only, scrubbed allowlist, private MCP bearer; no provider-secret configuration input. **Open:** attested gateway registration before spawn, renew/unregister after stop, Claustrum substitution and production secrets/tools-scrub replay. |
+| Secrets / gateway credentials | **Done (wiring/fakes):** attested pre-spawn registration, renewal, admission report and post-exit unregister; dummy stripping, sticky fenced account, one 401 report/no resend on unchanged credential, per-dispatch routing observations, capture suppression and upstream-echo sentinel scan across captures/logs/decision log/`proxy.status`. **Open (activation):** Claustrum owner read grant, native OAuth fixture/validator, real subscription canary and production tools-scrub replay. Platform registration deliberately not built; requires later explicit operator opt-in, never overflow. |
 | Orphans and tool groups | **Done (host):** identity-checked process ledger, startup sweep and stop ladder. **Open:** real production orphan/tool-group proof; built-in Bash is disabled in this launch, but KILL is not proof of cleanup for every possible native tool. |
 | Turn-end races / unsolicited turns | **Done (scripted controls):** queue/lifecycle races, early results, interrupt and child-exit cases. **Open:** pinned CLI races/background-work evidence before upgrading weak to strong. |
 | Compaction driving | **Done (runner unit):** compact before held deliveries. **Open:** real gateway + Magic Context threshold/fold-boundary and overflow cut, never an unmanaged summary. |
 | Notices | **Done (runner unit):** exact plain text, client_composed, ledger-marked/emulated receipts. **Open:** MC UUID classification and Claude title/user-input accounting. Never isSynthetic. |
 | MCP attribution / loading | **Done (unit):** bounded attribution wait, scoped carrier, native tool-use IDs and frozen catalog. **Open:** parallel/many-tools/tool-search production evidence and core's daemon scope binding for subagents. |
 | Permission deadlines | **Done (unit):** bounded fail-closed denial; AskUserQuestion denied. **Open:** Cingulate carrier and real-CLI missing-answer/restart behavior. |
-| Mod admission | **Done (deferred init check):** reject and stop on extra plugin/MCP/setting source or wrong model, hold later prompts until init validation. **Open:** the first prompt's model request has already left by the time init is checked. Remedy: gateway holds that session's first provider request until the module reports admission; also verify the gateway fact that session.start ran. No undocumented initialize request is sent. |
+| Mod admission | **Done (wiring/tests):** init validation reports admitted/refused through the attested gateway; all registered provider endpoints hold before capture/send for up to 30 seconds per request, with refusal/timeout forwarding nothing. Idle-open, timeout then late admission, refusal then renewal, and ordinary no-wait traffic are covered. **Open:** real gateway fact that the mod's `session.start` ran and production CLI replay; init is not proof of that hook fact. No undocumented initialize request is sent. |
 | Rewrite after death | **Open:** queue-operation-only UUID replay on resume. Cross-launch resume is refused; ambiguous handoffs remain outcome_unknown, not blindly rewritten. |
 | Worker classification | **Done (current deployment):** all module-launched Claude processes are workers; v1 roots and fake-clock retention tests. **Open:** before any head launches here, read daemon-stamped head/worker/ephemeral kind from the daemon scope record and label only workers. No caller-declared kind is authorization. |
 

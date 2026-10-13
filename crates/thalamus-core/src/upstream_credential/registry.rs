@@ -1,9 +1,16 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use hyper::HeaderMap;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use super::{headers, *};
 use crate::identity::{is_valid_instance_token, INSTANCE_TOKEN_HEADER, SESSION_ID_HEADER};
@@ -16,9 +23,25 @@ pub(super) struct SessionState {
     rejected_version: Option<u64>,
     owner: String,
     token: TokenDigest,
-    pub expires_at_ms: u64,
-    pub revoked: bool,
     pool: AccountPool,
+}
+
+pub(super) struct RegistrationState {
+    owner: String,
+    expires_at_ms: AtomicU64,
+    admission: watch::Sender<AdmissionStatus>,
+}
+
+impl RegistrationState {
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms.load(Ordering::Acquire)
+    }
+    pub fn revoked(&self) -> bool {
+        matches!(
+            *self.admission.borrow(),
+            AdmissionStatus::Refused | AdmissionStatus::Unregistered
+        )
+    }
 }
 
 struct Entry {
@@ -26,6 +49,7 @@ struct Entry {
     token: TokenDigest,
     retire_at_ms: u64,
     session: Arc<Mutex<SessionState>>,
+    registration: Arc<RegistrationState>,
 }
 
 #[derive(Default)]
@@ -82,6 +106,7 @@ impl Indexes {
 /// secret persistence is provided here; the module persists nonsecret bindings.
 pub struct MemoryInstanceRegistry {
     services: RegistryServices,
+    registrations: Mutex<()>,
     indexes: Mutex<Indexes>,
     cooldowns: Mutex<HashMap<String, Option<u64>>>,
 }
@@ -90,9 +115,136 @@ impl MemoryInstanceRegistry {
     pub fn new(services: RegistryServices) -> Self {
         Self {
             services,
+            registrations: Mutex::new(()),
             indexes: Mutex::new(Indexes::default()),
             cooldowns: Mutex::new(HashMap::new()),
         }
+    }
+
+    async fn owned_entry(
+        &self,
+        owner: &str,
+        token: &[u8],
+        session: &str,
+    ) -> Result<Arc<Entry>, CredentialError> {
+        let indexes = self.indexes.lock().await;
+        let entry = indexes
+            .tokens
+            .get(&digest(token))
+            .cloned()
+            .ok_or(CredentialError::InvalidRegistration)?;
+        if entry.registration.owner != owner {
+            return Err(CredentialError::OwnerMismatch);
+        }
+        if entry.session_id != session {
+            return Err(CredentialError::IdentityMismatch);
+        }
+        Ok(entry)
+    }
+
+    /// Refresh only the launch registration deadline. RegisteredRequest holds an
+    /// account-generation mutex until its stream ends; renewal must not wait for
+    /// that stream, and extending the deadline cannot clear an init refusal.
+    pub async fn renew(
+        &self,
+        owner: &str,
+        token: &[u8],
+        session: &str,
+        lifetime_ms: u64,
+    ) -> Result<u64, CredentialError> {
+        if lifetime_ms == 0 || lifetime_ms > REGISTRATION_TTL_MS {
+            return Err(CredentialError::InvalidRegistration);
+        }
+        let entry = self.owned_entry(owner, token, session).await?;
+        if entry.registration.revoked() {
+            return Err(CredentialError::AdmissionRefused);
+        }
+        let expires = self.services.clock.now_ms().saturating_add(lifetime_ms);
+        entry
+            .registration
+            .expires_at_ms
+            .store(expires, Ordering::Release);
+        let mut indexes = self.indexes.lock().await;
+        let renewed = Arc::new(Entry {
+            session_id: entry.session_id.clone(),
+            token: entry.token,
+            retire_at_ms: expires.saturating_add(TOMBSTONE_TTL_MS),
+            session: entry.session.clone(),
+            registration: entry.registration.clone(),
+        });
+        indexes.tokens.insert(entry.token, renewed.clone());
+        indexes.sessions.insert(entry.session_id.clone(), renewed);
+        Ok(expires)
+    }
+
+    pub async fn report_admission(
+        &self,
+        owner: &str,
+        token: &[u8],
+        session: &str,
+        status: AdmissionStatus,
+    ) -> Result<(), CredentialError> {
+        if matches!(
+            status,
+            AdmissionStatus::Pending | AdmissionStatus::Unregistered
+        ) {
+            return Err(CredentialError::InvalidRegistration);
+        }
+        let entry = self.owned_entry(owner, token, session).await?;
+        entry.registration.admission.send_if_modified(|current| {
+            if matches!(
+                *current,
+                AdmissionStatus::Refused | AdmissionStatus::Unregistered
+            ) {
+                return false;
+            }
+            *current = status;
+            true
+        });
+        Ok(())
+    }
+
+    /// Validate launch-token and session-header multiplicity before selecting a
+    /// capture sink. Ordinary user traffic returns without asking Claustrum for
+    /// credentials or routing for an account, even while another launch warms up.
+    pub async fn await_admission(&self, headers: &HeaderMap) -> Result<bool, CredentialError> {
+        let mut indexes = self.indexes.lock().await;
+        indexes.reap(self.services.clock.now_ms());
+        let entry = indexes.classify(headers)?;
+        drop(indexes);
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        let mut admission = entry.registration.admission.subscribe();
+        let wait = async {
+            loop {
+                if self.services.clock.now_ms() >= entry.registration.expires_at_ms() {
+                    return Err(CredentialError::RegistrationExpired);
+                }
+                let status = *admission.borrow_and_update();
+                match status {
+                    AdmissionStatus::Admitted => return Ok(true),
+                    AdmissionStatus::Refused => return Err(CredentialError::AdmissionRefused),
+                    AdmissionStatus::Unregistered => {
+                        return Err(CredentialError::RegistrationExpired)
+                    }
+                    AdmissionStatus::Pending => {
+                        admission
+                            .changed()
+                            .await
+                            .map_err(|_| CredentialError::Unavailable)?;
+                    }
+                }
+            }
+        };
+        // Claude Code retries 503 and allows 360 seconds for the first response byte.
+        // Return within 30 seconds so a missing init report cannot exhaust that
+        // deadline. Init follows the first prompt, so an idle session's time since
+        // registration is not its wait budget. Late admission can release a retry;
+        // an explicit init refusal remains closed.
+        tokio::time::timeout(Duration::from_millis(ADMISSION_WAIT_MS), wait)
+            .await
+            .map_err(|_| CredentialError::AdmissionTimeout)?
     }
 
     async fn bounded<T>(
@@ -405,6 +557,11 @@ impl InstanceRegistry for MemoryInstanceRegistry {
             return Err(CredentialError::InvalidRegistration);
         }
         let token = digest(registration.instance_token.bytes());
+        // Serialize competing registrations, but release the token/session lookup
+        // indexes before choosing an account or fetching its credential. Those
+        // service calls, and an existing session's stream lock, may wait; ordinary
+        // user requests must still be classified and forwarded immediately.
+        let _registration = self.registrations.lock().await;
         let mut indexes = self.indexes.lock().await;
         indexes.reap(self.services.clock.now_ms());
         let existing = indexes.tokens.get(&token).cloned();
@@ -418,12 +575,13 @@ impl InstanceRegistry for MemoryInstanceRegistry {
         {
             return Err(CredentialError::RegistrationConflict);
         }
+        drop(indexes);
         let session = if let Some(entry) = existing {
             let mut state = entry.session.lock().await;
             if state.owner != registration.owner {
                 return Err(CredentialError::OwnerMismatch);
             }
-            if state.revoked || state.pool != registration.pool {
+            if entry.registration.revoked() || state.pool != registration.pool {
                 return Err(CredentialError::RegistrationConflict);
             }
             self.ensure_lease(&mut state).await?;
@@ -443,29 +601,42 @@ impl InstanceRegistry for MemoryInstanceRegistry {
                 binding,
                 lease: Some(lease),
                 rejected_version: None,
-                owner: registration.owner,
+                owner: registration.owner.clone(),
                 token,
-                expires_at_ms: 0,
-                revoked: false,
                 pool: registration.pool,
             }))
         };
-        let mut state = session.lock().await;
-        state.expires_at_ms = self
+        let state = session.lock().await;
+        let expires_at_ms = self
             .services
             .clock
             .now_ms()
             .saturating_add(registration.lifetime_ms);
         let receipt = RegistrationReceipt {
             binding: state.binding.clone(),
-            expires_at_ms: state.expires_at_ms,
+            expires_at_ms,
         };
         drop(state);
+        let mut indexes = self.indexes.lock().await;
+        let registration_state = if let Some(entry) = indexes.tokens.get(&token) {
+            entry
+                .registration
+                .expires_at_ms
+                .store(expires_at_ms, Ordering::Release);
+            entry.registration.clone()
+        } else {
+            Arc::new(RegistrationState {
+                owner: registration.owner.clone(),
+                expires_at_ms: AtomicU64::new(expires_at_ms),
+                admission: watch::channel(AdmissionStatus::Pending).0,
+            })
+        };
         let entry = Arc::new(Entry {
             session_id: registration.native_session_id.clone(),
             token,
             retire_at_ms: receipt.expires_at_ms.saturating_add(TOMBSTONE_TTL_MS),
             session,
+            registration: registration_state,
         });
         indexes.tokens.insert(token, entry.clone());
         indexes
@@ -483,13 +654,13 @@ impl InstanceRegistry for MemoryInstanceRegistry {
             .get(&token)
             .cloned()
             .ok_or(CredentialError::InvalidRegistration)?;
-        let mut state = entry.session.lock().await;
-        if state.owner != owner {
+        if entry.registration.owner != owner {
             return Err(CredentialError::OwnerMismatch);
         }
-        state.revoked = true;
-        state.lease = None;
-        drop(state);
+        entry
+            .registration
+            .admission
+            .send_replace(AdmissionStatus::Unregistered);
         let entry = Arc::new(Entry {
             session_id: entry.session_id.clone(),
             token,
@@ -499,6 +670,7 @@ impl InstanceRegistry for MemoryInstanceRegistry {
                 .now_ms()
                 .saturating_add(TOMBSTONE_TTL_MS),
             session: entry.session.clone(),
+            registration: entry.registration.clone(),
         });
         indexes.tokens.insert(token, entry.clone());
         indexes.sessions.insert(entry.session_id.clone(), entry);
@@ -507,6 +679,7 @@ impl InstanceRegistry for MemoryInstanceRegistry {
 
     async fn prepare(&self, request: OutboundRequest<'_>) -> RequestPlan {
         let result = async {
+            self.await_admission(request.headers).await?;
             let mut indexes = self.indexes.lock().await;
             indexes.reap(self.services.clock.now_ms());
             let entry = indexes.classify(request.headers)?;
@@ -516,7 +689,9 @@ impl InstanceRegistry for MemoryInstanceRegistry {
             };
             let mut guard = entry.session.clone().lock_owned().await;
             // Check after waiting for the previous stream, not just at arrival.
-            if guard.revoked || self.services.clock.now_ms() >= guard.expires_at_ms {
+            if entry.registration.revoked()
+                || self.services.clock.now_ms() >= entry.registration.expires_at_ms()
+            {
                 return Err(CredentialError::RegistrationExpired);
             }
             if guard.token != entry.token {
@@ -533,6 +708,7 @@ impl InstanceRegistry for MemoryInstanceRegistry {
             )?;
             Ok(RequestPlan::Registered(RegisteredRequest {
                 guard,
+                registration: entry.registration.clone(),
                 headers,
                 auth_retry_used: false,
                 clock: self.services.clock.clone(),
