@@ -1350,7 +1350,7 @@ async fn version_one_receipts_upgrade_without_changing_states_or_callbacks() {
     store.with_conn(|connection| {
         let mut query = connection.prepare("SELECT version FROM cortexkit_schema_version WHERE namespace = ?1 ORDER BY version")?;
         let versions = query.query_map([HARNESS_LEDGER_NAMESPACE], |row| row.get::<_, u32>(0))?.collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(versions, vec![1, 2, 3, 4]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
         for table in ["harness_callback_refusal", "harness_adapter_checkpoint"] {
             assert!(connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1 AND type = 'table')", [table], |row| row.get::<_, bool>(0))?);
         }

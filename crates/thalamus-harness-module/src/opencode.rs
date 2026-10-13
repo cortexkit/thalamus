@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use thalamus_harness::{
     contract::*,
-    ledger::{DeliveryRequest, Receipt},
+    ledger::{DeliveryRequest, LedgerError, LedgerRefusal, Receipt},
 };
 use thalamus_harness_opencode::{
     host,
@@ -200,6 +200,7 @@ pub struct Manager {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
+    SessionMoving { holder: Option<String> },
     NoAdapter,
     ProjectRootNotApplied,
     NotAdmitted,
@@ -623,7 +624,7 @@ impl Manager {
                 )
             };
             let handle = HostHandle {
-                id: HostId(name),
+                id: HostId(name.clone()),
                 harness: HarnessIdentity::Opencode,
             };
             let plan = LaunchPlan {
@@ -645,6 +646,24 @@ impl Manager {
         self.health.host_for(caller, None);
         match opened {
             Ok(session) => {
+                if let Some(root) = project_root.and_then(std::path::Path::to_str) {
+                    let record = thalamus_harness::agent_data::SessionRecord {
+                        harness: session.host.harness,
+                        native_id: session.native_id.clone(),
+                        project_root: root.to_owned(),
+                        lane: lane.name().into(),
+                    };
+                    let native_path = if lane == Lane::Pi {
+                        self.root.join("pi-sessions").join(&name)
+                    } else {
+                        self.root.join(&name)
+                    };
+                    self.ledger
+                        .lock()
+                        .map_err(|_| Refusal::TransportUnavailable)?
+                        .register_agent_session(&session.id, &record, Some(&native_path))
+                        .map_err(|_| Refusal::TransportUnavailable)?;
+                }
                 // Read the grade once, from the runner's facts for this session, while no
                 // delivery holds the session lock; describe then never waits on host I/O.
                 // Unreadable facts report `weak`, so core keeps its own turn-end heuristics.
@@ -735,6 +754,18 @@ impl Manager {
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
         let live = live.as_mut().ok_or(Refusal::NotAdmitted)?;
+        match self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::TransportUnavailable)?
+            .agent_write_allowed(&live.session.id)
+        {
+            Ok(()) => {}
+            Err(thalamus_harness::ledger::LedgerError::Refused(
+                thalamus_harness::ledger::LedgerRefusal::SessionMoving { holder },
+            )) => return Err(Refusal::SessionMoving { holder }),
+            Err(_) => return Err(Refusal::TransportUnavailable),
+        }
         if live.session.id != *session || !live.launch.admitted(&live.session.native_id) {
             return Err(Refusal::NotAdmitted);
         }
@@ -762,6 +793,27 @@ impl Manager {
                 _ => DeliverError::TransportUnavailable,
             })?;
         runner.submit(&session, request).await
+    }
+    pub async fn moving(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Result<Option<Option<String>>, Refusal> {
+        let slot = self.slot(caller).await;
+        let live = slot.lock().await;
+        if live.as_ref().is_none_or(|live| live.session.id != *session) {
+            return Ok(None);
+        }
+        match self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::TransportUnavailable)?
+            .agent_write_allowed(session)
+        {
+            Ok(()) => Ok(None),
+            Err(LedgerError::Refused(LedgerRefusal::SessionMoving { holder })) => Ok(Some(holder)),
+            Err(_) => Err(Refusal::TransportUnavailable),
+        }
     }
     pub async fn interrupt(&self, caller: &str, session: &SessionId) -> Result<(), InterruptError> {
         let (runner, session) =
@@ -831,6 +883,16 @@ impl Manager {
             let Ok(live) = slot.try_lock() else { continue };
             let Some(live) = live.as_ref() else { continue };
             if !live.launch.admitted(&live.session.native_id) {
+                continue;
+            }
+            if self.ledger.lock().ok().is_some_and(|ledger| {
+                matches!(
+                    ledger.agent_write_allowed(&live.session.id),
+                    Err(thalamus_harness::ledger::LedgerError::Refused(
+                        thalamus_harness::ledger::LedgerRefusal::SessionMoving { holder: Some(_) }
+                    ))
+                )
+            }) {
                 continue;
             }
             sessions.push(crate::management::SessionDescription {

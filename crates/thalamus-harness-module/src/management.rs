@@ -305,10 +305,17 @@ pub async fn dispatch_live(
                 Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
             }
         }
-        Request::Deliver { params } => match manager.deliver(caller, params.into()).await {
-            Ok(receipt) => Ok(serde_json::json!({"ok":true,"receipt":receipt})),
-            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-        },
+        Request::Deliver { params } => {
+            if let Some(holder) = manager.moving(caller, &params.session).await? {
+                return Ok(
+                    serde_json::json!({"ok":false,"error":"session_moving","holder":holder}),
+                );
+            }
+            match manager.deliver(caller, params.into()).await {
+                Ok(receipt) => Ok(serde_json::json!({"ok":true,"receipt":receipt})),
+                Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
+            }
+        }
         Request::Close { params } => match manager.close(caller, &params.session).await {
             Ok(()) => Ok(serde_json::json!({"ok":true})),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),

@@ -31,10 +31,51 @@ const QUEUE_CAPACITY: usize = 64;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+// The participant serves every agent-data/v1 op over the module's own store, but moving
+// real bytes needs Engram's session door, which has no compatible coverage or cut-scoped
+// read yet. Until it does, declaring the role would make Entorhinal route moves here and
+// retry the participant's retryable refusals with no end. Undeclared, no participant
+// declares the harness session kinds, so a move of an agent holding one is refused at once
+// as participant_unavailable, before anything is frozen. Flip this once the door is wired.
+const DECLARE_AGENT_DATA: bool = false;
+
+fn agent_data_roles(declare_agent_data: bool) -> Vec<ProviderRole> {
+    if !declare_agent_data {
+        return Vec::new();
+    }
+    vec![ProviderRole::InternalService {
+        service_id: cortexkit_role_agent_data::SERVICE_ID.into(),
+        transport: InternalTransport::Bulk,
+        agent_facing: false,
+        operations: cortexkit_role_agent_data::REQUIRED_OPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    }]
+}
+
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
+    manifest_declaring(nonce, DECLARE_AGENT_DATA)
+}
+
+/// The manifest with agent-data/v1 announced or not, so tests can check the announced shape
+/// while production stays on `DECLARE_AGENT_DATA`.
+pub(crate) fn manifest_declaring(
+    nonce: Option<subc_os::LaunchNonceSource>,
+    declare_agent_data: bool,
+) -> ModuleManifest {
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
-        .provides(vec![ProviderRole::ManagementSurface {
+        .capabilities(Some(CapabilityDeclarations {
+            provides: if declare_agent_data {
+                vec![cortexkit_role_agent_data::PROVIDES.into()]
+            } else {
+                vec![]
+            },
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
+        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
                     name: "harness.describe".into(),
@@ -61,7 +102,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
-        }])
+        }]).collect())
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
@@ -284,11 +325,18 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
     health: Arc<Health>,
     manager: Option<Arc<crate::opencode::Manager>>,
 ) -> Result<(), Error> {
-    let mut routes =
-        std::collections::BTreeMap::<(u16, u32), (String, Option<subc_protocol::Principal>)>::new();
+    let mut routes = std::collections::BTreeMap::<
+        (u16, u32),
+        (
+            String,
+            Option<subc_protocol::Principal>,
+            subc_protocol::RouteTarget,
+        ),
+    >::new();
     let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
     let egress = tx.clone();
     let worker_health = health.clone();
+    let worker_ledger = ledger.clone();
     let _worker = Worker(tokio::spawn(async move {
         let mut jobs = tokio::task::JoinSet::new();
         loop {
@@ -296,7 +344,7 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
                 job = work_rx.recv(), if jobs.len() < QUEUE_CAPACITY => match job { Some(job) => job, None => break },
             };
-            let shared = ledger.clone();
+            let shared = worker_ledger.clone();
             let manager = manager.clone();
             let worker_health = worker_health.clone();
             let egress = egress.clone();
@@ -362,6 +410,7 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
             });
         }
     }));
+    let mut agent_jobs = tokio::task::JoinSet::new();
     loop {
         let frame = match read_frame(reader).await? {
             Some(frame) => frame,
@@ -402,7 +451,12 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                                 {
                                     let principal =
                                         serde_json::from_value(body["principal"].clone()).ok();
-                                    routes.insert((channel, epoch), (caller, principal));
+                                    if let Ok(target) =
+                                        serde_json::from_value(body["target"].clone())
+                                    {
+                                        routes
+                                            .insert((channel, epoch), (caller, principal, target));
+                                    }
                                 }
                             }
                         }
@@ -413,6 +467,34 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                 send(tx, response?).await?;
             }
             FrameType::Request => {
+                let binding = routes
+                    .get(&(frame.header.channel, frame.header.epoch))
+                    .cloned();
+                if binding.as_ref().is_some_and(|(_, _, target)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
+                    let principal = binding.and_then(|(_, p, _)| p);
+                    if !crate::agent_data::admitted(principal.as_ref()) {
+                        send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
+                        continue;
+                    }
+                    while agent_jobs.try_join_next().is_some() {}
+                    if agent_jobs.len() >= QUEUE_CAPACITY {
+                        send(tx, error(&frame, "unavailable", "bounded agent-data queue full")?).await?;
+                        continue;
+                    }
+                    let shared = ledger.clone();
+                    let egress = tx.clone();
+                    agent_jobs.spawn(async move {
+                        let bytes = frame.body.clone();
+                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch(shared.as_ref(), principal.as_ref(), &bytes)).await;
+                        let result = result.unwrap_or_else(|e| Err(cortexkit_role_agent_data::errors::ErrorBody::new(cortexkit_role_agent_data::errors::RefusalCode::Unavailable, e.to_string())));
+                        let response = match result {
+                            Ok(value) => reply(&frame, FrameType::Response, serde_json::json!({"result":value})),
+                            Err(body) => serde_json::to_value(body).map_err(Error::from).and_then(|body| reply(&frame, FrameType::Error, body)),
+                        };
+                        if let Ok(response) = response { let _ = send(&egress, response).await; }
+                    });
+                    continue;
+                }
                 let parsed = if frame.body.len() <= MAX_REQUEST_BYTES {
                     serde_json::from_slice::<Request>(&frame.body).map_err(|e| e.to_string())
                 } else {
@@ -420,14 +502,11 @@ pub async fn serve_with_manager<R: AsyncRead + Unpin>(
                 };
                 match parsed {
                     Ok(request) => {
-                        let binding = routes
-                            .get(&(frame.header.channel, frame.header.epoch))
-                            .cloned();
                         if let Err(job) = work_tx.try_send(Job {
                             frame,
                             request,
-                            caller: binding.as_ref().map(|(caller, _)| caller.clone()),
-                            principal: binding.and_then(|(_, principal)| principal),
+                            caller: binding.as_ref().map(|(caller, _, _)| caller.clone()),
+                            principal: binding.and_then(|(_, principal, _)| principal),
                         }) {
                             send(
                                 tx,

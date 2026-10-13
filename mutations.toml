@@ -2408,3 +2408,64 @@ package = "thalamus-module"
 target = "--test credential_wire_vectors"
 expect_red = ["credential_non_upstream_frame_cannot_fence"]
 expect_message = 'left: "oauth-b"'
+
+[[control]]
+id = "harness-agent-data-activate-external-check"
+guards = "Activation never exposes staged rows until the native transcript matches the cut"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = "if external != ExternalState::Equal {"
+new = "if false && external != ExternalState::Equal { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_checks_native_files_missing_behind_equal_and_ahead"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
+
+[[control]]
+id = "harness-agent-data-refusal-row"
+guards = "A dependency refusal outside the current op's allowed row never escapes to entorhinal"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = "if !may_refuse(op, &error.code) {"
+new = "if false && !may_refuse(op, &error.code) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::refusal_code_outside_its_step_row_never_escapes"]
+expect_message = "Busy"
+
+[[control]]
+id = "harness-agent-data-local-advanced-overwrite"
+guards = "Activation preserves the receiver's new data and the staged cut rather than overwriting local advancement"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = '''                recheck(
+                    tx,
+                    &r.cut_id,
+                    &item.reference,
+                    local.as_ref(),
+                    item,
+                    &snapshot,
+                )?;
+                let external = external_state(&view, &snapshot.external);'''
+new = '''                // NON-VACUITY BREAK: overwrite locally advanced ledger rows.
+                let external = external_state(&view, &snapshot.external);'''
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_preserves_live_and_staged_state_on_local_advanced"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
+
+[[control]]
+id = "harness-agent-data-undeclared-until-door"
+guards = "The harness module doesn't announce agent-data/v1 before Engram's door gives it a real byte path, so moves are refused at once rather than retried without end"
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "const DECLARE_AGENT_DATA: bool = false;"
+new = "const DECLARE_AGENT_DATA: bool = true; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["tests::manifest_does_not_announce_agent_data_before_the_door_exists"]
+expect_message = "manifest declares"

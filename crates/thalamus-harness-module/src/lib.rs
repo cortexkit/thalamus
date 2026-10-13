@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod agent_data;
+pub mod agent_data_files;
 pub mod bridge;
 pub mod cli;
 pub mod core_client;
@@ -24,5 +26,7 @@ pub fn now() -> thalamus_harness::ledger::Timestamp {
     )
 }
 
+#[cfg(test)]
+mod agent_data_tests;
 #[cfg(test)]
 mod tests;

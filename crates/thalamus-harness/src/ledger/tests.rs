@@ -1198,7 +1198,7 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
         store.with_conn(|connection| connection.execute_batch("CREATE TABLE steer_send (sentinel TEXT); INSERT INTO steer_send VALUES ('untouched'); PRAGMA user_version = 17;")).unwrap();
         {
             let ledger = open(&mut store);
-            assert_eq!(MIGRATIONS.len(), 4);
+            assert_eq!(MIGRATIONS.len(), 5);
             assert_eq!(HARNESS_LEDGER_NAMESPACE, "harness_ledger");
             ledger.store.with_conn(|connection| {
                 assert_eq!(connection.query_row("SELECT sentinel FROM steer_send", [], |r| r.get::<_, String>(0))?, "untouched");
@@ -1225,8 +1225,8 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
     assert!(matches!(
         Ledger::open(Arc::clone(&store.store), HoldLimit(100)),
         Err(LedgerError::Refused(LedgerRefusal::SchemaAhead {
-            recorded: 5,
-            supported: 4
+            recorded: 6,
+            supported: 5
         }))
     ));
     assert_eq!(snapshot(&store), before);

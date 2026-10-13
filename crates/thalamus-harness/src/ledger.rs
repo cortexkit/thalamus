@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
-pub const MIGRATION_VERSION: u32 = 4;
+pub const MIGRATION_VERSION: u32 = 5;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("schema.sql"),
@@ -33,6 +33,9 @@ WHEN NOT (
     (OLD.state = 'outcome_unknown' AND NEW.state = 'not_sent' AND json_extract(NEW.receipt, '$.state.reason.reason') = 'host_exited_before_landing')
 )
 BEGIN SELECT RAISE(ABORT, 'harness_invalid_transition'); END;",
+}, Migration {
+    version: 5,
+    statements: include_str!("agent_data.sql"),
 }];
 
 /// Milliseconds in the caller's clock domain. The ledger never reads wall time.
@@ -182,6 +185,9 @@ pub struct EmulatedSteer {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerRefusal {
+    SessionMoving {
+        holder: Option<String>,
+    },
     DeliveryIdTextMismatch,
     DeliveryIdMetadataMismatch,
     CallerIdReuse,
@@ -241,7 +247,7 @@ type Result<T> = std::result::Result<T, LedgerError>;
 /// Every mutation uses an immediate transaction; receipt and callbacks commit together.
 /// File selection, lease ownership, and per-session host locks belong to the caller.
 pub struct Ledger {
-    store: Arc<SqliteStore>,
+    pub(crate) store: Arc<SqliteStore>,
     default_hold_limit: HoldLimit,
 }
 impl Ledger {
@@ -262,12 +268,15 @@ impl Ledger {
         })
     }
 
-    fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.store
             .with_conn(|connection| Ok(operation(connection)))?
     }
 
-    fn fenced<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn fenced<T>(
+        &self,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut failure = None;
         let outcome = self.store.with_conn_fenced(|tx| match operation(tx) {
             Ok(value) => Ok(value),
@@ -285,11 +294,27 @@ impl Ledger {
     }
 
     pub fn record(&self, id: &DeliveryId) -> Result<Option<Receipt>> {
-        self.read(|connection| load_receipt(connection, id))
+        self.read(|connection| {
+            let receipt = load_receipt(connection, id)?;
+            match receipt {
+                Some(ref receipt)
+                    if matches!(
+                        crate::agent_data::writable(connection, &receipt.request.session),
+                        Err(LedgerError::Refused(LedgerRefusal::SessionMoving {
+                            holder: Some(_)
+                        }))
+                    ) =>
+                {
+                    Ok(None)
+                }
+                _ => Ok(receipt),
+            }
+        })
     }
 
     pub fn accept(&mut self, request: DeliveryRequest, now: Timestamp) -> Result<Admission> {
         self.fenced(|tx| {
+        crate::agent_data::writable(tx, &request.session)?;
         if let DeliveryCaller::Provider {
             provider, scope, ..
         } = &request.caller
@@ -352,6 +377,7 @@ impl Ledger {
         scope: &ScopeId,
     ) -> Result<()> {
         self.fenced(|tx| {
+            crate::agent_data::writable(tx, session)?;
             tx.execute(
                 "INSERT OR IGNORE INTO harness_provider_target VALUES (?1, ?2, ?3)",
                 params![provider.0, session.0, scope.0],
@@ -368,6 +394,7 @@ impl Ledger {
     ) -> Result<Receipt> {
         self.fenced(|tx| {
             let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+            crate::agent_data::writable(tx, &receipt.request.session)?;
             if let Some(existing) = &receipt.host_metadata {
                 if existing != &metadata {
                     return Err(LedgerRefusal::DeliveryIdMetadataMismatch.into());
@@ -391,7 +418,7 @@ impl Ledger {
     pub fn session_receipts(&self, session: &SessionId) -> Result<Vec<Receipt>> {
         self.read(|connection| {
             let mut query = connection.prepare(
-                "SELECT receipt FROM harness_delivery WHERE session = ?1 ORDER BY rowid",
+                "SELECT receipt FROM harness_delivery WHERE session = ?1 AND NOT EXISTS (SELECT 1 FROM harness_agent_fence WHERE session=?1 AND holder IS NOT NULL) ORDER BY rowid",
             )?;
             let rows = query.query_map([&session.0], |r| r.get::<_, String>(0))?;
             rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
@@ -418,6 +445,7 @@ impl Ledger {
         checkpoint: &T,
     ) -> Result<()> {
         self.fenced(|tx| {
+            crate::agent_data::writable(tx, session)?;
             tx.execute("INSERT INTO harness_adapter_checkpoint VALUES (?1, ?2, ?3) ON CONFLICT(adapter, session) DO UPDATE SET checkpoint = excluded.checkpoint", params![adapter, session.0, serde_json::to_string(checkpoint)?])?;
             Ok(())
         })
@@ -442,7 +470,9 @@ impl Ledger {
             let held = receipts_in(tx, "accepted")?;
             let mut expired = Vec::new();
             for receipt in held {
-                if now.0 > receipt.hold_deadline.0 {
+                if crate::agent_data::writable(tx, &receipt.request.session).is_ok()
+                    && now.0 > receipt.hold_deadline.0
+                {
                     expired.push(transition_in(
                         tx,
                         &receipt.request.delivery_id,
@@ -476,7 +506,7 @@ impl Ledger {
 
     pub fn pending_callbacks(&self) -> Result<Vec<Callback>> {
         self.read(|connection| {
-        let mut statement = connection.prepare("SELECT sequence, recipient, receipt, resolution FROM harness_outbox WHERE acknowledged = 0 ORDER BY sequence")?;
+        let mut statement = connection.prepare("SELECT sequence, recipient, receipt, resolution FROM harness_outbox WHERE acknowledged = 0 AND NOT EXISTS (SELECT 1 FROM harness_agent_fence f WHERE f.session=json_extract(harness_outbox.receipt,'$.request.session') AND f.holder IS NOT NULL) ORDER BY sequence")?;
         let rows = statement.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -547,6 +577,7 @@ impl Ledger {
     ) -> Result<EmulatedSteer> {
         self.fenced(|tx| {
         let receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+        crate::agent_data::writable(tx, &receipt.request.session)?;
         if receipt.request.class != DeliveryClass::Steer {
             return Err(LedgerRefusal::EmulationRequiresSteer.into());
         }
@@ -591,6 +622,7 @@ impl Ledger {
     ) -> Result<EmulatedSteer> {
         self.fenced(|tx| {
             let mut record = load_emulated(tx, id)?.ok_or(LedgerRefusal::EmulationNotFound)?;
+            crate::agent_data::writable(tx, &record.session)?;
             if record.handed_over {
                 return Err(LedgerRefusal::AlreadyHandedOver.into());
             }
@@ -623,6 +655,7 @@ impl Ledger {
         retained_host_messages: &[MessageId],
     ) -> Result<usize> {
         self.fenced(|tx| {
+            crate::agent_data::writable(tx, session)?;
             let records = emulated_for_session(tx, session)?;
             let mut removed = 0;
             for record in records {
@@ -645,7 +678,7 @@ pub fn emulated_message_id(id: &DeliveryId) -> MessageId {
     hash.update(id.0.as_bytes());
     MessageId(format!("msg_harness_{:x}", hash.finalize()))
 }
-fn caller_key(request: &DeliveryRequest) -> Result<(String, String)> {
+pub(crate) fn caller_key(request: &DeliveryRequest) -> Result<(String, String)> {
     match &request.caller {
         DeliveryCaller::Core => Ok(("core".into(), request.delivery_id.0.clone())),
         DeliveryCaller::Provider {
@@ -701,6 +734,7 @@ fn transition_in(
     now: Timestamp,
 ) -> Result<Receipt> {
     let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+    crate::agent_data::writable(tx, &receipt.request.session)?;
     // Uncertainty is settled only by host evidence: a landing found in history, or a dead
     // host whose history lacks the delivery. Keep this list equal to the SQL trigger's.
     let allowed = matches!(

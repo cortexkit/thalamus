@@ -18,18 +18,9 @@ mod pinned_daemon;
 #[path = "support/scratch.rs"]
 mod scratch;
 
-/// Child daemons create runtime directories after launch, so give only their process tree
-/// a conventional umask rather than inheriting the shared runner's group-writable mask.
-fn set_test_child_umask(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    unsafe {
-        command.pre_exec(|| {
-            libc::umask(0o022);
-            Ok(())
-        });
-    }
-}
+#[path = "support/process.rs"]
+mod process;
+use process::set_test_child_umask;
 
 struct Daemon {
     child: std::process::Child,

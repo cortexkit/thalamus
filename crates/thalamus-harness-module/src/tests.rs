@@ -133,7 +133,7 @@ fn schema_ahead_is_refused_without_opening_ledger() {
             .migrate(
                 HARNESS_LEDGER_NAMESPACE,
                 &[Migration {
-                    version: 5,
+                    version: 6,
                     statements: "SELECT 1;",
                 }],
             )
@@ -145,8 +145,8 @@ fn schema_ahead_is_refused_without_opening_ledger() {
         .to_string();
     assert!(
         error.contains("SchemaAhead")
-            && error.contains("recorded: 5")
-            && error.contains("supported: 4"),
+            && error.contains("recorded: 6")
+            && error.contains("supported: 5"),
         "{error}"
     );
 }
@@ -608,4 +608,23 @@ async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
     drop(daemon);
     assert!(control.await.unwrap().is_ok());
     drainer.abort();
+}
+
+/// Until Engram's session door gives the participant a real byte path, the module must not
+/// announce agent-data/v1: Entorhinal would route moves here and retry its retryable
+/// refusals with no end, instead of refusing the move at once as participant_unavailable.
+#[test]
+fn manifest_does_not_announce_agent_data_before_the_door_exists() {
+    let manifest = serde_json::to_value(wire::manifest(None)).unwrap();
+    let text = manifest.to_string();
+    assert!(
+        !text.contains(cortexkit_role_agent_data::PROVIDES),
+        "manifest declares {}: {manifest}",
+        cortexkit_role_agent_data::PROVIDES
+    );
+    assert!(
+        !text.contains(cortexkit_role_agent_data::SERVICE_ID),
+        "manifest serves {}: {manifest}",
+        cortexkit_role_agent_data::SERVICE_ID
+    );
 }
