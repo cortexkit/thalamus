@@ -1,5 +1,9 @@
-//! Turn epochs, the event pump, settle confirmation, host exit and maintenance
-//! (docs/harness-step3-pi.md §2.5, §4.2).
+//! Pi has no turn ID, so the runner opens one at the first `agent_start` and closes it only
+//! after `agent_settled` agrees that the host is idle with no queued work. The last assistant
+//! `stopReason` and the settle's aborted flag determine the outcome. On child exit, buffered
+//! events are drained first, then any delivery whose history can no longer be read stays
+//! uncertain; this host behavior is recorded in
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.5 and §4.2.
 use super::*;
 use crate::rpc::Events;
 

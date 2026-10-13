@@ -57,7 +57,10 @@ export function envV2(url) {
   return { THALAMUS_BRIDGE_URL: url, THALAMUS_BRIDGE_TOKEN_FD: String(TEST_TOKEN_FD), THALAMUS_OPENCODE_VERSION: "2.0.26" };
 }
 
-// Shapes measured on 2.0.26 (docs/harness-step3-opencode2.md section 3.7).
+// These fixtures encode OpenCode 2.0.26's `session.prompt` and context event shapes: prompt
+// text and delivery metadata, plus model/context fields and a mixed user/tool history. The
+// host payloads they mirror are documented in
+// `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md` section 3.7.
 export function promptEvent(sessionID = "ses_v2") {
   return { sessionID, messageID: "msg_user", prompt: { text: "Fix the failing test" }, delivery: "steer" };
 }

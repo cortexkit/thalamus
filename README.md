@@ -11,8 +11,6 @@ returned message array, plans bounded prompt-cache anchors, and relays the resul
 to the provider. When the transform is unavailable it forwards
 the conversation unchanged, so the harness never stalls.
 
-See [docs/charter.md](docs/charter.md) for the full design and its frozen inputs.
-
 ## Shape
 
 A standalone cargo workspace, subc module per the 2-crate template:

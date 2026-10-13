@@ -1,4 +1,9 @@
-//! The shared `Adapter` contract over the runner (docs/harness-step3-pi.md §4.2).
+//! Implements the shared harness `Adapter` interface for Pi. The executable, agent directory,
+//! environment, provider/model and bridge credential are fixed by Thalamus's private launch
+//! configuration; callers cannot add arguments or permission rules that could bypass those
+//! controls. It maps deliveries to receipt-tracked prompts, interruption to queue clearing plus
+//! abort, and transcript reads to paged active history; RPC details are recorded in
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §4.2.
 use super::*;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 

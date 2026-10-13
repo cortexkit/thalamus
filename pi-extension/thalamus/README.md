@@ -2,9 +2,10 @@
 
 Plain ESM with no install, build or package dependency. Pi **1.1.0** loads `index.mjs` as an
 extension (`--no-extensions --extension <dir>/index.mjs`); the directory imports nothing outside
-itself, so the module can stage it anywhere. It speaks
-[bridge protocol v2](../../docs/harness-bridge-protocol.md) with the Pi rules in
-[the Pi addendum](../../docs/harness-bridge-protocol-pi.md).
+itself, so the module can stage it anywhere. It uses a loopback HTTP bridge to connect to
+Thalamus's harness module, the local service that launches and governs Pi sessions. The bridge
+admits a session before prompts, allows or refuses model/tool calls, and reports Pi host events
+back to that service.
 
 On Pi a handler that throws in `context` or `before_provider_request` does **not** stop the
 provider request; only `ctx.abort()` does. Every gate here therefore turns every failure, its own

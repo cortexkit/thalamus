@@ -1,20 +1,19 @@
-//! `SubcTransform` decodes the received Anthropic request into CK, routes it to
-//! Magic Context over daemon IPC, and applies the complete returned message array.
+//! `SubcTransform` decodes Anthropic's `messages` into the module's canonical conversation
+//! format, sends that complete conversation to Magic Context over daemon IPC, and applies the
+//! complete returned array.
 //!
-//! Flow (see `docs/u0-full-array-apply-design.md`):
-//!   decode(raw) → strip leading top-level system → assign per-message mids →
-//!   submit v2 `{mid, ordinal, ck}` envelope with fingerprint and usage → validate
-//!   the complete response → place bounded provider cache markers → encode the full
-//!   CK array through `broca-provider` → replace only the raw top-level `messages`
-//!   value → Rewritten. This applies on every healthy pass, including no-fold passes.
+//! The internal contract for replacing the whole array and rejecting unverifiable replies is
+//! recorded in `.cortexkit/internal-docs/designs/u0-full-array-apply-design.md`:
+//!   decode request → remove leading top-level system message → assign stable message IDs →
+//!   send v2 `{message_id, ordinal, message}` entries with a request fingerprint and usage →
+//!   validate every returned message → add bounded provider cache markers → encode the full
+//!   array through `broca-provider` → replace only the raw top-level `messages` value.
+//! This runs on every healthy transform, including passes that do not fold history.
 //!
-//! Degrade never fails the turn and feeds `thalamus-core`'s forwarding decision:
-//!   - Decode errors and transport failures → Unavailable.
-//!   - Module code `store_unavailable` → Unavailable.
-//!   - A paged reply that cannot be fetched, joined and verified → Unavailable.
-//!   - `transform_failed`, unknown module codes, malformed response envelopes,
-//!     encode failures, and provider-invalid output → RawOnlyFence.
-//!   - `need_full_sync` → RawOnlyFence.
+//! An unavailable transform service returns a retryable refusal. A response with invalid
+//! structure, encoding or integrity also refuses the turn instead of forwarding unverified
+//! output or silently substituting the original request. The service's `need_full_sync` status
+//! requires a full-history sync; this transform cannot satisfy it from the current response.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};

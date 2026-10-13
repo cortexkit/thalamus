@@ -88,9 +88,10 @@ impl MockState {
                 .map(|row| json!({"id": row["id"], "sessionID": "ses_mock", "time": row["time"], "type": row["type"], "payload": {"text": row["text"]}, "delivery": "steer"}))
         })
     }
-    /// Admit one input by ID. A known ID returns the stored original and adds nothing; on
-    /// an idle session it still wakes one empty execution, as OpenCode 2.0.26 was measured
-    /// to do (docs/harness-step3-opencode2.md §3.3).
+    /// On OpenCode 2.0.26, admitting a known ID returned its stored row without appending a
+    /// duplicate, but an idle session still started an empty execution. The adapter must wait
+    /// for that run's normal lifecycle to settle even though no message was added; see the host
+    /// record at `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md` §3.3.
     fn admit(&mut self, route: &str, body: &Value) -> Value {
         if let Some(original) = self.find(&body["id"]) {
             if !self.busy {
@@ -644,9 +645,10 @@ async fn an_input_waiting_in_the_inbox_lands_only_when_history_shows_it() {
     assert!(landed(&f.receipt("waiting").state));
     assert_eq!(f.writes(), 1);
 }
-/// OpenCode 2 answers a repeated message ID with the original stored input and a 200, so
-/// neither the status nor the presence of a row proves these bytes landed (release gate 4 in
-/// docs/harness-step3-opencode2.md §8).
+/// A 2.0.26 probe returned the original stored row and HTTP 200 when another input reused its
+/// ID. That row can have different text or origin, so neither status nor row presence proves
+/// the newly offered bytes landed; the check compares both before deciding. The host observation
+/// is recorded in `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md` §8.
 #[tokio::test]
 async fn repeated_id_with_changed_text_is_outcome_unknown_never_landed() {
     // Another input already waits in the inbox under the ID this delivery will offer, so the
@@ -728,9 +730,9 @@ async fn repeated_id_with_changed_text_is_outcome_unknown_never_landed() {
         assert_eq!(g.writes(), 0);
     }
 }
-/// The other half of release gate 4 (docs/harness-step3-opencode2.md §8): OpenCode 2 admits
-/// by ID, so a delivery whose reply was lost and that the host does not hold is offered again
-/// under the same ID, and lands once.
+/// A 2.0.26 probe showed that re-admitting an ID returns the existing row rather than appending
+/// another one. After a lost acknowledgment, retrying with that same ID therefore lands one
+/// message; host notes are in `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md` §8.
 #[tokio::test]
 async fn a_lost_reply_is_offered_again_under_the_same_id_and_lands_exactly_once() {
     let f = Fixture::new().await;
@@ -997,9 +999,10 @@ async fn provider_failure_and_refusal_end_their_turn_failed_from_the_stored_outc
         assert_eq!(f.writes(), 2, "refused {refused}: queue not released");
     }
 }
-/// Release gate 5 (docs/harness-step3-opencode2.md §8): the event stream is volatile, so an
-/// end missed while it was down comes from history, and a late or repeated frame cannot end
-/// the same turn twice.
+/// The v2 host persists an `idle` history row, so the runner can recover a terminal missed
+/// during stream loss. Each row is consumed once, and `close_turn` ignores an already closed
+/// epoch, preventing a late frame from emitting a duplicate turn end. Host notes are in
+/// `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md` §8.
 #[tokio::test]
 async fn stream_drop_reconciles_from_history_without_a_duplicate_or_lost_turn_end() {
     let mut f = Fixture::new().await;

@@ -1,5 +1,7 @@
-//! The per-session loopback MCP server for module tools, attributing each call by its tool-use id
-//! (docs/harness-step3-claude-code.md §2.8).
+//! Claude Code sends each module-tool request with the originating tool-use ID in its metadata.
+//! This per-session loopback MCP server uses that ID to resolve the owner and route key, keeping
+//! the tool result attached to the assistant request that made it; the host schema is recorded
+//! in `.cortexkit/internal-docs/investigations/harness-step3-claude-code.md` §2.8.
 
 use std::{
     collections::HashSet, convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration,

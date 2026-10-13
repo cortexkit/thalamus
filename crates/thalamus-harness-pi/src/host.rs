@@ -1,5 +1,7 @@
-//! The private Pi RPC child for one session: agent directory, environment, version
-//! check, process identity and the stop ladder (docs/harness-step3-pi.md §2.1).
+//! The Pi host launches one RPC child and a private agent directory per session. Pi 1.1.0's
+//! shutdown probe found that EOF/SIGTERM stops its shell tools, while SIGKILL leaves them
+//! behind; launch and shutdown observations are recorded in
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1.
 //!
 //! One Pi process serves one session. The module owns it through its stdin pipe: closing
 //! stdin is Pi's clean shutdown, and a module crash closes it too, so Pi never outlives
@@ -8,11 +10,15 @@
 //! bridge credential arrives on an inherited pipe instead of the environment, because Pi's
 //! shell tools inherit Pi's environment and would show the token to the model.
 //!
-//! A durable record of every child is written before the caller can admit it, so a later
-//! owner can sweep children left by a dead one. Every signal is identity-checked, and the
-//! stop ladder always closes stdin and sends SIGTERM before SIGKILL: Pi kills its shell
-//! tools (which run in their own process groups) on stdin EOF and on SIGTERM, but a SIGKILL
-//! leaves them running where the module cannot reach them.
+//! A durable record in the configured inventory directory stores each child's PID and
+//! start identity, the owning module's process identity, and the launch/session paths. It is
+//! written before a caller can admit the child. The next module startup scans those records,
+//! verifies that the owner is gone and the child identity still matches, then stops the child
+//! and removes the record; this both reaps orphans and avoids signalling a reused PID. Every
+//! signal is identity-checked. The stop ladder closes stdin and sends SIGTERM before SIGKILL:
+//! Pi kills its shell tools on stdin EOF and SIGTERM, but SIGKILL leaves them running outside
+//! the module's process group. These shutdown findings are recorded in
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -645,10 +651,12 @@ fn settings_json(config: &HostConfig) -> serde_json::Value {
     settings
 }
 
-/// Pi's argv, exactly as measured in docs/harness-step3-pi.md §2.1. `--no-extensions` keeps
-/// discovered, configured and built-in extensions out, so the bridge is the only extension
-/// and no other extension can run before or after the bridge's checks that refuse an
-/// unadmitted model or tool step.
+/// Pi's argv disables every other extension with `--no-extensions`, so another extension
+/// cannot add hooks that run outside the bridge's model/tool refusal checks. The pinned
+/// 1.1.0 command uses `--mode rpc`, `--session-dir`, `--session-id`, `--extension`,
+/// `--no-skills`, `--no-prompt-templates`, `--no-context-files`, `--no-mcp`, `--no-approve`,
+/// `--offline`, `--provider` and `--model`; details are in
+/// `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1.
 fn pi_arguments(
     session_dir: &Path,
     session_id: &str,

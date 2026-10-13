@@ -29,8 +29,11 @@ from host import Events, Host, Model, listener_9999  # noqa: E402
 BINARY = os.environ.get("THALAMUS_OPENCODE2_BIN")
 PLUGIN = Path(__file__).resolve().parents[1]
 TERMINAL = ("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted")
-# The exact capability set the module requires from the OpenCode 2 bridge
-# (docs/harness-step3-opencode2.md section 6); this fake module denies any other.
+# The module validates the complete capability object at admission and denies unsupported sets.
+# This fake enables the model/tool gates and session.prompt/tool.execute.after observations,
+# while disabling history transforms, Magic Context and native tools, so the test catches a
+# bridge that claims lanes it cannot provide. The OpenCode 2 contract is recorded in
+# .cortexkit/internal-docs/investigations/harness-step3-opencode2.md section 6.
 CAPABILITIES = {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["session.prompt", "tool.execute.after"],
                 "history_transform": False, "magic_context": False, "native_tools": False}
 

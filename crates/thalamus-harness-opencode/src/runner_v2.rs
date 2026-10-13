@@ -1,5 +1,6 @@
-//! Runner for the separate OpenCode 2 host (measured at 2.0.26), the sibling of `runner`,
-//! as designed in docs/harness-step3-opencode2.md. Every route lives under `/api/session/*`
+//! Runner for the separate OpenCode 2 host (2.0.26), whose session routes and history rules
+//! differ from OpenCode 1. Its duplicate-ID response and durable `idle` history behavior are
+//! recorded in `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md`. Every route lives under `/api/session/*`
 //! and `/api/event`; none of the 1.x routes exist on this host.
 //!
 //! A delivery lands only when two independent reads agree with the ledger's frozen bytes:

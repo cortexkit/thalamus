@@ -10,7 +10,12 @@ bun.lockb
 # Agent tooling
 .alfonso
 .opencode
-.cortexkit
+# CortexKit layout: see WORKSPACE.md "Where files go"
+/.cortexkit/*
+!/.cortexkit/release-notes/
+!/.cortexkit/skills/
+!/.cortexkit/rules/
+!/.cortexkit/WORKER.md
 _bmad-output
 .bmad
 

@@ -46,10 +46,12 @@ tokio-stream = { workspace = true }
 flate2 = { workspace = true }
 thalamus-test-procinfo = { path = "../thalamus-test-procinfo" }
 
-# The harness process-split measurements (docs/harness-step1-measurements.md) are an
-# experiment, not a regression suite: they time listeners and spawn deliberately
-# crashing children. They build only on request, so the default test run and CI's
-# --run-ignored=all real-daemon job never run them.
+# The spike tested whether separate Tokio runtimes could keep the listener responsive under
+# blocked, spinning, deadlocked and panicking tasks. A blocking-task stack overflow still
+# aborted the process with SIGABRT; another runtime in the same process cannot contain that
+# failure, so supervision needs a separate OS process. The detailed measurements are in
+# .cortexkit/internal-docs/investigations/harness-step1-measurements.md. This opt-in experiment
+# is not a regression suite and does not run in default tests or CI.
 [features]
 split-spike = []
 

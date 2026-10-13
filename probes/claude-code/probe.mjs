@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Measures Claude Code driven headless through the Claude Agent SDK, for the harness module
-// launching Claude Code itself (the person never sees Claude Code's own UI). The findings and
-// the numbered items the phase comments refer to are in docs/harness-step3-claude-code.md §2.
+// launching Claude Code itself (the person never sees Claude Code's own UI). The phases cover
+// isolation, steering/notices, turn-end behavior, permissions/tools, compaction, process control
+// and secret handling; their detailed host observations are recorded in
+// .cortexkit/internal-docs/investigations/harness-step3-claude-code.md §2.
 //
 // Everything runs against loopback fakes: `fake_provider.mjs` answers the Anthropic
 // Messages API and the Thalamus gateway paths the Claude Code mod calls, and
@@ -20,8 +22,7 @@
 //   CC_KEEP  keep the scratch root for inspection
 //
 // Output: one labelled line per measurement, `CHECK <name> passed|FAILED` for each
-// assertion that design document relies on, and a final ALL_CHECKS_PASSED or FAILED_CHECKS
-// line.
+// acceptance assertion, and a final ALL_CHECKS_PASSED or FAILED_CHECKS line.
 
 import { spawn, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'

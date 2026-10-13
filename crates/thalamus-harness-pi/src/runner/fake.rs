@@ -1,10 +1,11 @@
-//! A scripted stand-in for a Pi 1.1.0 RPC child, on in-memory pipes. It keeps the
-//! behaviour the runner depends on, as measured in docs/harness-step3-pi.md: `prompt`
-//! starts a run when idle and queues only with `streamingBehavior` when busy; a bare
-//! `steer`/`follow_up` is accepted as `queued` and, when idle, never runs; steers join the
-//! running run and one `agent_settled` closes it; `message_end` is written before the entry
-//! is stored; `abort` answers once the run is idle and leaves queued work in place;
-//! `clear_queue` returns the queued texts. Every byte the runner writes is recorded.
+//! A scripted stand-in for a Pi 1.1.0 RPC child, using in-memory pipes. It reproduces the
+//! measured host behaviors documented in
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md`: `prompt` starts a run when
+//! idle and queues only with `streamingBehavior` when busy; a bare `steer`/`follow_up` is
+//! accepted as `queued` and, when idle, never runs; steers join the running run and one
+//! `agent_settled` closes it; `message_end` is written before the entry is stored; `abort`
+//! answers once the run is idle and leaves queued work in place; `clear_queue` returns the
+//! queued texts. Every byte the runner writes is recorded.
 use super::*;
 use serde_json::json;
 use std::collections::HashMap;

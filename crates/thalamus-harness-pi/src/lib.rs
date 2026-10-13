@@ -1,4 +1,8 @@
-//! Pi adapter for the harness module, as designed in docs/harness-step3-pi.md.
+//! The Pi adapter gives each session a private agent directory and child process, sends the
+//! bridge credential through a pipe, and closes stdin before escalating shutdown. A module can
+//! die while a child process group remains; the next startup uses the saved child/owner start
+//! identities to find that orphan without signalling a reused PID. These lifecycle observations
+//! are documented in `.cortexkit/internal-docs/investigations/harness-step3-pi.md`.
 //!
 //! Three parts, kept in separate modules so they can be built and reviewed independently:
 //! `host` owns one private Pi RPC child per session (agent directory, environment,

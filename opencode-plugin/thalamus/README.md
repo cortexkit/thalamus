@@ -3,11 +3,9 @@
 Plain ESM, no install, generated files, package dependencies or user-side build.
 OpenCode **1.18.35** loads `index.mjs` as a v1 function plugin. Only the entry
 exports a plugin function: OpenCode invokes every function exported from that
-file. Load its absolute `file://` URL in the private host's `plugin` config array.
-The launcher supplies the module origin, session-scoped credential and measured
-host version in the three `THALAMUS_*` variables documented in
-[the protocol](../../docs/harness-bridge-protocol.md).
-
+file. Load its absolute `file://` URL in the host's `plugin` config array. The launcher supplies
+the module origin, session-scoped credential and verified host version through the
+`THALAMUS_*` variables.
 The bridge registers:
 
 - A single-flight admission handshake on `session.created`, with `chat.message`

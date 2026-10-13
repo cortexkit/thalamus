@@ -1,5 +1,7 @@
-//! JSONL client over a Pi RPC child's stdio: LF-only framing, id correlation and the
-//! event stream (docs/harness-step3-pi.md §2.1-§2.3).
+//! JSONL client over a Pi RPC child's stdio. It uses LF-only framing and request-ID
+//! correlation while delivering host events. The Pi 1.1.0 host record includes unescaped
+//! U+2028/U+2029 examples that make LF-only splitting necessary:
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1-§2.3.
 //!
 //! The client takes any async byte pipe pair, so it runs unchanged over a real child's
 //! stdin/stdout and over an in-memory duplex in tests. Records are split on LF only:

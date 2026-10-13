@@ -335,10 +335,13 @@ impl Adapter for Runner {
         if state.checkpoint.handle != *session || state.checkpoint.status == SessionStatus::Closed {
             return Err(HostFactsError::NotAdmitted);
         }
-        // Overwrite only the capabilities this runner determines, with the values measured
-        // against OpenCode 2.0.26 (docs/harness-step3-opencode2.md §5). Bridge, hook, tool and
-        // history capabilities depend on the plugin and launch, so they stay as the caller
-        // verified them.
+        // These OpenCode 2 host facts are set here: runner/start-idle/interrupt are enabled;
+        // steer and notices are native; queueing is emulated; tool interrupts and transcript
+        // pages are unavailable. The runner polls `get_state` for host `idle` rows, so it can
+        // recover a turn end when the event stream drops. Consuming each row once prevents a
+        // duplicate; core can then drop its quiet-period heuristic (record: `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md` §5).
+        // Bridge, hook, tool and history capabilities depend on the plugin and launch, so they
+        // stay as the caller verified them.
         let mut facts = self.inner.facts.clone();
         let capabilities = &mut facts.capabilities;
         capabilities.runner = Capability::Host { value: true };

@@ -107,6 +107,11 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      # Nothing internal may be tracked under .cortexkit/. The script first proves the
+      # ignore block works, so it can't pass vacuously when the block is missing.
+      - name: CortexKit layout allowlist
+        run: scripts/check-cortexkit-layout.sh
+
       # Every cargo step below passes --locked so the dependency graph is the one in
       # Cargo.lock rather than whatever resolves freshest here. Without it a patch
       # release can change a verdict: a type gaining Copy turns a previously required

@@ -2,10 +2,10 @@
 resolver = "2"
 members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-module", "crates/thalamus-test-procinfo"]
 
-# thalamus — Magic Context for harnesses we do not own. A subc-supervised local
-# context gateway that manages a harness's provider conversations (Claude Code
-# first): it renders MC's complete provider-bound conversation projection, preserves
-# prompt-cache stability, then relays the request. See docs/charter.md.
+# thalamus — A local gateway that applies Magic Context to conversations sent by
+# coding harnesses we do not own, beginning with Claude Code. It preserves prompt-cache
+# anchors and forwards each transformed request to its provider. The project charter is in
+# .cortexkit/internal-docs/designs/charter.md.
 #
 # Two-crate split per the canonical module template (ai-provider-quota):
 #   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep

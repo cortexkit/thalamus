@@ -1,5 +1,10 @@
-//! Drives Pi sessions: turn epochs, steer/queue/notice delivery, interrupt and transcript
-//! pages, recorded in the receipt ledger (docs/harness-step3-pi.md §2.3-§2.6, §5).
+//! Drives Pi sessions: assigns each run a turn ID that advances after confirmed completion,
+//! manages steer/queue/notice delivery and interruption, and reads transcript pages into the
+//! receipt ledger. Pi has no idempotency key and emits `message_end` before some history rows
+//! are stored, so the runner confirms delivery from history after a saved anchor, not from the
+//! RPC acknowledgement; host behavior is documented in
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.3-§2.6 and §5.
+//!
 //!
 //! One Pi RPC child serves one session. The runner owns it through the JSONL client in
 //! `crate::rpc`, over whatever pipes the launcher hands it, and serializes every host

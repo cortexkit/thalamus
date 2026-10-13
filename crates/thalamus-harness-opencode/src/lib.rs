@@ -1,5 +1,9 @@
-//! OpenCode adapter for the harness module, as designed in docs/harness-step2-opencode.md
-//! and, for the OpenCode 2 host, docs/harness-step3-opencode2.md.
+//! OpenCode 1 and 2 use different server and event APIs, so the harness adapter keeps
+//! separate runners: v1 uses the legacy HTTP/event API, while v2 uses session and event routes.
+//! The launcher verifies the host version; both runners use session admission and receipts to
+//! confirm deliveries. Host-specific launch and recovery details are recorded in
+//! `.cortexkit/internal-docs/investigations/harness-step2-opencode.md` and
+//! `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md`.
 //!
 //! The halves are kept in separate modules so they can be built and reviewed independently:
 //! `host` owns the private `opencode serve` process (spawn, version check, credential,
