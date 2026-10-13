@@ -470,3 +470,21 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "cc_step_lane::tests"
+
+[[control]]
+id = "cc-step-status-page-byte-boundary"
+guards = "Encoded status pages count every byte, never cross the exclusive cap, and never split a message."
+file = "crates/thalamus-module/src/step_contract.rs"
+old = 'overhead + payload + if more { br#","more":true"#.len() } else { 0 }'
+new = '''overhead + payload - 1 + if more { br#","more":true"#.len() } else { 0 } // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["step_contract::tests::status_page_size_is_exact_at_the_byte_boundary"]
+only = false
+timeout_s = 180
+build_timeout_s = 600
+
+[control.select]
+filter = "step_contract::tests"

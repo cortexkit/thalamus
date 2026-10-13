@@ -32,8 +32,10 @@ fn sha256(bytes: &[u8]) -> String {
 
 impl DispatchObserver for TurnPublication {
     fn before_dispatch(&self, final_body: &[u8]) -> Result<(), String> {
+        #[cfg(test)]
+        super::benchmark::sample_wal();
         let actor = self.held.actor();
-        actor
+        let result = actor
             .prepare_publication(PublicationIntent {
                 request_id: self.request_id.clone(),
                 input_digest: self.input_digest.clone(),
@@ -43,7 +45,10 @@ impl DispatchObserver for TurnPublication {
                 envelope: final_body.to_vec(),
             })
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+        #[cfg(test)]
+        super::benchmark::sample_wal();
+        result
     }
 
     fn after_headers(&self, status: u16) {
@@ -58,6 +63,8 @@ impl DispatchObserver for TurnPublication {
             tracing::warn!(target: "transform", "recording step dispatch failed: {error}");
             return;
         }
+        #[cfg(test)]
+        super::benchmark::sample_wal();
         if let Some(directive_id) = self.notice.as_deref() {
             let dispatched = match actor.publication(&self.request_id) {
                 Ok(Some(publication)) => publication,
@@ -96,5 +103,7 @@ impl DispatchObserver for TurnPublication {
         if let Err(error) = actor.retire_publications_except(&self.request_id) {
             tracing::warn!(target: "transform", "retiring step publications failed: {error}");
         }
+        #[cfg(test)]
+        super::benchmark::sample_wal();
     }
 }

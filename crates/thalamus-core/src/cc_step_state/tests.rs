@@ -473,7 +473,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
-            ("cc_step_state", 3),
+            ("cc_step_state", 4),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("mid", 4)
@@ -506,7 +506,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 3);
+    assert_eq!(new_outcome.recorded, 4);
     assert_ne!(NAMESPACE, "mid");
 }
 
@@ -719,4 +719,90 @@ fn store_cost_per_edit_at_conversation_sizes() {
             read.as_secs_f64() * 1e3
         );
     }
+}
+
+#[test]
+fn publication_envelope_survives_metadata_updates_and_v3_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
+    shared.migrate(NAMESPACE, &MIGRATIONS[..3]).unwrap();
+    let scope = scope();
+    let mut intent = intent(&source(0, "hello"));
+    intent.envelope = vec![b'x'; 1024 * 1024];
+    let expected = Publication {
+        envelope_digest: digest_fields(&[&intent.envelope]),
+        intent,
+        answer_digests: vec!["frozen-answer".into()],
+        dispatch: DispatchState::Prepared,
+    };
+    let mut metadata = expected.clone();
+    metadata.intent.envelope.clear();
+    shared
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO cc_step_publication VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    scope.lineage_id(),
+                    expected.intent.request_id,
+                    serde_json::to_string(&metadata).unwrap(),
+                    expected.intent.envelope
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let ledger = StepLedger::from_shared(Arc::clone(&shared)).unwrap();
+    let actor = ledger.with_actor(&scope, |actor| {
+        assert_eq!(actor.publication("send-1")?, Some(expected.clone()));
+        actor.record_dispatched("send-1", &expected.envelope_digest)?;
+        let dispatched = actor.publication("send-1")?.unwrap();
+        assert_eq!(dispatched.intent, expected.intent);
+        assert_eq!(dispatched.dispatch, DispatchState::Dispatched);
+        actor.record_terminal("send-1", b"done".to_vec())?;
+        assert_eq!(
+            actor.publication("send-1")?.unwrap().intent,
+            expected.intent
+        );
+        actor.retire_publications_except("a-new-request")?;
+        Ok(())
+    });
+    actor.unwrap();
+    let envelopes: u64 = shared
+        .with_conn(|conn| {
+            conn.query_row("SELECT count(*) FROM cc_step_envelope", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(envelopes, 0, "retired envelopes must not accumulate");
+}
+
+#[test]
+fn unchanged_lane_state_does_not_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let changes = || {
+                ledger
+                    .store
+                    .with_conn(|conn| Ok(conn.total_changes()))
+                    .unwrap()
+            };
+            let before = changes();
+            actor.update_lane(|_| Ok(()))?;
+            assert_eq!(changes(), before);
+            actor.update_lane(|lane| {
+                lane.cursor = Some(0);
+                Ok(())
+            })?;
+            assert_eq!(changes(), before + 1);
+            actor.update_lane(|lane| {
+                lane.cursor = Some(0);
+                Ok(())
+            })?;
+            assert_eq!(changes(), before + 1);
+            Ok(())
+        })
+        .unwrap();
 }

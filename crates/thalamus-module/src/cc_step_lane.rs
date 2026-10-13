@@ -42,6 +42,8 @@ use thalamus_core::{
 use crate::ck_map::TtlDecision;
 use crate::step_contract::{Failure, StepClient, StepTransport};
 
+#[cfg(test)]
+mod benchmark;
 mod cut;
 mod delivery;
 mod render;

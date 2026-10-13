@@ -8,7 +8,7 @@ use cortexkit_role_compaction_provider::{
 };
 use serde_json::Value;
 use thalamus_core::{
-    mid::cc_step_state::{LineageActor, Publication, SourceMessage},
+    mid::cc_step_state::{Publication, SourceMessage},
     transform::TransformGeometry,
     turn_phase::is_tool_continuation,
 };
@@ -51,31 +51,23 @@ pub struct StatusInput<'a> {
     pub now: u64,
 }
 
-pub fn status_from_ledger(
-    actor: &LineageActor<'_>,
-    plan: &FrozenPlan,
-    input: StatusInput<'_>,
-) -> Result<StepStatus, Failure> {
-    let sources = actor
-        .sources()
-        .map_err(|_| Failure::local("source_ledger"))?;
-    build_status(&sources, &actor.lineage_id(), plan, input)
-}
-
-pub(super) fn build_status(
+/// Reuse the turn's admitted snapshot: paging must not re-read the whole source ledger.
+pub(crate) fn status_from_sources(
     sources: &[SourceMessage],
     lineage: &str,
     plan: &FrozenPlan,
     input: StatusInput<'_>,
 ) -> Result<StepStatus, Failure> {
-    let body: Value =
+    #[derive(serde::Deserialize)]
+    struct Body<'a> {
+        model: &'a str,
+        max_tokens: u64,
+        #[serde(borrow)]
+        messages: Vec<&'a serde_json::value::RawValue>,
+    }
+    let body: Body<'_> =
         serde_json::from_slice(input.request_body).map_err(|_| Failure::local("request_body"))?;
-    let messages = body["messages"]
-        .as_array()
-        .ok_or_else(|| Failure::local("messages"))?;
-    let reserve = body["max_tokens"]
-        .as_u64()
-        .ok_or_else(|| Failure::local("max_tokens"))?;
+    let reserve = body.max_tokens;
     let wall = input.geometry.usable_hard;
     let hard = wall
         .checked_sub(reserve)
@@ -90,10 +82,21 @@ pub(super) fn build_status(
     if !geometry.is_valid(input.context_window) {
         return Err(Failure::local("geometry"));
     }
-    let mid_turn = is_tool_continuation(messages);
-    let model = body["model"]
-        .as_str()
-        .ok_or_else(|| Failure::local("model"))?;
+    // Tool continuation depends on the latest assistant and the messages after it,
+    // not on text/media in the older history.
+    let mut recent: Vec<Value> = Vec::new();
+    for raw in body.messages.iter().rev() {
+        let message: Value =
+            serde_json::from_str(raw.get()).map_err(|_| Failure::local("messages"))?;
+        let assistant = message["role"] == "assistant";
+        recent.push(message);
+        if assistant {
+            break;
+        }
+    }
+    recent.reverse();
+    let mid_turn = is_tool_continuation(&recent);
+    let model = body.model;
     let mut status = StepStatus::new(
         &plan.session,
         "claude-code",

@@ -103,6 +103,8 @@ fn unavailable(reason: impl Into<String>) -> Stop {
 }
 
 pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> TransformResult {
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::OTHER);
     let agent_id = input.agent_id.as_deref();
     let pre_key = lane
         .mids
@@ -135,6 +137,8 @@ pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> Transform
         first_ordinal,
         wire_raw,
         installed,
+        known,
+        native,
     } = prepared;
     let key = resolved.conversation_key.clone();
     let lineage_request = input.request_stamp.as_ref().and_then(|stamp| {
@@ -155,6 +159,8 @@ pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> Transform
         first_ordinal,
         wire_raw,
         installed,
+        known,
+        native,
     )
     .await
     {
@@ -166,7 +172,7 @@ pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> Transform
     result
 }
 
-struct Prepared {
+struct Prepared<'a> {
     held: HeldActor,
     logical: Vec<Vec<u8>>,
     resolved: thalamus_core::mid::store::ResolvedLineage,
@@ -175,18 +181,22 @@ struct Prepared {
     first_ordinal: u64,
     /// The original request bytes of each logical message the wire carried, keyed by
     /// logical index, for provenance.
-    wire_raw: Vec<(usize, Vec<u8>)>,
+    wire_raw: Vec<(usize, &'a RawValue)>,
     installed: Option<InstalledView>,
+    known: Vec<SourceMessage>,
+    native: Vec<IngestMessage>,
 }
 
 /// Ingest, recognise an installed hook head, and classify the lineage.
-async fn prepare(
+async fn prepare<'a>(
     lane: &LaneInner,
-    input: &TransformInput,
+    input: &'a TransformInput,
     project: &str,
     pre_key: &str,
-) -> Result<Prepared, Stop> {
-    let ingested = cc_step_codec::ingest_request(&input.body)
+) -> Result<Prepared<'a>, Stop> {
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::INGEST);
+    let mut ingested = cc_step_codec::ingest_request(&input.body)
         .map_err(|error| fence(format!("native decode: {error}")))?;
     if ingested.len() != input.wire_message_count {
         return Err(fence("native message count differs from the wire array"));
@@ -210,10 +220,16 @@ async fn prepare(
         .hold(pre_scope)
         .await
         .map_err(|error| unavailable(format!("step ledger: {error}")))?;
-    let installed = lane
-        .journal
-        .recover(&held.actor(), &observed)
-        .map_err(|error| fence(format!("compaction hook recovery: {error}")))?;
+    let (installed, known) = {
+        #[cfg(test)]
+        let _phase = super::benchmark::phase(super::benchmark::LEDGER);
+        lane.journal
+            .recover(&held.actor(), &observed)
+            .map_err(|error| match error.strip_prefix("source ledger: ") {
+                Some(source_error) => unavailable(format!("step ledger: {source_error}")),
+                None => fence(format!("compaction hook recovery: {error}")),
+            })?
+    };
     let (head_len, first_ordinal) = match &installed {
         Some(view) => (
             view.prefix_len,
@@ -225,15 +241,11 @@ async fn prepare(
     };
     let mut logical: Vec<Vec<u8>> = Vec::new();
     if installed.is_some() {
-        let sources = held
-            .actor()
-            .sources()
-            .map_err(|error| unavailable(format!("step ledger: {error}")))?;
         logical.extend(
-            sources
-                .into_iter()
+            known
+                .iter()
                 .filter(|source| source.ordinal < first_ordinal)
-                .map(|source| source.ingest),
+                .map(|source| source.ingest.clone()),
         );
         if logical.len() as u64 != first_ordinal {
             return Err(fence("covered source history is incomplete"));
@@ -241,14 +253,10 @@ async fn prepare(
     }
     let wire_start = logical.len();
     let wire_raw = (head_len..observed.len())
-        .map(|index| {
-            (
-                wire_start + index - head_len,
-                original[index].get().as_bytes().to_vec(),
-            )
-        })
+        .map(|index| (wire_start + index - head_len, original[index]))
         .collect();
-    logical.extend(observed[head_len..].iter().cloned());
+    let snapshot_prefix = observed[..head_len].to_vec();
+    logical.extend(observed.into_iter().skip(head_len));
 
     // The classifier's identity fingerprint is the native ingest digest: the codec's
     // own digest for bytes this request carried, the same digest recomputed for covered
@@ -291,15 +299,18 @@ async fn prepare(
         )
         .map_err(|error| unavailable(format!("lineage: {error:?}")))?;
     record_hop(lane, input, &resolved);
+    ingested.drain(..head_len);
     Ok(Prepared {
         held,
         logical,
         resolved,
         bound,
-        snapshot_prefix: observed[..head_len].to_vec(),
+        snapshot_prefix,
         first_ordinal,
         wire_raw,
         installed,
+        known,
+        native: ingested,
     })
 }
 
@@ -402,9 +413,13 @@ async fn run(
     mut logical: Vec<Vec<u8>>,
     snapshot_prefix: Vec<Vec<u8>>,
     first_ordinal: u64,
-    wire_raw: Vec<(usize, Vec<u8>)>,
+    wire_raw: Vec<(usize, &RawValue)>,
     installed: Option<InstalledView>,
+    mut known: Vec<SourceMessage>,
+    native: Vec<IngestMessage>,
 ) -> Result<TransformResult, Stop> {
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::LEDGER);
     let mut diverged_under_view = false;
     // The classifier may have moved this conversation to a new key (a `/clear` or a
     // rewritten history). Release the old lineage before taking the new one, so two
@@ -412,19 +427,19 @@ async fn run(
     if held.scope().conversation_key != key {
         // Remember whether the history the old lineage's view covered changed: with Magic
         // Context unavailable, such a change cannot fall back to any view.
-        diverged_under_view |= diverges_under_view(&held, &logical)?;
+        diverged_under_view |= diverges_under_view(&held, &known, &logical)?;
         drop(held);
         let scope = lane
             .ledger
             .current_scope(project, key)
             .map_err(ledger_error)?;
         held = lane.ledger.hold(scope).await.map_err(ledger_error)?;
+        known = held.actor().sources().map_err(ledger_error)?;
     }
 
     // Admit new source messages. Known ones must match their immutable ingest exactly;
     // a history the classifier kept under one key but that no longer matches (a trailing
     // edit) moves to a fresh lineage instead of overwriting admitted bytes.
-    let known = held.actor().sources().map_err(ledger_error)?;
     let matched = known
         .iter()
         .zip(&logical)
@@ -455,7 +470,7 @@ async fn run(
         );
     }
     if matched < known.len() && !truncated {
-        diverged_under_view |= diverges_under_view(&held, &logical)?;
+        diverged_under_view |= diverges_under_view(&held, &known, &logical)?;
         if installed.is_some() {
             return Err(fence(
                 "installed hook view no longer matches source history",
@@ -464,21 +479,22 @@ async fn run(
         let forked = lane.ledger.fork(held.scope()).map_err(ledger_error)?;
         drop(held);
         held = lane.ledger.hold(forked).await.map_err(ledger_error)?;
+        known.clear();
     }
-    let sources = admit(&held, &logical, &wire_raw)?;
+    let sources = admit(&held, known, &logical, &wire_raw)?;
     let lineage = held.actor().lineage_id();
-    // Re-derive the layout from the request itself against the admitted pins. This is
-    // the snapshot the compaction hook will align with, so it is proven here rather
-    // than assumed from the bookkeeping above.
-    // Sources this request actually carries; later admitted ones are not served on it.
+    // prepare already normalized this request. Check that its source-message count
+    // and bytes match the admitted history, so the compaction hook sees the same
+    // ordered snapshot without decoding and hashing every message twice more.
+    // A truncated request must not serve source messages beyond its own array.
     let carried = &sources[..logical.len()];
-    let pins = carried
-        .iter()
-        .filter(|source| source.ordinal >= first_ordinal)
-        .map(adapters::source_message)
-        .collect::<Result<Vec<_>, _>>()?;
-    let layout = crate::hook_cut_client::pinned_snapshot(&input.body, snapshot_prefix.len(), &pins)
-        .map_err(|error| fence(format!("wire layout: {error}")))?;
+    prove_layout(
+        input.wire_message_count,
+        snapshot_prefix.len(),
+        first_ordinal,
+        carried,
+        &logical,
+    )?;
 
     // Remember the wire layout (installed head, first source ordinal) for the compaction
     // hook, and make a view the hook installed (recovered above from the cut journal) the
@@ -486,11 +502,8 @@ async fn run(
     held.actor()
         .update_lane(|lane_state| {
             lane_state.snapshot = Some(thalamus_core::mid::cc_step_state::WireSnapshot {
-                prefix: layout.prefix.clone(),
-                first_ordinal: layout
-                    .sources
-                    .first()
-                    .map_or(first_ordinal, |source| source.ordinal),
+                prefix: snapshot_prefix.clone(),
+                first_ordinal,
             });
             if let Some(view) = installed.as_ref() {
                 if lane_state
@@ -514,12 +527,13 @@ async fn run(
         })
         .map_err(ledger_error)?;
 
-    let body: Value = serde_json::from_slice(&input.body)
+    #[derive(serde::Deserialize)]
+    struct Model<'a> {
+        model: &'a str,
+    }
+    let body: Model<'_> = serde_json::from_slice(&input.body)
         .map_err(|error| fence(format!("request body: {error}")))?;
-    let model = body["model"]
-        .as_str()
-        .ok_or_else(|| fence("request model missing"))?
-        .to_string();
+    let model = body.model.to_string();
     let carried = carried.len();
     let client = match client_for(lane, &held, key, project, &model, &sources).await {
         Ok(client) => client,
@@ -539,6 +553,8 @@ async fn run(
     };
     let mut client = client.lock().await;
 
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::OTHER);
     run_hooks(lane, &held, &client, &sources).await?;
     let notice = match step(lane, input, &held, &mut client, key, &sources).await {
         Ok(notice) => notice,
@@ -558,7 +574,16 @@ async fn run(
         Err(stop) => return Err(stop),
     };
     let lane_state = held.actor().lane().map_err(ledger_error)?;
-    let (bytes, served) = render_turn(lane, input, &held, &lane_state, &sources, carried, &[])?;
+    let (bytes, served) = render_turn(
+        lane,
+        input,
+        &held,
+        &lane_state,
+        &sources,
+        carried,
+        &[],
+        Some((first_ordinal, &native)),
+    )?;
     let applied = lane_state
         .applied
         .clone()
@@ -610,11 +635,37 @@ async fn run(
     })
 }
 
+fn prove_layout(
+    wire_count: usize,
+    prefix_count: usize,
+    first_ordinal: u64,
+    sources: &[SourceMessage],
+    logical: &[Vec<u8>],
+) -> Result<(), Stop> {
+    if sources.len() != logical.len()
+        || first_ordinal as usize > sources.len()
+        || wire_count != prefix_count + sources.len() - first_ordinal as usize
+    {
+        return Err(fence("wire layout: snapshot pin count mismatch"));
+    }
+    if !sources
+        .iter()
+        .zip(logical)
+        .all(|(source, bytes)| source.ingest == *bytes)
+    {
+        return Err(fence("wire layout: snapshot source bytes mismatch"));
+    }
+    Ok(())
+}
+
 /// Whether the history the lineage's applied view covered differs from this request:
 /// the first source the request changes lies inside the view's range.
-fn diverges_under_view(held: &HeldActor, logical: &[Vec<u8>]) -> Result<bool, Stop> {
+fn diverges_under_view(
+    held: &HeldActor,
+    sources: &[SourceMessage],
+    logical: &[Vec<u8>],
+) -> Result<bool, Stop> {
     let actor = held.actor();
-    let sources = actor.sources().map_err(ledger_error)?;
     let matched = sources
         .iter()
         .zip(logical)
@@ -708,7 +759,7 @@ fn serve_last_view(
             why,
         )?;
     }
-    let (bytes, served) = render_turn(lane, input, &held, &state, sources, carried, extra)?;
+    let (bytes, served) = render_turn(lane, input, &held, &state, sources, carried, extra, None)?;
     // A side request is not a turn of the conversation, so it carries no notice and its
     // dispatch acknowledges none.
     let channel2_directive = state
@@ -831,11 +882,12 @@ fn freeze_unavailable(
 
 fn admit(
     held: &HeldActor,
+    mut sources: Vec<SourceMessage>,
     logical: &[Vec<u8>],
-    wire_raw: &[(usize, Vec<u8>)],
+    wire_raw: &[(usize, &RawValue)],
 ) -> Result<Vec<SourceMessage>, Stop> {
     let actor = held.actor();
-    let known = actor.sources().map_err(ledger_error)?.len();
+    let known = sources.len();
     let next = actor.next_ordinal().map_err(ledger_error)?;
     if next != known as u64 {
         return Err(fence("step ledger ordinals are not contiguous"));
@@ -844,17 +896,18 @@ fn admit(
         let provenance = wire_raw
             .iter()
             .find(|(logical_index, _)| *logical_index == index)
-            .map(|(_, raw)| raw.clone())
+            .map(|(_, raw)| raw.get().as_bytes().to_vec())
             .unwrap_or_else(|| bytes.clone());
-        actor
+        let admission = actor
             .admit(SourceMessage::native(
                 index as u64,
                 bytes.clone(),
                 provenance,
             ))
             .map_err(ledger_error)?;
+        sources.push(admission.source);
     }
-    actor.sources().map_err(ledger_error)
+    Ok(sources)
 }
 
 /// The declared and set-up role client for a lineage, created on first use.
@@ -981,10 +1034,12 @@ async fn run_hooks(
         .ok_or_else(|| fence("no applied view"))?;
     let plan = client.plan()?.clone();
     let steps = actor.steps().map_err(ledger_error)?;
+    let steps: std::collections::HashMap<_, _> = steps
+        .iter()
+        .map(|step| (step.fence.source_mid.as_str(), step))
+        .collect();
     for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
-        let existing = steps
-            .iter()
-            .find(|step| step.fence.source_mid == source.mid);
+        let existing = steps.get(source.mid.as_str()).copied();
         if existing.is_some_and(|step| step.answer.is_some()) {
             continue;
         }
@@ -1136,6 +1191,8 @@ async fn step(
     key: &str,
     sources: &[SourceMessage],
 ) -> Result<Option<PendingNotice>, Stop> {
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::STATUS);
     let actor = held.actor();
     let plan = client.plan()?.clone();
     let usage = lane.usage_store.latest(key);
@@ -1157,8 +1214,9 @@ async fn step(
             estimate = estimate.with_previous_input(usage.current_total_input_tokens);
         }
         let id = request_id(&format!("{}-step", actor.lineage_id()));
-        let mut status = adapters::status_from_ledger(
-            &actor,
+        let mut status = adapters::status_from_sources(
+            sources,
+            &actor.lineage_id(),
             &plan,
             adapters::StatusInput {
                 request_id: &id,
@@ -1197,8 +1255,9 @@ async fn step(
         // Template for the compaction hook: the same geometry and usage, but no messages
         // and no notice receipt. A hook status runs after this page drained the messages,
         // and a receipt is reported once, by the wire turn that owns it.
+        let messages = std::mem::take(&mut status.messages);
         let mut template = status.clone();
-        template.messages.clear();
+        status.messages = messages;
         template.more = false;
         template.channel2_delivered_id = None;
         template.channel2_receipt = None;
@@ -1346,26 +1405,24 @@ fn view_messages(view: &AppliedView) -> Result<Vec<IngestMessage>, String> {
 
 /// Render one source with its frozen hook answer replayed, if it has one; a source
 /// without one is served exactly as admitted.
-fn render_source(
-    source: &SourceMessage,
+fn render_source<'a>(
+    source: &'a SourceMessage,
     frozen: Option<&FrozenAnswer>,
     sources: &[SourceMessage],
-) -> Result<Box<RawValue>, Stop> {
-    let raw = RawValue::from_string(
-        String::from_utf8(source.ingest.clone()).map_err(|_| fence("source is not UTF-8"))?,
-    )
-    .map_err(|_| fence("source is not JSON"))?;
+) -> Result<std::borrow::Cow<'a, RawValue>, Stop> {
+    let raw: &RawValue =
+        serde_json::from_slice(&source.ingest).map_err(|_| fence("source is not JSON"))?;
     let Some(FrozenAnswer {
         outcome: MessageOutcome::Applied(subjects),
         ..
     }) = frozen
     else {
-        return Ok(raw);
+        return Ok(std::borrow::Cow::Borrowed(raw));
     };
     let message: Value =
         serde_json::from_slice(&source.ingest).map_err(|_| fence("source is not JSON"))?;
     let specs = render::subjects(&message, |id| tool_name_in(sources, id));
-    let mut current = raw;
+    let mut current = std::borrow::Cow::Borrowed(raw);
     for subject in subjects {
         let spec = specs
             .iter()
@@ -1373,8 +1430,12 @@ fn render_source(
             .ok_or_else(|| fence("frozen subject no longer in its message"))?;
         let ops: Vec<transform::answer::Operation> = serde_json::from_slice(&subject.operations)
             .map_err(|error| fence(format!("frozen operations: {error}")))?;
-        current = render::apply_ops(&current, spec, &ops)
-            .map_err(|error| fence(format!("apply frozen operations: {error}")))?;
+        if !ops.is_empty() {
+            current = std::borrow::Cow::Owned(
+                render::apply_ops(&current, spec, &ops)
+                    .map_err(|error| fence(format!("apply frozen operations: {error}")))?,
+            );
+        }
     }
     Ok(current)
 }
@@ -1382,6 +1443,7 @@ fn render_source(
 /// Assemble the view head and the surviving tail, plan cache markers on that copy, and
 /// splice the result into the request's own envelope. Returns the body and the source
 /// ids whose frozen answers it published.
+#[allow(clippy::too_many_arguments)]
 fn render_turn(
     lane: &LaneInner,
     input: &TransformInput,
@@ -1390,7 +1452,10 @@ fn render_turn(
     sources: &[SourceMessage],
     carried: usize,
     extra: &[Vec<u8>],
+    native: Option<(u64, &[IngestMessage])>,
 ) -> Result<(Vec<u8>, Vec<String>), Stop> {
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::RENDER);
     let applied = state
         .applied
         .as_ref()
@@ -1398,6 +1463,10 @@ fn render_turn(
     view_is_servable(applied, sources).map_err(|error| fence(format!("applied view: {error}")))?;
     let head = view_messages(applied).map_err(|error| fence(format!("applied view: {error}")))?;
     let steps = held.actor().steps().map_err(ledger_error)?;
+    let steps: std::collections::HashMap<_, _> = steps
+        .iter()
+        .map(|step| (step.fence.source_mid.as_str(), step))
+        .collect();
     let mut tail = Vec::new();
     let mut served = Vec::new();
     if applied.range_to as usize > carried {
@@ -1407,17 +1476,28 @@ fn render_turn(
     }
     for source in &sources[applied.range_to as usize..carried] {
         let frozen = steps
-            .iter()
-            .find(|step| step.fence.source_mid == source.mid)
+            .get(source.mid.as_str())
             .and_then(|step| step.answer.as_ref());
         if frozen.is_some() {
             served.push(source.mid.clone());
         }
         let rendered = render_source(source, frozen, sources)?;
-        tail.push(
-            IngestMessage::from_raw(&rendered)
+        let original = native
+            .and_then(|(first, messages)| {
+                source
+                    .ordinal
+                    .checked_sub(first)
+                    .and_then(|index| messages.get(index as usize))
+            })
+            .filter(|message| message.raw().get() == rendered.get());
+        // This request's native message already passed codec validation. Reuse it
+        // only if frozen hook replay left its bytes unchanged; changed hook output
+        // still goes through normalization and validation.
+        tail.push(match original {
+            Some(message) => message.clone(),
+            None => IngestMessage::from_raw(&rendered)
                 .map_err(|error| fence(format!("rendered source: {error}")))?,
-        );
+        });
     }
     // Messages served but never admitted (a side request's swapped last message) go out
     // as they arrived, without hook operations.
@@ -1461,7 +1541,70 @@ fn render_turn(
         thalamus_core::AppendOutcome::Appended(consolidated) => consolidated,
         thalamus_core::AppendOutcome::Skipped => bytes,
     };
+    #[cfg(test)]
+    let _phase = super::benchmark::phase(super::benchmark::OUTBOUND);
     thalamus_core::validate_anthropic_outbound(&bytes)
         .map_err(|error| fence(format!("outbound gate: {error}")))?;
     Ok((bytes, served))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn codec_provenance_and_gateway_ids_survive_cut() {
+        let raw = br#"{"messages":[{"role":"user","content":"head"},{"role":"assistant","content":[{ "type":"thinking", "thinking":"secret", "signature":"signed\\u0041" },{"type":"text","text":"tail","cache_control":{"type":"ephemeral"}}]}]}"#;
+        let native = cc_step_codec::ingest_request(raw).unwrap();
+        let mut sources: Vec<_> = (0..27)
+            .map(|ordinal| {
+                SourceMessage::native(
+                    ordinal,
+                    br#"{"role":"user","content":"history"}"#.to_vec(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let source = SourceMessage {
+            mid: "ccs-stable".into(),
+            ordinal: 27,
+            ingest: native[1].raw().get().as_bytes().to_vec(),
+            provenance: Vec::new(),
+        };
+        sources.push(source.clone());
+        let mut logical: Vec<_> = sources[..27]
+            .iter()
+            .map(|source| source.ingest.clone())
+            .collect();
+        logical.push(native[1].raw().get().as_bytes().to_vec());
+        assert!(prove_layout(2, 1, 27, &sources, &logical).is_ok());
+        assert_eq!(sources[27].mid, "ccs-stable");
+        assert_eq!(sources[27].ordinal, 27);
+        assert_eq!(sources[27].ingest, source.ingest);
+        assert_eq!(native[0].raw().get(), r#"{"role":"user","content":"head"}"#);
+        let spelling = std::str::from_utf8(&sources[27].ingest).unwrap();
+        assert!(spelling.contains(
+            r#"{ "type":"thinking", "thinking":"secret", "signature":"signed\\u0041" }"#
+        ));
+        assert!(!spelling.contains("cache_control"));
+    }
+
+    #[test]
+    fn changed_or_missing_pins_decline() {
+        let body = br#"{"messages":[{"role":"user","content":"new"}]}"#;
+        let logical: Vec<_> = cc_step_codec::ingest_request(body)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.raw().get().as_bytes().to_vec())
+            .collect();
+        let pin = SourceMessage::native(
+            0,
+            br#"{"role":"user","content":"old"}"#.to_vec(),
+            Vec::new(),
+        );
+        assert!(prove_layout(1, 0, 0, &[pin], &logical).is_err());
+        assert!(prove_layout(1, 0, 0, &[], &logical).is_err());
+        assert!(prove_layout(1, 2, 0, &[], &[]).is_err());
+        assert!(prove_layout(1, 0, 1, &[], &[]).is_err());
+    }
 }

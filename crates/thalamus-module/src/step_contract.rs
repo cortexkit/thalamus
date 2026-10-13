@@ -23,6 +23,19 @@ mod tests;
 mod views;
 pub use errors::{peer_failure, Failure};
 
+fn status_envelope_overhead(status: &compaction::status::StepStatus) -> Result<usize, Failure> {
+    debug_assert!(status.messages.is_empty() && !status.more);
+    serde_json::to_vec(&compaction::OpRequest::new("compaction.step", status))
+        .map(|wire| wire.len())
+        .map_err(|_| Failure::local("encode"))
+}
+
+fn status_page_bytes(overhead: usize, payload: usize, more: bool) -> usize {
+    // StepStatus omits `more` when false. The empty envelope already includes the
+    // array brackets; the payload counts whole encoded messages and their commas.
+    overhead + payload + if more { br#","more":true"#.len() } else { 0 }
+}
+
 #[async_trait]
 pub trait StepTransport: Send + Sync {
     async fn call(
@@ -412,27 +425,33 @@ impl StepClient {
         reject_filled_status(&status)?;
         let bundle = &self.plan()?.bundle;
         let messages = std::mem::take(&mut status.messages);
-        status.more = !messages.is_empty();
-        for (index, message) in messages.iter().enumerate() {
-            if compaction::status::message_bytes(message) > bundle.caps.single_message_bytes {
+        status.more = false;
+        let overhead = status_envelope_overhead(&status)?;
+        let cap = bundle
+            .caps
+            .ingress_envelope_bytes
+            .min(transform::claude_code::MAX_ENVELOPE_BYTES);
+        if overhead >= cap {
+            return Err(peer_failure(
+                "provider_message_too_large",
+                None,
+                "Native status metadata cannot fit its encoded envelope",
+            ));
+        }
+        let count = messages.len();
+        let mut payload = 0;
+        for (index, message) in messages.into_iter().enumerate() {
+            let bytes = compaction::status::message_bytes(&message);
+            if bytes > bundle.caps.single_message_bytes {
                 return Err(peer_failure(
                     "provider_message_too_large",
                     None,
                     "Native status message exceeds the negotiated cap",
                 ));
             }
-            status.messages.push(message.clone());
-            status.more = index + 1 < messages.len();
-            let envelope =
-                serde_json::to_vec(&compaction::OpRequest::new("compaction.step", &status))
-                    .map_err(|_| Failure::local("encode"))?;
-            if envelope.len()
-                >= bundle
-                    .caps
-                    .ingress_envelope_bytes
-                    .min(transform::claude_code::MAX_ENVELOPE_BYTES)
-            {
-                status.messages.pop();
+            let more = index + 1 < count;
+            let candidate = payload + bytes + usize::from(index > 0);
+            if status_page_bytes(overhead, candidate, more) >= cap {
                 status.more = true;
                 if status.messages.is_empty() {
                     return Err(peer_failure(
@@ -443,8 +462,10 @@ impl StepClient {
                 }
                 return Ok(status);
             }
+            payload = candidate;
+            status.messages.push(message);
+            status.more = more;
         }
-        status.more = false;
         Ok(status)
     }
 

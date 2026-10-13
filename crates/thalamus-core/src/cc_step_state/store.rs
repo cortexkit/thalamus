@@ -203,8 +203,9 @@ impl LineageActor<'_> {
         action: impl FnOnce(&mut LaneState) -> Result<T, Refusal>,
     ) -> Result<T, Error> {
         self.tx(|tx, state| {
+            let before = state.lane.clone();
             let result = action(&mut state.lane);
-            if result.is_ok() {
+            if result.is_ok() && state.lane != before {
                 save_state(tx, state)?;
             }
             Ok(result)
@@ -422,11 +423,28 @@ impl LineageActor<'_> {
                 return Ok(Ok(known));
             }
             let mut answer_digests = Vec::new();
+            // Prove that every published message exists and has a frozen answer in
+            // this transaction. Only IDs and hook records are needed, not the original
+            // message/provenance blobs or two newly prepared queries per message.
+            let mut statement = tx.conn.prepare_cached(
+                "SELECT s.mid, r.record_json FROM cc_step_source s
+                 LEFT JOIN cc_step_record r ON s.lineage_id = r.lineage_id AND s.mid = r.source_mid
+                 WHERE s.lineage_id = ?1",
+            )?;
+            let records = statement
+                .query_map([&tx.lineage], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
             for mid in &intent.source_mids {
-                if source_by_mid(tx, mid)?.is_none() {
+                let Some(record) = records.get(mid) else {
                     return Ok(Err(Refusal::UnknownSource));
-                }
-                let Some(answer) = record_by_mid(tx, mid)?.and_then(|record| record.answer) else {
+                };
+                let record: Option<StepRecord> = record
+                    .as_ref()
+                    .map(|json| serde_json::from_str(json).map_err(json_error))
+                    .transpose()?;
+                let Some(answer) = record.and_then(|record| record.answer) else {
                     return Ok(Err(Refusal::UnfrozenSource));
                 };
                 answer_digests.push(digest_fields(&[&answer.wire]));
@@ -449,7 +467,7 @@ impl LineageActor<'_> {
     /// Call only after dispatch reached the provider, not when an intent was made.
     pub fn record_dispatched(&self, request_id: &str, envelope_digest: &str) -> Result<(), Error> {
         self.tx(|tx, _| {
-            let Some(mut publication) = publication_by_request(tx, request_id)? else {
+            let Some(mut publication) = publication_metadata(tx, request_id)? else {
                 return Ok(Err(Refusal::PublicationMismatch));
             };
             if publication.envelope_digest != envelope_digest {
@@ -465,7 +483,7 @@ impl LineageActor<'_> {
 
     pub fn record_terminal(&self, request_id: &str, terminal: Vec<u8>) -> Result<(), Error> {
         self.tx(|tx, _| {
-            let Some(mut publication) = publication_by_request(tx, request_id)? else {
+            let Some(mut publication) = publication_metadata(tx, request_id)? else {
                 return Ok(Err(Refusal::PublicationMismatch));
             };
             match &publication.dispatch {
@@ -623,12 +641,24 @@ fn save_record(tx: &Tx<'_>, record: &StepRecord, insert: bool) -> rusqlite::Resu
     Ok(())
 }
 
+fn publication_metadata(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Option<Publication>> {
+    tx.conn.query_row(
+        "SELECT publication_json FROM cc_step_publication WHERE lineage_id = ?1 AND request_id = ?2",
+        rusqlite::params![tx.lineage, request_id],
+        |row| {
+            let json: String = row.get(0)?;
+            serde_json::from_str(&json).map_err(json_error)
+        },
+    ).optional()
+}
+
 fn publication_by_request(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Option<Publication>> {
     let row: Option<(String, Vec<u8>)> = tx
         .conn
         .query_row(
-            "SELECT publication_json, envelope FROM cc_step_publication
-             WHERE lineage_id = ?1 AND request_id = ?2",
+            "SELECT p.publication_json, e.envelope FROM cc_step_publication p
+                 JOIN cc_step_envelope e USING (lineage_id, request_id)
+                 WHERE p.lineage_id = ?1 AND p.request_id = ?2",
             rusqlite::params![tx.lineage, request_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -644,14 +674,33 @@ fn publication_by_request(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Opt
 /// The envelope is stored as a blob beside the JSON: it is the whole provider request,
 /// and a JSON byte array would be several times its size.
 fn save_publication(tx: &Tx<'_>, publication: &Publication, insert: bool) -> rusqlite::Result<()> {
-    let mut stripped = publication.clone();
-    let envelope = std::mem::take(&mut stripped.intent.envelope);
+    let stripped = Publication {
+        intent: PublicationIntent {
+            request_id: publication.intent.request_id.clone(),
+            input_digest: publication.intent.input_digest.clone(),
+            view: publication.intent.view.clone(),
+            source_mids: publication.intent.source_mids.clone(),
+            final_messages_digest: publication.intent.final_messages_digest.clone(),
+            envelope: Vec::new(),
+        },
+        envelope_digest: publication.envelope_digest.clone(),
+        answer_digests: publication.answer_digests.clone(),
+        dispatch: publication.dispatch.clone(),
+    };
     let encoded = serde_json::to_string(&stripped).map_err(json_error)?;
     if insert {
         tx.conn.execute(
-            "INSERT INTO cc_step_publication (lineage_id, request_id, publication_json, envelope)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![tx.lineage, publication.intent.request_id, encoded, envelope],
+            "INSERT INTO cc_step_publication (lineage_id, request_id, publication_json)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![tx.lineage, publication.intent.request_id, encoded],
+        )?;
+        tx.conn.execute(
+            "INSERT INTO cc_step_envelope (lineage_id, request_id, envelope) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                tx.lineage,
+                publication.intent.request_id,
+                publication.intent.envelope
+            ],
         )?;
     } else {
         tx.conn.execute(

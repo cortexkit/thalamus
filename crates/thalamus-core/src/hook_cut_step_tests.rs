@@ -229,7 +229,12 @@ async fn exact_replacement_keeps_ids_and_serves_frozen_bytes() {
         snapshot.messages[4].ingest.clone(),
         snapshot.messages[5].ingest.clone(),
     ];
-    let installed: InstalledView = service.journal.recover(&actor, &observed).unwrap().unwrap();
+    let installed: InstalledView = service
+        .journal
+        .recover(&actor, &observed)
+        .unwrap()
+        .0
+        .unwrap();
     assert_eq!(installed.view_bytes, WIRE);
     assert_eq!(installed.kept, snapshot.messages[4..]);
     assert_eq!(installed.range.to, 6);
@@ -351,22 +356,23 @@ async fn issued_then_applied_crash_recovers_without_double_cut() {
     );
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     let full: Vec<_> = snapshot.messages.iter().map(|m| m.ingest.clone()).collect();
-    assert!(restarted.journal.recover(&actor, &full).unwrap().is_none());
+    let (uninstalled, recovered_sources) = restarted.journal.recover(&actor, &full).unwrap();
+    assert!(uninstalled.is_none());
+    assert_eq!(recovered_sources, snapshot.messages);
     let observed = vec![
         br#"{"role":"user","content":"HEAD\nunchanged"}"#.to_vec(),
         snapshot.messages[4].ingest.clone(),
         snapshot.messages[5].ingest.clone(),
     ];
-    let installed = restarted
-        .journal
-        .recover(&actor, &observed)
-        .unwrap()
-        .unwrap();
+    let (installed, recovered_sources) = restarted.journal.recover(&actor, &observed).unwrap();
+    assert_eq!(recovered_sources, snapshot.messages);
+    let installed = installed.unwrap();
     assert_eq!(
         restarted
             .journal
             .recover(&actor, &observed)
             .unwrap()
+            .0
             .unwrap()
             .view_bytes,
         installed.view_bytes
@@ -494,7 +500,12 @@ async fn reference_payload_is_verified_and_kept_mapping_is_required() {
         snapshot.messages[4].ingest.clone(),
         br#"{"role":"assistant","content":"changed"}"#.to_vec(),
     ];
-    assert!(service.journal.recover(&actor, &changed).unwrap().is_none());
+    assert!(service
+        .journal
+        .recover(&actor, &changed)
+        .unwrap()
+        .0
+        .is_none());
     assert!(!service.journal.load(&actor).unwrap().unwrap().applied);
 }
 

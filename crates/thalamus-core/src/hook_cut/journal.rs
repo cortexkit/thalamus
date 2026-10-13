@@ -83,18 +83,22 @@ impl CutJournal {
     /// head is never mistaken for original ingest. Receiving a hook reply does not
     /// set `applied`: `observed` must contain the reply's messages followed by the
     /// exact `kept` source bytes. Messages appended afterward are outside that proof.
+    /// Return the authoritative source snapshot with any recovered view so the wire
+    /// turn can admit and page messages without reading the full ledger again.
     pub fn recover(
         &self,
         actor: &LineageActor<'_>,
         observed: &[Vec<u8>],
-    ) -> Result<Option<InstalledView>, String> {
-        let Some(mut record) = self.load(actor)? else {
-            return Ok(None);
+    ) -> Result<(Option<InstalledView>, Vec<SourceMessage>), String> {
+        let record = self.load(actor)?;
+        let sources = actor.sources().map_err(|e| format!("source ledger: {e}"))?;
+        let Some(mut record) = record else {
+            return Ok((None, sources));
         };
         let prefix_len = record.reply.messages.len();
         let expected_len = prefix_len + record.kept.len();
         if observed.len() < expected_len {
-            return Ok(None);
+            return Ok((None, sources));
         }
         let host_prefix = format!(
             "[{}]",
@@ -115,26 +119,34 @@ impl CutJournal {
                 .zip(&observed[prefix_len..expected_len])
                 .all(|(m, bytes)| &m.ingest == bytes)
         {
-            return Ok(None);
+            return Ok((None, sources));
         }
         contract::check_bytes(&record.reply.view, record.wire.as_bytes())?;
         contract::check_bytes(&record.head_ref, record.head.as_bytes())?;
-        let sources = actor.sources().map_err(|e| e.to_string())?;
-        if !record.kept.iter().all(|m| sources.contains(m)) {
+        let by_mid: std::collections::HashMap<_, _> =
+            sources.iter().map(|source| (&source.mid, source)).collect();
+        if !record
+            .kept
+            .iter()
+            .all(|message| by_mid.get(&message.mid).copied() == Some(message))
+        {
             return Err("retained source ledger mismatch".into());
         }
         if !record.applied {
             record.applied = true;
             self.save(actor, &record)?;
         }
-        Ok(Some(InstalledView {
-            prefix_len,
-            view: record.reply.view,
-            view_bytes: record.wire,
-            range: record.range,
-            compaction_id: record.compaction_id,
-            kept: record.kept,
-        }))
+        Ok((
+            Some(InstalledView {
+                prefix_len,
+                view: record.reply.view,
+                view_bytes: record.wire,
+                range: record.range,
+                compaction_id: record.compaction_id,
+                kept: record.kept,
+            }),
+            sources,
+        ))
     }
 }
 

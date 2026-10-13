@@ -80,6 +80,31 @@ pub const MIGRATIONS: &[Migration] = &[
         PRIMARY KEY (lineage_id, request_id)
     );",
     },
+    Migration {
+        version: 4,
+        // Dispatch changes only metadata. Keeping the envelope in another row avoids
+        // rewriting its overflow pages when the publication is marked dispatched.
+        statements: "ALTER TABLE cc_step_publication RENAME TO cc_step_publication_old;
+        CREATE TABLE cc_step_publication (
+            lineage_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            publication_json TEXT NOT NULL,
+            PRIMARY KEY (lineage_id, request_id)
+        );
+        INSERT INTO cc_step_publication SELECT lineage_id, request_id, publication_json
+            FROM cc_step_publication_old;
+        CREATE TABLE cc_step_envelope (
+            lineage_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            envelope BLOB NOT NULL,
+            PRIMARY KEY (lineage_id, request_id),
+            FOREIGN KEY (lineage_id, request_id)
+                REFERENCES cc_step_publication (lineage_id, request_id) ON DELETE CASCADE
+        );
+        INSERT INTO cc_step_envelope SELECT lineage_id, request_id, envelope
+            FROM cc_step_publication_old;
+        DROP TABLE cc_step_publication_old;",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

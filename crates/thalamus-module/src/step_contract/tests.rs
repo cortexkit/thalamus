@@ -238,7 +238,7 @@ fn make_status(client: &StepClient) -> StepStatus {
         usable_hard: 200000,
         derivation: "provider-observed".into(),
     };
-    adapters::build_status(
+    adapters::status_from_sources(
         &sources(&status()),
         "l1",
         client.plan().unwrap(),
@@ -661,6 +661,84 @@ async fn oversized_single_message_is_never_sent_or_truncated() {
     );
     assert_eq!(fake.calls.lock().unwrap().len(), before);
 }
+
+#[tokio::test]
+async fn status_page_size_is_exact_at_the_byte_boundary() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake).await;
+    let mut original = status();
+    original.request_id = "boundary-\"\\\n雪".into();
+    for message in &mut original.messages {
+        message.message["content"] = "quoted \" slash \\ newline\n雪".repeat(16).into();
+        message.raw_message = Some(serde_json::to_string(&message.message).unwrap());
+    }
+    let wire_bytes = |page: &StepStatus| {
+        serde_json::to_vec(&compaction::OpRequest::new("compaction.step", page))
+            .unwrap()
+            .len()
+    };
+    let mut empty = original.clone();
+    empty.messages.clear();
+    empty.more = false;
+    let overhead = status_envelope_overhead(&empty).unwrap();
+    for count in 0..=original.messages.len() {
+        for more in [false, true] {
+            let mut page = original.clone();
+            page.messages.truncate(count);
+            page.more = more;
+            let payload = page
+                .messages
+                .iter()
+                .map(compaction::status::message_bytes)
+                .sum::<usize>()
+                + count.saturating_sub(1);
+            assert_eq!(
+                status_page_bytes(overhead, payload, more),
+                wire_bytes(&page),
+                "exact accounting for {count} messages, more={more}"
+            );
+        }
+    }
+    // Sweep both sides of every encoded boundary. Equal-to-cap is refused by the
+    // negotiated contract; every accepted page must contain whole original messages.
+    let boundaries: Vec<usize> = (1..=original.messages.len())
+        .map(|count| {
+            let mut page = original.clone();
+            page.messages.truncate(count);
+            page.more = count < original.messages.len();
+            wire_bytes(&page)
+        })
+        .collect();
+    for boundary in boundaries {
+        for cap in boundary - 1..=boundary + 1 {
+            client
+                .plan
+                .as_mut()
+                .unwrap()
+                .bundle
+                .caps
+                .ingress_envelope_bytes = cap;
+            match client.status_page(original.clone()) {
+                Ok(page) => {
+                    assert!(wire_bytes(&page) < cap, "page crosses exact cap {cap}");
+                    assert_eq!(page.messages, original.messages[..page.messages.len()]);
+                    assert_eq!(page.more, page.messages.len() < original.messages.len());
+                    if page.messages.len() < original.messages.len() {
+                        let mut next = original.clone();
+                        next.messages.truncate(page.messages.len() + 1);
+                        next.more = next.messages.len() < original.messages.len();
+                        assert!(wire_bytes(&next) >= cap, "page unnecessarily split");
+                    }
+                }
+                Err(Failure::Terminal { code, .. }) => {
+                    assert_eq!(code, "provider_message_too_large");
+                    assert!(wire_bytes(&original) >= cap);
+                }
+                Err(error) => panic!("unexpected boundary failure: {error:?}"),
+            }
+        }
+    }
+}
 #[tokio::test]
 async fn protected_and_store_lifecycle_refusals_keep_exact_classification() {
     let fake = Arc::new(FakeMc::new());
@@ -822,8 +900,9 @@ async fn ledger_sources_feed_codec_sidecars_without_reserializing() {
         usable_hard: 200000,
         derivation: "provider-observed".into(),
     };
-    let built = adapters::status_from_ledger(
-        &actor,
+    let built = adapters::status_from_sources(
+        &actor.sources().unwrap(),
+        &actor.lineage_id(),
         client.plan().unwrap(),
         adapters::StatusInput {
             request_id: "r1",
