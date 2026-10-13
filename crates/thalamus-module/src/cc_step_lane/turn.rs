@@ -43,20 +43,60 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// Why a turn stopped. The caller attaches whatever conversation key it had resolved
 /// by then, so refusals are still attributed to the right conversation in diagnostics.
-struct Stop(TransformOutcome);
+struct Stop(TransformOutcome, LastView);
+
+/// Whether a stop may still be served from the last view (Magic Context's rule for a
+/// step it did not answer in time or at all).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastView {
+    Never,
+    Admissible,
+}
 
 impl From<Failure> for Stop {
     fn from(failure: Failure) -> Self {
-        Stop(failure_outcome("step", failure))
+        role_stop("step", failure)
     }
 }
 
+/// A role call that failed. Only failures that mean Magic Context did not answer this
+/// step in time (an outage, a timeout, a late, superseded or stale answer, or a wait
+/// on the final page) may fall back to the last view. An explicit refusal, an
+/// integrity failure on an answer, and an error code this gateway does not know all
+/// refuse the turn.
+fn role_stop(stage: &str, failure: Failure) -> Stop {
+    let last_view = match &failure {
+        Failure::Unavailable { .. } => LastView::Admissible,
+        Failure::Refused { code, .. }
+            if matches!(
+                code.as_str(),
+                "late"
+                    | "superseded_request"
+                    | "stale_version"
+                    | "range_inverted"
+                    | "range_beyond_newest"
+                    | "final_page_wait"
+            ) =>
+        {
+            LastView::Admissible
+        }
+        _ => LastView::Never,
+    };
+    Stop(failure_outcome(stage, failure), last_view)
+}
+
 fn fence(reason: impl Into<String>) -> Stop {
-    Stop(TransformOutcome::RawOnlyFence(reason.into()))
+    Stop(
+        TransformOutcome::RawOnlyFence(reason.into()),
+        LastView::Never,
+    )
 }
 
 fn unavailable(reason: impl Into<String>) -> Stop {
-    Stop(TransformOutcome::Unavailable(reason.into()))
+    Stop(
+        TransformOutcome::Unavailable(reason.into()),
+        LastView::Never,
+    )
 }
 
 pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> TransformResult {
@@ -81,7 +121,7 @@ pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> Transform
     };
     let prepared = match prepare(lane, input, &project, &pre_key).await {
         Ok(prepared) => prepared,
-        Err(Stop(outcome)) => return refusal(outcome, Some(pre_key), None),
+        Err(Stop(outcome, _)) => return refusal(outcome, Some(pre_key), None),
     };
     let Prepared {
         held,
@@ -116,7 +156,7 @@ pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> Transform
     .await
     {
         Ok(result) => result,
-        Err(Stop(outcome)) => refusal(outcome, Some(key.clone()), Some(key.clone())),
+        Err(Stop(outcome, _)) => refusal(outcome, Some(key.clone()), Some(key.clone())),
     };
     result.lineage_request = lineage_request;
     publish_ready(lane, bound.as_ref());
@@ -356,16 +396,20 @@ async fn run(
     project: &str,
     mut held: HeldActor,
     key: &str,
-    logical: Vec<Vec<u8>>,
+    mut logical: Vec<Vec<u8>>,
     snapshot_prefix: Vec<Vec<u8>>,
     first_ordinal: u64,
     wire_raw: Vec<(usize, Vec<u8>)>,
     installed: Option<InstalledView>,
 ) -> Result<TransformResult, Stop> {
+    let mut diverged_under_view = false;
     // The classifier may have moved this conversation to a new key (a `/clear` or a
     // rewritten history). Release the old lineage before taking the new one, so two
     // turns can never wait on each other's lineages.
     if held.scope().conversation_key != key {
+        // Remember whether the history the old lineage's view covered changed: with Magic
+        // Context unavailable, such a change cannot fall back to any view.
+        diverged_under_view |= diverges_under_view(&held, &logical)?;
         drop(held);
         let scope = lane
             .ledger
@@ -387,7 +431,28 @@ async fn run(
     // truncated array, as its side requests and rewinds do) needs no new lineage: it is
     // served from the same sources, cut at its own length. Only a real divergence forks.
     let truncated = matched == logical.len() && matched < known.len();
+    // A side request: Claude Code re-sends the prior array with only its last message
+    // replaced (the same shape the MID store's trailing-swap guard keeps under one key).
+    // It is served against this lineage without admitting the swapped message, so the
+    // main conversation's next turn continues the same lineage, unforked.
+    let side_request =
+        known.len() >= 2 && logical.len() == known.len() && matched + 1 == known.len();
+    if side_request {
+        let swapped = logical.split_off(matched);
+        return serve_last_view(
+            lane,
+            input,
+            held,
+            key,
+            &known,
+            matched,
+            &swapped,
+            false,
+            "side request",
+        );
+    }
     if matched < known.len() && !truncated {
+        diverged_under_view |= diverges_under_view(&held, &logical)?;
         if installed.is_some() {
             return Err(fence(
                 "installed hook view no longer matches source history",
@@ -452,13 +517,45 @@ async fn run(
         .as_str()
         .ok_or_else(|| fence("request model missing"))?
         .to_string();
-    let client = client_for(lane, &held, key, project, &model, &sources).await?;
+    let carried = carried.len();
+    let client = match client_for(lane, &held, key, project, &model, &sources).await {
+        Ok(client) => client,
+        Err(Stop(outcome, LastView::Admissible)) => {
+            return last_view_or_refuse(
+                lane,
+                input,
+                held,
+                key,
+                &sources,
+                carried,
+                diverged_under_view,
+                outcome,
+            );
+        }
+        Err(stop) => return Err(stop),
+    };
     let mut client = client.lock().await;
 
     run_hooks(lane, &held, &client, &sources).await?;
-    let notice = step(lane, input, &held, &mut client, key, &sources).await?;
+    let notice = match step(lane, input, &held, &mut client, key, &sources).await {
+        Ok(notice) => notice,
+        Err(Stop(outcome, LastView::Admissible)) => {
+            drop(client);
+            return last_view_or_refuse(
+                lane,
+                input,
+                held,
+                key,
+                &sources,
+                carried,
+                diverged_under_view,
+                outcome,
+            );
+        }
+        Err(stop) => return Err(stop),
+    };
     let lane_state = held.actor().lane().map_err(ledger_error)?;
-    let (bytes, served) = render_turn(lane, input, &held, &lane_state, &sources, carried.len())?;
+    let (bytes, served) = render_turn(lane, input, &held, &lane_state, &sources, carried, &[])?;
     let applied = lane_state
         .applied
         .clone()
@@ -508,6 +605,225 @@ async fn run(
             publication,
         ))),
     })
+}
+
+/// Whether the history the lineage's applied view covered differs from this request:
+/// the first source the request changes lies inside the view's range.
+fn diverges_under_view(held: &HeldActor, logical: &[Vec<u8>]) -> Result<bool, Stop> {
+    let actor = held.actor();
+    let sources = actor.sources().map_err(ledger_error)?;
+    let matched = sources
+        .iter()
+        .zip(logical)
+        .take_while(|(source, bytes)| &source.ingest == *bytes)
+        .count() as u64;
+    Ok(actor
+        .lane()
+        .map_err(ledger_error)?
+        .applied
+        .is_some_and(|view| matched < view.range_to))
+}
+
+/// Magic Context did not answer this step (an outage, a timeout, a late or stale
+/// answer). Its compaction contract keeps the last view: an append past the covered
+/// range is served as that view plus the new raw tail. A change inside the covered range
+/// needs Magic Context and is refused (retryably), keeping the original reason.
+#[allow(clippy::too_many_arguments)]
+fn last_view_or_refuse(
+    lane: &LaneInner,
+    input: &TransformInput,
+    held: HeldActor,
+    key: &str,
+    sources: &[SourceMessage],
+    carried: usize,
+    diverged_under_view: bool,
+    outcome: TransformOutcome,
+) -> Result<TransformResult, Stop> {
+    let reason = outcome
+        .reason()
+        .unwrap_or("magic context unavailable")
+        .to_string();
+    if diverged_under_view {
+        return Err(Stop(outcome, LastView::Never));
+    }
+    tracing::warn!(target: "transform", "serving the last view: {reason}");
+    serve_last_view(lane, input, held, key, sources, carried, &[], true, &reason)
+}
+
+/// Serve the lineage's applied view plus the carried sources after its range (and any
+/// `extra` raw messages that were never admitted), with no role call. With `freeze`,
+/// carried messages that never got a hook answer are frozen unavailable first, so a later
+/// turn replays exactly the raw bytes served now instead of tagging them afterwards.
+/// Before any view exists the request is served unchanged, but only with proof that it
+/// fits the window.
+#[allow(clippy::too_many_arguments)]
+fn serve_last_view(
+    lane: &LaneInner,
+    input: &TransformInput,
+    held: HeldActor,
+    key: &str,
+    sources: &[SourceMessage],
+    carried: usize,
+    extra: &[Vec<u8>],
+    freeze: bool,
+    why: &str,
+) -> Result<TransformResult, Stop> {
+    let state = held.actor().lane().map_err(ledger_error)?;
+    let Some(applied) = state.applied.clone() else {
+        if !fits_window(lane, input, key) {
+            return Err(unavailable(format!(
+                "{why}: no view yet, and no measured proof that the request fits the window"
+            )));
+        }
+        if freeze {
+            let identity = thalamus_core::mid::cc_step_state::ViewGeneration {
+                compaction_id: "identity".into(),
+                version: 0,
+            };
+            freeze_unavailable(lane, &held, &sources[..carried], sources, &identity, why)?;
+        }
+        let mut result = refusal(
+            TransformOutcome::Passthrough,
+            Some(key.to_string()),
+            Some(key.to_string()),
+        );
+        result.surface_state = TransformSurfaceState::Inactive;
+        return Ok(result);
+    };
+    if applied.range_to as usize > carried {
+        return Err(unavailable(format!(
+            "{why}: the last view covers messages this request does not carry"
+        )));
+    }
+    if freeze {
+        freeze_unavailable(
+            lane,
+            &held,
+            &sources[applied.range_to as usize..carried],
+            sources,
+            &applied.generation(),
+            why,
+        )?;
+    }
+    let (bytes, served) = render_turn(lane, input, &held, &state, sources, carried, extra)?;
+    // A side request is not a turn of the conversation, so it carries no notice and its
+    // dispatch acknowledges none.
+    let channel2_directive = state
+        .notice
+        .clone()
+        .filter(|_| extra.is_empty())
+        .map(|notice| thalamus_core::Channel2Directive {
+            text: notice.text,
+            directive_id: notice.directive_id,
+        });
+    let lineage = held.actor().lineage_id();
+    let publication = TurnPublication {
+        request_id: request_id(&format!("{lineage}-send")),
+        input_digest: sha256(&input.body),
+        view: applied.generation(),
+        published_view: compaction::notice::PublishedView {
+            view_id: applied.view_id.clone(),
+            version: applied.version,
+        },
+        source_mids: served,
+        provider_generation: lane.expected_bundle.provider_generation.clone(),
+        notice: channel2_directive
+            .as_ref()
+            .map(|directive| directive.directive_id.clone()),
+        held,
+    };
+    Ok(TransformResult {
+        outcome: TransformOutcome::Rewritten(bytes),
+        conversation_key: Some(key.to_string()),
+        resolved_conversation_key: Some(key.to_string()),
+        surface_state: if input.tool_present {
+            TransformSurfaceState::Active
+        } else {
+            TransformSurfaceState::Inactive
+        },
+        row_version: None,
+        send_permit: None,
+        lineage_request: None,
+        channel2_directive,
+        dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
+            publication,
+        ))),
+    })
+}
+
+/// Proof that an unchanged request fits: the conversation's last provider-measured
+/// usage, scaled to this request's size, plus a 10% margin, within the provider wall
+/// less this request's output reserve. With no measurement there is no proof. Magic
+/// Context's hosted fit check is not in the published Rust roles, so this is the
+/// gateway's own estimate.
+fn fits_window(lane: &LaneInner, input: &TransformInput, key: &str) -> bool {
+    let Some(max_tokens) = serde_json::from_slice::<Value>(&input.body)
+        .ok()
+        .and_then(|body| body["max_tokens"].as_u64())
+    else {
+        return false;
+    };
+    let budget = input.geometry.usable_hard.saturating_sub(max_tokens);
+    lane.usage_store
+        .estimate_tokens_for(key, input.body.len() as u64)
+        .is_some_and(|estimate| estimate.saturating_add(estimate / 10) <= budget)
+}
+
+/// Freeze every not-yet-answered message among `served` as unavailable, as the step
+/// lane does for a hook that cannot complete: the whole message, never part of it.
+fn freeze_unavailable(
+    lane: &LaneInner,
+    held: &HeldActor,
+    served: &[SourceMessage],
+    all: &[SourceMessage],
+    view: &thalamus_core::mid::cc_step_state::ViewGeneration,
+    reason: &str,
+) -> Result<(), Stop> {
+    let actor = held.actor();
+    let steps = actor.steps().map_err(ledger_error)?;
+    for source in served {
+        let existing = steps
+            .iter()
+            .find(|step| step.fence.source_mid == source.mid);
+        if existing.is_some_and(|step| step.answer.is_some()) {
+            continue;
+        }
+        let step_fence = match existing {
+            Some(step) => step.fence.clone(),
+            None => {
+                let message: Value = serde_json::from_slice(&source.ingest)
+                    .map_err(|error| fence(format!("source message: {error}")))?;
+                let parts: Vec<String> = render::subjects(&message, |id| tool_name_in(all, id))
+                    .into_iter()
+                    .map(|spec| spec.part)
+                    .collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                StepFence {
+                    request_id: format!("{}-hook-{}", actor.lineage_id(), source.ordinal),
+                    source_mid: source.mid.clone(),
+                    input_digest: sha256(&source.ingest),
+                    declaration_generation: lane.expected_bundle.provider_generation.clone(),
+                    view: view.clone(),
+                    parts,
+                }
+            }
+        };
+        actor.begin_step(step_fence.clone()).map_err(ledger_error)?;
+        actor
+            .freeze_step(
+                &step_fence,
+                FrozenAnswer {
+                    wire: Vec::new(),
+                    outcome: MessageOutcome::Unavailable {
+                        reason: reason.to_string(),
+                    },
+                },
+            )
+            .map_err(ledger_error)?;
+    }
+    Ok(())
 }
 
 fn admit(
@@ -574,7 +890,7 @@ async fn client_for(
             lane.budgets.attach,
         )
         .await
-        .map_err(|failure| Stop(failure_outcome("attach", failure)))?;
+        .map_err(|failure| role_stop("attach", failure))?;
     let plan = client.plan()?.clone();
     let mut request = compaction::setup::SetupRequest::new(
         key,
@@ -595,7 +911,7 @@ async fn client_for(
     let setup = client
         .setup(request, sources, lane.budgets.attach)
         .await
-        .map_err(|failure| Stop(failure_outcome("setup", failure)))?;
+        .map_err(|failure| role_stop("setup", failure))?;
     tracing::info!(
         target: "transform",
         lineage = %lineage,
@@ -765,7 +1081,7 @@ async fn run_hooks(
                         || declared.effective_on_unavailable()
                             == transform::subscription::OnUnavailable::Refuse
                     {
-                        return Err(Stop(failure_outcome("hook", failure)));
+                        return Err(Stop(failure_outcome("hook", failure), LastView::Never));
                     }
                     unavailable_reason = Some(format!("{failure:?}"));
                     break;
@@ -905,7 +1221,7 @@ async fn step(
                 if matches!(&failure, Failure::Refused { code, .. } if code == "late") {
                     lane.deadline_stats.record();
                 }
-                return Err(Stop(failure_outcome("compaction.step", failure)));
+                return Err(role_stop("compaction.step", failure));
             }
         };
         tracing::debug!(
@@ -1074,6 +1390,7 @@ fn render_turn(
     state: &LaneState,
     sources: &[SourceMessage],
     carried: usize,
+    extra: &[Vec<u8>],
 ) -> Result<(Vec<u8>, Vec<String>), Stop> {
     let applied = state
         .applied
@@ -1101,6 +1418,17 @@ fn render_turn(
         tail.push(
             IngestMessage::from_raw(&rendered)
                 .map_err(|error| fence(format!("rendered source: {error}")))?,
+        );
+    }
+    // Messages served but never admitted (a side request's swapped last message) go out
+    // as they arrived, without hook operations.
+    for raw in extra {
+        let raw = RawValue::from_string(
+            String::from_utf8(raw.clone()).map_err(|_| fence("message is not UTF-8"))?,
+        )
+        .map_err(|_| fence("message is not JSON"))?;
+        tail.push(
+            IngestMessage::from_raw(&raw).map_err(|error| fence(format!("message: {error}")))?,
         );
     }
     let (preserved, authored) = thalamus_core::preserved_markers_and_message_policy(&input.body)

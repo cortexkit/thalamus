@@ -63,6 +63,10 @@ enum StepScript {
     },
     RefuseProtected,
     ModuleError(&'static str),
+    /// A view whose version is not above the last applied one: not applied.
+    Stale,
+    /// Fold ordinal 0 into a synthetic head, covering `[0, 1)`.
+    Fold,
 }
 
 #[derive(Default)]
@@ -71,6 +75,9 @@ struct FakeMc {
     statuses: Mutex<Vec<Value>>,
     hooks: Mutex<Vec<Value>>,
     hook_counter: AtomicUsize,
+    setups: AtomicUsize,
+    /// Every role call fails as an outage (`store_unavailable`) while set.
+    down: std::sync::atomic::AtomicBool,
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
@@ -127,6 +134,39 @@ impl FakeMc {
                     detail: None,
                 }))
             }
+            StepScript::Stale | StepScript::Fold => {
+                let stale = matches!(script, StepScript::Stale);
+                let lineage = params["lineage_id"].clone();
+                let mid = self.mid(0);
+                let bytes = r#"[{"role":"user","content":"folded"}]"#;
+                let version = if stale { 1 } else { 2 };
+                let mut answer = vector("compaction")["replacement"].clone();
+                answer.as_object_mut().unwrap().remove("channel2_directive");
+                answer["request_id"] = request_id;
+                let compaction = &mut answer["compaction"];
+                compaction["compaction_id"] = "fold".into();
+                compaction["version"] = version.into();
+                compaction["range"] = json!({"from": 0, "to": 1});
+                compaction["replacement"] = json!([{"role": "user", "content": "folded"}]);
+                let raw = compaction["raw_view"].as_object_mut().unwrap();
+                raw.remove("cut_replacement_ref");
+                raw.remove("retained_tail");
+                raw.insert("view_id".into(), "fold-view".into());
+                raw.insert("version".into(), version.into());
+                raw.insert("byte_length".into(), bytes.len().into());
+                raw.insert("sha256".into(), sha256(bytes.as_bytes()).into());
+                raw.insert("lineage_id".into(), lineage);
+                raw.insert(
+                    "endpoint".into(),
+                    json!({"message_id": mid, "part_index": 0}),
+                );
+                raw.insert("payload".into(), json!({"kind": "inline", "bytes": bytes}));
+                answer["coverage"] = json!({
+                    "end_mid": mid, "ordinal": 0,
+                    "endpoint": {"message_id": mid, "part_index": 0},
+                });
+                answer
+            }
             StepScript::Cut { end } => {
                 let lineage = params["lineage_id"].clone();
                 let end_mid = self.mid(end);
@@ -177,6 +217,13 @@ impl StepTransport for FakeMc {
     ) -> Result<Vec<u8>, CallError> {
         let op: Value = serde_json::from_slice(&body).unwrap();
         let params = &op["params"];
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CallError::Module(subc_protocol::ErrorBody {
+                code: "store_unavailable".into(),
+                message: "Magic Context is restarting".into(),
+                detail: None,
+            }));
+        }
         let answer = match op["method"].as_str().unwrap() {
             "role.describe" => {
                 let mut describe = vector("transform")["describe_base"].clone();
@@ -198,6 +245,7 @@ impl StepTransport for FakeMc {
                 ],
             }),
             "compaction.setup" => {
+                self.setups.fetch_add(1, Ordering::SeqCst);
                 let mut initial = vector("compaction")["replacement"]["compaction"].clone();
                 initial["range"] = json!({"from": 0, "to": 0});
                 initial["raw_view"]["view_id"] = "initial-view".into();
@@ -276,6 +324,7 @@ async fn provider() -> Provider {
 
 struct Rig {
     mc: Arc<FakeMc>,
+    usage: UsageStore,
     provider: Provider,
     proxy: tokio::task::JoinHandle<()>,
     port: u16,
@@ -327,7 +376,7 @@ async fn rig() -> Rig {
         capture: CaptureSink::disabled(),
         failure: Arc::new(Mutex::new(FailureSink::open(dir.join("failure.json")))),
         pipeline: empty_pipeline_slot(),
-        usage_store: Some(usage),
+        usage_store: Some(usage.clone()),
         instance_map: None,
         context_limit_tokens: thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS,
         subagent_parse_miss: Default::default(),
@@ -351,6 +400,7 @@ async fn rig() -> Rig {
     });
     Rig {
         mc,
+        usage,
         provider,
         proxy,
         port,
@@ -556,6 +606,8 @@ async fn a_compaction_replacement_is_applied_through_the_hook() {
             {"role": "user", "text": "a", "tool_use_ids": [], "tool_result_ids": [], "handle": "h0"},
             {"role": "assistant", "text": "b", "tool_use_ids": [], "tool_result_ids": [], "handle": "h1"},
             {"role": "user", "text": "c", "tool_use_ids": [], "tool_result_ids": [], "handle": "h2"},
+            // The reply to "c": in Claude Code's transcript, but no request carried it yet.
+            {"role": "assistant", "text": "d", "tool_use_ids": [], "tool_result_ids": [], "handle": "h3"},
         ],
     });
     let response = rig
@@ -573,7 +625,7 @@ async fn a_compaction_replacement_is_applied_through_the_hook() {
         .unwrap_or_else(|error| panic!("{error}: {response}"));
     let replacement = &answer["replacement"];
     assert_eq!(replacement["index"], 2, "{answer}");
-    assert_eq!(replacement["kept_handles"], json!(["h2"]));
+    assert_eq!(replacement["kept_handles"], json!(["h2", "h3"]));
     assert_eq!(
         replacement["messages"],
         json!([{"role": "user", "text": "summary"}])
@@ -645,14 +697,16 @@ async fn an_unknown_mc_error_is_refused_with_zero_upstream_bytes() {
 }
 
 /// A request that is an exact prefix of admitted history (a re-sent, truncated array)
-/// is served from the same lineage, cut at its own length; an edited last message
-/// cannot overwrite admitted bytes and moves the conversation to a fresh lineage.
+/// is served from the same lineage, cut at its own length. An edited last message that
+/// the conversation then continues from cannot overwrite admitted bytes, so it moves the
+/// conversation to a fresh lineage. (An edit of the last message alone, at the same
+/// length, is a side request; see `a_side_request_is_served_without_forking_the_lineage`.)
 #[tokio::test]
-async fn a_truncated_request_keeps_its_lineage_and_an_edit_forks() {
+async fn a_truncated_request_keeps_its_lineage_and_a_continued_edit_forks() {
     let rig = rig().await;
     let full = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]"#;
     let truncated = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#;
-    let edited = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"x"}]"#;
+    let edited = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"x"},{"role":"assistant","content":"y"}]"#;
     assert!(rig.turn(full).await.starts_with("HTTP/1.1 200"));
     assert!(rig.turn(truncated).await.starts_with("HTTP/1.1 200"));
     assert!(rig.turn(edited).await.starts_with("HTTP/1.1 200"));
@@ -669,8 +723,145 @@ async fn a_truncated_request_keeps_its_lineage_and_an_edit_forks() {
         "an edited message must move to a fresh lineage, not overwrite admitted bytes"
     );
     assert!(
-        texts(&forwarded[2]).iter().any(|text| text.ends_with(" x")),
+        texts(&forwarded[2]).iter().any(|text| text.ends_with(" x"))
+            && texts(&forwarded[2]).iter().any(|text| text.ends_with(" y")),
         "{:?}",
         texts(&forwarded[2])
+    );
+}
+
+const HELLO: &str = r#"[{"role":"user","content":"hello"}]"#;
+const HELLO_NEXT: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]"#;
+
+/// Magic Context did not answer a step (an outage, or an answer the fence does not
+/// apply): an append past the last view's range is served as that view plus the new
+/// tail, instead of a 503.
+#[tokio::test]
+async fn an_unanswered_step_serves_the_last_view_for_an_append() {
+    for failure in [
+        StepScript::ModuleError("store_unavailable"),
+        StepScript::Stale,
+    ] {
+        let rig = rig().await;
+        assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+        rig.mc.push(failure);
+        let response = rig.turn(HELLO_NEXT).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            texts(&rig.forwarded()[1]),
+            vec!["head", "§1§ hello", "§2§ hi", "§3§ next"],
+            "the last view plus the new tail"
+        );
+        // The cursor did not move, so the next answered status still carries the tail.
+        assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+        let statuses = rig.mc.statuses.lock().unwrap().clone();
+        assert_eq!(statuses[2]["messages"].as_array().unwrap().len(), 2);
+    }
+}
+
+/// With Magic Context down, a change inside the range the last view covered cannot be
+/// served from any view: it is refused retryably and nothing reaches the provider.
+#[tokio::test]
+async fn a_change_inside_the_covered_range_refuses_while_mc_is_down() {
+    let rig = rig().await;
+    rig.mc.push(StepScript::Fold);
+    let history = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#;
+    assert!(rig.turn(history).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(texts(&rig.forwarded()[0]), vec!["folded", "§2§ b"]);
+    rig.mc.down.store(true, Ordering::SeqCst);
+    let edited = r#"[{"role":"user","content":"a, edited"},{"role":"assistant","content":"b"}]"#;
+    let response = rig.turn(edited).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(
+        rig.forwarded().len(),
+        1,
+        "a refused turn sends nothing upstream"
+    );
+}
+
+/// Before any view exists (Magic Context down at the lineage's first turn), the request
+/// is served unchanged only with measured proof that it fits the window.
+#[tokio::test]
+async fn before_any_view_an_unchanged_request_needs_proof_it_fits() {
+    let unproven = rig().await;
+    unproven.mc.down.store(true, Ordering::SeqCst);
+    let response = unproven.turn(HELLO).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(
+        unproven.forwarded().is_empty(),
+        "no proof, no bytes upstream"
+    );
+
+    let proven = rig().await;
+    proven.mc.down.store(true, Ordering::SeqCst);
+    proven.usage.record_with_forwarded_bytes(
+        "step-session",
+        thalamus_core::TransformUsage {
+            current_total_input_tokens: 2_000,
+            context_limit_tokens: 200_000,
+        },
+        1,
+        1,
+        true,
+        Some(8_000),
+    );
+    let response = proven.turn(HELLO).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        texts(&proven.forwarded()[0]),
+        vec!["hello"],
+        "served unchanged"
+    );
+
+    // Measured usage that does not leave room for the request is no proof either.
+    let full = rig().await;
+    full.mc.down.store(true, Ordering::SeqCst);
+    full.usage.record_with_forwarded_bytes(
+        "step-session",
+        thalamus_core::TransformUsage {
+            current_total_input_tokens: 199_500,
+            context_limit_tokens: 200_000,
+        },
+        1,
+        1,
+        true,
+        Some(body(HELLO).len() as u64),
+    );
+    assert!(full.turn(HELLO).await.starts_with("HTTP/1.1 503"));
+    assert!(full.forwarded().is_empty());
+}
+
+/// Claude Code's side request re-sends the prior array with its last message replaced.
+/// It is served against the existing lineage (no fork, no new setup, the swapped
+/// message never admitted or hooked), and the main conversation's next turn continues
+/// the same lineage.
+#[tokio::test]
+async fn a_side_request_is_served_without_forking_the_lineage() {
+    let rig = rig().await;
+    let main = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]"#;
+    let side = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"side question"}]"#;
+    let next = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"},{"role":"assistant","content":"d"}]"#;
+    assert!(rig.turn(main).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(side).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(next).await.starts_with("HTTP/1.1 200"));
+
+    let forwarded = rig.forwarded();
+    assert_eq!(
+        texts(&forwarded[1]),
+        vec!["head", "§1§ a", "§2§ b", "side question"],
+        "the side request is served against the main lineage, its swap untouched"
+    );
+    assert_eq!(
+        texts(&forwarded[2]),
+        vec!["head", "§1§ a", "§2§ b", "§3§ c", "§4§ d"]
+    );
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses.len(), 2, "a side request makes no compaction step");
+    assert_eq!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1, "no re-bootstrap");
+    assert_eq!(
+        rig.mc.hooks.lock().unwrap().len(),
+        4,
+        "the swap is never hooked"
     );
 }
