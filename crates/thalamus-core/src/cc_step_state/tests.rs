@@ -652,7 +652,7 @@ fn store_cost_per_edit_at_conversation_sizes() {
         let scope = scope();
         let message = |ordinal: usize| {
             let text = "x".repeat(SIZES[ordinal % SIZES.len()]);
-            let role = if ordinal % 2 == 0 {
+            let role = if ordinal.is_multiple_of(2) {
                 "user"
             } else {
                 "assistant"
