@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cortexkit_role_compaction_provider as compaction;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -126,12 +127,14 @@ impl StepTransport for NoChange {
                 ],
             }),
             "compaction.setup" => {
-                let mut initial = vector("compaction")["replacement"]["compaction"].clone();
-                initial["range"] = json!({"from": 0, "to": 0});
-                initial["raw_view"]["view_id"] = "initial-view".into();
-                initial["raw_view"]["lineage_id"] = params["lineage_id"].clone();
+                let initial = compaction::answer::CompactionMessage::new(
+                    "initial",
+                    1,
+                    compaction::answer::Range::new(0, 0),
+                    vec![],
+                );
                 json!({"answer": "ready", "request_id": params["request_id"],
-                       "initial": initial, "stability": [{"index": 0, "rank": 2}]})
+                       "initial": initial})
             }
             "transform.hook" => json!({"answer": "ops", "ops": []}),
             "compaction.step" => {

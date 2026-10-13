@@ -2,7 +2,7 @@
 //! (ID, version, length, digest), so a page from another view cannot be joined
 //! merely because its bytes happen to produce the expected final digest.
 
-use super::{Failure, StepClient, VerifiedView};
+use super::{identity_view_id, Failure, StepClient, VerifiedView};
 use cortexkit_role_compaction_provider as compaction;
 use cortexkit_role_compaction_provider::{
     answer::{CompactionMessage, Coverage},
@@ -16,15 +16,42 @@ impl StepClient {
         &self,
         compaction: &CompactionMessage,
         coverage: Option<&Coverage>,
+        request_id: &str,
         lineage: &str,
         sources: &[SourceMessage],
         deadline: Instant,
     ) -> Result<VerifiedView, Failure> {
         let bundle = &self.plan()?.bundle;
-        let frozen = compaction
-            .raw_view
-            .as_ref()
-            .ok_or_else(|| Failure::local("raw_view"))?;
+        let Some(frozen) = compaction.raw_view.as_ref() else {
+            if !compaction.range.is_empty() || coverage.is_some() {
+                return Err(Failure::local("raw_view"));
+            }
+            if !compaction.replacement.is_empty() {
+                tracing::warn!(
+                    target: "transform",
+                    request_id,
+                    "refused unfrozen_insertion: non-empty replacement without raw_view"
+                );
+                return Err(Failure::local("unfrozen_insertion"));
+            }
+            // An empty insertion changes no source bytes. Freeze only local head
+            // metadata, not a role FrozenView: an identity has no native endpoint.
+            // Normalize its served range to zero so all source messages remain tail.
+            let bytes = "[]".to_string();
+            return Ok(VerifiedView {
+                view: ViewRef {
+                    view_id: identity_view_id(&compaction.compaction_id, compaction.version),
+                    version: compaction.version,
+                    byte_length: bytes.len() as u64,
+                    sha256: compaction::view::sha256(bytes.as_bytes()),
+                },
+                range: compaction::answer::Range::new(0, 0),
+                bytes,
+            });
+        };
+        if compaction.range.is_empty() {
+            return Err(Failure::local("raw_view"));
+        }
         frozen
             .validate()
             .map_err(|_| Failure::local("invalid_view"))?;
@@ -88,7 +115,8 @@ impl StepClient {
             }
         }
         Ok(VerifiedView {
-            frozen: frozen.as_ref().clone(),
+            view: frozen.view.clone(),
+            range: compaction.range,
             bytes,
         })
     }

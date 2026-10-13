@@ -871,19 +871,11 @@ impl MockTransform {
             "compaction.setup" => serde_json::json!({
                 "answer": "ready",
                 "request_id": params["request_id"],
-                "initial": {
-                    "compaction_id": "setup",
-                    "version": 1,
-                    "range": {"from": 0, "to": 0},
-                    "replacement": [],
-                    "raw_view": raw_view(
-                        &params["lineage_id"],
-                        "initial-view",
-                        1,
-                        serde_json::json!({"message_id": "setup", "part_index": 0}),
-                        "[]",
-                    ),
-                },
+                "initial": cortexkit_role_compaction_provider::answer::CompactionMessage::new(
+                    "setup", 1,
+                    cortexkit_role_compaction_provider::answer::Range::new(0, 0),
+                    vec![],
+                ),
             }),
             "transform.hook" => serde_json::json!({"answer": "pass"}),
             "compaction.step" => {

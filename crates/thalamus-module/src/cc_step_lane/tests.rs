@@ -2,8 +2,9 @@
 //!
 //! The fake answers the role operations with shapes taken from the published 0.2.0
 //! Claude Code vectors (`step_contract/vectors/`): the bundle, the describe/declare
-//! bases, the setup view and the compaction answer, with only request ids, lineage
-//! ids, endpoints and digests rebuilt for the live conversation. A real proxy listener
+//! bases and the compaction answer, with request ids, lineage ids, endpoints and digests
+//! rebuilt for the live conversation. Setup returns an empty identity using the role's
+//! CompactionMessage type. A real proxy listener
 //! forwards to a recording mock provider, so every assertion is about what reached
 //! the provider (or that nothing did).
 
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use cortexkit_role_compaction_provider as compaction;
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, Request, Response};
 use hyper_util::rt::TokioIo;
@@ -67,10 +69,13 @@ enum StepScript {
     Stale,
     /// Fold ordinal 0 into a synthetic head, covering `[0, 1)`.
     Fold,
+    Identity,
+    UnfrozenInsertion,
 }
 
 #[derive(Default)]
 struct FakeMc {
+    selected_bundle: Option<Value>,
     script: Mutex<VecDeque<StepScript>>,
     statuses: Mutex<Vec<Value>>,
     hooks: Mutex<Vec<Value>>,
@@ -78,12 +83,16 @@ struct FakeMc {
     setups: AtomicUsize,
     /// Every role call fails as an outage (`store_unavailable`) while set.
     down: std::sync::atomic::AtomicBool,
+    empty_hooks: std::sync::atomic::AtomicBool,
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
 }
 
 impl FakeMc {
+    fn bundle(&self) -> Value {
+        self.selected_bundle.clone().unwrap_or_else(bundle)
+    }
     fn push(&self, script: StepScript) {
         self.script.lock().unwrap().push_back(script);
     }
@@ -115,6 +124,20 @@ impl FakeMc {
             .unwrap_or(StepScript::Noop);
         Ok(match script {
             StepScript::Noop => json!({"answer": "noop", "request_id": request_id}),
+            StepScript::Identity | StepScript::UnfrozenInsertion => {
+                let replacement = if matches!(script, StepScript::UnfrozenInsertion) {
+                    vec![json!({"role": "user", "content": "unfrozen"})]
+                } else {
+                    vec![]
+                };
+                let compaction = compaction::answer::CompactionMessage::new(
+                    "identity-step",
+                    2,
+                    compaction::answer::Range::new(0, 0),
+                    replacement,
+                );
+                json!({"answer": "compaction_message", "request_id": request_id, "compaction": compaction})
+            }
             StepScript::Notice => {
                 let mut answer = vector("compaction")["noop"].clone();
                 answer["request_id"] = request_id;
@@ -139,7 +162,11 @@ impl FakeMc {
                 let lineage = params["lineage_id"].clone();
                 let mid = self.mid(0);
                 let bytes = r#"[{"role":"user","content":"folded"}]"#;
-                let version = if stale { 1 } else { 2 };
+                let version = if stale {
+                    1
+                } else {
+                    params["last_applied"]["version"].as_u64().unwrap() + 1
+                };
                 let mut answer = vector("compaction")["replacement"].clone();
                 answer.as_object_mut().unwrap().remove("channel2_directive");
                 answer["request_id"] = request_id;
@@ -232,11 +259,11 @@ impl StepTransport for FakeMc {
                     "ops": ["role.describe", "compaction.setup", "compaction.step"],
                     "stability": "alpha",
                 }));
-                describe["claude_code"] = bundle();
+                describe["claude_code"] = self.bundle();
                 describe
             }
             "transform.declare" => json!({
-                "claude_code": bundle(),
+                "claude_code": self.bundle(),
                 "subscriptions": [
                     {"hook": "pre_user", "ops": ["prepend", "append", "replace"],
                      "budget_ms": 1500, "on_unavailable": "pass"},
@@ -246,19 +273,25 @@ impl StepTransport for FakeMc {
             }),
             "compaction.setup" => {
                 self.setups.fetch_add(1, Ordering::SeqCst);
-                let mut initial = vector("compaction")["replacement"]["compaction"].clone();
-                initial["range"] = json!({"from": 0, "to": 0});
-                initial["raw_view"]["view_id"] = "initial-view".into();
-                initial["raw_view"]["lineage_id"] = params["lineage_id"].clone();
+                let initial = compaction::answer::CompactionMessage::new(
+                    "initial",
+                    1,
+                    compaction::answer::Range::new(0, 0),
+                    vec![],
+                );
                 json!({
                     "answer": "ready", "request_id": params["request_id"],
-                    "initial": initial, "stability": [{"index": 0, "rank": 2}],
+                    "initial": initial,
                 })
             }
             "transform.hook" => {
                 self.hooks.lock().unwrap().push(params.clone());
                 let tag = self.hook_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                json!({"answer": "ops", "ops": [{"op": "prepend", "block": 0, "text": format!("§{tag}§ ")}]})
+                if self.empty_hooks.load(Ordering::SeqCst) {
+                    json!({"answer": "ops", "ops": []})
+                } else {
+                    json!({"answer": "ops", "ops": [{"op": "prepend", "block": 0, "text": format!("§{tag}§ ")}]})
+                }
             }
             "compaction.step" => self.step_answer(params)?,
             other => panic!("unexpected role call {other}"),
@@ -339,6 +372,10 @@ impl Drop for Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with_bundle(bundle()).await
+}
+
+async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     let dir = thalamus_core::test_scratch_dir("step-lane");
     std::fs::create_dir_all(&dir).unwrap();
     let descriptor = cortexkit_store_types::StorageDescriptor {
@@ -351,7 +388,10 @@ async fn rig() -> Rig {
     };
     let mids = Arc::new(MidStore::open(&descriptor).unwrap());
     let commands = Arc::new(DeferredCommandStore::from_shared(mids.shared_store()).unwrap());
-    let mc = Arc::new(FakeMc::default());
+    let mc = Arc::new(FakeMc {
+        selected_bundle: Some(selected_bundle.clone()),
+        ..FakeMc::default()
+    });
     let usage = UsageStore::new();
     let lane = StepLane::new(StepLaneConfig {
         transport: Arc::clone(&mc) as Arc<dyn StepTransport>,
@@ -363,7 +403,7 @@ async fn rig() -> Rig {
             wake: Arc::new(Wake),
             response_observations: ResponseObservationStore::new(),
         },
-        expected_bundle: serde_json::from_value(bundle()).unwrap(),
+        expected_bundle: serde_json::from_value(selected_bundle).unwrap(),
         budgets: Budgets::default(),
     })
     .unwrap();
@@ -479,8 +519,110 @@ fn texts(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A turn is ingested, hooked, stepped and rendered: the provider receives Magic
-/// Context's head plus the turn's message carrying its hook operation, and the status
+#[tokio::test]
+async fn identity_serves_source_bytes_and_tracks_version_through_replay_and_fold() {
+    let rig = rig().await;
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    rig.mc.push(StepScript::Identity);
+    let first = r#"[{ "role" : "user", "content" : "raw\u0041", "provider_extra": 1e+2 },{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]"#;
+    let response = rig.turn(first).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    #[derive(serde::Deserialize)]
+    struct Messages {
+        messages: Vec<Box<serde_json::value::RawValue>>,
+    }
+    let expected: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(first).unwrap();
+    let forwarded: Messages = serde_json::from_str(&rig.forwarded_raw()[0]).unwrap();
+    assert_eq!(forwarded.messages.len(), expected.len());
+    for (actual, expected) in forwarded.messages.iter().zip(&expected) {
+        assert_eq!(
+            actual.get().as_bytes(),
+            expected.get().as_bytes(),
+            "identity changed source bytes"
+        );
+    }
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(rig.forwarded_raw()[0], rig.forwarded_raw()[1]);
+    let append = r#"[{ "role" : "user", "content" : "raw\u0041", "provider_extra": 1e+2 },{"role":"assistant","content":"reply"},{"role":"user","content":"next"},{"role":"assistant","content":"more"}]"#;
+    assert!(rig.turn(append).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        rig.mc.statuses.lock().unwrap().last().unwrap()["last_applied"]["version"],
+        2
+    );
+    assert_eq!(
+        rig.mids
+            .current_conversation_key("step-session", None)
+            .unwrap(),
+        key
+    );
+    rig.mc.down.store(true, Ordering::SeqCst);
+    let response = rig.turn(first).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        rig.forwarded_raw()[0],
+        rig.forwarded_raw()[3],
+        "identity must remain pinned for a source prefix during an outage"
+    );
+    rig.mc.down.store(false, Ordering::SeqCst);
+    rig.mc.push(StepScript::Fold);
+    let extended = r#"[{ "role" : "user", "content" : "raw\u0041", "provider_extra": 1e+2 },{"role":"assistant","content":"reply"},{"role":"user","content":"next"},{"role":"assistant","content":"more"},{"role":"user","content":"fold now"}]"#;
+    let response = rig.turn(extended).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        texts(rig.forwarded().last().unwrap()),
+        vec!["folded", "reply", "next", "more", "fold now"]
+    );
+}
+
+#[tokio::test]
+async fn unfrozen_insertion_never_reaches_the_provider() {
+    let rig = rig().await;
+    rig.mc.push(StepScript::UnfrozenInsertion);
+    let response = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.contains("raw_only_fence"), "{response}");
+    assert!(
+        rig.forwarded().is_empty(),
+        "unfrozen insertion was served upstream"
+    );
+}
+
+#[tokio::test]
+async fn identity_sends_no_receipts_when_bundle_does_not_support_them() {
+    let mut selected = bundle();
+    selected["bootstrap_complete"] = false.into();
+    selected["notice_dispatch_ack"] = false.into();
+    let rig = rig_with_bundle(selected).await;
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    rig.mc.push(StepScript::Identity);
+    let first = r#"[{"role":"user","content":"first"}]"#;
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    let append = r#"[{"role":"user","content":"first"},{"role":"assistant","content":"second"}]"#;
+    assert!(rig.turn(append).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(rig.forwarded().len(), 2);
+    let statuses = rig.mc.statuses.lock().unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[1]["last_applied"]["version"], 2);
+    for status in statuses.iter() {
+        for field in [
+            "bootstrap_complete",
+            "channel2_receipt",
+            "channel2_delivered_id",
+        ] {
+            assert!(
+                status.get(field).is_none(),
+                "unsupported {field} sent: {status}"
+            );
+        }
+    }
+}
+
+/// A turn is ingested, hooked, stepped and rendered: an identity setup adds no head,
+/// the provider receives the message carrying its hook operation, and the status
 /// carries the raw message, the reserve-adjusted geometry and the continuation hint.
 #[tokio::test]
 async fn a_turn_is_ingested_hooked_and_transformed() {
@@ -490,7 +632,7 @@ async fn a_turn_is_ingested_hooked_and_transformed() {
 
     let forwarded = rig.forwarded();
     assert_eq!(forwarded.len(), 1);
-    assert_eq!(texts(&forwarded[0]), vec!["head", "§1§ hello"]);
+    assert_eq!(texts(&forwarded[0]), vec!["§1§ hello"]);
     assert_eq!(forwarded[0]["max_tokens"], MAX_TOKENS);
 
     let statuses = rig.mc.statuses.lock().unwrap().clone();
@@ -579,7 +721,7 @@ async fn a_frozen_answer_is_replayed_byte_identically() {
     );
     assert_eq!(
         texts(&rig.forwarded()[2]),
-        vec!["head", "§1§ hello", "§2§ hi", "§3§ next"]
+        vec!["§1§ hello", "§2§ hi", "§3§ next"]
     );
     assert_eq!(
         rig.mc.hooks.lock().unwrap().len(),
@@ -616,7 +758,10 @@ async fn channel2_is_acknowledged_only_after_a_2xx() {
     );
     assert_eq!(statuses[2]["channel2_delivered_id"], "notice-1");
     let receipt = &statuses[2]["channel2_receipt"];
-    assert_eq!(receipt["applied_view"]["view_id"], "initial-view");
+    assert_eq!(
+        receipt["applied_view"]["view_id"],
+        crate::step_contract::identity_view_id("initial", 1)
+    );
     assert_eq!(
         receipt["final_wire_sha256"],
         sha256(rig.provider.bodies.lock().unwrap()[1].as_slice()),
@@ -751,7 +896,7 @@ async fn a_truncated_request_keeps_its_lineage_and_a_continued_edit_forks() {
     assert!(rig.turn(edited).await.starts_with("HTTP/1.1 200"));
 
     let forwarded = rig.forwarded();
-    assert_eq!(texts(&forwarded[1]), vec!["head", "§1§ a", "§2§ b"]);
+    assert_eq!(texts(&forwarded[1]), vec!["§1§ a", "§2§ b"]);
     let statuses = rig.mc.statuses.lock().unwrap().clone();
     assert_eq!(
         statuses[0]["lineage_id"], statuses[1]["lineage_id"],
@@ -788,7 +933,7 @@ async fn an_unanswered_step_serves_the_last_view_for_an_append() {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert_eq!(
             texts(&rig.forwarded()[1]),
-            vec!["head", "§1§ hello", "§2§ hi", "§3§ next"],
+            vec!["§1§ hello", "§2§ hi", "§3§ next"],
             "the last view plus the new tail"
         );
         // The cursor did not move, so the next answered status still carries the tail.
@@ -813,8 +958,8 @@ async fn transient_and_provider_busy_serve_the_last_view_for_an_append() {
         assert_eq!(forwarded.len(), 2, "one dispatch per turn, no raw retry");
         assert_eq!(
             texts(&forwarded[1]),
-            vec!["head", "§1§ hello", "§2§ hi", "§3§ next"],
-            "{code}: retain the managed head and append the compatible tail"
+            vec!["§1§ hello", "§2§ hi", "§3§ next"],
+            "{code}: retain the managed identity view and append the compatible tail"
         );
         assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
         let statuses = rig.mc.statuses.lock().unwrap().clone();
@@ -911,12 +1056,12 @@ async fn a_side_request_is_served_without_forking_the_lineage() {
     let forwarded = rig.forwarded();
     assert_eq!(
         texts(&forwarded[1]),
-        vec!["head", "§1§ a", "§2§ b", "side question"],
+        vec!["§1§ a", "§2§ b", "side question"],
         "the side request is served against the main lineage, its swap untouched"
     );
     assert_eq!(
         texts(&forwarded[2]),
-        vec!["head", "§1§ a", "§2§ b", "§3§ c", "§4§ d"]
+        vec!["§1§ a", "§2§ b", "§3§ c", "§4§ d"]
     );
     let statuses = rig.mc.statuses.lock().unwrap().clone();
     assert_eq!(statuses.len(), 2, "a side request makes no compaction step");

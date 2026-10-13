@@ -2,7 +2,7 @@
 
 use super::*;
 use compaction::{
-    answer::StepAnswer,
+    answer::{CompactionMessage, Range, StepAnswer},
     fence::FenceState,
     setup::SetupRequest,
     status::StepStatus,
@@ -135,10 +135,8 @@ impl StepTransport for FakeMc {
     }
 }
 fn setup_answer() -> Value {
-    let mut comp = vector("compaction")["replacement"]["compaction"].clone();
-    comp["range"] = serde_json::json!({"from":0,"to":0});
-    comp["raw_view"]["view_id"] = "initial-view".into();
-    serde_json::json!({"answer":"ready","request_id":"setup","initial":comp,"stability":[{"index":0,"rank":2}]})
+    let initial = CompactionMessage::new("initial", 0, Range::new(0, 0), vec![]);
+    serde_json::json!({"answer":"ready","request_id":"setup","initial":initial})
 }
 async fn ready(fake: Arc<FakeMc>) -> StepClient {
     ready_with_bundle(fake, bundle()).await
@@ -383,6 +381,158 @@ fn replacement_status() -> StepStatus {
     s.messages[0].mid = "m0".into();
     s
 }
+fn identity_answer(request_id: &str, range: Range, replacement: Vec<Value>) -> StepAnswer {
+    StepAnswer::CompactionMessage {
+        request_id: request_id.into(),
+        compaction: CompactionMessage::new("identity", 1, range, replacement),
+        coverage: None,
+        channel2_directive: None,
+        bootstrap_complete: None,
+    }
+}
+
+#[tokio::test]
+async fn empty_identity_is_verified_and_a_later_frozen_fold_verifies() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let setup = client.setup.as_ref().unwrap();
+    assert_eq!(setup.view.view.version, 0);
+    assert_eq!(setup.view.bytes, "[]");
+    setup
+        .view
+        .view
+        .check_bytes(setup.view.bytes.as_bytes())
+        .unwrap();
+    let mut s = replacement_status();
+    let lane = ClaudeCodeLane::admit(PRINCIPAL, "consumer", Some(bundle())).unwrap();
+    for ordinal in [0, 1] {
+        let answer = identity_answer(&s.request_id, Range::new(ordinal, ordinal), vec![]);
+        answer
+            .validate_claude_code(&lane, PRINCIPAL, "consumer")
+            .unwrap();
+        fake.push("compaction.step", serde_json::to_value(answer).unwrap());
+        let result = client
+            .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let view = result
+            .view
+            .expect("identity must be tracked as a served view");
+        assert_eq!(view.view.version, 1);
+        assert_eq!(view.range, Range::new(0, 0));
+        assert_eq!(view.bytes, "[]");
+        view.view.check_bytes(view.bytes.as_bytes()).unwrap();
+    }
+    s.last_applied = Some(compaction::status::AppliedRef {
+        compaction_id: "identity".into(),
+        version: 1,
+    });
+    let mut fold: StepAnswer =
+        serde_json::from_value(vector("compaction")["replacement"].clone()).unwrap();
+    let StepAnswer::CompactionMessage { compaction, .. } = &mut fold else {
+        panic!("fold fixture")
+    };
+    compaction.version = 2;
+    compaction.raw_view.as_mut().unwrap().view.version = 2;
+    fold.validate_claude_code(&lane, PRINCIPAL, "consumer")
+        .unwrap();
+    fake.push("compaction.step", serde_json::to_value(fold).unwrap());
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    let view = result.view.unwrap();
+    assert_eq!(view.view.version, 2);
+    assert_eq!(view.range, Range::new(0, 1));
+    assert_eq!(view.bytes, "[{\"role\":\"user\",\"content\":\"head\"}]");
+}
+
+#[tokio::test]
+async fn nonempty_unfrozen_insertion_is_refused() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = replacement_status();
+    let answer = identity_answer(
+        &s.request_id,
+        Range::new(0, 0),
+        vec![serde_json::json!({"role":"user","content":"unfrozen"})],
+    );
+    let lane = ClaudeCodeLane::admit(PRINCIPAL, "consumer", Some(bundle())).unwrap();
+    answer
+        .validate_claude_code(&lane, PRINCIPAL, "consumer")
+        .unwrap();
+    fake.push("compaction.step", serde_json::to_value(answer).unwrap());
+    assert!(
+        matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await,
+        Err(Failure::Refused { code, .. }) if code == "unfrozen_insertion")
+    );
+    let initial = CompactionMessage::new(
+        "setup-insertion",
+        1,
+        Range::new(0, 0),
+        vec![serde_json::json!({"role":"user","content":"unfrozen"})],
+    );
+    assert!(
+        matches!(client.verify_view(&initial, None, "setup", "l1", &sources(&s), Instant::now() + Duration::from_secs(2)).await,
+        Err(Failure::Refused { code, .. }) if code == "unfrozen_insertion")
+    );
+}
+
+#[tokio::test]
+async fn empty_raw_view_and_covered_answers_without_raw_view_are_refused() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = replacement_status();
+    for case in 0..5 {
+        let mut answer: StepAnswer =
+            serde_json::from_value(vector("compaction")["replacement"].clone()).unwrap();
+        let StepAnswer::CompactionMessage {
+            compaction,
+            coverage,
+            ..
+        } = &mut answer
+        else {
+            panic!("fold fixture")
+        };
+        match case {
+            0 => {
+                compaction.range = Range::new(0, 0);
+                *coverage = None;
+            }
+            1 => {
+                compaction.range = Range::new(0, 0);
+            }
+            2 => {
+                compaction.raw_view = None;
+            }
+            3 => {
+                compaction.raw_view = None;
+                compaction.range = Range::new(0, 0);
+                compaction.replacement.clear();
+            }
+            _ => {
+                compaction.raw_view = None;
+                coverage.as_mut().unwrap().endpoint = None;
+                compaction.range = Range::new(0, 0);
+                compaction.replacement.clear();
+            }
+        }
+        fake.push("compaction.step", serde_json::to_value(answer).unwrap());
+        assert!(
+            matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await,
+            Err(Failure::Refused { code, .. }) if code == "raw_view"),
+            "case {case}"
+        );
+    }
+    let mut initial: CompactionMessage =
+        serde_json::from_value(vector("compaction")["replacement"]["compaction"].clone()).unwrap();
+    initial.range = Range::new(0, 0);
+    assert!(
+        matches!(client.verify_view(&initial, None, "setup", "l1", &sources(&s), Instant::now() + Duration::from_secs(2)).await,
+        Err(Failure::Refused { code, .. }) if code == "raw_view")
+    );
+}
+
 #[tokio::test]
 async fn inline_replacement_is_exact_and_noop_does_not_create_a_view() {
     let fake = Arc::new(FakeMc::new());
@@ -551,12 +701,18 @@ fn channel2_4xx_and_missing_headers_leave_notice_pending() {
     assert!(ack(400).is_none());
     assert!(ack(0).is_none());
 }
+fn bootstrap_answer() -> Value {
+    let mut answer = vector("bootstrap")["answer"].clone();
+    answer["bootstrap_complete"]["initial_view"]["view_id"] = identity_view_id("initial", 0).into();
+    answer["bootstrap_complete"]["initial_view"]["version"] = 0.into();
+    answer
+}
 #[tokio::test]
 async fn bootstrap_receipt_matches_framed_original_digest_and_replay() {
     let fake = Arc::new(FakeMc::new());
     let mut client = ready(fake.clone()).await;
     let s = status();
-    fake.push("compaction.step", vector("bootstrap")["answer"].clone());
+    fake.push("compaction.step", bootstrap_answer());
     client
         .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
         .await
@@ -568,7 +724,7 @@ async fn bootstrap_receipt_matches_framed_original_digest_and_replay() {
     );
     let mut retry = s;
     retry.request_id = "retry".into();
-    let mut answer = vector("bootstrap")["answer"].clone();
+    let mut answer = bootstrap_answer();
     answer["request_id"] = "retry".into();
     fake.push("compaction.step", answer);
     client
@@ -588,7 +744,7 @@ async fn bootstrap_conflicting_digest_bundle_or_incomplete_source_is_refused() {
     let mut client = ready(fake.clone()).await;
     for field in ["source_sha256", "frozen_bundle", "source_frontier"] {
         let s = status();
-        let mut answer = vector("bootstrap")["answer"].clone();
+        let mut answer = bootstrap_answer();
         match field {
             "source_sha256" => answer["bootstrap_complete"][field] = "0".repeat(64).into(),
             "frozen_bundle" => {
@@ -605,7 +761,7 @@ async fn bootstrap_conflicting_digest_bundle_or_incomplete_source_is_refused() {
     }
     let mut s = status();
     s.more = true;
-    fake.push("compaction.step", vector("bootstrap")["answer"].clone());
+    fake.push("compaction.step", bootstrap_answer());
     assert!(client
         .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
         .await

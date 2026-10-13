@@ -488,3 +488,38 @@ build_timeout_s = 600
 
 [control.select]
 filter = "step_contract::tests"
+
+# An empty range removes no source messages, so it has no coverage endpoint.
+# With no replacement messages it leaves the transcript unchanged (an identity).
+# Most peer fixtures return this identity from setup; requiring raw_view breaks
+# their setup too. Select the named regression instead of the whole shared suite.
+
+[[control]]
+id = "cc-step-empty-identity-does-not-require-raw-view"
+guards = "An empty identity answer serves source bytes unchanged and remains a versioned, replayable view."
+file = "crates/thalamus-module/src/step_contract/views.rs"
+old = 'if !compaction.range.is_empty() || coverage.is_some() {'
+new = 'if compaction.raw_view.is_none() || !compaction.range.is_empty() || coverage.is_some() { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::identity_serves_source_bytes_and_tracks_version_through_replay_and_fold"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-nonempty-unfrozen-insertion-refused"
+guards = "A non-empty insertion without a frozen raw view is refused as unfrozen_insertion."
+file = "crates/thalamus-module/src/step_contract/views.rs"
+old = 'if !compaction.replacement.is_empty() {'
+new = 'if false /* NON-VACUITY BREAK */ && !compaction.replacement.is_empty() {'
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["step_contract::tests::nonempty_unfrozen_insertion_is_refused"]
+timeout_s = 300
+build_timeout_s = 1800

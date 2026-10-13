@@ -979,12 +979,12 @@ async fn client_for(
     };
     let initial_view = AppliedView {
         compaction_id: initial.compaction_id.clone(),
-        version: setup.view.frozen.view.version,
-        view_id: setup.view.frozen.view.view_id.clone(),
-        byte_length: setup.view.frozen.view.byte_length,
-        sha256: setup.view.frozen.view.sha256.clone(),
-        range_from: initial.range.from,
-        range_to: initial.range.to,
+        version: setup.view.view.version,
+        view_id: setup.view.view.view_id.clone(),
+        byte_length: setup.view.view.byte_length,
+        sha256: setup.view.view.sha256.clone(),
+        range_from: setup.view.range.from,
+        range_to: setup.view.range.to,
         bytes: setup.view.bytes.clone(),
     };
     // Record setup's initial view before any provider send: the first render serves it,
@@ -1304,12 +1304,12 @@ async fn step(
                     .ok_or_else(|| fence("compaction message without a verified view"))?;
                 let candidate = AppliedView {
                     compaction_id: compaction.compaction_id.clone(),
-                    version: view.frozen.view.version,
-                    view_id: view.frozen.view.view_id.clone(),
-                    byte_length: view.frozen.view.byte_length,
-                    sha256: view.frozen.view.sha256.clone(),
-                    range_from: compaction.range.from,
-                    range_to: compaction.range.to,
+                    version: view.view.version,
+                    view_id: view.view.view_id.clone(),
+                    byte_length: view.view.byte_length,
+                    sha256: view.view.sha256.clone(),
+                    range_from: view.range.from,
+                    range_to: view.range.to,
                     bytes: view.bytes.clone(),
                 };
                 (channel2_directive.clone(), Some(candidate))

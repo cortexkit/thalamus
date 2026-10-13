@@ -77,8 +77,15 @@ pub struct HookResult {
 }
 
 pub struct VerifiedView {
-    pub frozen: compaction::view::FrozenView,
+    pub view: compaction::view::ViewRef,
+    pub range: compaction::answer::Range,
     pub bytes: String,
+}
+
+/// Identities have no provider view ID. Magic Context recomputes this deterministic
+/// ID from its answer for receipt matching, separately from its frozen view IDs.
+pub(crate) fn identity_view_id(compaction_id: &str, version: u64) -> String {
+    format!("identity:{compaction_id}:{version}")
 }
 
 pub struct StepResult {
@@ -324,6 +331,7 @@ impl StepClient {
             .verify_view(
                 initial,
                 None,
+                &request.request_id,
                 request
                     .lineage_id
                     .as_deref()
@@ -575,6 +583,7 @@ impl StepClient {
                         self.verify_view(
                             compaction,
                             coverage.as_ref(),
+                            &status.request_id,
                             &status.lineage_id,
                             sources,
                             deadline,
@@ -659,7 +668,6 @@ impl StepClient {
             .as_ref()
             .ok_or_else(|| Failure::local("bootstrap_complete"))?
             .view
-            .frozen
             .view;
         let messages = sources
             .iter()
