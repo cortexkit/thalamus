@@ -127,6 +127,51 @@ def first_difference(left, right):
     return next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), min(len(left), len(right)))
 
 
+def cache_ordered_body(root):
+    # Anthropic caches tools before system before messages, irrespective of the
+    # envelope's key order. Keep each value's exact wire spelling for comparisons.
+    return b'\n'.join(root.children[key].raw() for key in ('tools', 'system', 'messages')
+                      if key in root.children)
+
+
+def signed_fidelity(source, forwarded):
+    counts = {}
+    for kind, blocks in forwarded.items():
+        remaining = iter(source[kind])
+        matches = sum(any(original == block for original in remaining) for block in blocks)
+        counts[kind] = {'forwarded': len(blocks), 'matches': matches,
+                        'mismatches': len(blocks) - matches}
+    return counts
+
+
+def field_fingerprints(raw):
+    root = parse_spans(raw)
+    return {name: {'bytes': len(span.raw()), 'sha256': digest(span.raw())}
+            for name, span in (root.children or {}).items()}
+
+
+def receipt_counts(value):
+    counts = {'bootstrap': 0, 'channel2': 0}
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in ('bootstrap', 'bootstrap_complete') and isinstance(child, dict):
+                counts['bootstrap'] += 1
+            if key in ('channel2_receipt', 'channel2_delivered_id') and child is not None:
+                counts['channel2'] += 1
+            # Tool input schemas and frozen bundles can name receipts without
+            # carrying one. Restrict this check to protocol values, not promises.
+            if key not in ('input', 'input_schema', 'frozen_bundle', 'claude_code'):
+                nested = receipt_counts(child)
+                for kind in counts:
+                    counts[kind] += nested[kind]
+    elif isinstance(value, list):
+        for child in value:
+            nested = receipt_counts(child)
+            for kind in counts:
+                counts[kind] += nested[kind]
+    return counts
+
+
 def marker_count(value):
     if isinstance(value, dict):
         return int('cache_control' in value) + sum(marker_count(v) for k, v in value.items()
@@ -259,6 +304,18 @@ def snapshot(data_home):
         conn.close()
 
 
+def source_identities(data_home, lineage):
+    if lineage is None:
+        return {}
+    conn = sqlite3.connect('file:%s?mode=ro' % (data_home / 'cortexkit/thalamus/store.db'), uri=True)
+    try:
+        rows = conn.execute('SELECT mid,ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal',
+                            (lineage,)).fetchall()
+        return {digest(bytes(ingest)): digest(mid.encode()) for mid, ingest in rows}
+    finally:
+        conn.close()
+
+
 def store_sizes(data_home):
     result = {}
     for module in ('thalamus', 'magic-context'):
@@ -329,12 +386,20 @@ def attachment_refusal(live, label):
     return reason if reason.startswith(('attach:', 'setup:')) else None
 
 
+def normal_stop_refusal(live, label, status, replay_feature):
+    if replay_feature or 200 <= status < 300:
+        return None
+    field = 'last_raw_only_fence_reason' if label == 'raw_only_fence' else 'last_unavailable_reason'
+    return live.get('transform', {}).get(field) or label
+
+
 def refusal_fingerprint(reason):
     # Only local field-name refusals are safe text. Provider messages may contain
     # source content or identifiers, so export a fingerprint for those instead.
-    local = re.fullmatch(r'(attach|setup): ([a-z_]+): \2', reason)
-    return {'reason': reason if local else 'provider_diagnostic_redacted',
-            'reason_bytes': len(reason.encode()), 'reason_sha256': digest(reason.encode())}
+    local = re.fullmatch(r'[a-z_]+: ([a-z_]+): \1', reason)
+    fixed = reason == 'compaction.step: invalid_params: context_window must be known and positive'
+    return {'reason': reason if local or fixed else 'provider_diagnostic_redacted',
+             'reason_bytes': len(reason.encode()), 'reason_sha256': digest(reason.encode())}
 
 
 def replay(args):
@@ -411,7 +476,7 @@ def replay(args):
                                                  str(private / 'project')], timeout=90)
         describe = json.loads(describe_raw)
         advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
-        summary = {'format': 2, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
+        summary = {'format': 3, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
                    'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
                    'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
                                          'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
@@ -419,6 +484,8 @@ def replay(args):
                    'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
                    'replay_feature': args.replay_feature}
         stopped_at_attach = False
+        stopped_at_refusal = False
+        rewritten_before = status['transform'].get('rewritten', 0)
         initial_sizes = store_sizes(private / 'data')
         all_latencies = []
         validated_paths = []
@@ -429,13 +496,20 @@ def replay(args):
                       'signed_mismatches': [], 'input_signed_blocks': {'thinking': 0, 'redacted_thinking': 0},
                       'reduce_schemas': {}, 'markers_max': 0, 'prefix_pairs': 0,
                       'prefix_missing': 0, 'prefix_changes': [], 'lineage_changes': [],
-                      'agent_requests': 0, 'agent_lineages': {}, 'side_candidates': [],
-                      'turns': [], 'hook_cuts': []}
+                       'agent_requests': 0, 'agent_lineages': {}, 'side_candidates': [],
+                       'turns': [], 'hook_cuts': [], 'managed_rewrites': 0, 'pass_through': 0,
+                       'cache_prefix_samples': [], 'cache_prefix_shrinks': [],
+                       'forwarded_receipts': {'bootstrap': 0, 'channel2': 0},
+                       'source_mid_comparisons': 0, 'source_mid_mismatches': [],
+                       'signed_fidelity': {k: {'forwarded': 0, 'matches': 0, 'mismatches': 0}
+                                           for k in ('thinking', 'redacted_thinking')}}
             corpus_hash = hashlib.sha256()
             previous_prefix = previous_view = previous_main = previous_lineage = None
             before_sizes = store_sizes(private / 'data')
             latencies = []
             last_by_agent = {}
+            previous_cache = {}
+            previous_sources = {}
             known_messages = None
             for turn, (body_path, meta_path) in enumerate(requests, 1):
                 raw = body_path.read_bytes()
@@ -467,6 +541,11 @@ def replay(args):
                 added = gateway_ms - baseline_ms
                 latencies.append(added)
                 all_latencies.append(added)
+                live = json.loads(subprocess.check_output(
+                    [str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
+                rewritten_now = live['transform'].get('rewritten', 0)
+                managed = rewritten_now > rewritten_before
+                rewritten_before = rewritten_now
                 state = snapshot(private / 'data')
                 candidates = [(lid, value) for lid, value in state.items()
                               if conversation_matches(value['scope']['conversation_key'], sid, agent)]
@@ -497,10 +576,10 @@ def replay(args):
                 lineage_hash = digest(lineage.encode())[:16] if lineage else None
                 view_key = (view or {}).get('view_id'), (view or {}).get('version')
                 turn_report = {'turn': turn, 'input_bytes': len(raw), 'input_sha256': digest(raw),
-                               'status': status_code, 'added_header_ms': round(added, 3),
+                                'status': status_code, 'added_header_ms': round(added, 3),
                                'baseline_header_ms': round(baseline_ms, 3),
                                'lineage_sha256': lineage_hash, 'view_version': view_key[1],
-                               'view_sha256': (view or {}).get('sha256')}
+                                'view_sha256': (view or {}).get('sha256'), 'managed_rewrite': managed}
                 label = None
                 if not 200 <= status_code < 300:
                     label = 'managed_summary_requires_compaction_hook' if b'managed_summary_requires_compaction_hook' in response else (
@@ -514,6 +593,7 @@ def replay(args):
                     (private / ('refusal-%s-%04d.json' % (report['session_sha256'][:16], turn))).write_bytes(response)
                 else:
                     report['served'] += 1
+                    report['managed_rewrites' if managed else 'pass_through'] += 1
                 records = server.records[count:]
                 assert len(records) <= 1, 'gateway retried or sent duplicate upstream bodies'
                 if records:
@@ -523,9 +603,17 @@ def replay(args):
                     turn_report['forwarded_sha256'] = digest(forwarded)
                     validated_paths.append(forwarded_path)
                     rendered = parse_spans(forwarded)
+                    turn_report['forwarded_receipts'] = receipt_counts(rendered.value)
+                    for kind, amount in turn_report['forwarded_receipts'].items():
+                        report['forwarded_receipts'][kind] += amount
                     wire_signed = signed_blocks(rendered)
+                    fidelity = signed_fidelity(source_signed, wire_signed)
+                    turn_report['signed_fidelity'] = fidelity
+                    for kind, counts in fidelity.items():
+                        for name, count in counts.items():
+                            report['signed_fidelity'][kind][name] += count
                     for kind, source_blocks in source_signed.items():
-                        report['signed_blocks'][kind] += len(source_blocks)
+                        report['signed_blocks'][kind] += len(wire_signed[kind])
                         # MC compaction can replace earlier messages, removing signed
                         # blocks there. Surviving blocks must remain byte-identical and
                         # in source order; unchanged views also forbid unexplained loss.
@@ -541,6 +629,22 @@ def replay(args):
                     count_markers = marker_count(rendered.value)
                     report['markers_max'] = max(report['markers_max'], count_markers)
                     turn_report['markers'] = count_markers
+                    if managed:
+                        ordered = cache_ordered_body(rendered)
+                        previous = previous_cache.get(agent)
+                        if previous:
+                            previous_turn, previous_body, previous_shared = previous
+                            shared = first_difference(previous_body, ordered)
+                            sample = {'turn': turn, 'previous_turn': previous_turn,
+                                      'shared_bytes': shared, 'previous_bytes': len(previous_body),
+                                      'current_bytes': len(ordered), 'shared_sha256': digest(ordered[:shared]),
+                                      'shrinks': previous_shared is not None and shared < previous_shared}
+                            report['cache_prefix_samples'].append(sample)
+                            if sample['shrinks']:
+                                report['cache_prefix_shrinks'].append({**sample, 'reason': 'unexplained'})
+                        else:
+                            shared = None
+                        previous_cache[agent] = (turn, ordered, shared)
                     if not agent:
                         prefix = m0_prefix(rendered) if view else None
                         if prefix is None:
@@ -570,19 +674,29 @@ def replay(args):
                             report['side_candidates'].append({'turn': turn, 'lineage_sha256': lineage_hash})
                     if known_messages is None or len(messages) > len(known_messages):
                         known_messages = messages
+                if managed:
+                    sources = source_identities(private / 'data', lineage)
+                    old_sources = previous_sources.get(agent, {})
+                    for source_hash in sources.keys() & old_sources.keys():
+                        report['source_mid_comparisons'] += 1
+                        if sources[source_hash] != old_sources[source_hash]:
+                            report['source_mid_mismatches'].append({'turn': turn, 'source_sha256': source_hash,
+                                                                    'mid_sha256': sources[source_hash]})
+                    previous_sources[agent] = sources
                 report['turns'].append(turn_report)
                 last_by_agent[agent] = (raw, headers)
-                if not args.replay_feature and not 200 <= status_code < 300:
-                    live = json.loads(subprocess.check_output(
-                        [str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
-                    reason = attachment_refusal(live, label)
-                    if reason:
-                        summary['attach_refusal'] = {'session_sha256': report['session_sha256'],
-                                                     'turn': turn, 'status': status_code,
-                                                     **refusal_fingerprint(reason)}
-                        stopped_at_attach = True
-                        break
-            for agent, (raw, headers) in ([] if stopped_at_attach else last_by_agent.items()):
+                reason = normal_stop_refusal(live, label, status_code, args.replay_feature)
+                if reason:
+                    fingerprint = refusal_fingerprint(reason)
+                    report['refusals'][-1].update(fingerprint)
+                    summary['stop_refusal'] = {'session_sha256': report['session_sha256'],
+                                               'turn': turn, 'status': status_code, **fingerprint}
+                    stopped_at_attach = attachment_refusal(live, label) is not None
+                    if stopped_at_attach:
+                        summary['attach_refusal'] = summary['stop_refusal']
+                    stopped_at_refusal = True
+                    break
+            for agent, (raw, headers) in ([] if stopped_at_refusal else last_by_agent.items()):
                 cut = {'protocol_version': 2, 'session_id': sid, 'agent_id': agent,
                        'trigger': 'manual', 'messages': cut_transcript(raw)}
                 status_code, response, elapsed = http_post(bound, '/thalamus/v1/compaction-cut',
@@ -601,7 +715,7 @@ def replay(args):
             report['agent_lineages'] = {k: sorted(set(v), key=str) for k, v in report['agent_lineages'].items()}
             summary['sessions'].append(report)
             print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
-            if stopped_at_attach:
+            if stopped_at_refusal:
                 break
         validation = subprocess.run([str(args.control), 'validate'],
                                     input=''.join(str(p) + '\n' for p in validated_paths).encode(),
@@ -612,8 +726,18 @@ def replay(args):
         summary['overall'] = {'requests': sum(len(s['turns']) for s in summary['sessions']),
                               'planned_requests': sum(len(requests) for _, requests in corpus),
                               'planned_session_sha256': [digest(sid.encode()) for sid, _ in corpus],
-                              'stopped_at_attach': stopped_at_attach,
-                              'served': sum(s['served'] for s in summary['sessions']),
+                               'stopped_at_attach': stopped_at_attach,
+                               'stopped_at_refusal': stopped_at_refusal,
+                               'served': sum(s['served'] for s in summary['sessions']),
+                               'managed_rewrites': sum(s['managed_rewrites'] for s in summary['sessions']),
+                               'pass_through': sum(s['pass_through'] for s in summary['sessions']),
+                               'cache_prefix_pairs': sum(len(s['cache_prefix_samples']) for s in summary['sessions']),
+                               'cache_prefix_shrinks': sum(len(s['cache_prefix_shrinks']) for s in summary['sessions']),
+                               'forwarded_receipts': {k: sum(s['forwarded_receipts'][k] for s in summary['sessions'])
+                                                      for k in ('bootstrap', 'channel2')},
+                               'signed_fidelity': {k: {name: sum(s['signed_fidelity'][k][name] for s in summary['sessions'])
+                                                       for name in ('forwarded', 'matches', 'mismatches')}
+                                                   for k in ('thinking', 'redacted_thinking')},
                               'latency_p50_ms': percentile(all_latencies, .5),
                               'latency_p99_ms': percentile(all_latencies, .99),
                               'store_growth_bytes': {k: v - initial_sizes[k] for k, v in store_sizes(private / 'data').items()}}
@@ -632,10 +756,15 @@ def replay(args):
         summary['guidance_probe'] = json.loads(subprocess.check_output(
             [str(args.control), 'guidance', str(connection), str(private / 'state'), selected[0]], timeout=90))
         decisions = collections.Counter()
+        summary['decision_rows'] = []
         for path in (private / 'state/decisions').glob('*.jsonl'):
             for line in path.read_text().splitlines():
                 row = json.loads(line)
-                reason = row.get('reason', '')
+                reason = row.get('reason') or ''
+                summary['decision_rows'].append({'fields': field_fingerprints(line.encode()),
+                                                 'outcome': row.get('outcome', 'unknown'),
+                                                 'exchange_id': row.get('exchange_id'),
+                                                 **refusal_fingerprint(reason)})
                 if reason == 'setup: raw_view: raw_view':
                     decisions['raw_only_fence: setup: raw_view: raw_view'] += 1
                 elif reason == 'attach: claude_code: claude_code':

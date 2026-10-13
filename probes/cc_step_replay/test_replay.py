@@ -2,7 +2,7 @@
 import unittest
 import tempfile
 from pathlib import Path
-from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint
+from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal
 
 
 class WireMeasurements(unittest.TestCase):
@@ -23,6 +23,39 @@ class WireMeasurements(unittest.TestCase):
     def test_first_difference_uses_wire_byte_coordinates(self):
         self.assertEqual(first_difference('éa'.encode(), 'éb'.encode()), 2)
         self.assertEqual(first_difference(b'abc', b'abcd'), 3)
+
+    def test_cache_order_is_tools_system_messages_not_envelope_order(self):
+        raw = b'{"messages": [1], "system": ["\\u00e9"], "tools": [ {"name":"t"} ], "model":"ignored"}'
+        self.assertEqual(cache_ordered_body(parse_spans(raw)), b'[ {"name":"t"} ]\n["\\u00e9"]\n[1]')
+
+    def test_signed_fidelity_counts_forwarded_blocks_not_compacted_input(self):
+        source = {'thinking': [b'a', b'b', b'c'], 'redacted_thinking': [b'd']}
+        forwarded = {'thinking': [b'b', b'c'], 'redacted_thinking': [b'd']}
+        counts = signed_fidelity(source, forwarded)
+        self.assertEqual(counts['thinking'], {'forwarded': 2, 'matches': 2, 'mismatches': 0})
+        self.assertEqual(counts['redacted_thinking'], {'forwarded': 1, 'matches': 1, 'mismatches': 0})
+
+    def test_signed_fidelity_flags_changed_spelling_and_reordering(self):
+        counts = signed_fidelity({'thinking': [b'a', b'b'], 'redacted_thinking': []},
+                                 {'thinking': [b'b', b'a'], 'redacted_thinking': [b'new']})
+        self.assertEqual(counts['thinking']['mismatches'], 1)
+        self.assertEqual(counts['redacted_thinking']['mismatches'], 1)
+
+    def test_decision_fields_export_only_sizes_and_hashes(self):
+        fields = field_fingerprints(b'{"outcome":"raw_only_fence","session_id":"private","fill_limit":null}')
+        self.assertEqual(fields['session_id']['bytes'], len(b'"private"'))
+        self.assertEqual(len(fields['session_id']['sha256']), 64)
+        self.assertNotIn('private', str(fields))
+        self.assertEqual(set(fields), {'outcome', 'session_id', 'fill_limit'})
+
+    def test_receipts_are_detected_without_counting_capability_promises(self):
+        self.assertEqual(receipt_counts({'claude_code': {'bootstrap_complete': False},
+                                        'frozen_bundle': {'bootstrap_complete': True}}),
+                         {'bootstrap': 0, 'channel2': 0})
+        self.assertEqual(receipt_counts({'params': {'bootstrap': {'source_sha256': 'x'},
+                                                  'channel2_receipt': {'request_id': 'y'},
+                                                  'channel2_delivered_id': 'z'}}),
+                         {'bootstrap': 1, 'channel2': 2})
 
     def test_markers_inside_tool_input_are_not_provider_directives(self):
         self.assertEqual(marker_count({'input': {'cache_control': {}}, 'cache_control': {}}), 1)
@@ -66,12 +99,24 @@ class WireMeasurements(unittest.TestCase):
                                            'raw_only_fence'), 'attach: claude_code: claude_code')
         self.assertIsNone(attachment_refusal({'transform': {'last_raw_only_fence_reason': 'view: invalid'}}, 'raw_only_fence'))
 
+    def test_normal_replay_stops_on_step_refusal_not_only_attachment(self):
+        reason = 'compaction.step: invalid_params: context_window must be known and positive'
+        live = {'transform': {'last_raw_only_fence_reason': reason, 'last_unavailable_reason': 'stale'}}
+        self.assertEqual(normal_stop_refusal(live, 'raw_only_fence', 503, False), reason)
+        self.assertIsNone(normal_stop_refusal(live, None, 200, False))
+        self.assertIsNone(normal_stop_refusal(live, 'raw_only_fence', 503, True))
+
     def test_provider_refusal_text_is_fingerprinted_not_exported(self):
         local = 'setup: raw_view: raw_view'
         self.assertEqual(refusal_fingerprint(local)['reason'], local)
         private = 'setup: provider_error: private source content'
         self.assertEqual(refusal_fingerprint(private)['reason'], 'provider_diagnostic_redacted')
         self.assertNotIn(private, str(refusal_fingerprint(private)))
+
+    def test_known_context_window_diagnostic_is_an_exact_label_not_a_pattern(self):
+        reason = 'compaction.step: invalid_params: context_window must be known and positive'
+        self.assertEqual(refusal_fingerprint(reason)['reason'], reason)
+        self.assertEqual(refusal_fingerprint(reason + ': private')['reason'], 'provider_diagnostic_redacted')
 
 
 if __name__ == '__main__':
