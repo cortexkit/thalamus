@@ -21,13 +21,28 @@ fn files_below(path: &Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)?;
+    Ok(())
+}
+
 #[test]
 fn version_is_side_effect_free_and_reports_the_build_commit_state() {
     let scratch = thalamus_core::test_scratch_dir("version");
     let home = scratch.join("home");
     let data = scratch.join("data");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&data).unwrap();
+    create_private_dir_all(&home).unwrap();
+    create_private_dir_all(&data).unwrap();
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
     let output = Command::new(binary)
         .arg("--version")

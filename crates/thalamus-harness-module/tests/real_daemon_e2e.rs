@@ -18,6 +18,19 @@ mod pinned_daemon;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+/// Child daemons create runtime directories after launch, so give only their process tree
+/// a conventional umask rather than inheriting the shared runner's group-writable mask.
+fn set_test_child_umask(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+}
+
 struct Daemon {
     child: std::process::Child,
     group: u32,
@@ -125,7 +138,7 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
     let runtime = rig.join("runtime");
     let data = rig.join("data");
     for dir in [&config, &runtime, &data] {
-        std::fs::create_dir_all(dir).unwrap();
+        scratch::create_private_dir_all(dir).unwrap();
     }
     std::fs::write(
         config.join("subc.jsonc"),
@@ -136,16 +149,19 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
         .unwrap(),
     )
     .unwrap();
-    let child = Command::new(daemon_binary)
+    let mut command = Command::new(daemon_binary);
+    command
         .process_group(0)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_DATA_HOME", &data)
         .env("SUBC_PORT", "0")
         .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::inherit());
+    // The daemon and the module it supervises create directories after startup, so their
+    // inherited umask must not make those paths group-writable on shared CI runners.
+    set_test_child_umask(&mut command);
+    let child = command.spawn().unwrap();
     let group = child.id();
     let mut daemon = Daemon { child, group };
     let connection_file = runtime.join("subc-connection.json");
@@ -264,7 +280,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     let runtime = rig.join("runtime");
     let data = rig.join("data");
     for path in [&config, &runtime, &data] {
-        std::fs::create_dir_all(path).unwrap();
+        scratch::create_private_dir_all(path).unwrap();
     }
     let executable = rig.join("opencode");
     std::fs::write(
@@ -289,14 +305,15 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     let scope_evidence = rig.join("scopes.json");
     let bind_evidence = rig.join("binds.jsonl");
     for name in ["home", "cache", "state"] {
-        std::fs::create_dir_all(rig.join(name)).unwrap();
+        scratch::create_private_dir_all(&rig.join(name)).unwrap();
     }
     std::fs::write(config.join("subc.jsonc"), json!({"version":1,"scope_authority_owners":["prefrontal-core"],"storage":{"backend":"sqlite","data_home":data},"modules":{
         "prefrontal-core":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":scope_evidence}},
         "aft":{"program":aft_program,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":bind_evidence}},
         MODULE_ID:{"program":binary,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config}}
     }}).to_string()).unwrap();
-    let child = Command::new(daemon_binary)
+    let mut command = Command::new(daemon_binary);
+    command
         .process_group(0)
         .env("HOME", rig.join("home"))
         .current_dir(&rig)
@@ -307,9 +324,10 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
         .env("XDG_DATA_HOME", &data)
         .env("SUBC_PORT", "0")
         .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::inherit());
+    // The daemon and its supervised fixture processes inherit this safe, test-only umask.
+    set_test_child_umask(&mut command);
+    let child = command.spawn().unwrap();
     let group = child.id();
     let _daemon = Daemon { child, group };
     let connection_path = runtime.join("subc-connection.json");

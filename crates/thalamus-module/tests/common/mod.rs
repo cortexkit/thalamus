@@ -63,6 +63,38 @@ pub fn unique_temp_dir(label: &str) -> PathBuf {
     thalamus_core::test_scratch_dir(&format!("{label}-{n}"))
 }
 
+/// Create test-owned directories with owner-only access, independent of the runner's umask.
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)?;
+    Ok(())
+}
+
+/// Give a spawned daemon a safe inherited umask for directories it creates after startup.
+/// Pre-creating every path is not sufficient because the daemon and its supervised module
+/// create runtime and state directories as part of their normal startup.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn set_test_child_umask(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+}
+
 /// Connect to a daemon from its connection file and complete the client HMAC
 /// handshake.
 pub async fn connect_consumer(connection_file_path: &Path) -> TcpStream {

@@ -81,3 +81,49 @@ fn version_and_migration_chains_are_offline() {
         serde_json::json!({"harness_ledger":4})
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn scratch_helper_creates_private_directories_under_group_writable_umask() {
+    const CHILD_MARKER: &str = "THALAMUS_SCRATCH_UMASK_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let previous = unsafe { libc::umask(0) };
+        unsafe { libc::umask(previous) };
+        assert_eq!(previous & 0o777, 0o002, "child must run under umask 002");
+
+        let path = scratch::scratch("forced-group-writable-umask");
+        for dir in [std::env::temp_dir().join("thalamus-tests"), path] {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "expected private 0700 scratch directory: {dir:?}"
+            );
+        }
+        return;
+    }
+
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "scratch_helper_creates_private_directories_under_group_writable_umask",
+            "--nocapture",
+        ])
+        .env(CHILD_MARKER, "1");
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "child check failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

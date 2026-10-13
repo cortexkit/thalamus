@@ -2324,3 +2324,17 @@ target = "--lib"
 platforms = ["linux", "macos"]
 expect_red = ["host::tests::identity_checked_signals_refuse_reused_pid"]
 expect_message = "assertion failed: matches!"
+
+
+[[control]]
+id = "harness-scratch-mode-is-private-under-umask-002"
+guards = "The harness scratch helper keeps its shared root and per-test directory owner-only under a group-writable process umask"
+file = "crates/thalamus-harness-module/tests/support/scratch.rs"
+old = "std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;"
+new = "std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?; // NON-VACUITY BREAK: expose scratch directories to group writers"
+test_file = "crates/thalamus-harness-module/tests/cli.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test cli"
+expect_red = ["scratch_helper_creates_private_directories_under_group_writable_umask"]
+expect_message = "expected private 0700 scratch directory"

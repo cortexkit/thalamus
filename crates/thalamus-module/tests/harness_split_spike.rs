@@ -26,7 +26,7 @@ use tokio::{
 
 fn rig(label: &str) -> PathBuf {
     let path = common::unique_temp_dir(label);
-    std::fs::create_dir_all(&path).unwrap();
+    common::create_private_dir_all(&path).unwrap();
     path
 }
 
@@ -470,8 +470,8 @@ impl Drop for DaemonRig {
 
 async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> DaemonRig {
     let path = rig("harness-split-daemon");
-    std::fs::create_dir_all(path.join("config/cortexkit")).unwrap();
-    std::fs::create_dir_all(path.join("runtime")).unwrap();
+    common::create_private_dir_all(&path.join("config/cortexkit")).unwrap();
+    common::create_private_dir_all(&path.join("runtime")).unwrap();
     let daemon_bin = ckdev_binary(pinned_daemon::build_ck_subc());
     let synthetic = program.is_some();
     let staged_gateway = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
@@ -493,7 +493,8 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
         serde_json::to_vec_pretty(&config).unwrap(),
     )
     .unwrap();
-    let child = tokio::process::Command::new(daemon_bin)
+    let mut command = tokio::process::Command::new(daemon_bin);
+    command
         .process_group(0)
         .env("XDG_CONFIG_HOME", path.join("config"))
         .env("XDG_RUNTIME_DIR", path.join("runtime"))
@@ -501,9 +502,9 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
         .env("SUBC_PORT", "0")
         .stdout(std::fs::File::create(path.join("daemon.stdout")).unwrap())
         .stderr(std::fs::File::create(path.join("daemon.stderr")).unwrap())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    common::set_test_child_umask(command.as_std_mut());
+    let child = command.spawn().unwrap();
     let group = child.id().unwrap();
     let connection = path.join("runtime/subc-connection.json");
     let deadline = Instant::now() + common::DAEMON_START_TIMEOUT;

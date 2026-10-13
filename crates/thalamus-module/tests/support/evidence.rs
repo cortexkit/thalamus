@@ -28,7 +28,7 @@ pub fn new_run(label: &str) -> PathBuf {
 /// such an orphan without killing itself.
 pub fn new_run_owned_by(label: &str, owner: u32) -> PathBuf {
     let parent = runs_root();
-    std::fs::create_dir_all(&parent).unwrap();
+    crate::common::create_private_dir_all(&parent).unwrap();
     let root = parent.join(format!(
         "{label}-{owner}-{}-{}",
         SystemTime::now()
@@ -37,6 +37,6 @@ pub fn new_run_owned_by(label: &str, owner: u32) -> PathBuf {
             .as_nanos(),
         RUN.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir(&root).expect("test evidence directory must be new");
+    crate::common::create_private_dir_all(&root).expect("test evidence directory must be new");
     root
 }

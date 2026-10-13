@@ -527,7 +527,7 @@ async fn host_ignoring_project_root_returns_the_pinned_named_refusal() {
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(root.0.join("options.json"), r#"{"omit_root":true}"#).unwrap();
     let plugin = root.0.join("plugin");
-    std::fs::create_dir(&plugin).unwrap();
+    scratch::create_private_dir_all(&plugin).unwrap();
     std::fs::write(
         plugin.join("server.mjs"),
         "export default {id:'thalamus',setup(){}}",

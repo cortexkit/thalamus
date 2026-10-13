@@ -195,8 +195,18 @@ pub fn atomic_try_update(
 /// make the scratch self-cleaning, which would need each caller to hold a guard.
 pub fn test_scratch_dir(label: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join("thalamus-tests");
-    // Ignored: a caller that needs the directory creates it, and one that writes a
-    // file under it fails on the write with a better message than this could give.
+    // Scratch can contain credentials and process state, so it must not inherit a
+    // group-writable mode from a runner's umask. Callers still create their own leaf.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(&root);
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
     let _ = std::fs::create_dir_all(&root);
     // A counter as well as the clock, because the clock alone was not enough here.
     //

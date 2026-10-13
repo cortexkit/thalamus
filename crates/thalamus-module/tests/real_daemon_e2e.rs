@@ -237,9 +237,9 @@ async fn start_real_daemon_running(
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
     let data_home = rig.join("data");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::create_dir_all(&runtime_dir).unwrap();
-    std::fs::create_dir_all(&data_home).unwrap();
+    common::create_private_dir_all(&config_dir).unwrap();
+    common::create_private_dir_all(&runtime_dir).unwrap();
+    common::create_private_dir_all(&data_home).unwrap();
 
     // A top-level storage section makes the daemon resolve a MANAGED sqlite
     // descriptor to <data_home>/cortexkit/<module_id>/store.db and deliver it in
@@ -282,14 +282,17 @@ async fn start_real_daemon_running(
     // to set up that log file) still surfaces in the test output directly.
     let daemon_log = rig.join("daemon.log");
     let log = std::fs::File::create(&daemon_log).unwrap();
-    let child = Command::new(&ck_subc)
+    let mut child = Command::new(&ck_subc);
+    child
         .process_group(0)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_DATA_HOME", &data_home)
         .env("SUBC_PORT", "0")
         .stdout(log)
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    common::set_test_child_umask(child.as_std_mut());
+    let child = child
         .kill_on_drop(true)
         .spawn()
         .expect("spawn real ckdev-subc daemon");
@@ -411,7 +414,7 @@ async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
         "gateway must declare descriptor provenance: {provenance}"
     );
     let project_root = unique_temp_dir("descriptor-nonce-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let channel = route_open(&mut consumer, &project_root, "descriptor-nonce", 2).await;
     let _status = proxy_status(&mut consumer, channel, 3).await;
 }
@@ -429,7 +432,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
 
     // 2. route.open + proxy.status routes end-to-end, revealing the bound listener.
     let project_root = unique_temp_dir("thalamus-e2e-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-e2e", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     // This key-authenticated client presents no consumer identity to the daemon.
@@ -595,7 +598,7 @@ async fn real_daemon_unknown_method_returns_error_frame() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-e2e-err");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-err", 1).await;
 
     let frame = common::raw_route_frame(
@@ -1235,7 +1238,7 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("thalamus-epoch-recheck");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route = route_open(&mut consumer, &project_root, "sess-epoch-recheck", 1).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut corr = 2;
@@ -1311,7 +1314,7 @@ async fn guidance_recheck_recovers_from_store_opening_and_transforms_later_turn(
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("thalamus-guidance-recheck");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route = route_open(&mut consumer, &project_root, "sess-guidance-recheck", 1).await;
     wait_installed(&mut consumer, route).await;
     let startup = proxy_status(&mut consumer, route, 100).await;
@@ -1388,7 +1391,7 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
 
     // Discover the proxy's bound listener + confirm the pipeline installed.
     let project_root = unique_temp_dir("thalamus-p2-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-p2", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
@@ -1557,7 +1560,7 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("thalamus-reduce-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-reduce", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
@@ -1630,7 +1633,7 @@ async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-wrapup-e2e");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route = route_open(&mut consumer, &project_root, "management", 1).await;
     let enqueued = common::raw_route_request(
         &mut consumer,
@@ -1742,7 +1745,7 @@ async fn usage_signal_across_turns(gzip: bool) {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-usage-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-usage", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
@@ -1893,7 +1896,7 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-resolve-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-resolve", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;

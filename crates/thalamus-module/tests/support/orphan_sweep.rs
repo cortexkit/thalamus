@@ -972,7 +972,7 @@ mod pruning_tests {
         fn new() -> Self {
             let base = thalamus_core::test_scratch_dir("real-daemon-prune");
             let root = base.join("runs");
-            fs::create_dir_all(&root).expect("create temporary runs root");
+            crate::common::create_private_dir_all(&root).expect("create temporary runs root");
             Self { base, root }
         }
     }
@@ -985,7 +985,7 @@ mod pruning_tests {
 
     fn run(root: &Path, owner: u32, nanos: u128, counter: u64) -> PathBuf {
         let path = root.join(format!("test-kind-{owner}-{nanos}-{counter}"));
-        fs::create_dir(&path).expect("create run directory");
+        crate::common::create_private_dir_all(&path).expect("create run directory");
         path
     }
 
@@ -1117,7 +1117,7 @@ mod pruning_tests {
     fn prune_keeps_names_that_do_not_match_the_harness_pattern() {
         let temp = TempRuns::new();
         let run = temp.root.join("notes-from-a-run");
-        fs::create_dir(&run).expect("create non-run directory");
+        crate::common::create_private_dir_all(&run).expect("create non-run directory");
         set_modified(&run, old_time());
 
         prune_without_processes(&temp.root);
@@ -1135,7 +1135,7 @@ mod pruning_tests {
 
         let temp = TempRuns::new();
         let target = temp.base.join("outside");
-        fs::create_dir(&target).expect("create outside target");
+        crate::common::create_private_dir_all(&target).expect("create outside target");
         let evidence = target.join("daemon.log");
         fs::write(&evidence, "keep me").expect("create outside evidence");
         let link = temp.root.join("test-kind-4294967295-1790000000000000000-0");
