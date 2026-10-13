@@ -189,6 +189,7 @@ fn fake_config(root: &Path) -> Config {
     Config {
         opencode2: None,
         pi: None,
+        claude_code: None,
         executable,
         plugin,
         providers: json!({}),
@@ -256,12 +257,18 @@ fn open_vectors_decode_to_the_agreed_fields_and_reencode_exactly() {
     assert_eq!(pi.check(), Ok(PathBuf::from("/work/project")));
     assert_eq!(reencode_open(&pi), OPEN_PI);
 
+    let claude_bytes = br#"{"method":"harness.open","params":{"harness":"claude-code","project_root":"/work/project"}}"#;
+    let claude = open_params(claude_bytes);
+    assert_eq!(claude.harness, OpenHarness::ClaudeCode);
+    assert_eq!(claude.check(), Ok(PathBuf::from("/work/project")));
+    assert_eq!(reencode_open(&claude), claude_bytes);
+
     // The field set stays closed: an unknown field, an unknown harness or a missing harness
     // is a decode error, never a silently ignored field.
     for body in [
         json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","lane":"v2"}}),
         json!({"method":"harness.open","params":{"harness":"opencode2","project_root":"/work/project"}}),
-        json!({"method":"harness.open","params":{"harness":"claude-code","project_root":"/work/project"}}),
+        json!({"method":"harness.open","params":{"harness":"not-a-harness","project_root":"/work/project"}}),
         json!({"method":"harness.open","params":{"project_root":"/work/project"}}),
         json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","model":{"id":"m","provider":"p","variant":"x"}}}),
     ] {

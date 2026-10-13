@@ -1250,9 +1250,11 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "thalamus-harness",
+ "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

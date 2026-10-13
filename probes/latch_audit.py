@@ -58,6 +58,16 @@ LIVE_STATES = {
     "snapshot: reused for less than 60 seconds and replaced on successful listing; "
     "background renewal forces a refresh every 55 seconds; failed refreshes return an "
     "error and are retried, not latched",
+    ("crates/thalamus-harness-module/src/claude.rs", "allowed"): "per-child launch state: "
+    "revoked on init refusal, confirmed exit or close; every launch gets a fresh state",
+    ("crates/thalamus-harness-module/src/claude.rs", "initialized"): "per-child init state: "
+    "set only after validating that child's init, never reused by another launch; "
+    "the paired launch permission is revoked at stop",
+    ("crates/thalamus-harness-module/src/claude.rs", "runner"): "published session handle: "
+    "installed for one child and cleared on exit or close, not a cached health verdict",
+    ("crates/thalamus-harness-module/src/claude.rs", "admission"): "published per-child "
+    "admission handle: its launch permission is revoked at stop and the handle is "
+    "discarded on close, never reused across launches",
 }
 
 

@@ -62,6 +62,9 @@ CORPUS_REPLAYS = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
+    # private HOME/config and the loopback fake provider; no production gateway or quota.
+    "thalamus-harness-module claude::tests::real_claude_module_session",
     # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
     "thalamus-harness-opencode host::tests::real_opencode_private_host",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35): the bridge token stays out of the

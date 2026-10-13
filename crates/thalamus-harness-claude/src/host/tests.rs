@@ -75,6 +75,7 @@ fn private_environment_is_an_allowlist_and_scrubs_tools() {
         ),
         ("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS".into(), "1".into()),
         ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into()),
+        ("ENABLE_TOOL_SEARCH".into(), "false".into()),
         ("DISABLE_TELEMETRY".into(), "1".into()),
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
         (

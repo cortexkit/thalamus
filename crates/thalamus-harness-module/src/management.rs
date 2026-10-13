@@ -28,12 +28,15 @@ pub enum OpenHarness {
     #[default]
     Opencode,
     Pi,
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
 }
 impl OpenHarness {
     pub fn identity(self) -> HarnessIdentity {
         match self {
             Self::Opencode => HarnessIdentity::Opencode,
             Self::Pi => HarnessIdentity::Pi,
+            Self::ClaudeCode => HarnessIdentity::ClaudeCode,
         }
     }
 }

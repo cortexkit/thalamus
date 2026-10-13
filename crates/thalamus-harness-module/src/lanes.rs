@@ -56,6 +56,7 @@ pub enum Runner {
     V1(runner::Runner),
     V2(runner_v2::Runner),
     Pi(pi::Runner),
+    Claude(thalamus_harness_claude::runner::Session),
 }
 impl From<runner::Runner> for Runner {
     fn from(runner: runner::Runner) -> Self {
@@ -106,6 +107,10 @@ impl Runner {
             }
         }
         match self {
+            Self::Claude(runner) => runner
+                .deliver(request)
+                .await
+                .map_err(crate::claude::deliver_error),
             Self::V1(runner) => runner.submit(session, request).await.map_err(oc),
             Self::V2(runner) => runner.submit(session, request).await.map_err(oc),
             Self::Pi(runner) => {
@@ -123,6 +128,7 @@ impl Runner {
     }
     pub async fn host_facts(&self, session: &SessionHandle) -> Result<HostFacts, HostFactsError> {
         match self {
+            Self::Claude(_) => Err(HostFactsError::SessionGone),
             Self::V1(runner) => runner.host_facts(session).await,
             Self::V2(runner) => runner.host_facts(session).await,
             Self::Pi(runner) => runner.host_facts(session).await,
@@ -134,6 +140,11 @@ impl Runner {
         reason: &str,
     ) -> Result<Done, InterruptError> {
         match self {
+            Self::Claude(runner) => runner
+                .interrupt()
+                .await
+                .map(|_| Done)
+                .map_err(|_| InterruptError::TransportUnavailable),
             Self::V1(runner) => runner.interrupt(session, reason).await,
             Self::V2(runner) => runner.interrupt(session, reason).await,
             Self::Pi(runner) => runner.interrupt(session, reason).await,
@@ -141,6 +152,7 @@ impl Runner {
     }
     pub async fn close_session(&self, session: &SessionHandle) -> Result<Done, CloseSessionError> {
         match self {
+            Self::Claude(_) => Err(CloseSessionError::TransportUnavailable),
             Self::V1(runner) => runner.close_session(session).await,
             Self::V2(runner) => runner.close_session(session).await,
             Self::Pi(runner) => runner.close_session(session).await,
@@ -152,7 +164,7 @@ impl Runner {
             Self::V2(runner) => runner.observe(session, event).await?,
             // Pi's runner already processes these events from its RPC pipe. Processing
             // the extension's copies too would count the same turn transitions twice.
-            Self::Pi(_) => {}
+            Self::Pi(_) | Self::Claude(_) => {}
         }
         Ok(())
     }

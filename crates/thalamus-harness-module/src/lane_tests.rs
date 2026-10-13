@@ -502,7 +502,7 @@ async fn real_session(pi: bool) {
     let mut events = match runner {
         Runner::V2(runner) => runner.events(&session).await.unwrap(),
         Runner::Pi(runner) => runner.events(&session).await.unwrap(),
-        Runner::V1(_) => unreachable!(),
+        Runner::V1(_) | Runner::Claude(_) => unreachable!(),
     };
     for (id, origin) in [
         ("hello", DeliveryOrigin::Person),

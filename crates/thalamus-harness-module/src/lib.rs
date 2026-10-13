@@ -3,6 +3,8 @@
 pub mod agent_data;
 pub mod agent_data_files;
 pub mod bridge;
+pub mod claude;
+mod claude_workers;
 pub mod cli;
 pub mod core_client;
 pub mod health;

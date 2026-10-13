@@ -34,6 +34,8 @@ pub struct Config {
     pub opencode2: Option<OpenCode2Config>,
     #[serde(default)]
     pub pi: Option<PiConfig>,
+    #[serde(default)]
+    pub claude_code: Option<crate::claude::Config>,
     #[serde(default = "empty_object")]
     pub providers: Value,
     #[serde(default)]
@@ -127,7 +129,14 @@ impl Config {
         if let Some(config) = &self.pi {
             std::fs::read(&config.extension)?;
         }
-        if self.executable.as_os_str().is_empty() && self.opencode2.is_none() && self.pi.is_none() {
+        if let Some(config) = &self.claude_code {
+            config.check()?;
+        }
+        if self.executable.as_os_str().is_empty()
+            && self.opencode2.is_none()
+            && self.pi.is_none()
+            && self.claude_code.is_none()
+        {
             return Err("no harness configured".into());
         }
         Ok(())
@@ -196,6 +205,7 @@ pub struct Manager {
     health: Arc<Health>,
     callers: Mutex<BTreeMap<String, Slot>>,
     native_provider: Option<Arc<dyn crate::native_tools::Provider>>,
+    claude: Option<crate::claude::Manager>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +241,27 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 impl Manager {
+    #[cfg(test)]
+    pub(crate) fn use_native_provider_for_tests(
+        &mut self,
+        provider: Arc<dyn crate::native_tools::Provider>,
+    ) {
+        self.native_provider = Some(provider);
+    }
+    #[cfg(test)]
+    pub(crate) async fn claude_events_for_tests(
+        &self,
+        caller: &str,
+        id: &SessionId,
+    ) -> tokio::sync::broadcast::Receiver<thalamus_harness_claude::runner::Event> {
+        self.claude
+            .as_ref()
+            .unwrap()
+            .access(caller, id)
+            .await
+            .unwrap()
+            .events()
+    }
     pub fn new(
         config: Config,
         root: PathBuf,
@@ -239,12 +270,14 @@ impl Manager {
         health: Arc<Health>,
     ) -> Result<Self, Error> {
         config.check()?;
-        let native_provider =
-            if config.opencode2.is_some() || !config.executable.as_os_str().is_empty() {
-                crate::native_tools::SubcProvider::from_config(&config.native_tools)?
-            } else {
-                None
-            };
+        let native_provider = if config.opencode2.is_some()
+            || config.claude_code.is_some()
+            || !config.executable.as_os_str().is_empty()
+        {
+            crate::native_tools::SubcProvider::from_config(&config.native_tools)?
+        } else {
+            None
+        };
         health.native_tools_configured(config.native_tools.enabled);
         health.magic_context_configured(
             config.magic_context.enabled
@@ -256,7 +289,21 @@ impl Manager {
                 .as_ref()
                 .is_some_and(|p| p.is_absolute()),
         );
+        let claude = config
+            .claude_code
+            .clone()
+            .map(|c| {
+                crate::claude::Manager::new(
+                    c,
+                    root.clone(),
+                    ledger.clone(),
+                    core.clone(),
+                    health.clone(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            claude,
             config,
             root,
             bridge: Bridge::start(health.clone())?,
@@ -326,6 +373,38 @@ impl Manager {
         caller: &str,
         options: OpenOptions<'_>,
     ) -> Result<SessionHandle, Refusal> {
+        if options.harness == crate::management::OpenHarness::ClaudeCode {
+            let slot = self.slot(caller).await;
+            let live = slot.lock().await;
+            if live.is_some() {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+            if let Some(root) = options.project_root {
+                if self.config.native_tools.enabled
+                    && self
+                        .config
+                        .native_tools
+                        .project_root
+                        .as_deref()
+                        .is_some_and(|r| r != root)
+                {
+                    return Err(Refusal::ProjectRootMismatch(
+                        crate::management::RootSource::NativeTools,
+                    ));
+                }
+            }
+            return self
+                .claude
+                .as_ref()
+                .ok_or(Refusal::NoAdapter)?
+                .open(caller, options, self.native_provider.clone())
+                .await;
+        }
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+        }
         let OpenOptions {
             harness,
             native,
@@ -371,6 +450,11 @@ impl Manager {
         };
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+        }
         if let Some(existing) = live.as_mut() {
             if existing.session.host.harness != harness.identity() {
                 return Err(Refusal::UnsupportedPolicy);
@@ -638,7 +722,7 @@ impl Manager {
                 Runner::V2(runner) => {
                     tokio::time::timeout_at(deadline, runner.open_session(&handle, &plan)).await
                 }
-                Runner::Pi(_) => unreachable!(),
+                Runner::Pi(_) | Runner::Claude(_) => unreachable!(),
             }
             .unwrap_or(Err(OpenSessionError::TransportUnavailable));
             (Host::Opencode(Box::new(host)), runner, opened, lane)
@@ -784,6 +868,11 @@ impl Manager {
         caller: &str,
         request: DeliveryRequest,
     ) -> Result<Receipt, DeliverError> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.deliver(caller, request).await;
+            }
+        }
         let (runner, session) = self
             .access(caller, &request.session)
             .await
@@ -816,6 +905,11 @@ impl Manager {
         }
     }
     pub async fn interrupt(&self, caller: &str, session: &SessionId) -> Result<(), InterruptError> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.interrupt(caller, session).await;
+            }
+        }
         let (runner, session) =
             self.access(caller, session)
                 .await
@@ -827,6 +921,11 @@ impl Manager {
         Ok(())
     }
     pub async fn close(&self, caller: &str, session: &SessionId) -> Result<(), CloseSessionError> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.close(caller, session).await;
+            }
+        }
         let slot = self.slot(caller).await;
         let mut slot = slot.lock().await;
         if slot.as_ref().is_none_or(|live| live.session.id != *session) {
@@ -846,7 +945,7 @@ impl Manager {
     }
     pub async fn admitted_count(&self) -> usize {
         let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
-        slots
+        let count = slots
             .iter()
             .filter(|slot| {
                 slot.try_lock().ok().is_some_and(|live| {
@@ -854,9 +953,18 @@ impl Manager {
                         .is_some_and(|live| live.launch.admitted(&live.session.native_id))
                 })
             })
-            .count()
+            .count();
+        count
+            + if let Some(claude) = &self.claude {
+                claude.sessions().await.len()
+            } else {
+                0
+            }
     }
     pub async fn shutdown(&self) {
+        if let Some(claude) = &self.claude {
+            claude.shutdown().await;
+        }
         let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
         for slot in slots {
             if let Some(mut live) = slot.lock().await.take() {
@@ -879,6 +987,9 @@ impl Manager {
     pub async fn sessions(&self) -> Vec<crate::management::SessionDescription> {
         let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
         let mut sessions = Vec::new();
+        if let Some(claude) = &self.claude {
+            sessions.extend(claude.sessions().await);
+        }
         for slot in slots {
             let Ok(live) = slot.try_lock() else { continue };
             let Some(live) = live.as_ref() else { continue };
@@ -1008,7 +1119,7 @@ pub fn descriptions() -> Vec<Value> {
     pi["capabilities"]["transcript_pages"] = json!(true);
     pi["capabilities"]["native_tools_reason"] = json!(crate::pi::NATIVE_TOOLS_UNAVAILABLE);
     pi["capabilities"]["hooks"] = json!({"gate":["pi.context","pi.before_provider_request","pi.tool_call"],"observe":Lane::Pi.observe_hooks()});
-    vec![describe(), v2, pi]
+    vec![describe(), v2, pi, crate::claude::describe()]
 }
 
 #[cfg(test)]

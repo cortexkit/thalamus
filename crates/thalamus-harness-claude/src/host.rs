@@ -182,12 +182,34 @@ pub fn session_file(config_dir: &Path, project_root: &Path, id: Uuid) -> PathBuf
 /// Sweeps before opening a session, probes the pinned version under the private environment,
 /// and persists the process record before any caller can admit or write to the child.
 pub async fn start(plan: LaunchPlan) -> Result<HostChild, HostError> {
+    start_with_config(plan, None).await
+}
+
+/// Worker transcripts live directly in the declared Astrocyte root, while launch files
+/// and the process inventory remain under the harness module's data directory.
+pub async fn start_worker(plan: LaunchPlan, config: PathBuf) -> Result<HostChild, HostError> {
+    let parent = plan.data_dir.join("claude-workers").canonicalize()?;
+    if !config.is_absolute()
+        || config.canonicalize()? != config
+        || config.parent() != Some(parent.as_path())
+    {
+        return Err(HostError::InvalidLaunch(
+            "worker config outside module data".into(),
+        ));
+    }
+    start_with_config(plan, Some(config)).await
+}
+
+async fn start_with_config(
+    plan: LaunchPlan,
+    config: Option<PathBuf>,
+) -> Result<HostChild, HostError> {
     validate(&plan)?;
     let report = sweep(plan.data_dir.join("processes")).await?;
     if !report.refused.is_empty() {
         return Err(HostError::SweepRefused(report.refused));
     }
-    let prepared = prepare(&plan)?;
+    let prepared = prepare_with_config(&plan, config)?;
     check_version(&prepared).await?;
     spawn(prepared).await
 }
@@ -239,7 +261,12 @@ fn validate(plan: &LaunchPlan) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn prepare(plan: &LaunchPlan) -> Result<Prepared, HostError> {
+    prepare_with_config(plan, None)
+}
+
+fn prepare_with_config(plan: &LaunchPlan, config: Option<PathBuf>) -> Result<Prepared, HostError> {
     private_dir(&plan.data_dir)?;
     let inventory_dir = plan.data_dir.join("processes");
     private_dir(&inventory_dir)?;
@@ -255,7 +282,7 @@ fn prepare(plan: &LaunchPlan) -> Result<Prepared, HostError> {
     }
     let claude_dir = plan.data_dir.join("claude");
     private_dir(&claude_dir)?;
-    let config_dir = claude_dir.join("config");
+    let config_dir = config.unwrap_or_else(|| claude_dir.join("config"));
     private_dir(&config_dir)?;
     if matches!(plan.session, SessionStart::Resume(_)) {
         let path = session_file(&config_dir, &plan.project_root, plan.session.id());
@@ -357,6 +384,8 @@ fn private_env(plan: &LaunchPlan, launch: &Path, config: &Path) -> BTreeMap<Stri
         ),
         ("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS".into(), "1".into()),
         ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into()),
+        // Disable deferred tool search so tools supplied by the module stay visible to the model.
+        ("ENABLE_TOOL_SEARCH".into(), "false".into()),
         ("DISABLE_TELEMETRY".into(), "1".into()),
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
         (
@@ -509,6 +538,17 @@ fn stop_recorded(process: &ProcessIdentity, stdin_closed: bool) -> Result<StopSt
         STDIN_GRACE,
         TERM_GRACE,
     )
+}
+
+/// The session actor owns standard input and output. After cancelling that actor,
+/// check the recorded process identity and stop it with EOF, then TERM, then KILL.
+pub async fn stop_process(
+    record: ProcessRecord,
+    stdin_closed: bool,
+) -> Result<StopStep, HostError> {
+    tokio::task::spawn_blocking(move || stop_recorded(&record.process, stdin_closed))
+        .await
+        .map_err(|e| HostError::Worker(e.to_string()))?
 }
 
 fn stop_ladder(

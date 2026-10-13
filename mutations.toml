@@ -2483,3 +2483,59 @@ target = "--test real_daemon_e2e"
 select = "expected"
 expect_red = ["common::route_open_retry_tests::route_open_retries_target_unavailable_then_succeeds"]
 expect_message = "route.open did not retry target_unavailable"
+
+[[control]]
+id = "claude-module-steer-never-now"
+guards = "Module busy steers preserve running tools by sending next rather than the cancelling now priority"
+file = "crates/thalamus-harness-claude/src/runner/delivery.rs"
+old = "Some(Priority::Next)"
+new = "Some(Priority::Now) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/claude_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["claude::tests::deliver_idle_busy_queue_notice_duplicate_interrupt_and_close"]
+expect_message = "busy steer must not cancel tools"
+
+[[control]]
+id = "claude-worker-roots-atomic-replace"
+guards = "Astrocyte's open reader retains a complete previous roots generation while the harness publishes the next generation"
+file = "crates/thalamus-harness-module/src/claude_workers.rs"
+old = 'fs::rename(&tmp, &path)?;'
+new = 'fs::copy(&tmp, &path)?; fs::remove_file(&tmp)?; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/claude_workers_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["claude_workers::tests::roots_replace_atomically_without_changing_open_reader"]
+expect_message = "an open Astrocyte reader must keep the complete previous generation"
+
+[[control]]
+id = "claude-worker-directory-requires-ack"
+guards = "A done worker is retained beyond one hour without an Astrocyte acknowledgement, up to the seven-day cap"
+file = "crates/thalamus-harness-module/src/claude_workers.rs"
+old = 'if (acknowledged && age >= HOUR_MS) || age >= WEEK_MS {'
+new = 'if (acknowledged || age >= HOUR_MS) || age >= WEEK_MS { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/claude_workers_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["claude_workers::tests::worker_retention_requires_ack_and_hour_since_done"]
+expect_message = "no ack: retain past one hour"
+
+[[control]]
+id = "claude-module-launch-holds-only-dummy"
+guards = "The actual child environment contains only the fixed non-provider dummy API key, never a substituted upstream credential"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = 'const DUMMY_API_KEY: &str = "thalamus-dummy-not-an-upstream-credential";'
+new = 'const DUMMY_API_KEY: &str = "synthetic-non-dummy-mutation-sentinel"; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/claude_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["claude::tests::open_describe_identity_private_launch_and_close"]
+expect_message = "synthetic-non-dummy-mutation-sentinel"
