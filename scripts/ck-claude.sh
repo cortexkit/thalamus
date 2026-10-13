@@ -20,6 +20,8 @@
 #
 # Usage:  ck-claude [any claude args...]
 # Env:
+#   CK_THALAMUS_PLUGIN_DIR  the Thalamus compaction mod (default: the repository's
+#                    claude-plugin/thalamus beside this script)
 #   AIPROXY_LISTEN   gateway listen spec (default 127.0.0.1:8378 — the prod canonical
 #                    port), used to point ANTHROPIC_BASE_URL at the gateway. Dev rigs
 #                    pin a nonstandard port EXPLICITLY (e.g. 8377); the default points
@@ -49,22 +51,30 @@ esac
 export CK_INSTANCE_TOKEN="$instance_token"
 export ANTHROPIC_BASE_URL="http://${base_host}"
 
-# Native compaction is left ENABLED, deliberately.
+# Native compaction stays enabled, and goes through the Thalamus compaction mod.
 #
-# It used to be disabled here. The gateway holds a compaction boundary of its own, and a
-# native compaction rewrites the harness's array in place under a stable session id --
-# a non-prefix change the gateway could not follow, so it was shut off at the source.
+# Disabling it at the source costs more than it saves: the harness keeps its OWN full
+# copy of the conversation and decides from that copy whether a turn will fit, so a long
+# session walks into its own ceiling and refuses to send at all, however well the wire
+# is folded.
 #
-# That is no longer true, and leaving it off costs more than it saves. The gateway now
-# recognises a summary request and passes it through untouched, then treats the replaced
-# history as descending from the conversation it came from, so the new conversation
-# inherits the old one's compartments instead of starting empty.
+# But the harness's own summarizer must not run on a managed conversation: it would
+# replace source history the gateway's step ledger keeps by identity, so the gateway
+# refuses a managed summary request (503, managed_summary_requires_compaction_hook).
+# The paired mod answers Claude Code's session.compact hook instead: it asks the
+# gateway's loopback endpoint for Magic Context's exact replacement and installs it, or
+# skips and keeps history. It is loaded for every launch; without it compaction would
+# only ever be refused.
 #
-# What disabling it actually caused: the harness keeps its OWN full copy of the
-# conversation and decides from that copy whether a turn will fit. Shrinking the request
-# on the wire does nothing for that copy, so a long session walked into its own ceiling
-# and refused to send at all -- a wall no amount of reclaim can move, and one that gets
-# WIDER the better the folding works, since the wire looks healthy throughout.
+# CK_THALAMUS_PLUGIN_DIR overrides where the mod lives; by default it is the copy beside
+# this script in the repository.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+plugin_dir="${CK_THALAMUS_PLUGIN_DIR:-${script_dir}/../claude-plugin/thalamus}"
+if [ ! -f "${plugin_dir}/.claude-plugin/plugin.json" ]; then
+  echo "ck-claude: the Thalamus compaction mod is missing at ${plugin_dir};" \
+    "set CK_THALAMUS_PLUGIN_DIR to the claude-plugin/thalamus directory" >&2
+  exit 1
+fi
 
 # Merge our header into any existing ANTHROPIC_CUSTOM_HEADERS (newline-separated).
 instance_header="x-ck-instance: ${instance_token}"
@@ -75,4 +85,4 @@ else
   export ANTHROPIC_CUSTOM_HEADERS="${instance_header}"
 fi
 
-exec claude "$@"
+exec claude --plugin-dir "${plugin_dir}" "$@"
