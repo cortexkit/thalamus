@@ -24,19 +24,20 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let root = scratch("claude-module").canonicalize().unwrap();
         let project = root.join("project");
         create_private_dir_all(&project).unwrap();
         let plugin = root.join("plugin");
         create_private_dir_all(&plugin).unwrap();
         let executable = root.join("claude");
-        fs::write(
+        mod executable_fixture {
+            include!("../tests/fixtures/executable.rs");
+        }
+        executable_fixture::write_fixture_executable(
             &executable,
             include_str!("../tests/fixtures/fake_claude.py"),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            || {},
+        );
         let config: crate::opencode::Config = serde_json::from_value(json!({"claude_code":{"executable":executable,"mod_dir":plugin,"gateway_url":"http://127.0.0.1:12345"}})).unwrap();
         let module = root.join("thalamus-harness");
         create_private_dir_all(&module).unwrap();
@@ -305,12 +306,19 @@ async fn open_refuses_disabled_bad_version_resume_and_foreign_init() {
     options.native = None;
     let exe = f.root.join("claude");
     let original = fs::read_to_string(&exe).unwrap();
-    fs::write(&exe, original.replace("2.1.291", "2.1.999")).unwrap();
+    mod executable_fixture {
+        include!("../tests/fixtures/executable.rs");
+    }
+    executable_fixture::write_fixture_executable(
+        &exe,
+        &original.replace("2.1.291", "2.1.999"),
+        || {},
+    );
     assert_eq!(
         f.manager.open_session("caller", options).await.unwrap_err(),
         Refusal::HostUnavailable
     );
-    fs::write(&exe, original).unwrap();
+    executable_fixture::write_fixture_executable(&exe, &original, || {});
     fs::write(f.project.join("bad-init"), "").unwrap();
     let s = f.start().await;
     let _ = f.send(&s, "rejected", "steer", "person", "first").await;

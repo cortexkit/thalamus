@@ -526,12 +526,17 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
 
 #[tokio::test]
 async fn host_ignoring_project_root_returns_the_pinned_named_refusal() {
-    use std::os::unix::fs::PermissionsExt;
     const REFUSAL: &[u8] = br#"{"result":{"error":"project_root_not_applied","ok":false}}"#;
     let root = Scratch(scratch::scratch("vector-root-not-applied"));
     let executable = root.0.join("opencode2");
-    std::fs::write(&executable, include_str!("fixtures/fake_opencode2.py")).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    mod executable_fixture {
+        include!("fixtures/executable.rs");
+    }
+    executable_fixture::write_fixture_executable(
+        &executable,
+        include_str!("fixtures/fake_opencode2.py"),
+        || {},
+    );
     std::fs::write(root.0.join("options.json"), r#"{"omit_root":true}"#).unwrap();
     let plugin = root.0.join("plugin");
     scratch::create_private_dir_all(&plugin).unwrap();

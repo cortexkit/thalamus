@@ -1,10 +1,31 @@
 use super::*;
 use crate::management::{dispatch_live, OpenHarness, Request};
 
+#[path = "../tests/fixtures/executable.rs"]
+mod executable_fixture;
+
 fn executable(path: &std::path::Path, source: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, source).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    executable_fixture::write_fixture_executable(path, source, || {});
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn fixture_executable_writer_is_not_owned_by_the_test_runner() {
+    let root = Scratch(scratch::scratch("fixture-writer"));
+    let executable = root.0.join("writer-fixture");
+    executable_fixture::write_fixture_executable(&executable, "#!/bin/sh\nexit 0\n", || {
+        // A descriptor owned by the runner could be inherited by any concurrent fork.
+        // Inspect the actual descriptor table rather than relying on CLOEXEC flags.
+        let owned = fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+            .any(|target| target == executable);
+        assert!(!owned, "test runner owns an executable fixture descriptor");
+    });
+    assert!(std::process::Command::new(&executable)
+        .status()
+        .unwrap()
+        .success());
 }
 fn fake_v2(root: &std::path::Path) -> Config {
     let mut config = fake_config(root, true);

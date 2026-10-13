@@ -66,8 +66,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         let scratch = Scratch(root);
         let executable = scratch.path().join("opencode");
-        fs::write(&executable, include_str!("fake_opencode.py")).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        write_fixture_executable(&executable, include_str!("fake_opencode.py"), || {});
         fs::write(scratch.path().join("options.json"), options.to_string()).unwrap();
         let config = HostConfig {
             executable,
@@ -83,6 +82,79 @@ impl Fixture {
             .map(|e| e.unwrap().path())
             .collect()
     }
+}
+
+// Write executable fixtures in a separate process, not in the multithreaded test runner.
+// Even a CLOEXEC writer can be inherited by a concurrent fork until that child execs,
+// causing Linux to reject our exec with ETXTBSY. Waiting for the writer process to exit
+// leaves no writable descriptor for another test's child to inherit.
+// The callback lets the regression pause an unrelated fork at the publication boundary.
+fn write_fixture_executable(path: &Path, script: &str, before_write: impl FnOnce()) {
+    before_write();
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077; printf '%s' \"$2\" > \"$1\"",
+            "fixture-writer",
+        ])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture writer failed: {status}");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec() {
+    let root = thalamus_core::test_scratch_dir("opencode-fixture-fork");
+    fs::create_dir_all(&root).unwrap();
+    let scratch = Scratch(root);
+    let executable = scratch.path().join("fixture");
+    std::thread::scope(|scope| {
+        let mut paused_child = None;
+        write_fixture_executable(&executable, "#!/bin/sh\nexit 0\n", || {
+            use std::os::fd::AsRawFd;
+            let (mut ready, notify) = io::pipe().unwrap();
+            let (resume, release) = io::pipe().unwrap();
+            let release_fd = release.as_raw_fd();
+            let child = scope.spawn(move || {
+                let notify_fd = notify.as_raw_fd();
+                let resume_fd = resume.as_raw_fd();
+                let mut command = Command::new("/bin/true");
+                // Only async-signal-safe syscalls run between fork and exec. Closing
+                // the parent's release pipe lets this child exec even if the test panics.
+                unsafe {
+                    command.pre_exec(move || {
+                        libc::close(release_fd);
+                        if libc::write(notify_fd, b"x".as_ptr().cast(), 1) != 1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        let mut byte = 0u8;
+                        while libc::read(resume_fd, (&mut byte as *mut u8).cast(), 1) < 0 {
+                            let error = io::Error::last_os_error();
+                            if error.kind() != io::ErrorKind::Interrupted {
+                                return Err(error);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                assert!(command.status().unwrap().success());
+            });
+            paused_child = Some((release, child));
+            io::Read::read_exact(&mut ready, &mut [0u8]).unwrap();
+        });
+        // Keep the unrelated child before exec until the newly written fixture has run.
+        // Closing the parent's writer alone would not close that child's inherited copy.
+        let status = Command::new(&executable).status();
+        assert!(
+            status.as_ref().is_ok_and(|status| status.success()),
+            "fixture exec must succeed while an unrelated fork is paused: {status:?}"
+        );
+        drop(paused_child);
+    });
 }
 
 // Every unrelated child has a panic-safe owner; even a failed mutation assertion reaps it.
