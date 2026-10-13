@@ -1,5 +1,35 @@
-use super::HostError;
+//! Kernel process identity and identity-checked signalling, shared by every host adapter.
+//!
+//! A host records the identity of each process it launches (PID, kernel start stamp, process
+//! group and owning user) and re-reads that identity immediately before every signal. A PID the
+//! kernel has handed to a different process therefore never inherits signalling authority from
+//! a stale record.
+//!
+//! On Linux the owner is the task's effective uid from `/proc/<pid>/status`, never the owner of
+//! the `/proc/<pid>/stat` file, because Linux reports root as that file's owner while a task is
+//! exiting (see `procfs`).
+//!
+//! The OpenCode, Pi and Claude Code hosts each used to carry their own copy of this code, in a
+//! `src/host/identity.rs` file that was removed when this shared module replaced them. Where
+//! each part came from:
+//! - the record type, `current_uid`, the macOS `proc_pidinfo` read, `signal_checked` and the
+//!   detached tool-group scan (`child_group_leaders`, `started_after`, `candidate_children`)
+//!   are the OpenCode host's;
+//! - the Linux `/proc` read is the Claude Code host's: it takes the owner from
+//!   `/proc/<pid>/status`, treats ESRCH as "gone", and re-reads the stat file after the owner.
+//!   The OpenCode and Pi copies took the owner of the `/proc/<pid>/stat` file instead, and so
+//!   misjudged an exiting process as owned by root;
+//! - the Pi copy was OpenCode's without the parent PID, so nothing of it is kept separately.
+//!
+//! The macOS zombie check compares `pbi_status` with `libc::SZOMB` without a cast: both are
+//! already `u32`, and Clippy rejects the cast (`unnecessary_cast`), on macOS only.
+
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::io;
+
+#[cfg(any(target_os = "linux", test))]
+mod procfs;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,79 +41,69 @@ pub struct ProcessIdentity {
     pub uid: u32,
 }
 
-pub(super) const TERM: i32 = 15;
-pub(super) const KILL: i32 = 9;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) const STOP: i32 = libc::SIGSTOP;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) const STOP: i32 = 17;
+/// Why an identity could not be read or does not grant signalling authority. Each host maps
+/// these onto its own error type's variants of the same names.
+#[derive(Debug)]
+pub enum IdentityError {
+    Io(io::Error),
+    /// The kernel returned data this module cannot parse.
+    InvalidRecord(String),
+    /// The PID is out of range, or the live process is not the recorded one.
+    Mismatch(u32),
+    UnsupportedPlatform,
+}
 
-pub(super) fn current_uid() -> Result<u32, HostError> {
+impl fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "process identity I/O: {e}"),
+            Self::InvalidRecord(e) => write!(f, "invalid process identity: {e}"),
+            Self::Mismatch(pid) => write!(f, "process {pid} is not the recorded process"),
+            Self::UnsupportedPlatform => write!(f, "process identity is unsupported here"),
+        }
+    }
+}
+
+impl std::error::Error for IdentityError {}
+
+impl From<io::Error> for IdentityError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+pub const TERM: i32 = 15;
+pub const KILL: i32 = 9;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const STOP: i32 = libc::SIGSTOP;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const STOP: i32 = 17;
+
+pub fn current_uid() -> Result<u32, IdentityError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         Ok(unsafe { libc::geteuid() })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(HostError::UnsupportedPlatform)
+        Err(IdentityError::UnsupportedPlatform)
     }
 }
 
 /// Uses kernel data directly: spawning ps here can stall the lifecycle for tens of seconds.
-pub(super) fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
+/// `None` means the process is gone, including a zombie waiting to be reaped.
+pub fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, IdentityError> {
     Ok(read_process(pid)?.map(|(identity, _)| identity))
 }
 
 /// A process identity together with its current parent PID.
-fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, HostError> {
+fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, IdentityError> {
     if pid == 0 || pid > i32::MAX as u32 {
-        return Err(HostError::IdentityMismatch(pid));
+        return Err(IdentityError::Mismatch(pid));
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        let path = format!("/proc/{pid}/stat");
-        let stat = match std::fs::read_to_string(&path) {
-            Ok(stat) => stat,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        // comm is parenthesized and may itself contain spaces or closing parentheses.
-        let fields: Vec<_> = stat
-            .rsplit_once(") ")
-            .ok_or_else(|| HostError::InvalidRecord("invalid proc stat".into()))?
-            .1
-            .split_whitespace()
-            .collect();
-        if fields.first() == Some(&"Z") || fields.first() == Some(&"X") {
-            return Ok(None);
-        }
-        let field = |i: usize| {
-            fields
-                .get(i)
-                .ok_or_else(|| HostError::InvalidRecord("short proc stat".into()))
-        };
-        let parent = field(1)?
-            .parse()
-            .map_err(|_| HostError::InvalidRecord("invalid parent process".into()))?;
-        let group = field(2)?
-            .parse()
-            .map_err(|_| HostError::InvalidRecord("invalid process group".into()))?;
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-        let uid = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata.uid(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Some((
-            ProcessIdentity {
-                pid,
-                start: format!("{}:{}", boot.trim(), field(19)?),
-                group,
-                uid,
-            },
-            parent,
-        )))
+        procfs::read_process(pid, &procfs::LiveProc)
     }
     #[cfg(target_os = "macos")]
     {
@@ -99,18 +119,18 @@ fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, HostError> {
             )
         };
         if read == 0 {
-            let error = std::io::Error::last_os_error();
+            let error = io::Error::last_os_error();
             if matches!(error.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT)) {
                 return Ok(None);
             }
             return Err(error.into());
         }
         if read as usize != size || info.pbi_pid != pid {
-            return Err(HostError::InvalidRecord(
+            return Err(IdentityError::InvalidRecord(
                 "incomplete proc_pidinfo identity".into(),
             ));
         }
-        if info.pbi_status == libc::SZOMB as u32 {
+        if info.pbi_status == libc::SZOMB {
             return Ok(None);
         }
         Ok(Some((
@@ -125,24 +145,24 @@ fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, HostError> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = pid;
-        Err(HostError::UnsupportedPlatform)
+        Err(IdentityError::UnsupportedPlatform)
     }
 }
 
+/// Signals the recorded process group only while the live process at the recorded PID is still
+/// the recorded one. Returns `false` when the process is already gone.
+///
 /// The group is private to the recorded leader. If that leader disappeared, group ownership
 /// is ambiguous, so neither descendants nor a reused group number may be signalled.
-pub(super) fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
+pub fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, IdentityError> {
     let Some(current) = read_identity(recorded.pid)? else {
         return Ok(false);
     };
-    if current != *recorded || recorded.group != recorded.pid || recorded.uid != current_uid()? {
-        return Err(HostError::IdentityMismatch(recorded.pid));
-    }
+    verify_recorded(recorded, &current, current_uid()?)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if unsafe { libc::kill(-(recorded.group as i32), signal) } != 0 {
-            let error = std::io::Error::last_os_error();
+            let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(false);
             }
@@ -153,8 +173,22 @@ pub(super) fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = signal;
-        Err(HostError::UnsupportedPlatform)
+        Err(IdentityError::UnsupportedPlatform)
     }
+}
+
+/// The compare that grants signalling authority: the live identity must equal the record in
+/// every field (a different start stamp at the same PID is a reused PID), the record must name
+/// a group leader, and the process must belong to the user doing the signalling.
+fn verify_recorded(
+    recorded: &ProcessIdentity,
+    current: &ProcessIdentity,
+    uid: u32,
+) -> Result<(), IdentityError> {
+    if *current != *recorded || recorded.group != recorded.pid || recorded.uid != uid {
+        return Err(IdentityError::Mismatch(recorded.pid));
+    }
+    Ok(())
 }
 
 /// Orders two start stamps from the same machine and boot: both platforms record two integers
@@ -180,13 +214,14 @@ fn started_after(child: &str, parent: &str) -> bool {
     }
 }
 
-/// The server's direct children that lead their own process group. OpenCode 2 starts each
-/// shell tool detached in a new group, so killing the server's group alone leaves those tools
-/// running under PID 1. Only children of the identity-checked, still-alive server qualify,
-/// started after it and owned by this user; the server group itself is excluded.
-pub(super) fn child_group_leaders(
+/// The parent's direct children that lead their own process group. A host whose tools run
+/// detached in new groups (OpenCode 2 starts each shell tool that way) needs these, because
+/// killing the parent's group alone leaves those tools running under PID 1. Only children of
+/// the identity-checked, still-alive parent qualify, started after it and owned by this user;
+/// the parent's group itself is excluded.
+pub fn child_group_leaders(
     parent: &ProcessIdentity,
-) -> Result<Vec<ProcessIdentity>, HostError> {
+) -> Result<Vec<ProcessIdentity>, IdentityError> {
     let uid = current_uid()?;
     let mut leaders = Vec::new();
     for pid in candidate_children(parent.pid)? {
@@ -207,7 +242,7 @@ pub(super) fn child_group_leaders(
 }
 
 /// PIDs that may be children of `parent`; each is re-read and its parent PID re-checked.
-fn candidate_children(parent: u32) -> Result<Vec<u32>, HostError> {
+fn candidate_children(parent: u32) -> Result<Vec<u32>, IdentityError> {
     #[cfg(target_os = "linux")]
     {
         let _ = parent;
@@ -232,7 +267,7 @@ fn candidate_children(parent: u32) -> Result<Vec<u32>, HostError> {
         let read =
             unsafe { libc::proc_listchildpids(parent as i32, buffer.as_mut_ptr().cast(), bytes) };
         if read < 0 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error().into());
         }
         Ok(buffer
             .into_iter()
@@ -243,6 +278,9 @@ fn candidate_children(parent: u32) -> Result<Vec<u32>, HostError> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = parent;
-        Err(HostError::UnsupportedPlatform)
+        Err(IdentityError::UnsupportedPlatform)
     }
 }
+
+#[cfg(test)]
+mod tests;

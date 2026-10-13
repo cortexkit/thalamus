@@ -7,6 +7,7 @@ description = "Pure harness adapter contract, liveness merge, and durable delive
 
 [dependencies]
 async-trait = { workspace = true }
+libc = "0.2"
 rusqlite = { workspace = true }
 cortexkit-store = { workspace = true }
 serde = { workspace = true }

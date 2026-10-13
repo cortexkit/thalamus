@@ -787,7 +787,7 @@ expect_message = "refused callback must remain unacknowledged"
 [[control]]
 id = "opencode-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
-file = "crates/thalamus-harness-opencode/src/host/identity.rs"
+file = "crates/thalamus-harness/src/process_identity.rs"
 old = '''    let Some(current) = read_identity(recorded.pid)? else {
         return Ok(false);
     };'''
@@ -1649,7 +1649,7 @@ expect_message = "record must be durable before start returns"
 [[control]]
 id = "pi-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
-file = "crates/thalamus-harness-pi/src/host/identity.rs"
+file = "crates/thalamus-harness/src/process_identity.rs"
 old = '''    let Some(current) = read_identity(recorded.pid)? else {
         return Ok(false);
     };'''
@@ -2280,3 +2280,47 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["creation subscription admits before any prompt and a duplicate creation cannot retry"]
 expect_message = "creation admission never opened the session: not_admitted"
+
+[[control]]
+id = "process-identity-signal-compares-start"
+guards = "A live process at a recorded PID but with another kernel start stamp never inherits signalling authority"
+file = "crates/thalamus-harness/src/process_identity.rs"
+old = "if *current != *recorded ||"
+new = "if (ProcessIdentity { start: recorded.start.clone(), ..current.clone() }) != *recorded /* NON-VACUITY BREAK: ignore the start stamp */ ||"
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::signal_refuses_reused_pid"]
+expect_message = "a reused PID must refuse signalling"
+
+[[control]]
+id = "process-identity-linux-owner-from-status"
+guards = "The Linux owner is the task's effective uid from /proc/<pid>/status, never the procfs file owner Linux reports as root while a task exits"
+file = "crates/thalamus-harness/src/process_identity/procfs.rs"
+old = "let Some(uid) = status_uid(pid, source)? else {"
+new = "let Some(uid) = gone_as_none(source.file_owner(&path))? else { // NON-VACUITY BREAK: the procfs file-owner read"
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::exiting_task_keeps_its_recorded_owner"]
+expect_message = "an exiting task's identity must keep its effective user, not the procfs file owner"
+
+[[control]]
+id = "claude-host-signals-recheck-identity"
+guards = "A reused PID never grants the Claude Code host signalling authority over another process"
+file = "crates/thalamus-harness/src/process_identity.rs"
+old = '''    let Some(current) = read_identity(recorded.pid)? else {
+        return Ok(false);
+    };'''
+new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::identity_checked_signals_refuse_reused_pid"]
+expect_message = "assertion failed: matches!"

@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use uuid::Uuid;
 
-mod identity;
 pub use identity::ProcessIdentity;
-use identity::{current_uid, read_identity, signal_checked};
+use thalamus_harness::process_identity as identity;
 
 pub const ACCEPTED: &[&str] = &["2.1.291"];
 const MODULE: &str = "thalamus-harness-claude";
@@ -108,6 +107,28 @@ impl From<io::Error> for HostError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
     }
+}
+
+impl From<identity::IdentityError> for HostError {
+    fn from(value: identity::IdentityError) -> Self {
+        match value {
+            identity::IdentityError::Io(e) => Self::Io(e),
+            identity::IdentityError::InvalidRecord(e) => Self::InvalidRecord(e),
+            identity::IdentityError::Mismatch(pid) => Self::IdentityMismatch(pid),
+            identity::IdentityError::UnsupportedPlatform => Self::UnsupportedPlatform,
+        }
+    }
+}
+
+// The shared process-identity functions, with errors in this host's own terms.
+fn current_uid() -> Result<u32, HostError> {
+    Ok(identity::current_uid()?)
+}
+fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
+    Ok(identity::read_identity(pid)?)
+}
+fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_checked(recorded, signal)?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

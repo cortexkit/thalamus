@@ -72,6 +72,7 @@ LOCAL_HOST_BINARY = {
     # the operator's install. Readiness, auth, stop and failed-bridge refusal; the token proof
     # above on 2.x; and SIGKILL escalation leaving no detached tool group behind.
     "thalamus-harness-opencode host::tests::real_opencode2_private_host",
+    "thalamus-harness-opencode host::tests::real_opencode2_refuses_v1_only_bridge",
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
     "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
     "thalamus-harness-module opencode::tests::lanes::real_opencode2_module_session",

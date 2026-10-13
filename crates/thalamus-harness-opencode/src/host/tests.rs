@@ -1362,27 +1362,110 @@ async fn real_opencode2_bridge_token_stays_out_of_tool_shell() {
     token_stays_out_of_tool_shell(live_binary("THALAMUS_OPENCODE2_BIN"), HostLane::V2).await;
 }
 
+/// The shipped plugin directory, which carries both entries: OpenCode 2 resolves `server.mjs`
+/// (a `{id, setup}` object) before the OpenCode 1 entry `index.mjs`.
+fn shipped_bridge() -> PathBuf {
+    fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus"),
+    )
+    .unwrap()
+}
+
+/// A private copy of the shipped plugin directory with only its OpenCode 1 modules: every
+/// top-level `.mjs` except the OpenCode 2 entry `server.mjs` and the `-v2` modules it loads.
+/// The checks make sure that a refusal of this copy can only be about the missing 2.x entry:
+/// no copied module contains `setup(` or `setup:` (the OpenCode 2 entry shape), and every
+/// `from "./…"` import in the copied modules names a file inside the copy.
+fn v1_only_bridge(root: &Path) -> PathBuf {
+    let shipped = shipped_bridge();
+    assert!(
+        shipped.join("server.mjs").is_file() && shipped.join("index.mjs").is_file(),
+        "the shipped directory no longer has the two entries this copy separates"
+    );
+    let directory = root.join("bridge-v1-only");
+    fs::create_dir_all(&directory).unwrap();
+    for entry in fs::read_dir(&shipped).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_file()
+            && name.ends_with(".mjs")
+            && name != "server.mjs"
+            && !name.ends_with("-v2.mjs")
+        {
+            fs::copy(&path, directory.join(&name)).unwrap();
+        }
+    }
+    for entry in fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("setup(") && !text.contains("setup:"),
+            "{} declares an OpenCode 2 setup entry",
+            path.display()
+        );
+        for import in text.split("from \"./").skip(1) {
+            let target = import.split('"').next().unwrap();
+            assert!(
+                directory.join(target).is_file(),
+                "{} imports ./{target}, which the 1.x copy lacks",
+                path.display()
+            );
+        }
+    }
+    assert!(directory.join("index.mjs").is_file());
+    directory
+}
+
 #[tokio::test]
 #[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
 async fn real_opencode2_private_host() {
     let before = operator_listener();
-    let executable = live_binary("THALAMUS_OPENCODE2_BIN");
     let fixture = Fixture::new(serde_json::json!({}));
     let mut config = fixture.config.clone();
-    config.executable = executable.clone();
+    config.executable = live_binary("THALAMUS_OPENCODE2_BIN");
     let token = random_token();
     let rig = Rig::start("shell", &token);
-    let mut host = start_managed(
-        config,
-        rig.launch(v2_test_bridge(fixture.scratch.path()), &token),
-    )
-    .await
-    .unwrap();
+    let shipped = shipped_bridge();
+    let mut host = start_managed(config, rig.launch(shipped.clone(), &token))
+        .await
+        .unwrap();
     assert_eq!((host.lane(), host.version()), (HostLane::V2, "2.0.26"));
     assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
     let record = host.record().unwrap().clone();
     assert_eq!((record.schema, record.lane), (2, Some(HostLane::V2)));
     assert_ne!(record.port, 9999);
+
+    // OpenCode's own plugin listing, read independently of the host's readiness check: the
+    // one plugin loaded from the shipped directory is the bridge, active, from `server.mjs`.
+    let password = host.endpoint().password.clone();
+    let (status, body) = http(record.port, Some(&password), "GET", "/api/plugin", None).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let listing: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let ours: Vec<&serde_json::Value> = listing["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|plugin| {
+            plugin["source"]["path"]
+                .as_str()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .is_some_and(|path| path.starts_with(&shipped))
+        })
+        .collect();
+    eprintln!("SHIPPED_BRIDGE {ours:?}");
+    assert_eq!(
+        ours.len(),
+        1,
+        "one plugin from the shipped directory: {listing}"
+    );
+    assert_eq!(ours[0]["id"], V2_BRIDGE_PLUGIN_ID);
+    assert_eq!(ours[0]["state"]["status"], "active");
+    assert_eq!(
+        Path::new(ours[0]["source"]["path"].as_str().unwrap()).file_name(),
+        Some("server.mjs".as_ref()),
+        "OpenCode 2 must load the 2.x entry, not the 1.x index.mjs"
+    );
+
     let wrong = ServerEndpoint {
         password: "wrong".into(),
         ..host.endpoint().clone()
@@ -1398,17 +1481,46 @@ async fn real_opencode2_private_host() {
     host.shutdown().await.unwrap();
     assert!(read_identity(record.process.pid).unwrap().is_none());
     assert!(fixture.records().is_empty());
+    assert_eq!(operator_listener(), before, "operator port 9999 changed");
+}
 
-    // The shipped 1.x bridge directory loads as `failed` in 2.x; startup must refuse it.
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
+async fn real_opencode2_refuses_v1_only_bridge() {
+    let before = operator_listener();
+    let fixture = Fixture::new(serde_json::json!({}));
     let mut config = fixture.config.clone();
-    config.executable = executable;
-    config.state_dir = fixture.scratch.path().join("failed-launch");
-    let legacy = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus");
+    config.executable = live_binary("THALAMUS_OPENCODE2_BIN");
+    let token = random_token();
+    let rig = Rig::start("shell", &token);
+    let legacy = v1_only_bridge(fixture.scratch.path());
     let result = start_managed(config, rig.launch(legacy, &token)).await;
-    let error = result.err().expect("a failed bridge must refuse startup");
-    eprintln!("FAILED_BRIDGE {error}");
-    assert!(matches!(error_cause(&error), HostError::BridgeInactive(_)));
+    let error = result
+        .err()
+        .expect("a directory without the 2.x entry must refuse startup");
+    eprintln!("REFUSED_BRIDGE {error}");
+    assert!(
+        matches!(error_cause(&error), HostError::BridgeInactive(_)),
+        "refused for another reason: {error}"
+    );
+    // `failed` is OpenCode rejecting the 1.x entry's shape; a timeout or a missing plugin
+    // would be a different refusal.
+    assert!(
+        error.to_string().contains("state is \"failed\""),
+        "OpenCode 2 must load and reject the 1.x entry: {error}"
+    );
     assert!(fixture.records().is_empty());
+    // Startup refused before any session existed: the model never saw a request and the
+    // module bridge never admitted a session.
+    assert!(
+        rig.model_requests().await.is_empty(),
+        "a turn ran on a refused host"
+    );
+    let calls = rig.bridge_calls().await;
+    assert!(
+        !calls.iter().any(|call| call["path"] == "/bridge/v2/admit"),
+        "a session was admitted on a refused host: {calls:?}"
+    );
     assert_eq!(operator_listener(), before, "operator port 9999 changed");
 }
 
