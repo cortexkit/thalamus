@@ -26,6 +26,9 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: true
   CK_MUTATE_REV: 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e
 
+# Jobs run on Avrea's hosted runners (images built from GitHub's own runner images),
+# pinned to Ubuntu 24.04 like the GitHub-hosted runners they replace, so a runner image
+# rollout can't change the toolchain under a gate.
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
   # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
@@ -33,7 +36,7 @@ jobs:
   # development platform (local cargo test + clippy).
   test:
     name: Test (ubuntu)
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-4-vcpu
     # A stalled step otherwise runs until the platform's own six-hour default, burning
     # runner time and leaving a red mark that says nothing about what stopped. The
     # integration slice carries its own per-test cap, but the unit and binary tests run
@@ -250,7 +253,7 @@ jobs:
   # Always validate anchors and exact guarding test names. A stale catalogue
   # must fail even on a change that selects no rows for the diff replay.
   mutation-check:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-4-vcpu
     steps:
       - uses: actions/checkout@v5
         with:
@@ -308,7 +311,7 @@ jobs:
        (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: mutation-check
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-8-vcpu
     # The daemon-close row's guarding test starts a real subconscious daemon, which it
     # builds from the checkout this names (the same value the real-daemon step in the
     # test job passes). Set for the whole job because every replay step below can select
