@@ -300,6 +300,43 @@ def safe_code(body):
         return 'non-json'
 
 
+def stage_bundle(source, destination, repo):
+    # An advertised bundle is a byte pin, not merely an equivalent JSON value.
+    if source:
+        destination.write_bytes(source.read_bytes())
+    else:
+        bundle = json.loads((repo / 'crates/thalamus-module/src/step_contract/vectors/transform.json').read_text())['bundle']
+        destination.write_text(json.dumps(bundle))
+
+
+def stage_store(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    # The standalone fixture has no live WAL; inspect it without creating sidecars.
+    conn = sqlite3.connect('file:%s?mode=ro&immutable=1' % destination, uri=True)
+    try:
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+    finally:
+        conn.close()
+    return {'bytes': destination.stat().st_size, 'sha256': digest(destination.read_bytes()),
+            'sqlite_user_version': version}
+
+
+def attachment_refusal(live, label):
+    transform = live.get('transform', {})
+    field = 'last_raw_only_fence_reason' if label == 'raw_only_fence' else 'last_unavailable_reason'
+    reason = transform.get(field) or ''
+    return reason if reason.startswith(('attach:', 'setup:')) else None
+
+
+def refusal_fingerprint(reason):
+    # Only local field-name refusals are safe text. Provider messages may contain
+    # source content or identifiers, so export a fingerprint for those instead.
+    local = re.fullmatch(r'(attach|setup): ([a-z_]+): \2', reason)
+    return {'reason': reason if local else 'provider_diagnostic_redacted',
+            'reason_bytes': len(reason.encode()), 'reason_sha256': digest(reason.encode())}
+
+
 def replay(args):
     os.umask(0o077)
     private = Path(tempfile.mkdtemp(prefix='cc-step-replay-', dir='/tmp'))
@@ -324,10 +361,8 @@ def replay(args):
         for name, source in [('ckdev-subc', args.daemon), ('ckdev-mc', args.mc), ('ckdev-thalamus', args.gateway)]:
             shutil.copyfile(source, private / 'bin' / name)
             (private / 'bin' / name).chmod(0o700)
-        bundle = (json.loads(args.bundle.read_bytes()) if args.bundle else
-                  json.loads((args.repo / 'crates/thalamus-module/src/step_contract/vectors/transform.json').read_text())['bundle'])
         bundle_path = private / 'bundle.json'
-        bundle_path.write_text(json.dumps(bundle))
+        stage_bundle(args.bundle, bundle_path, args.repo)
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeUpstream)
         server.private, server.mode, server.records = private, 'baseline', []
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -337,11 +372,15 @@ def replay(args):
         env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
                     'XDG_RUNTIME_DIR': str(private / 'runtime'), 'XDG_DATA_HOME': str(private / 'data'),
                     'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
-        provision = subprocess.run(['bun', 'run', 'packages/cli/src/index.ts', 'doctor', 'store', 'init'],
-                                   cwd=args.mc_source, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if provision.returncode:
-            raise RuntimeError('offline MC store provisioning failed: ' + provision.stderr.decode(errors='replace')[:500])
         context_db = private / 'data/cortexkit/magic-context/context.db'
+        store_fixture = None
+        if args.mc_store:
+            store_fixture = stage_store(args.mc_store, context_db)
+        else:
+            provision = subprocess.run(['bun', 'run', 'packages/cli/src/index.ts', 'doctor', 'store', 'init'],
+                                       cwd=args.mc_source, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if provision.returncode:
+                raise RuntimeError('offline MC store provisioning failed: ' + provision.stderr.decode(errors='replace')[:500])
         if not context_db.exists():
             raise RuntimeError('MC doctor did not provision the private context.db')
         config = {'version': 1, 'storage': {'backend': 'sqlite', 'data_home': str(private / 'data')},
@@ -368,12 +407,18 @@ def replay(args):
         status = json.loads(subprocess.check_output([str(args.control), 'status', str(connection),
                                                      str(private / 'project')], timeout=150))
         bound = status['bound_addr']
-        describe = json.loads(subprocess.check_output([str(args.control), 'describe', str(connection),
-                                                       str(private / 'project')], timeout=90))
-        summary = {'format': 1, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
+        describe_raw = subprocess.check_output([str(args.control), 'describe', str(connection),
+                                                 str(private / 'project')], timeout=90)
+        describe = json.loads(describe_raw)
+        advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
+        summary = {'format': 2, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
+                   'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
+                   'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
+                                         'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
                    'mc_description': describe, 'usage_is_synthetic': True,
                    'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
                    'replay_feature': args.replay_feature}
+        stopped_at_attach = False
         initial_sizes = store_sizes(private / 'data')
         all_latencies = []
         validated_paths = []
@@ -456,6 +501,7 @@ def replay(args):
                                'baseline_header_ms': round(baseline_ms, 3),
                                'lineage_sha256': lineage_hash, 'view_version': view_key[1],
                                'view_sha256': (view or {}).get('sha256')}
+                label = None
                 if not 200 <= status_code < 300:
                     label = 'managed_summary_requires_compaction_hook' if b'managed_summary_requires_compaction_hook' in response else (
                         'guidance_unavailable' if b'guidance unavailable for the advertised ctx_reduce surface' in response else (
@@ -526,7 +572,17 @@ def replay(args):
                         known_messages = messages
                 report['turns'].append(turn_report)
                 last_by_agent[agent] = (raw, headers)
-            for agent, (raw, headers) in last_by_agent.items():
+                if not args.replay_feature and not 200 <= status_code < 300:
+                    live = json.loads(subprocess.check_output(
+                        [str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
+                    reason = attachment_refusal(live, label)
+                    if reason:
+                        summary['attach_refusal'] = {'session_sha256': report['session_sha256'],
+                                                     'turn': turn, 'status': status_code,
+                                                     **refusal_fingerprint(reason)}
+                        stopped_at_attach = True
+                        break
+            for agent, (raw, headers) in ([] if stopped_at_attach else last_by_agent.items()):
                 cut = {'protocol_version': 2, 'session_id': sid, 'agent_id': agent,
                        'trigger': 'manual', 'messages': cut_transcript(raw)}
                 status_code, response, elapsed = http_post(bound, '/thalamus/v1/compaction-cut',
@@ -538,19 +594,25 @@ def replay(args):
                                            'elapsed_ms': round(elapsed, 3),
                                            'decline': decline if isinstance(decline, str) and re.fullmatch('[A-Za-z0-9_ .:/-]{1,160}', decline) else bool(decline)})
             report['corpus_sha256'] = corpus_hash.hexdigest()
+            report['planned_requests'], report['requests'] = len(requests), len(report['turns'])
             report['latency_p50_ms'], report['latency_p99_ms'] = percentile(latencies, .5), percentile(latencies, .99)
             after_sizes = store_sizes(private / 'data')
             report['store_growth_bytes'] = {k: after_sizes[k] - before_sizes[k] for k in after_sizes}
             report['agent_lineages'] = {k: sorted(set(v), key=str) for k, v in report['agent_lineages'].items()}
             summary['sessions'].append(report)
             print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
+            if stopped_at_attach:
+                break
         validation = subprocess.run([str(args.control), 'validate'],
                                     input=''.join(str(p) + '\n' for p in validated_paths).encode(),
                                     stdout=subprocess.PIPE, check=True)
         results = [json.loads(row) for row in validation.stdout.splitlines()]
         summary['outbound_validation'] = {'checked': len(results), 'passed': sum(r['valid'] for r in results),
                                            'failed': [i for i, r in enumerate(results) if not r['valid']]}
-        summary['overall'] = {'requests': sum(s['requests'] for s in summary['sessions']),
+        summary['overall'] = {'requests': sum(len(s['turns']) for s in summary['sessions']),
+                              'planned_requests': sum(len(requests) for _, requests in corpus),
+                              'planned_session_sha256': [digest(sid.encode()) for sid, _ in corpus],
+                              'stopped_at_attach': stopped_at_attach,
                               'served': sum(s['served'] for s in summary['sessions']),
                               'latency_p50_ms': percentile(all_latencies, .5),
                               'latency_p99_ms': percentile(all_latencies, .99),
@@ -574,7 +636,9 @@ def replay(args):
             for line in path.read_text().splitlines():
                 row = json.loads(line)
                 reason = row.get('reason', '')
-                if reason == 'attach: claude_code: claude_code':
+                if reason == 'setup: raw_view: raw_view':
+                    decisions['raw_only_fence: setup: raw_view: raw_view'] += 1
+                elif reason == 'attach: claude_code: claude_code':
                     decisions['raw_only_fence: attach: claude_code: claude_code'] += 1
                 elif 'guidance unavailable for the advertised ctx_reduce surface' in reason:
                     decisions['guidance unavailable for the advertised ctx_reduce surface'] += 1
@@ -619,7 +683,9 @@ if __name__ == '__main__':
     parser.add_argument('--captures', type=Path, default=Path.home() / '.local/share/cortexkit/thalamus/aiproxy-dump')
     parser.add_argument('--daemon', type=Path, required=True)
     parser.add_argument('--mc', type=Path, required=True)
-    parser.add_argument('--mc-source', type=Path, required=True, help='Read-only pinned MC source for offline doctor store init')
+    store = parser.add_mutually_exclusive_group(required=True)
+    store.add_argument('--mc-source', type=Path, help='Read-only pinned MC source for offline doctor store init')
+    store.add_argument('--mc-store', type=Path, help='Read-only pre-provisioned context.db fixture to copy into the private run')
     parser.add_argument('--gateway', type=Path, required=True)
     parser.add_argument('--control', type=Path, required=True)
     parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
