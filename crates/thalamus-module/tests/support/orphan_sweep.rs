@@ -385,7 +385,7 @@ pub fn orphans(listing: &str, runs_root: &str) -> Vec<(Listed, Kind)> {
         .collect()
 }
 
-/// Parse `ps -o pid=,command=` output, skipping any line that does not fit.
+/// Parse the newline-delimited process listing, skipping any line that does not fit.
 pub fn parse_listing(listing: &str) -> Vec<Listed> {
     listing
         .lines()
@@ -566,7 +566,7 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
         let words = |raw: &[u8]| {
             raw.split(|b| *b == 0)
                 .filter(|word| !word.is_empty())
-                .map(|word| String::from_utf8_lossy(word).into_owned())
+                .map(listing_field)
                 .collect::<Vec<_>>()
         };
         let mut fields = words(&cmdline);
@@ -578,6 +578,14 @@ pub fn process_listing(_runs_root: &Path) -> Option<String> {
         listing.push_str(&format!("{pid} {}\n", fields.join(" ")));
     }
     Some(listing)
+}
+
+/// Keep each process on one listing line even when an argument or environment value
+/// contains line breaks. Otherwise parsing can lose late ownership markers or invent PIDs.
+fn listing_field(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// The process listing with each process's environment, or `None` if the kernel
@@ -689,7 +697,7 @@ fn parse_procargs(buffer: &[u8]) -> Option<String> {
     for _ in 0..argc {
         let argument = word(&mut rest)?;
         if !argument.is_empty() {
-            fields.push(String::from_utf8_lossy(argument).into_owned());
+            fields.push(listing_field(argument));
         }
     }
     // Environment strings follow exactly argc arguments; an empty string ends them.
@@ -698,7 +706,7 @@ fn parse_procargs(buffer: &[u8]) -> Option<String> {
         if variable.is_empty() {
             break;
         }
-        fields.push(String::from_utf8_lossy(variable).into_owned());
+        fields.push(listing_field(variable));
     }
     Some(fields.join(" "))
 }
@@ -706,6 +714,70 @@ fn parse_procargs(buffer: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod sweep_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn daemon_listing_with_environment(key: &str, value: &str) -> String {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let owner = std::process::id();
+        let data_home = format!("{}/data", run_dir(owner));
+        // Sorted keys put the padding or multiline value before XDG_DATA_HOME, so a
+        // truncated process row would hide the environment entry that identifies its owner.
+        let child = ChildGuard(
+            Command::new("/bin/sleep")
+                .arg0("ckdev-subc")
+                .arg("30")
+                .env_clear()
+                .env(key, value)
+                .env("XDG_DATA_HOME", &data_home)
+                .spawn()
+                .expect("spawn a daemon-shaped process"),
+        );
+        let listing = process_listing(Path::new(RUNS_ROOT)).expect("process listing");
+        let row = parse_listing(&listing)
+            .into_iter()
+            .find(|row| row.pid == child.0.id())
+            .expect("the listing contains the child pid");
+        row.command
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_listing_finds_daemon_marker_after_large_environment() {
+        let command = daemon_listing_with_environment("AA_PADDING", &"x".repeat(64 * 1024));
+        assert_eq!(
+            daemon_run_owner(&command, RUNS_ROOT),
+            Some(std::process::id()),
+            "daemon marker missing after large environment: listing length = {}",
+            command.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_listing_finds_daemon_marker_after_multiline_environment() {
+        let command = daemon_listing_with_environment(
+            "NIX_CONFIG",
+            "trusted-users = root runner\n999999 ckdev-subc\r\nextra-setting = value",
+        );
+        assert_eq!(
+            daemon_run_owner(&command, RUNS_ROOT),
+            Some(std::process::id()),
+            "daemon marker missing after multiline environment"
+        );
+        assert!(
+            command.contains("NIX_CONFIG=trusted-users = root runner\\n999999 ckdev-subc\\r\\n")
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -811,6 +883,30 @@ mod sweep_tests {
         assert_eq!(parse_procargs(&valid), None);
         valid[..4].copy_from_slice(&i32::MAX.to_ne_bytes());
         assert_eq!(parse_procargs(&valid), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn procargs_listing_finds_daemon_marker_after_multiline_fields() {
+        let mut buffer = 2_i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"/tmp/ckdev-subc\0\0ckdev-subc\0argument\nwith\rbreaks\0");
+        buffer
+            .extend_from_slice(b"NIX_CONFIG=trusted-users = root runner\n999999 ckdev-subc\r\n\0");
+        buffer.extend_from_slice(format!("XDG_DATA_HOME={}/data\0\0", run_dir(53534)).as_bytes());
+        let command = parse_procargs(&buffer).expect("valid KERN_PROCARGS2 buffer");
+        let listing = format!("12345 {command}\n");
+        let rows = parse_listing(&listing);
+        assert_eq!(
+            daemon_run_owner(&rows[0].command, RUNS_ROOT),
+            Some(53534),
+            "daemon marker missing after multiline fields"
+        );
+        assert_eq!(rows.len(), 1, "line breaks must not invent process rows");
+        assert_eq!(rows[0].pid, 12345);
+        assert!(command.contains("argument\\nwith\\rbreaks"));
+        assert!(
+            command.contains("NIX_CONFIG=trusted-users = root runner\\n999999 ckdev-subc\\r\\n")
+        );
     }
 
     const HOME: &str = "/Users/someone";

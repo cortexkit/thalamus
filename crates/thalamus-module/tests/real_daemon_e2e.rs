@@ -2250,6 +2250,67 @@ fn process_is_running(pid: u32) -> bool {
     !stat.is_empty() && !stat.starts_with('Z')
 }
 
+fn print_orphan_sweep_timeout(
+    daemon_pid: u32,
+    gateway_pid: u32,
+    before_sweep: &str,
+    marker: &str,
+    reaped: &[orphan_sweep::Reaped],
+) {
+    let signalled: Vec<_> = reaped.iter().map(|r| (r.pid, &r.line)).collect();
+    eprintln!("orphan sweep timeout: reaped (pid, line) = {signalled:?}");
+    let daemon_before = orphan_sweep::parse_listing(before_sweep)
+        .into_iter()
+        .find(|p| p.pid == daemon_pid);
+    eprintln!(
+        "daemon {daemon_pid} in pre-sweep listing = {}, daemon_run_owner = {:?}, line = {:?}",
+        daemon_before.is_some(),
+        daemon_before
+            .as_ref()
+            .and_then(|p| orphan_sweep::daemon_run_owner(&p.command, marker)),
+        daemon_before.as_ref().map(|p| &p.command),
+    );
+    for pid in [daemon_pid, gateway_pid] {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        match std::fs::read_to_string(proc_dir.join("status")) {
+            Ok(status) => {
+                for line in status.lines().filter(|line| {
+                    [
+                        "State:", "PPid:", "Pgid:", "NSpgid:", "SigBlk:", "SigIgn:", "SigCgt:",
+                    ]
+                    .iter()
+                    .any(|field| line.starts_with(field))
+                }) {
+                    eprintln!("/proc/{pid}/status {line}");
+                }
+            }
+            Err(error) => eprintln!("/proc/{pid}/status unavailable: {error}"),
+        }
+        match std::fs::read(proc_dir.join("cmdline")) {
+            Ok(cmdline) => eprintln!(
+                "/proc/{pid}/cmdline = {:?}",
+                String::from_utf8_lossy(&cmdline).replace('\0', " ")
+            ),
+            Err(error) => eprintln!("/proc/{pid}/cmdline unavailable: {error}"),
+        }
+        // Linux status has NSpgid rather than Pgid; ps also supplies the group on macOS.
+        let identity = std::process::Command::new("/bin/ps")
+            .args([
+                "-o",
+                "pid=,ppid=,pgid=,stat=,command=",
+                "-p",
+                &pid.to_string(),
+            ])
+            .output();
+        eprintln!("pid {pid} identity (pid, ppid, pgid, stat, command) = {identity:?}");
+        // /bin/kill -0 calls kill(pid, 0) without delivering a signal to the process.
+        let probe = std::process::Command::new("/bin/kill")
+            .args(["-0", "--", &pid.to_string()])
+            .output();
+        eprintln!("kill({pid}, 0) = {probe:?}");
+    }
+}
+
 /// The production daemon and gateway in a listing, if they are running: the processes
 /// the sweep must never touch however it is changed.
 fn production_processes(listing: &str) -> Vec<(u32, String)> {
@@ -2337,6 +2398,9 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while process_is_running(daemon_pid) || process_is_running(gateway_pid) {
+        if tokio::time::Instant::now() >= deadline {
+            print_orphan_sweep_timeout(daemon_pid, gateway_pid, &before_sweep, &marker, &reaped);
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "within 10 s of the sweep: daemon {daemon_pid} running = {}, gateway {gateway_pid} running = {}",

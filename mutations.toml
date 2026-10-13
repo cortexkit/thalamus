@@ -664,6 +664,38 @@ expect_red = ["orphan_sweep::pruning_tests::prune_keeps_a_live_owner"]
 expect_message = "run for a live owner should be retained"
 
 [[control]]
+id = "real-daemon-linux-multiline-environment"
+guards = "Linux daemon ownership survives multiline environment values before the XDG run marker"
+file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+old = '''String::from_utf8_lossy(raw)
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")'''
+new = "String::from_utf8_lossy(raw).into_owned() // NON-VACUITY BREAK: let fields split process rows"
+test_file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test real_daemon_e2e"
+platforms = ["linux"]
+expect_red = ["orphan_sweep::sweep_tests::process_listing_finds_daemon_marker_after_multiline_environment"]
+expect_message = "daemon marker missing after multiline environment"
+
+[[control]]
+id = "real-daemon-macos-multiline-fields"
+guards = "Darwin daemon ownership survives multiline argv and environment values before the XDG run marker"
+file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+old = '''String::from_utf8_lossy(raw)
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")'''
+new = "String::from_utf8_lossy(raw).into_owned() // NON-VACUITY BREAK: let fields split process rows"
+test_file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test real_daemon_e2e"
+platforms = ["macos"]
+expect_red = ["orphan_sweep::sweep_tests::procargs_listing_finds_daemon_marker_after_multiline_fields"]
+expect_message = "daemon marker missing after multiline fields"
+
+[[control]]
 id = "harness-delivery-id-text-conflict"
 guards = "A delivery id can name only byte-identical text; a conflicting retry leaves the ledger unchanged"
 file = "crates/thalamus-harness/src/ledger.rs"
