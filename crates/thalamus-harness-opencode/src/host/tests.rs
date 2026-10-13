@@ -901,7 +901,8 @@ async fn v2_bridge_that_never_appears_refuses_startup() {
             result.as_ref().err().map(error_cause),
             Some(HostError::BridgeInactive(_))
         ),
-        "a bridge missing at the deadline must refuse startup"
+        "a bridge missing at the deadline must refuse startup, got {:?}",
+        result.as_ref().err()
     );
     assert!(fixture.records().is_empty());
 }

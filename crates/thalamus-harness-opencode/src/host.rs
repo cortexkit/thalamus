@@ -582,9 +582,16 @@ impl ServerEndpoint {
             error: Option<String>,
         }
         loop {
+            // Every earlier startup phase has already passed, so running out of time on this
+            // listing means the bridge never showed up. Reporting it as a generic startup
+            // timeout would depend on whether the deadline happened to land mid-request.
             let body = tokio::time::timeout_at(deadline, self.get("/api/plugin"))
                 .await
-                .unwrap_or_else(|_| Err(HostError::StartupTimeout))?;
+                .unwrap_or_else(|_| {
+                    Err(HostError::BridgeInactive(
+                        "bridge plugin did not appear before the startup deadline".into(),
+                    ))
+                })?;
             let listing: Listing =
                 serde_json::from_slice(&body).map_err(|e| HostError::Health(e.to_string()))?;
             // The listing reports the configured path for a failed plugin and the resolved
