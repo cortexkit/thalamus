@@ -39,7 +39,7 @@ impl StepLedger {
             scope,
             _permit: Permit::Owned(self.permit(scope).lock_owned().await),
         };
-        actor.edit(|_| Ok(()))?;
+        actor.touch()?;
         Ok(actor)
     }
 
@@ -55,7 +55,7 @@ impl StepLedger {
             scope,
             _permit: Permit::Owned(self.permit(scope).blocking_lock_owned()),
         };
-        actor.edit(|_| Ok(()))?;
+        actor.touch()?;
         action(&actor)
     }
 
@@ -68,7 +68,7 @@ impl StepLedger {
             scope,
             permit,
         };
-        held.actor().edit(|_| Ok(()))?;
+        held.actor().touch()?;
         Ok(held)
     }
 
@@ -149,8 +149,51 @@ impl LineageActor<'_> {
         self.scope
     }
 
+    /// Run one durable step in a single fenced transaction. A refusal is decided before
+    /// any write, so a refused candidate cannot advance a high-water mark or replace
+    /// bytes; the transaction commits only what the step wrote.
+    fn tx<T>(
+        &self,
+        action: impl FnOnce(&Tx<'_>, &mut LineageState) -> rusqlite::Result<Result<T, Refusal>>,
+    ) -> Result<T, Error> {
+        self.ledger
+            .store
+            .with_conn_fenced(|conn| {
+                let tx = Tx {
+                    conn,
+                    lineage: self.scope.lineage_id(),
+                };
+                let mut state = load_state(&tx, self.scope)?;
+                if state.scope != *self.scope {
+                    return Ok(Err(Refusal::ScopeMismatch));
+                }
+                action(&tx, &mut state)
+            })?
+            .map_err(Error::Refused)
+    }
+
+    /// Create the lineage row if it is missing, and check that an existing one belongs
+    /// to this scope. An existing row is not rewritten.
+    pub(super) fn touch(&self) -> Result<(), Error> {
+        self.tx(|tx, state| {
+            let exists = tx
+                .conn
+                .query_row(
+                    "SELECT 1 FROM cc_step_lineage WHERE lineage_id = ?1",
+                    [&tx.lineage],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                save_state(tx, state)?;
+            }
+            Ok(Ok(()))
+        })
+    }
+
     pub fn lane(&self) -> Result<LaneState, Error> {
-        self.edit(|state| Ok(state.lane.clone()))
+        self.tx(|_, state| Ok(Ok(state.lane.clone())))
     }
 
     /// Edit the lane state in the lineage's own transaction. A refusal leaves it
@@ -159,149 +202,149 @@ impl LineageActor<'_> {
         &self,
         action: impl FnOnce(&mut LaneState) -> Result<T, Refusal>,
     ) -> Result<T, Error> {
-        self.edit(|state| action(&mut state.lane))
+        self.tx(|tx, state| {
+            let result = action(&mut state.lane);
+            if result.is_ok() {
+                save_state(tx, state)?;
+            }
+            Ok(result)
+        })
     }
 
     /// Drop every publication except `keep`. A publication holds the whole provider
-    /// envelope, and the row is rewritten on every edit, so finished ones must not
-    /// accumulate for the life of the conversation.
+    /// envelope, so finished ones must not accumulate for the life of the conversation.
     pub fn retire_publications_except(&self, keep: &str) -> Result<(), Error> {
-        self.edit(|state| {
-            state
-                .publications
-                .retain(|request_id, _| request_id == keep);
-            Ok(())
+        self.tx(|tx, _| {
+            tx.conn.execute(
+                "DELETE FROM cc_step_publication WHERE lineage_id = ?1 AND request_id != ?2",
+                rusqlite::params![tx.lineage, keep],
+            )?;
+            Ok(Ok(()))
         })
-    }
-
-    fn edit<T>(
-        &self,
-        action: impl FnOnce(&mut LineageState) -> Result<T, Refusal>,
-    ) -> Result<T, Error> {
-        self.ledger
-            .store
-            .with_conn_fenced(|conn| {
-                let mut state = load(conn, self.scope)?;
-                if state.scope != *self.scope {
-                    return Ok(Err(Refusal::ScopeMismatch));
-                }
-                let result = action(&mut state);
-                // Refused candidates cannot advance a high-water mark or replace bytes.
-                if result.is_ok() {
-                    save(conn, &state)?;
-                }
-                Ok(result)
-            })?
-            .map_err(Error::Refused)
     }
 
     pub fn next_ordinal(&self) -> Result<u64, Error> {
-        self.edit(|state| Ok(state.next_ordinal))
+        self.tx(|_, state| Ok(Ok(state.next_ordinal)))
     }
 
     pub fn sources(&self) -> Result<Vec<SourceMessage>, Error> {
-        self.edit(|state| {
-            let mut sources: Vec<_> = state.sources.values().cloned().collect();
-            sources.sort_by_key(|source| source.ordinal);
-            Ok(sources)
-        })
+        self.tx(|tx, _| Ok(Ok(load_sources(tx)?)))
     }
 
     pub fn admit(&self, source: SourceMessage) -> Result<Admission, Error> {
-        self.edit(|state| admit(state, source))
+        self.tx(|tx, state| {
+            if let Some(known) = source_by_mid(tx, &source.mid)? {
+                if known.ordinal != source.ordinal || known.ingest != source.ingest {
+                    return Ok(Err(Refusal::IdentityMismatch));
+                }
+                return Ok(Ok(Admission {
+                    source: known,
+                    newly_admitted: false,
+                }));
+            }
+            if source.ordinal != state.next_ordinal {
+                return Ok(Err(Refusal::OrdinalReuse));
+            }
+            let Some(next) = source.ordinal.checked_add(1) else {
+                return Ok(Err(Refusal::ExhaustedOrdinal));
+            };
+            insert_source(tx, &source)?;
+            state.next_ordinal = next;
+            save_state(tx, state)?;
+            Ok(Ok(Admission {
+                source,
+                newly_admitted: true,
+            }))
+        })
     }
 
     /// Import only untagged originals with exact legacy identity evidence. Require
     /// every active pin; displaced pins may be omitted when their originals are lost.
     /// Omitted retired ordinals stay reserved by the imported high-water mark.
     pub fn import_mid(&self, originals: &[ImportMessage]) -> Result<(), Error> {
-        self.ledger
-            .store
-            .with_conn_fenced(|conn| {
-                let mut state = load(conn, self.scope)?;
-                let (pins, history, next) =
-                    crate::mid::store::import_snapshot_in_conn(conn, &self.scope.conversation_key)?;
-                let result = (|| {
-                    if state.scope != *self.scope {
-                        return Err(Refusal::ScopeMismatch);
-                    }
-                    if pins.is_empty() && history.is_empty() {
-                        return Err(Refusal::InvalidImport);
-                    }
-                    if pins.iter().any(|pin| {
-                        !originals.iter().any(|original| {
-                            original.source.mid == crate::mid::mid_for_ordinal(pin.ordinal)
-                                && original.source.ordinal == pin.ordinal
-                        })
-                    }) {
-                        return Err(Refusal::InvalidImport);
-                    }
-                    // Re-imports are idempotent, but importing after fresh admissions is
-                    // not a way to lower the allocation floor or overwrite a source.
-                    if state.next_ordinal > next {
-                        return Err(Refusal::InvalidImport);
-                    }
-                    for original in originals {
-                        let source = &original.source;
-                        let valid_active = pins.iter().any(|pin| {
-                            crate::mid::mid_for_ordinal(pin.ordinal) == source.mid
-                                && pin.ordinal == source.ordinal
-                                && pin.identity_fp.as_deref()
-                                    == Some(original.legacy_identity_fp.as_str())
-                        });
-                        let valid_history = history.iter().any(|pin| {
-                            crate::mid::mid_for_ordinal(pin.ordinal) == source.mid
-                                && pin.ordinal == source.ordinal
-                                && pin.identity_fp == original.legacy_identity_fp
-                        });
-                        if !valid_active && !valid_history {
-                            return Err(Refusal::InvalidImport);
-                        }
-                        if let Some(known) = state.sources.get(&source.mid) {
-                            if known.ordinal != source.ordinal || known.ingest != source.ingest {
-                                return Err(Refusal::IdentityMismatch);
-                            }
-                        } else {
-                            if state
-                                .sources
-                                .values()
-                                .any(|known| known.ordinal == source.ordinal)
-                            {
-                                return Err(Refusal::OrdinalReuse);
-                            }
-                            state.sources.insert(source.mid.clone(), source.clone());
-                        }
-                    }
-                    state.next_ordinal = next;
-                    Ok(())
-                })();
-                if result.is_ok() {
-                    save(conn, &state)?;
+        self.tx(|tx, state| {
+            let (pins, history, next) =
+                crate::mid::store::import_snapshot_in_conn(tx.conn, &self.scope.conversation_key)?;
+            if pins.is_empty() && history.is_empty() {
+                return Ok(Err(Refusal::InvalidImport));
+            }
+            if pins.iter().any(|pin| {
+                !originals.iter().any(|original| {
+                    original.source.mid == crate::mid::mid_for_ordinal(pin.ordinal)
+                        && original.source.ordinal == pin.ordinal
+                })
+            }) {
+                return Ok(Err(Refusal::InvalidImport));
+            }
+            // Re-imports are idempotent, but importing after fresh admissions is not a
+            // way to lower the allocation floor or overwrite a source.
+            if state.next_ordinal > next {
+                return Ok(Err(Refusal::InvalidImport));
+            }
+            // Validate every original before writing any, so a refusal writes nothing.
+            let mut fresh = Vec::new();
+            for original in originals {
+                let source = &original.source;
+                let valid_active = pins.iter().any(|pin| {
+                    crate::mid::mid_for_ordinal(pin.ordinal) == source.mid
+                        && pin.ordinal == source.ordinal
+                        && pin.identity_fp.as_deref() == Some(original.legacy_identity_fp.as_str())
+                });
+                let valid_history = history.iter().any(|pin| {
+                    crate::mid::mid_for_ordinal(pin.ordinal) == source.mid
+                        && pin.ordinal == source.ordinal
+                        && pin.identity_fp == original.legacy_identity_fp
+                });
+                if !valid_active && !valid_history {
+                    return Ok(Err(Refusal::InvalidImport));
                 }
-                Ok(result)
-            })?
-            .map_err(Error::Refused)
+                if let Some(known) = source_by_mid(tx, &source.mid)? {
+                    if known.ordinal != source.ordinal || known.ingest != source.ingest {
+                        return Ok(Err(Refusal::IdentityMismatch));
+                    }
+                } else {
+                    if ordinal_taken(tx, source.ordinal)?
+                        || fresh
+                            .iter()
+                            .any(|other: &&SourceMessage| other.ordinal == source.ordinal)
+                    {
+                        return Ok(Err(Refusal::OrdinalReuse));
+                    }
+                    fresh.push(source);
+                }
+            }
+            for source in fresh {
+                insert_source(tx, source)?;
+            }
+            state.next_ordinal = next;
+            save_state(tx, state)?;
+            Ok(Ok(()))
+        })
     }
 
     /// Persist the original correlation fence before invoking Magic Context's hook.
     /// Recovery resumes this request instead of allocating a second set of tags.
     pub fn begin_step(&self, fence: StepFence) -> Result<StepRecord, Error> {
-        self.edit(|state| {
-            if !state.sources.contains_key(&fence.source_mid) {
-                return Err(Refusal::UnknownSource);
+        self.tx(|tx, _| {
+            if source_by_mid(tx, &fence.source_mid)?.is_none() {
+                return Ok(Err(Refusal::UnknownSource));
             }
-            if let Some(known) = state.steps.get(&fence.source_mid) {
+            if let Some(known) = record_by_mid(tx, &fence.source_mid)? {
                 if known.fence != fence {
-                    return Err(Refusal::FenceMismatch);
+                    return Ok(Err(Refusal::FenceMismatch));
                 }
-                return Ok(known.clone());
+                return Ok(Ok(known));
             }
-            if state
-                .steps
-                .values()
-                .any(|step| step.fence.request_id == fence.request_id)
-            {
-                return Err(Refusal::FenceMismatch);
+            let reused: Option<String> = tx
+                .conn
+                .query_row(
+                    "SELECT source_mid FROM cc_step_record WHERE lineage_id = ?1 AND request_id = ?2",
+                    rusqlite::params![tx.lineage, fence.request_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if reused.is_some() {
+                return Ok(Err(Refusal::FenceMismatch));
             }
             if fence.parts.is_empty()
                 || fence
@@ -310,21 +353,29 @@ impl LineageActor<'_> {
                     .enumerate()
                     .any(|(index, part)| part.is_empty() || fence.parts[..index].contains(part))
             {
-                return Err(Refusal::PartialOutcome);
+                return Ok(Err(Refusal::PartialOutcome));
             }
             let record = StepRecord {
                 fence,
                 answer: None,
             };
-            state
-                .steps
-                .insert(record.fence.source_mid.clone(), record.clone());
-            Ok(record)
+            save_record(tx, &record, true)?;
+            Ok(Ok(record))
         })
     }
 
     pub fn steps(&self) -> Result<Vec<StepRecord>, Error> {
-        self.edit(|state| Ok(state.steps.values().cloned().collect()))
+        self.tx(|tx, _| {
+            let mut statement = tx.conn.prepare(
+                "SELECT record_json FROM cc_step_record WHERE lineage_id = ?1 ORDER BY source_mid",
+            )?;
+            let rows = statement.query_map([&tx.lineage], |row| row.get::<_, String>(0))?;
+            let mut records = Vec::new();
+            for row in rows {
+                records.push(serde_json::from_str(&row?).map_err(json_error)?);
+            }
+            Ok(Ok(records))
+        })
     }
 
     /// Freeze the whole message's operations and tag references before publication.
@@ -335,16 +386,15 @@ impl LineageActor<'_> {
         fence: &StepFence,
         answer: FrozenAnswer,
     ) -> Result<FrozenAnswer, Error> {
-        self.edit(|state| {
-            let record = state
-                .steps
-                .get_mut(&fence.source_mid)
-                .ok_or(Refusal::UnknownSource)?;
+        self.tx(|tx, _| {
+            let Some(mut record) = record_by_mid(tx, &fence.source_mid)? else {
+                return Ok(Err(Refusal::UnknownSource));
+            };
             if record.fence != *fence {
-                return Err(Refusal::FenceMismatch);
+                return Ok(Err(Refusal::FenceMismatch));
             }
             if let Some(frozen) = &record.answer {
-                return Ok(frozen.clone());
+                return Ok(Ok(frozen.clone()));
             }
             if let MessageOutcome::Applied(subjects) = &answer.outcome {
                 if subjects
@@ -353,32 +403,31 @@ impl LineageActor<'_> {
                     .collect::<Vec<_>>()
                     != fence.parts.iter().collect::<Vec<_>>()
                 {
-                    return Err(Refusal::PartialOutcome);
+                    return Ok(Err(Refusal::PartialOutcome));
                 }
             }
             record.answer = Some(answer.clone());
-            Ok(answer)
+            save_record(tx, &record, false)?;
+            Ok(Ok(answer))
         })
     }
 
     pub fn prepare_publication(&self, intent: PublicationIntent) -> Result<Publication, Error> {
-        self.edit(|state| {
-            if let Some(known) = state.publications.get(&intent.request_id) {
+        self.tx(|tx, _| {
+            if let Some(known) = publication_by_request(tx, &intent.request_id)? {
                 if known.intent != intent {
-                    return Err(Refusal::PublicationMismatch);
+                    return Ok(Err(Refusal::PublicationMismatch));
                 }
-                return Ok(known.clone());
+                return Ok(Ok(known));
             }
             let mut answer_digests = Vec::new();
             for mid in &intent.source_mids {
-                if !state.sources.contains_key(mid) {
-                    return Err(Refusal::UnknownSource);
+                if source_by_mid(tx, mid)?.is_none() {
+                    return Ok(Err(Refusal::UnknownSource));
                 }
-                let answer = state
-                    .steps
-                    .get(mid)
-                    .and_then(|step| step.answer.as_ref())
-                    .ok_or(Refusal::UnfrozenSource)?;
+                let Some(answer) = record_by_mid(tx, mid)?.and_then(|record| record.answer) else {
+                    return Ok(Err(Refusal::UnfrozenSource));
+                };
                 answer_digests.push(digest_fields(&[&answer.wire]));
             }
             let publication = Publication {
@@ -387,101 +436,229 @@ impl LineageActor<'_> {
                 intent,
                 dispatch: DispatchState::Prepared,
             };
-            state
-                .publications
-                .insert(publication.intent.request_id.clone(), publication.clone());
-            Ok(publication)
+            save_publication(tx, &publication, true)?;
+            Ok(Ok(publication))
         })
     }
 
     pub fn publication(&self, request_id: &str) -> Result<Option<Publication>, Error> {
-        self.edit(|state| Ok(state.publications.get(request_id).cloned()))
+        self.tx(|tx, _| Ok(Ok(publication_by_request(tx, request_id)?)))
     }
 
     /// Call only after dispatch reached the provider, not when an intent was made.
     pub fn record_dispatched(&self, request_id: &str, envelope_digest: &str) -> Result<(), Error> {
-        self.edit(|state| {
-            let publication = state
-                .publications
-                .get_mut(request_id)
-                .ok_or(Refusal::PublicationMismatch)?;
+        self.tx(|tx, _| {
+            let Some(mut publication) = publication_by_request(tx, request_id)? else {
+                return Ok(Err(Refusal::PublicationMismatch));
+            };
             if publication.envelope_digest != envelope_digest {
-                return Err(Refusal::PublicationMismatch);
+                return Ok(Err(Refusal::PublicationMismatch));
             }
             if publication.dispatch == DispatchState::Prepared {
                 publication.dispatch = DispatchState::Dispatched;
+                save_publication(tx, &publication, false)?;
             }
-            Ok(())
+            Ok(Ok(()))
         })
     }
 
     pub fn record_terminal(&self, request_id: &str, terminal: Vec<u8>) -> Result<(), Error> {
-        self.edit(|state| {
-            let publication = state
-                .publications
-                .get_mut(request_id)
-                .ok_or(Refusal::PublicationMismatch)?;
+        self.tx(|tx, _| {
+            let Some(mut publication) = publication_by_request(tx, request_id)? else {
+                return Ok(Err(Refusal::PublicationMismatch));
+            };
             match &publication.dispatch {
-                DispatchState::Prepared => return Err(Refusal::NotDispatched),
+                DispatchState::Prepared => return Ok(Err(Refusal::NotDispatched)),
                 DispatchState::Terminal(known) if *known != terminal => {
-                    return Err(Refusal::PublicationMismatch)
+                    return Ok(Err(Refusal::PublicationMismatch))
                 }
                 _ => {}
             }
             publication.dispatch = DispatchState::Terminal(terminal);
-            Ok(())
+            save_publication(tx, &publication, false)?;
+            Ok(Ok(()))
         })
     }
 }
 
-fn admit(state: &mut LineageState, source: SourceMessage) -> Result<Admission, Refusal> {
-    if let Some(known) = state.sources.get(&source.mid) {
-        if known.ordinal != source.ordinal || known.ingest != source.ingest {
-            return Err(Refusal::IdentityMismatch);
+/// One fenced transaction scoped to one lineage.
+struct Tx<'c> {
+    conn: &'c rusqlite::Transaction<'c>,
+    lineage: String,
+}
+
+fn load_state(tx: &Tx<'_>, scope: &Scope) -> rusqlite::Result<LineageState> {
+    let encoded: Option<String> = tx
+        .conn
+        .query_row(
+            "SELECT state_json FROM cc_step_lineage WHERE lineage_id = ?1",
+            [&tx.lineage],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(encoded) = encoded else {
+        return Ok(LineageState::new(scope.clone()));
+    };
+    let mut state: LineageState = serde_json::from_str(&encoded).map_err(json_error)?;
+    // A row written before the per-message tables existed still carries its sources,
+    // records and publications inline. Move them out once, in this same transaction.
+    if !state.legacy_sources.is_empty()
+        || !state.legacy_steps.is_empty()
+        || !state.legacy_publications.is_empty()
+    {
+        for source in std::mem::take(&mut state.legacy_sources).into_values() {
+            insert_source(tx, &source)?;
         }
-        return Ok(Admission {
-            source: known.clone(),
-            newly_admitted: false,
-        });
+        for record in std::mem::take(&mut state.legacy_steps).into_values() {
+            save_record(tx, &record, true)?;
+        }
+        for publication in std::mem::take(&mut state.legacy_publications).into_values() {
+            save_publication(tx, &publication, true)?;
+        }
+        save_state(tx, &state)?;
     }
-    if source.ordinal < state.next_ordinal {
-        return Err(Refusal::OrdinalReuse);
-    }
-    if source.ordinal != state.next_ordinal {
-        return Err(Refusal::OrdinalReuse);
-    }
-    let next = source
-        .ordinal
-        .checked_add(1)
-        .ok_or(Refusal::ExhaustedOrdinal)?;
-    state.sources.insert(source.mid.clone(), source.clone());
-    state.next_ordinal = next;
-    Ok(Admission {
-        source,
-        newly_admitted: true,
+    Ok(state)
+}
+
+fn save_state(tx: &Tx<'_>, state: &LineageState) -> rusqlite::Result<()> {
+    let encoded = serde_json::to_string(state).map_err(json_error)?;
+    tx.conn.execute(
+        "INSERT INTO cc_step_lineage (lineage_id, state_json) VALUES (?1, ?2)
+         ON CONFLICT(lineage_id) DO UPDATE SET state_json = excluded.state_json",
+        rusqlite::params![tx.lineage, encoded],
+    )?;
+    Ok(())
+}
+
+fn row_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceMessage> {
+    Ok(SourceMessage {
+        ordinal: row.get::<_, i64>(0)? as u64,
+        mid: row.get(1)?,
+        ingest: row.get(2)?,
+        provenance: row.get(3)?,
     })
 }
 
-fn load(conn: &rusqlite::Connection, scope: &Scope) -> rusqlite::Result<LineageState> {
-    let encoded: Option<String> = conn
+fn load_sources(tx: &Tx<'_>) -> rusqlite::Result<Vec<SourceMessage>> {
+    let mut statement = tx.conn.prepare(
+        "SELECT ordinal, mid, ingest, provenance FROM cc_step_source
+         WHERE lineage_id = ?1 ORDER BY ordinal",
+    )?;
+    let rows = statement.query_map([&tx.lineage], row_source)?;
+    rows.collect()
+}
+
+fn source_by_mid(tx: &Tx<'_>, mid: &str) -> rusqlite::Result<Option<SourceMessage>> {
+    tx.conn
         .query_row(
-            "SELECT state_json FROM cc_step_lineage WHERE lineage_id = ?1",
-            [scope.lineage_id()],
+            "SELECT ordinal, mid, ingest, provenance FROM cc_step_source
+             WHERE lineage_id = ?1 AND mid = ?2",
+            rusqlite::params![tx.lineage, mid],
+            row_source,
+        )
+        .optional()
+}
+
+fn ordinal_taken(tx: &Tx<'_>, ordinal: u64) -> rusqlite::Result<bool> {
+    Ok(tx
+        .conn
+        .query_row(
+            "SELECT 1 FROM cc_step_source WHERE lineage_id = ?1 AND ordinal = ?2",
+            rusqlite::params![tx.lineage, ordinal as i64],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn insert_source(tx: &Tx<'_>, source: &SourceMessage) -> rusqlite::Result<()> {
+    tx.conn.execute(
+        "INSERT INTO cc_step_source (lineage_id, ordinal, mid, ingest, provenance)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            tx.lineage,
+            source.ordinal as i64,
+            source.mid,
+            source.ingest,
+            source.provenance
+        ],
+    )?;
+    Ok(())
+}
+
+fn record_by_mid(tx: &Tx<'_>, mid: &str) -> rusqlite::Result<Option<StepRecord>> {
+    let encoded: Option<String> = tx
+        .conn
+        .query_row(
+            "SELECT record_json FROM cc_step_record WHERE lineage_id = ?1 AND source_mid = ?2",
+            rusqlite::params![tx.lineage, mid],
             |row| row.get(0),
         )
         .optional()?;
     encoded
         .map(|encoded| serde_json::from_str(&encoded).map_err(json_error))
-        .unwrap_or_else(|| Ok(LineageState::new(scope.clone())))
+        .transpose()
 }
 
-fn save(conn: &rusqlite::Connection, state: &LineageState) -> rusqlite::Result<()> {
-    let encoded = serde_json::to_string(state).map_err(json_error)?;
-    conn.execute(
-        "INSERT INTO cc_step_lineage (lineage_id, state_json) VALUES (?1, ?2)
-         ON CONFLICT(lineage_id) DO UPDATE SET state_json = excluded.state_json",
-        rusqlite::params![state.scope.lineage_id(), encoded],
-    )?;
+fn save_record(tx: &Tx<'_>, record: &StepRecord, insert: bool) -> rusqlite::Result<()> {
+    let encoded = serde_json::to_string(record).map_err(json_error)?;
+    if insert {
+        tx.conn.execute(
+            "INSERT INTO cc_step_record (lineage_id, source_mid, request_id, record_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                tx.lineage,
+                record.fence.source_mid,
+                record.fence.request_id,
+                encoded
+            ],
+        )?;
+    } else {
+        tx.conn.execute(
+            "UPDATE cc_step_record SET record_json = ?3 WHERE lineage_id = ?1 AND source_mid = ?2",
+            rusqlite::params![tx.lineage, record.fence.source_mid, encoded],
+        )?;
+    }
+    Ok(())
+}
+
+fn publication_by_request(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Option<Publication>> {
+    let row: Option<(String, Vec<u8>)> = tx
+        .conn
+        .query_row(
+            "SELECT publication_json, envelope FROM cc_step_publication
+             WHERE lineage_id = ?1 AND request_id = ?2",
+            rusqlite::params![tx.lineage, request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(encoded, envelope)| {
+        let mut publication: Publication = serde_json::from_str(&encoded).map_err(json_error)?;
+        publication.intent.envelope = envelope;
+        Ok(publication)
+    })
+    .transpose()
+}
+
+/// The envelope is stored as a blob beside the JSON: it is the whole provider request,
+/// and a JSON byte array would be several times its size.
+fn save_publication(tx: &Tx<'_>, publication: &Publication, insert: bool) -> rusqlite::Result<()> {
+    let mut stripped = publication.clone();
+    let envelope = std::mem::take(&mut stripped.intent.envelope);
+    let encoded = serde_json::to_string(&stripped).map_err(json_error)?;
+    if insert {
+        tx.conn.execute(
+            "INSERT INTO cc_step_publication (lineage_id, request_id, publication_json, envelope)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![tx.lineage, publication.intent.request_id, encoded, envelope],
+        )?;
+    } else {
+        tx.conn.execute(
+            "UPDATE cc_step_publication SET publication_json = ?3
+             WHERE lineage_id = ?1 AND request_id = ?2",
+            rusqlite::params![tx.lineage, publication.intent.request_id, encoded],
+        )?;
+    }
     Ok(())
 }
 

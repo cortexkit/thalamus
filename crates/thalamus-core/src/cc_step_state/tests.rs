@@ -473,7 +473,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
-            ("cc_step_state", 2),
+            ("cc_step_state", 3),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("mid", 4)
@@ -506,7 +506,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 2);
+    assert_eq!(new_outcome.recorded, 3);
     assert_ne!(NAMESPACE, "mid");
 }
 
@@ -628,11 +628,95 @@ fn failed_publication_commit_leaves_no_replayable_intent() {
         actor.admit(original.clone())?;
         actor.begin_step(fence(&original))?;
         actor.freeze_step(&fence(&original), answer(b"frozen"))?;
-        db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_step_write BEFORE UPDATE ON cc_step_lineage BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;")).unwrap();
+        db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_step_write BEFORE INSERT ON cc_step_publication BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;")).unwrap();
         assert!(matches!(actor.prepare_publication(intent(&original)), Err(Error::Store(_))));
         db.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_step_write;")).unwrap();
         assert!(actor.publication("send-1")?.is_none());
         assert!(actor.steps()?[0].answer.is_some());
         Ok(())
     }).unwrap();
+}
+
+/// Per-turn store cost at realistic conversation sizes, run on demand:
+/// `cargo test --release -p thalamus-core --lib -- --ignored --nocapture store_cost`.
+/// Message sizes cycle through a short user turn, an assistant answer, a large tool
+/// result and a mid-sized tool call, about 1.6 KB on average. Each measured edit is one
+/// admission (the edit every new message costs), plus a freeze for a typical hook.
+#[test]
+#[ignore = "measurement, not a regression gate"]
+fn store_cost_per_edit_at_conversation_sizes() {
+    const SIZES: [usize; 4] = [300, 1_200, 4_000, 800];
+    for target in [100usize, 1_000, 3_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+        let scope = scope();
+        let message = |ordinal: usize| {
+            let text = "x".repeat(SIZES[ordinal % SIZES.len()]);
+            let role = if ordinal % 2 == 0 {
+                "user"
+            } else {
+                "assistant"
+            };
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"role": role, "content": text})).unwrap();
+            SourceMessage::native(ordinal as u64, bytes.clone(), bytes)
+        };
+        let mut timings = Vec::new();
+        let mut freeze = std::time::Duration::ZERO;
+        let mut read = std::time::Duration::ZERO;
+        ledger
+            .with_actor(&scope, |actor| {
+                for ordinal in 0..target {
+                    let started = std::time::Instant::now();
+                    actor.admit(message(ordinal))?;
+                    if ordinal + 20 >= target {
+                        timings.push(started.elapsed());
+                    }
+                }
+                // One hook freeze on the newest message: begin, then freeze.
+                let newest = message(target - 1);
+                let mut fence = fence(&newest);
+                fence.parts = vec!["user".into()];
+                let started = std::time::Instant::now();
+                actor.begin_step(fence.clone())?;
+                actor.freeze_step(
+                    &fence,
+                    FrozenAnswer {
+                        wire: b"{\"answer\":\"pass\"}".to_vec(),
+                        outcome: MessageOutcome::Applied(vec![SubjectOutcome {
+                            part: "user".into(),
+                            operations: b"[]".to_vec(),
+                            tags: Vec::new(),
+                        }]),
+                    },
+                )?;
+                freeze = started.elapsed();
+                // The whole-history read a turn makes when it renders.
+                let started = std::time::Instant::now();
+                assert_eq!(actor.sources()?.len(), target);
+                read = started.elapsed();
+                Ok(())
+            })
+            .unwrap();
+        let row_bytes: i64 = ledger
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT COALESCE(SUM(LENGTH(state_json)), 0) FROM cc_step_lineage)",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        timings.sort();
+        let median = timings[timings.len() / 2];
+        let max = timings[timings.len() - 1];
+        println!(
+            "store cost: {target} messages, lineage row {row_bytes} bytes (sources in their own rows), admit edit median {:.3} ms, max {:.3} ms, hook begin+freeze {:.3} ms, full source read {:.3} ms",
+            median.as_secs_f64() * 1e3,
+            max.as_secs_f64() * 1e3,
+            freeze.as_secs_f64() * 1e3,
+            read.as_secs_f64() * 1e3
+        );
+    }
 }

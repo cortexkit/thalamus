@@ -48,6 +48,38 @@ pub const MIGRATIONS: &[Migration] = &[
         state_json TEXT NOT NULL
     );",
     },
+    Migration {
+        version: 3,
+        // One row per source message, hook record and publication. With everything in
+        // the lineage row, each edit rewrote the whole conversation: 211 ms per admitted
+        // message at 3,000 messages on an M-series Mac. The lineage row keeps only the
+        // scope, the ordinal high-water mark and the delivery state; every edit still
+        // runs in one transaction under the lineage actor.
+        statements: "CREATE TABLE cc_step_source (
+        lineage_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        mid TEXT NOT NULL,
+        ingest BLOB NOT NULL,
+        provenance BLOB NOT NULL,
+        PRIMARY KEY (lineage_id, ordinal)
+    );
+    CREATE UNIQUE INDEX cc_step_source_mid ON cc_step_source (lineage_id, mid);
+    CREATE TABLE cc_step_record (
+        lineage_id TEXT NOT NULL,
+        source_mid TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (lineage_id, source_mid)
+    );
+    CREATE UNIQUE INDEX cc_step_record_request ON cc_step_record (lineage_id, request_id);
+    CREATE TABLE cc_step_publication (
+        lineage_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        publication_json TEXT NOT NULL,
+        envelope BLOB NOT NULL,
+        PRIMARY KEY (lineage_id, request_id)
+    );",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,13 +337,19 @@ pub struct Head {
     pub fork: u64,
 }
 
+/// The lineage row. Sources, hook records and publications have their own tables
+/// (migration 3); the `legacy_*` members only read rows written before that split, and
+/// are moved into those tables the first time such a row is loaded.
 #[derive(Debug, Serialize, Deserialize)]
 struct LineageState {
     scope: Scope,
     next_ordinal: u64,
-    sources: BTreeMap<String, SourceMessage>,
-    steps: BTreeMap<String, StepRecord>,
-    publications: BTreeMap<String, Publication>,
+    #[serde(default, rename = "sources", skip_serializing)]
+    legacy_sources: BTreeMap<String, SourceMessage>,
+    #[serde(default, rename = "steps", skip_serializing)]
+    legacy_steps: BTreeMap<String, StepRecord>,
+    #[serde(default, rename = "publications", skip_serializing)]
+    legacy_publications: BTreeMap<String, Publication>,
     // Absent in rows written before the lane existed; those start with no delivery state.
     #[serde(default)]
     lane: LaneState,
@@ -322,9 +360,9 @@ impl LineageState {
         Self {
             scope,
             next_ordinal: 0,
-            sources: BTreeMap::new(),
-            steps: BTreeMap::new(),
-            publications: BTreeMap::new(),
+            legacy_sources: BTreeMap::new(),
+            legacy_steps: BTreeMap::new(),
+            legacy_publications: BTreeMap::new(),
             lane: LaneState::default(),
         }
     }
