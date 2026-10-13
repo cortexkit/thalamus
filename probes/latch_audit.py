@@ -54,6 +54,10 @@ LIVE_STATES = {
     "state: set true on connect and false on disconnect, never held after it changes",
     ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "
     "reopened after disconnect and cleared on close, never a verdict that the owner is healthy",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "roster"): "refreshable roster "
+    "snapshot: reused for less than 60 seconds and replaced on successful listing; "
+    "background renewal forces a refresh every 55 seconds; failed refreshes return an "
+    "error and are retried, not latched",
 }
 
 

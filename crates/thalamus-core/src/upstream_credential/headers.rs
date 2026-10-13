@@ -1,6 +1,6 @@
 use hyper::{header::HeaderValue, HeaderMap};
 
-use super::{AuthKind, CredentialError, CredentialLease, SecretBytes};
+use super::{AuthKind, CredentialError, CredentialLease, CredentialProvider, SecretBytes};
 
 pub const DUMMY_API_KEY: &str = "thalamus-dummy-not-an-upstream-credential";
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -72,6 +72,7 @@ pub(super) fn assemble(
     incoming: &HeaderMap,
     lease: &CredentialLease,
     additional: &[&str],
+    provider: &dyn CredentialProvider,
 ) -> Result<HeaderMap, CredentialError> {
     for version in incoming.get_all("anthropic-version") {
         if version.as_bytes() != VERSION.as_bytes() {
@@ -115,36 +116,31 @@ pub(super) fn assemble(
     for value in incoming.get_all("anthropic-beta") {
         headers.append("anthropic-beta", value.clone());
     }
-    merge_betas(&mut headers, additional, lease.auth_kind)?;
+    provider.merge_beta_headers(&mut headers, additional, lease.auth_kind)?;
     headers.insert("anthropic-version", HeaderValue::from_static(VERSION));
-    if lease.auth_kind == AuthKind::AnthropicOAuth {
-        headers.insert("x-app", HeaderValue::from_static("cli"));
+    if let Some(x_app) = provider.auth_header_rules(lease.auth_kind).x_app {
+        headers.insert("x-app", HeaderValue::from_static(x_app));
     }
-    attach_auth(&mut headers, lease)?;
+    attach_auth(&mut headers, lease, provider)?;
     Ok(headers)
 }
 
 pub(super) fn attach_auth(
     headers: &mut HeaderMap,
     lease: &CredentialLease,
+    provider: &dyn CredentialProvider,
 ) -> Result<(), CredentialError> {
     headers.remove("authorization");
     headers.remove("x-api-key");
     validate_secret(lease)?;
-    let mut bytes = Vec::new();
-    let name = match lease.auth_kind {
-        AuthKind::AnthropicOAuth => {
-            bytes.extend_from_slice(b"Bearer ");
-            "authorization"
-        }
-        AuthKind::AnthropicApiKey => "x-api-key",
-    };
+    let rules = provider.auth_header_rules(lease.auth_kind);
+    let mut bytes = rules.prefix.as_bytes().to_vec();
     bytes.extend_from_slice(lease.secret.bytes());
     let temporary = SecretBytes::new(bytes);
     let mut value =
         HeaderValue::from_bytes(temporary.bytes()).map_err(|_| CredentialError::InvalidHeader)?;
     value.set_sensitive(true);
-    headers.insert(name, value);
+    headers.insert(rules.name, value);
     Ok(())
 }
 

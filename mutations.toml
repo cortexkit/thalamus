@@ -2132,8 +2132,8 @@ expect_message = "OAuth must remove all client keys, including dummy"
 id = "credential-never-sends-both-auth-kinds"
 guards = "Registered OAuth requests carry only gateway authorization, never an API-key header too"
 file = "crates/thalamus-core/src/upstream_credential/headers.rs"
-old = '    headers.insert(name, value);'
-new = '''    headers.insert(name, value);
+old = '    headers.insert(rules.name, value);'
+new = '''    headers.insert(rules.name, value);
     if lease.auth_kind == AuthKind::AnthropicOAuth {
         headers.insert("x-api-key", HeaderValue::from_static("synthetic-extra-key")); // NON-VACUITY BREAK
     }'''
@@ -2370,3 +2370,41 @@ package = "thalamus-harness-module"
 target = "--test cli"
 expect_red = ["scratch_helper_creates_private_directories_under_group_writable_umask"]
 expect_message = "expected private 0700 scratch directory"
+[[control]]
+id = "module-subscription-pool-no-paid-overflow"
+guards = "Exhausting every subscription refuses the session even when platform keys are explicitly enabled in the vault client"
+file = "crates/thalamus-module/src/upstream_credential/routing.rs"
+old = 'candidates.retain(|c| c.auth_kind == AuthKind::AnthropicOAuth);'
+new = 'candidates.retain(|c| { let _ = c; true /* NON-VACUITY BREAK: allow paid overflow */ });'
+test_file = "crates/thalamus-module/tests/credential_wire_vectors.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+expect_red = ["credential_every_subscription_limited_never_spends_paid_key"]
+expect_message = "Err(AllAccountsLimited)"
+
+[[control]]
+id = "module-auth-reread-needs-new-version"
+guards = "Accepted auth-failure feedback does not permit a resend when the same credential version is returned"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = 'if renewed.record_version <= used.record_version {'
+new = 'if renewed.record_version < used.record_version { // NON-VACUITY BREAK: resend unchanged version'
+test_file = "crates/thalamus-module/tests/credential_wire_vectors.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+expect_red = ["credential_401_accepted_unchanged_stops"]
+expect_message = "Err(VersionUnchanged)"
+
+[[control]]
+id = "module-quota-fence-needs-upstream-frame"
+guards = "A bound local frame with exhausted quota headers cannot fence an account or move the session"
+file = "crates/thalamus-module/src/upstream_credential/routing.rs"
+old = 'let reset = if origin == FrameOrigin::Upstream'
+new = 'let reset = if true /* NON-VACUITY BREAK: trust local quota frames */'
+test_file = "crates/thalamus-module/tests/credential_wire_vectors.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+expect_red = ["credential_non_upstream_frame_cannot_fence"]
+expect_message = 'left: "oauth-b"'

@@ -237,6 +237,32 @@ pub struct AttemptReport {
 
 #[async_trait]
 pub trait CredentialProvider: Send + Sync {
+    /// thalamus-module supplies Anthropic auth and beta rules from the shared
+    /// policy library; thalamus-core need not depend on that library or subc.
+    fn auth_header_rules(&self, kind: AuthKind) -> AuthHeaderRules {
+        match kind {
+            AuthKind::AnthropicOAuth => AuthHeaderRules {
+                name: "authorization",
+                prefix: "Bearer ",
+                x_app: Some("cli"),
+            },
+            AuthKind::AnthropicApiKey => AuthHeaderRules {
+                name: "x-api-key",
+                prefix: "",
+                x_app: None,
+            },
+        }
+    }
+
+    fn merge_beta_headers(
+        &self,
+        headers: &mut HeaderMap,
+        additional: &[&str],
+        kind: AuthKind,
+    ) -> Result<(), CredentialError> {
+        merge_betas(headers, additional, kind)
+    }
+
     async fn roster(&self) -> Result<Vec<AccountCandidate>, CredentialError>;
     async fn get_scoped(
         &self,
@@ -244,6 +270,12 @@ pub trait CredentialProvider: Send + Sync {
         min_ttl_ms: u64,
     ) -> Result<CredentialLease, CredentialError>;
     async fn report_auth_failure(&self, report: AuthFailureReport) -> Result<(), CredentialError>;
+}
+
+pub struct AuthHeaderRules {
+    pub name: &'static str,
+    pub prefix: &'static str,
+    pub x_app: Option<&'static str>,
 }
 
 #[async_trait]
@@ -254,6 +286,15 @@ pub trait AccountRouter: Send + Sync {
         model: &str,
         candidates: &[AccountCandidate],
     ) -> Result<String, CredentialError>;
+    /// Recover the selected session-to-account binding's persisted generation
+    /// after restart. In-memory routers use the registry's proposed generation.
+    async fn selected_generation(
+        &self,
+        _conversation_key: &str,
+        proposed: u64,
+    ) -> Result<u64, CredentialError> {
+        Ok(proposed)
+    }
     async fn observe(&self, report: AttemptReport) -> Result<(), CredentialError>;
 }
 

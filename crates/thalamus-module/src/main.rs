@@ -70,6 +70,10 @@ mod guidance_client;
 mod hook_cut_client;
 mod reduce_client;
 mod subc_transform;
+// Compiled but not installed: before using these clients, the proxy must verify
+// that the daemon-authenticated harness registered its launch token and session.
+#[allow(dead_code)]
+mod upstream_credential;
 use attach_check::AttachCheck;
 use command_client::spawn_command_worker;
 use guidance_client::{GuidanceCache, GuidanceSmoke};

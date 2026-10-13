@@ -85,6 +85,8 @@ cortexkit-role-tool-provider = "0.7.2"
 # spelling. Default features only, so the `live` transport feature remains OFF.
 broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
+cortexkit-anthropic-policy = { git = "https://github.com/cortexkit/broca.git", rev = "9c617aaa95cc982c33273b3808dbc4ed6f6e8feb" }
+cortexkit-claustrum-client = "=0.2.0"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.

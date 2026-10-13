@@ -23,6 +23,9 @@ tracing = { workspace = true }
 # in thalamus-core, so core keeps its no-subc / no-Broca purity.
 broca-ck = { workspace = true }
 broca-provider = { workspace = true }
+cortexkit-anthropic-policy = { workspace = true }
+cortexkit-claustrum-client = { workspace = true }
+hyper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -33,7 +36,7 @@ async-trait = { workspace = true }
 rustls = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
-cortexkit-test-support = "0.1.3"
+cortexkit-test-support = "0.1.5"
 cortexkit-store = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

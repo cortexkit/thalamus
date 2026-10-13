@@ -179,6 +179,12 @@ impl MemoryInstanceRegistry {
             .iter()
             .find(|candidate| candidate.credential_id == chosen)
             .ok_or(CredentialError::RoutingDenied)?;
+        let selected_generation = self
+            .bounded(self.services.router.selected_generation(&key, generation))
+            .await?;
+        if generation != 0 && selected_generation != generation {
+            return Err(CredentialError::StaleGeneration);
+        }
         Ok(AccountBinding {
             native_session_id: session.to_owned(),
             account_id: candidate
@@ -187,7 +193,7 @@ impl MemoryInstanceRegistry {
                 .ok_or(CredentialError::AccountMismatch)?,
             credential_id: chosen,
             auth_kind: candidate.auth_kind,
-            generation,
+            generation: selected_generation,
         })
     }
 
@@ -237,7 +243,11 @@ impl MemoryInstanceRegistry {
             Ok(lease) => {
                 request.guard.lease = None;
                 reject_used_version(&request.guard, &lease)?;
-                headers::attach_auth(&mut request.headers, &lease)?;
+                headers::attach_auth(
+                    &mut request.headers,
+                    &lease,
+                    self.services.credentials.as_ref(),
+                )?;
                 request.guard.lease = Some(lease);
                 Ok(())
             }
@@ -300,7 +310,11 @@ impl MemoryInstanceRegistry {
             return Err(CredentialError::VersionUnchanged);
         }
         self.validate_shape(renewed.auth_kind, path, body)?;
-        headers::attach_auth(&mut request.headers, &renewed)?;
+        headers::attach_auth(
+            &mut request.headers,
+            &renewed,
+            self.services.credentials.as_ref(),
+        )?;
         request.guard.lease = Some(renewed);
         request.guard.rejected_version = None;
         Ok(())
@@ -353,7 +367,11 @@ impl MemoryInstanceRegistry {
         )?;
         self.services.shape.validate(binding.auth_kind, body)?;
         let lease = self.read_bound(&binding).await?;
-        headers::attach_auth(&mut request.headers, &lease)?;
+        headers::attach_auth(
+            &mut request.headers,
+            &lease,
+            self.services.credentials.as_ref(),
+        )?;
         request.guard.binding = binding;
         request.guard.lease = Some(lease);
         request.guard.rejected_version = None;
@@ -507,7 +525,12 @@ impl InstanceRegistry for MemoryInstanceRegistry {
             self.ensure_lease(&mut guard).await?;
             self.validate_shape(guard.binding.auth_kind, request.path, request.body)?;
             let lease = guard.lease.as_ref().ok_or(CredentialError::Unavailable)?;
-            let headers = headers::assemble(request.headers, lease, request.additional_betas)?;
+            let headers = headers::assemble(
+                request.headers,
+                lease,
+                request.additional_betas,
+                self.services.credentials.as_ref(),
+            )?;
             Ok(RequestPlan::Registered(RegisteredRequest {
                 guard,
                 headers,
