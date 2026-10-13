@@ -523,3 +523,57 @@ select = "expected"
 expect_red = ["step_contract::tests::nonempty_unfrozen_insertion_is_refused"]
 timeout_s = 300
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-cache-marker-form-is-not-source-identity"
+guards = "Moving a cache marker from a one-text-block message to a later message keeps source MIDs and lineage while forwarding the current scalar form."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'if super::source::same_source(&source.ingest, bytes) {'
+new = 'if &source.ingest == bytes /* NON-VACUITY BREAK: treat the cache wrapper as identity. */ {'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::cache_marker_system_form_flip_keeps_source_lineage_and_current_wire_form"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "cache_marker_system_form_flip_keeps_source_lineage_and_current_wire_form"
+
+[[control]]
+id = "cc-step-retained-prefix-sends-descent"
+guards = "A lineage replacing later source history declares only its byte-identically retained prefix to the provider's applied lineage."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'status.descends_from = context.descends_from.as_ref().map(|parent| {'
+new = 'status.descends_from = context.descends_from.as_ref().filter(|_| false /* NON-VACUITY BREAK */).map(|parent| {'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage"
+
+[[control]]
+id = "cc-step-no-prefix-needs-fresh-provider-session"
+guards = "A source-ledger fork with no retained prefix is a fresh provider conversation, even when MID classification kept the same key."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'thalamus_core::mid::provider_context::ProviderContext::fresh(&lineage)'
+new = 'thalamus_core::mid::provider_context::ProviderContext::fresh(key) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::identity_repin_without_retained_source_gets_a_fresh_provider_session"]
+only = false
+timeout_s = 300
+build_timeout_s = 1800
+
+[control.select]
+filter = "identity_repin_without_retained_source_gets_a_fresh_provider_session"

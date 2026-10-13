@@ -34,7 +34,7 @@ use thalamus_core::{
     compaction_observation::CompactionObservations,
     descent_edge::DescentEdgeStore,
     hook_cut::{CutEndpoint, CutJournal, CutRequest, CutResponse},
-    mid::cc_step_state::StepLedger,
+    mid::{cc_step_state::StepLedger, provider_context::ProviderContexts},
     CommandWakeSink, DeferredCommandStore, MidStore, ResponseObservationStore, Transform,
     TransformInput, TransformOutcome, TransformResult, TransformSurfaceState, UsageStore,
 };
@@ -47,6 +47,7 @@ mod benchmark;
 mod cut;
 mod delivery;
 mod render;
+mod source;
 #[cfg(test)]
 mod tests;
 mod turn;
@@ -162,6 +163,7 @@ pub(crate) struct LaneInner {
     module_id: String,
     mids: Arc<MidStore>,
     ledger: Arc<StepLedger>,
+    provider_contexts: ProviderContexts,
     journal: CutJournal,
     usage_store: UsageStore,
     commands: CommandIntegration,
@@ -199,6 +201,8 @@ impl StepLane {
     pub fn new(config: StepLaneConfig) -> Result<Self, String> {
         let shared = config.mids.shared_store();
         let ledger = StepLedger::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
+        let provider_contexts =
+            ProviderContexts::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
         let journal = CutJournal::from_shared(shared)?;
         Ok(Self {
             inner: Arc::new(LaneInner {
@@ -206,6 +210,7 @@ impl StepLane {
                 module_id: config.module_id,
                 mids: config.mids,
                 ledger: Arc::new(ledger),
+                provider_contexts,
                 journal,
                 usage_store: config.usage_store,
                 commands: config.commands,
@@ -219,8 +224,9 @@ impl StepLane {
         })
     }
 
-    /// Keep the local descent log of lineage replacements. The step role has no field
-    /// that carries this history, so the log is kept for local diagnosis only.
+    /// Record which conversation keys replaced earlier ones for local diagnosis.
+    /// This log does not authorize provider history inheritance: only source
+    /// messages retained byte-identically at the same ordinals can be inherited.
     pub fn with_descent(
         mut self,
         observations: CompactionObservations,

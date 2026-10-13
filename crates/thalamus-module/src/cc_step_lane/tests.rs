@@ -8,7 +8,7 @@
 //! forwards to a recording mock provider, so every assertion is about what reached
 //! the provider (or that nothing did).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +69,7 @@ enum StepScript {
     Stale,
     /// Fold ordinal 0 into a synthetic head, covering `[0, 1)`.
     Fold,
+    HeadWithSource(String),
     Identity,
     UnfrozenInsertion,
 }
@@ -81,12 +82,25 @@ struct FakeMc {
     hooks: Mutex<Vec<Value>>,
     hook_counter: AtomicUsize,
     setups: AtomicUsize,
+    setup_requests: Mutex<Vec<Value>>,
+    setup_answers: Mutex<Vec<Value>>,
+    enforce_lineage: std::sync::atomic::AtomicBool,
+    conversations: Mutex<HashMap<String, FakeConversation>>,
     /// Every role call fails as an outage (`store_unavailable`) while set.
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
+}
+
+#[derive(Default)]
+struct FakeConversation {
+    compaction_id: String,
+    lineage_id: String,
+    range_to: u64,
+    pending_identity: Value,
+    sources: BTreeMap<u64, Value>,
 }
 
 impl FakeMc {
@@ -116,13 +130,57 @@ impl FakeMc {
             ));
         }
         self.statuses.lock().unwrap().push(params.clone());
+        if self.enforce_lineage.load(Ordering::SeqCst) {
+            let mut conversations = self.conversations.lock().unwrap();
+            let state = conversations
+                .get_mut(params["session"].as_str().unwrap())
+                .unwrap();
+            if params["lineage_id"] != state.lineage_id && state.range_to != 0 {
+                let parent = &params["descends_from"];
+                if parent["lineage_id"] != state.lineage_id
+                    || parent["through_ordinal"]
+                        .as_u64()
+                        .is_none_or(|ordinal| ordinal < state.range_to - 1)
+                {
+                    return Err(CallError::Module(subc_protocol::ErrorBody {
+                        code: "invalid_params".into(),
+                        message: "invalid provider lineage_id".into(),
+                        detail: None,
+                    }));
+                }
+                for ordinal in 0..=parent["through_ordinal"].as_u64().unwrap() {
+                    let retained = params["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|message| message["ordinal"] == ordinal)
+                        .unwrap();
+                    assert_eq!(
+                        state.sources.get(&ordinal),
+                        Some(retained),
+                        "descent must retain source bytes and MID at the same ordinal"
+                    );
+                }
+            }
+            if params["last_applied"]["compaction_id"] == state.pending_identity["compaction_id"]
+                && params["last_applied"]["version"] == state.pending_identity["version"]
+            {
+                state.lineage_id = params["lineage_id"].as_str().unwrap().into();
+                state.range_to = 0;
+            }
+            for message in params["messages"].as_array().unwrap() {
+                state
+                    .sources
+                    .insert(message["ordinal"].as_u64().unwrap(), message.clone());
+            }
+        }
         let script = self
             .script
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or(StepScript::Noop);
-        Ok(match script {
+        let answer = match script {
             StepScript::Noop => json!({"answer": "noop", "request_id": request_id}),
             StepScript::Identity | StepScript::UnfrozenInsertion => {
                 let replacement = if matches!(script, StepScript::UnfrozenInsertion) {
@@ -157,12 +215,20 @@ impl FakeMc {
                     detail: None,
                 }))
             }
-            StepScript::Stale | StepScript::Fold => {
+            StepScript::Stale | StepScript::Fold | StepScript::HeadWithSource(_) => {
                 let stale = matches!(script, StepScript::Stale);
                 let lineage = params["lineage_id"].clone();
                 let mid = self.mid(0);
-                let bytes = r#"[{"role":"user","content":"folded"}]"#;
-                let version = if stale {
+                let (bytes, part_index) = match &script {
+                    StepScript::HeadWithSource(source) => (
+                        format!(r#"[{{"role":"user","content":"managed head"}},{source}]"#),
+                        1,
+                    ),
+                    _ => (r#"[{"role":"user","content":"folded"}]"#.to_string(), 0),
+                };
+                let version = if matches!(script, StepScript::HeadWithSource(_)) {
+                    3
+                } else if stale {
                     1
                 } else {
                     params["last_applied"]["version"].as_u64().unwrap() + 1
@@ -174,7 +240,7 @@ impl FakeMc {
                 compaction["compaction_id"] = "fold".into();
                 compaction["version"] = version.into();
                 compaction["range"] = json!({"from": 0, "to": 1});
-                compaction["replacement"] = json!([{"role": "user", "content": "folded"}]);
+                compaction["replacement"] = serde_json::from_str(&bytes).unwrap();
                 let raw = compaction["raw_view"].as_object_mut().unwrap();
                 raw.remove("cut_replacement_ref");
                 raw.remove("retained_tail");
@@ -185,12 +251,12 @@ impl FakeMc {
                 raw.insert("lineage_id".into(), lineage);
                 raw.insert(
                     "endpoint".into(),
-                    json!({"message_id": mid, "part_index": 0}),
+                    json!({"message_id": mid, "part_index": part_index}),
                 );
                 raw.insert("payload".into(), json!({"kind": "inline", "bytes": bytes}));
                 answer["coverage"] = json!({
                     "end_mid": mid, "ordinal": 0,
-                    "endpoint": {"message_id": mid, "part_index": 0},
+                    "endpoint": {"message_id": mid, "part_index": part_index},
                 });
                 answer
             }
@@ -229,7 +295,20 @@ impl FakeMc {
                 });
                 answer
             }
-        })
+        };
+        if self.enforce_lineage.load(Ordering::SeqCst) && answer["answer"] == "compaction_message" {
+            let mut conversations = self.conversations.lock().unwrap();
+            let state = conversations
+                .get_mut(params["session"].as_str().unwrap())
+                .unwrap();
+            state.compaction_id = answer["compaction"]["compaction_id"]
+                .as_str()
+                .unwrap()
+                .into();
+            state.lineage_id = params["lineage_id"].as_str().unwrap().into();
+            state.range_to = answer["compaction"]["range"]["to"].as_u64().unwrap();
+        }
+        Ok(answer)
     }
 }
 
@@ -272,17 +351,43 @@ impl StepTransport for FakeMc {
                 ],
             }),
             "compaction.setup" => {
-                self.setups.fetch_add(1, Ordering::SeqCst);
+                let count = self.setups.fetch_add(1, Ordering::SeqCst) + 1;
+                self.setup_requests.lock().unwrap().push(params.clone());
+                let (id, version) = if self.enforce_lineage.load(Ordering::SeqCst) {
+                    let mut conversations = self.conversations.lock().unwrap();
+                    let session = params["session"].as_str().unwrap();
+                    let state =
+                        conversations
+                            .entry(session.into())
+                            .or_insert_with(|| FakeConversation {
+                                compaction_id: format!("initial-{session}"),
+                                lineage_id: params["lineage_id"].as_str().unwrap().into(),
+                                ..FakeConversation::default()
+                            });
+                    (state.compaction_id.clone(), (count * 2) as u64)
+                } else {
+                    ("initial".into(), 1)
+                };
                 let initial = compaction::answer::CompactionMessage::new(
-                    "initial",
-                    1,
+                    id,
+                    version,
                     compaction::answer::Range::new(0, 0),
                     vec![],
                 );
-                json!({
+                let answer = json!({
                     "answer": "ready", "request_id": params["request_id"],
                     "initial": initial,
-                })
+                });
+                if self.enforce_lineage.load(Ordering::SeqCst) {
+                    self.conversations
+                        .lock()
+                        .unwrap()
+                        .get_mut(params["session"].as_str().unwrap())
+                        .unwrap()
+                        .pending_identity = answer["initial"].clone();
+                }
+                self.setup_answers.lock().unwrap().push(answer.clone());
+                answer
             }
             "transform.hook" => {
                 self.hooks.lock().unwrap().push(params.clone());
@@ -356,6 +461,7 @@ async fn provider() -> Provider {
 }
 
 struct Rig {
+    inner: Arc<super::LaneInner>,
     mc: Arc<FakeMc>,
     mids: Arc<MidStore>,
     usage: UsageStore,
@@ -407,6 +513,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
         budgets: Budgets::default(),
     })
     .unwrap();
+    let inner = Arc::clone(&lane.inner);
     let provider = provider().await;
     let upstream = Upstream::http_loopback(provider.port);
     let state = ProxyState {
@@ -440,6 +547,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
         let _ = run_listener(listener, state).await;
     });
     Rig {
+        inner,
         mc,
         mids,
         usage,
@@ -479,6 +587,22 @@ impl Rig {
 
     async fn turn(&self, messages: &str) -> String {
         self.post("/v1/messages", &body(messages)).await
+    }
+
+    async fn sources(&self) -> Vec<thalamus_core::mid::cc_step_state::SourceMessage> {
+        let key = self
+            .mids
+            .current_conversation_key("step-session", None)
+            .unwrap();
+        let scope = self.inner.ledger.current_scope("/w/p", &key).unwrap();
+        self.inner
+            .ledger
+            .hold(scope)
+            .await
+            .unwrap()
+            .actor()
+            .sources()
+            .unwrap()
     }
 
     fn forwarded(&self) -> Vec<Value> {
@@ -576,6 +700,269 @@ async fn identity_serves_source_bytes_and_tracks_version_through_replay_and_fold
         texts(rig.forwarded().last().unwrap()),
         vec!["folded", "reply", "next", "more", "fold now"]
     );
+}
+
+#[tokio::test]
+async fn a_head_covering_message_zero_keeps_source_lineage_on_append() {
+    let rig = rig().await;
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    let source = r#"{ "role" : "user", "content" : [{"type":"text","text":"raw\u0041"},{"type":"text","text":"last part"}], "provider_extra": 1e+2 }"#;
+    rig.mc.push(StepScript::HeadWithSource(source.into()));
+    let first = format!(r#"[{source},{{"role":"assistant","content":"reply"}}]"#);
+    let response = rig.turn(&first).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let first_mid = rig.mc.mid(0);
+    assert_eq!(
+        texts(&rig.forwarded()[0]),
+        vec!["managed head", "rawA|last part", "reply"]
+    );
+    let append = format!(
+        r#"[{source},{{"role":"assistant","content":"reply"}},{{"role":"user","content":"next"}},{{"role":"assistant","content":"more"}}]"#
+    );
+    let response = rig.turn(&append).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        rig.mids
+            .current_conversation_key("step-session", None)
+            .unwrap(),
+        key,
+        "a served head must not replace the source fingerprint used for append classification"
+    );
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_eq!(statuses[1]["last_applied"]["version"], 3);
+    assert_eq!(rig.mc.mid(0), first_mid);
+    assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        texts(&rig.forwarded()[1]),
+        vec!["managed head", "rawA|last part", "reply", "next", "more"]
+    );
+}
+
+#[tokio::test]
+async fn cache_marker_system_form_flip_keeps_source_lineage_and_current_wire_form() {
+    cache_marker_form_flip("system").await;
+}
+
+#[tokio::test]
+async fn cache_marker_user_form_flip_keeps_source_lineage_and_current_wire_form() {
+    cache_marker_form_flip("user").await;
+}
+
+async fn cache_marker_form_flip(role: &str) {
+    let rig = rig().await;
+    rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    let source = r#"{"role":"user","content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}"#;
+    rig.mc.push(StepScript::HeadWithSource(source.into()));
+    let first = format!(
+        r#"[{source},{{"role":"{role}","content":[{{"type":"text","text":"marker moves","cache_control":{{"type":"ephemeral"}}}}]}}]"#
+    );
+    let response = rig.turn(&first).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{role}: {response}");
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let admitted = rig.sources().await;
+    let mid = rig.mc.mid(1);
+    let append = format!(
+        r#"[{source},{{"role":"{role}","content":"marker moves"}},{{"role":"assistant","content":[{{"type":"thinking","thinking":"reason","signature":"sig"}},{{"type":"text","text":"reply"}}]}},{{"role":"user","content":[{{"type":"text","text":"next","cache_control":{{"type":"ephemeral"}}}}]}}]"#
+    );
+    let response = rig.turn(&append).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{role}: {response}");
+    assert_eq!(
+        rig.mids
+            .current_conversation_key("step-session", None)
+            .unwrap(),
+        key,
+        "{role}: moving a cache marker must not fork source lineage"
+    );
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    let setups = rig.mc.setup_answers.lock().unwrap().clone();
+    let setup_views: Vec<_> = setups
+        .iter()
+        .map(|answer| {
+            (
+                &answer["initial"]["compaction_id"],
+                &answer["initial"]["version"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        statuses[0]["lineage_id"], statuses[1]["lineage_id"],
+        "{role}: setup views {setup_views:?}; second step last_applied {}",
+        statuses[1]["last_applied"]
+    );
+    assert_eq!(statuses[1]["last_applied"]["version"], 3);
+    assert_eq!(
+        &rig.sources().await[..2],
+        admitted.as_slice(),
+        "{role}: source bytes, provenance and MIDs must remain immutable"
+    );
+    assert_eq!(rig.mc.mid(1), mid, "{role}: source MID changed");
+    assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1, "{role}");
+    assert_eq!(
+        rig.forwarded()[1]["messages"][2]["content"],
+        "marker moves",
+        "{role}: the current scalar form must be forwarded"
+    );
+    let next = format!(
+        r#"[{source},{{"role":"{role}","content":"marker moves"}},{{"role":"assistant","content":[{{"type":"thinking","thinking":"reason","signature":"sig"}},{{"type":"text","text":"reply"}}]}},{{"role":"user","content":"next"}},{{"role":"assistant","content":"more"}},{{"role":"user","content":[{{"type":"text","text":"last","cache_control":{{"type":"ephemeral"}}}}]}}]"#
+    );
+    let response = rig.turn(&next).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{role}: {response}");
+    assert_eq!(
+        rig.mids
+            .current_conversation_key("step-session", None)
+            .unwrap(),
+        key,
+        "{role}: the next user form flip must not fork either"
+    );
+    assert_eq!(rig.forwarded()[2]["messages"][4]["content"], "next");
+    assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_form_flip_replays_frozen_hooks_on_the_current_wire_form() {
+    let rig = rig().await;
+    let first = r#"[{"role":"user","content":[{"type":"text","text":"same","cache_control":{"type":"ephemeral"}}]}]"#;
+    let scalar = r#"[{"role":"user","content":"same"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]"#;
+    let blocks = r#"[{"role":"user","content":[{"type":"text","text":"same"}]},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]"#;
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    let original = rig.sources().await[0].clone();
+    assert!(rig.turn(scalar).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(rig.forwarded()[1]["messages"][0]["content"], "§1§ same");
+    rig.mc.down.store(true, Ordering::SeqCst);
+    assert!(rig.turn(blocks).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        rig.forwarded()[2]["messages"][0]["content"][0]["text"],
+        "§1§ same"
+    );
+    assert_eq!(
+        rig.mc.hooks.lock().unwrap().len(),
+        3,
+        "equivalent forms replay, not re-hook"
+    );
+    assert_eq!(rig.sources().await[0], original);
+}
+
+#[tokio::test]
+async fn retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage() {
+    let rig = rig().await;
+    rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    rig.mc.push(StepScript::Fold);
+    let first = r#"[{"role":"user","content":"keep"},{"role":"assistant","content":"old reply"},{"role":"user","content":"old next"}]"#;
+    let edited = r#"[{"role":"user","content":"keep"},{"role":"assistant","content":"edited reply"},{"role":"user","content":"new next"},{"role":"assistant","content":"continued"}]"#;
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let response = rig.turn(edited).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_ne!(
+        rig.mids
+            .current_conversation_key("step-session", None)
+            .unwrap(),
+        key
+    );
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_ne!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_eq!(statuses[0]["session"], statuses[1]["session"]);
+    assert_eq!(
+        statuses[1]["descends_from"],
+        json!({"lineage_id": statuses[0]["lineage_id"], "through_ordinal": 0})
+    );
+    assert_eq!(statuses[0]["messages"][0], statuses[1]["messages"][0]);
+    let setups = rig.mc.setup_requests.lock().unwrap().clone();
+    assert!(setups
+        .iter()
+        .all(|setup| setup.get("descends_from").is_none()));
+    assert_eq!(
+        rig.mc.setup_answers.lock().unwrap()[1]["initial"]["compaction_id"],
+        "fold"
+    );
+    assert_eq!(
+        statuses[1]["last_applied"],
+        json!({"compaction_id":"fold","version":4})
+    );
+    rig.inner.clients.lock().unwrap().clear();
+    let response = rig.turn(edited).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let restarted = rig.mc.statuses.lock().unwrap().last().unwrap().clone();
+    assert_eq!(restarted["session"], statuses[1]["session"]);
+    assert_eq!(restarted["descends_from"], statuses[1]["descends_from"]);
+}
+
+#[tokio::test]
+async fn no_retained_prefix_gets_a_fresh_stable_provider_conversation() {
+    let rig = rig().await;
+    rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    rig.mc.push(StepScript::Fold);
+    assert!(rig
+        .turn(r#"[{"role":"user","content":"old"},{"role":"assistant","content":"reply"}]"#)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let fresh = r#"[{"role":"user","content":"after clear"}]"#;
+    let response = rig.turn(fresh).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_ne!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_ne!(statuses[0]["session"], statuses[1]["session"]);
+    assert!(statuses[1].get("descends_from").is_none());
+    assert_ne!(statuses[1]["last_applied"]["compaction_id"], "fold");
+    assert_eq!(statuses[1]["last_applied"]["version"], 4);
+    rig.inner.clients.lock().unwrap().clear();
+    let response = rig.turn(fresh).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let restarted = rig.mc.statuses.lock().unwrap().last().unwrap().clone();
+    assert_eq!(restarted["session"], statuses[1]["session"]);
+    assert_eq!(
+        restarted["last_applied"]["compaction_id"],
+        statuses[1]["last_applied"]["compaction_id"]
+    );
+    let answers = rig.mc.setup_answers.lock().unwrap().clone();
+    assert_eq!(
+        answers[1]["initial"]["compaction_id"],
+        answers[2]["initial"]["compaction_id"]
+    );
+}
+
+#[tokio::test]
+async fn identity_repin_without_retained_source_gets_a_fresh_provider_session() {
+    let rig = rig().await;
+    rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    rig.mc.push(StepScript::Fold);
+    assert!(rig
+        .turn(r#"[{"role":"user","content":"raw\u0041"},{"role":"assistant","content":"reply"}]"#)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let response = rig.turn(r#"[{"role":"user","content":"rawA"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]"#).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        rig.mids
+            .current_conversation_key("step-session", None)
+            .unwrap(),
+        key
+    );
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_ne!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_ne!(statuses[0]["session"], statuses[1]["session"]);
+    assert!(statuses[1].get("descends_from").is_none());
+    assert_ne!(statuses[1]["last_applied"]["compaction_id"], "fold");
 }
 
 #[tokio::test]

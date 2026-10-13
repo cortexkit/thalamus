@@ -5,6 +5,7 @@
 //! that pins first-seen identities across passes in the module's leased SQLite store.
 
 pub mod assign;
+pub mod provider_context;
 pub mod store;
 
 // The Claude Code step lane's immutable ingest and publication ledger. It shares the

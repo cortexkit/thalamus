@@ -258,18 +258,29 @@ async fn prepare<'a>(
     let snapshot_prefix = observed[..head_len].to_vec();
     logical.extend(observed.into_iter().skip(head_len));
 
-    // The classifier's identity fingerprint is the native ingest digest: the codec's
-    // own digest for bytes this request carried, the same digest recomputed for covered
-    // history recovered from the ledger.
-    let digests: Vec<String> = logical[..wire_start]
-        .iter()
-        .map(|bytes| sha256(bytes))
-        .chain(
-            ingested[head_len..]
-                .iter()
-                .map(|message| message.ingest_digest().to_string()),
-        )
-        .collect();
+    // Claude Code can resend identical text as a scalar after removing the text
+    // block that carried cache_control. Compare against the original ledger bytes
+    // so this transport-only change cannot re-pin a MID or fork the lineage.
+    // Keep the current native form separately for rendering; never update the ledger.
+    for (bytes, source) in logical.iter_mut().zip(&known) {
+        if super::source::same_source(&source.ingest, bytes) {
+            bytes.clone_from(&source.ingest);
+        }
+    }
+    let digests: Vec<String> =
+        logical[..wire_start]
+            .iter()
+            .map(|bytes| sha256(bytes))
+            .chain(logical[wire_start..].iter().zip(&ingested[head_len..]).map(
+                |(bytes, message)| {
+                    if bytes == message.raw().get().as_bytes() {
+                        message.ingest_digest().to_string()
+                    } else {
+                        sha256(bytes)
+                    }
+                },
+            ))
+            .collect();
     let fps = logical
         .iter()
         .zip(digests)
@@ -325,9 +336,9 @@ fn original_messages(body: &[u8]) -> Option<Vec<&RawValue>> {
         .map(|envelope| envelope.messages)
 }
 
-/// Record, in the local descent log, the hop from a lineage the MID store replaced to
-/// its successor. The step role starts the new lineage fresh and is never told about the
-/// link, so this log is the only record of it, kept for diagnosis.
+/// Record the old and new conversation keys for diagnosis. A recorded replacement
+/// alone cannot authorize inheritance: the provider requires unchanged source bytes
+/// and message ids at the same ordinals, bounded by retained_provider_context.
 fn record_hop(
     lane: &LaneInner,
     input: &TransformInput,
@@ -421,6 +432,7 @@ async fn run(
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::LEDGER);
     let mut diverged_under_view = false;
+    let mut provider_parent = None;
     // The classifier may have moved this conversation to a new key (a `/clear` or a
     // rewritten history). Release the old lineage before taking the new one, so two
     // turns can never wait on each other's lineages.
@@ -428,6 +440,7 @@ async fn run(
         // Remember whether the history the old lineage's view covered changed: with Magic
         // Context unavailable, such a change cannot fall back to any view.
         diverged_under_view |= diverges_under_view(&held, &known, &logical)?;
+        provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
         drop(held);
         let scope = lane
             .ledger
@@ -467,6 +480,7 @@ async fn run(
             &swapped,
             false,
             "side request",
+            Some((first_ordinal, &native)),
         );
     }
     if matched < known.len() && !truncated {
@@ -476,6 +490,7 @@ async fn run(
                 "installed hook view no longer matches source history",
             ));
         }
+        provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
         let forked = lane.ledger.fork(held.scope()).map_err(ledger_error)?;
         drop(held);
         held = lane.ledger.hold(forked).await.map_err(ledger_error)?;
@@ -483,6 +498,14 @@ async fn run(
     }
     let sources = admit(&held, known, &logical, &wire_raw)?;
     let lineage = held.actor().lineage_id();
+    lane.provider_contexts
+        .get_or_insert(
+            &lineage,
+            provider_parent.unwrap_or_else(|| {
+                thalamus_core::mid::provider_context::ProviderContext::fresh(&lineage)
+            }),
+        )
+        .map_err(|error| unavailable(format!("provider context: {error}")))?;
     // prepare already normalized this request. Check that its source-message count
     // and bytes match the admitted history, so the compaction hook sees the same
     // ordered snapshot without decoding and hashing every message twice more.
@@ -535,7 +558,7 @@ async fn run(
         .map_err(|error| fence(format!("request body: {error}")))?;
     let model = body.model.to_string();
     let carried = carried.len();
-    let client = match client_for(lane, &held, key, project, &model, &sources).await {
+    let client = match client_for(lane, &held, project, &model, &sources).await {
         Ok(client) => client,
         Err(Stop(outcome, LastView::Admissible)) => {
             return last_view_or_refuse(
@@ -547,6 +570,7 @@ async fn run(
                 carried,
                 diverged_under_view,
                 outcome,
+                Some((first_ordinal, &native)),
             );
         }
         Err(stop) => return Err(stop),
@@ -569,6 +593,7 @@ async fn run(
                 carried,
                 diverged_under_view,
                 outcome,
+                Some((first_ordinal, &native)),
             );
         }
         Err(stop) => return Err(stop),
@@ -635,6 +660,49 @@ async fn run(
     })
 }
 
+fn retained_provider_context(
+    lane: &LaneInner,
+    held: &HeldActor,
+    known: &[SourceMessage],
+    logical: &[Vec<u8>],
+) -> Result<Option<thalamus_core::mid::provider_context::ProviderContext>, Stop> {
+    use thalamus_core::mid::provider_context::{Descent, ProviderContext};
+    let retained = known
+        .iter()
+        .zip(logical)
+        .take_while(|(source, bytes)| source.ingest == **bytes)
+        .last();
+    let Some((last, _)) = retained else {
+        return Ok(None);
+    };
+    let lineage = held.actor().lineage_id();
+    let previous = lane
+        .provider_contexts
+        .load(&lineage)
+        .map_err(|error| unavailable(format!("provider context: {error}")))?;
+    // Older gateways used the conversation key as the provider session. Recover
+    // that session from LaneState.status_template, the last persisted step status,
+    // so the inherited prefix still belongs to the provider's actual conversation.
+    let session = match previous {
+        Some(context) => context.session,
+        None => held
+            .actor()
+            .lane()
+            .map_err(ledger_error)?
+            .status_template
+            .and_then(|template| serde_json::from_str::<Value>(&template).ok())
+            .and_then(|value| value["session"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| lineage.clone()),
+    };
+    Ok(Some(ProviderContext {
+        session,
+        descends_from: Some(Descent {
+            lineage_id: lineage,
+            through_ordinal: last.ordinal,
+        }),
+    }))
+}
+
 fn prove_layout(
     wire_count: usize,
     prefix_count: usize,
@@ -692,6 +760,7 @@ fn last_view_or_refuse(
     carried: usize,
     diverged_under_view: bool,
     outcome: TransformOutcome,
+    native: Option<(u64, &[IngestMessage])>,
 ) -> Result<TransformResult, Stop> {
     let reason = outcome
         .reason()
@@ -701,7 +770,18 @@ fn last_view_or_refuse(
         return Err(Stop(outcome, LastView::Never));
     }
     tracing::warn!(target: "transform", "serving the last view: {reason}");
-    serve_last_view(lane, input, held, key, sources, carried, &[], true, &reason)
+    serve_last_view(
+        lane,
+        input,
+        held,
+        key,
+        sources,
+        carried,
+        &[],
+        true,
+        &reason,
+        native,
+    )
 }
 
 /// Serve the lineage's applied view plus the carried sources after its range (and any
@@ -721,6 +801,7 @@ fn serve_last_view(
     extra: &[Vec<u8>],
     freeze: bool,
     why: &str,
+    native: Option<(u64, &[IngestMessage])>,
 ) -> Result<TransformResult, Stop> {
     let state = held.actor().lane().map_err(ledger_error)?;
     let Some(applied) = state.applied.clone() else {
@@ -759,7 +840,7 @@ fn serve_last_view(
             why,
         )?;
     }
-    let (bytes, served) = render_turn(lane, input, &held, &state, sources, carried, extra, None)?;
+    let (bytes, served) = render_turn(lane, input, &held, &state, sources, carried, extra, native)?;
     // A side request is not a turn of the conversation, so it carries no notice and its
     // dispatch acknowledges none.
     let channel2_directive = state
@@ -914,7 +995,6 @@ fn admit(
 async fn client_for(
     lane: &LaneInner,
     held: &HeldActor,
-    key: &str,
     project: &str,
     model: &str,
     sources: &[SourceMessage],
@@ -928,11 +1008,16 @@ async fn client_for(
     {
         return Ok(Arc::clone(client));
     }
+    let context = lane
+        .provider_contexts
+        .load(&lineage)
+        .map_err(|error| unavailable(format!("provider context: {error}")))?
+        .ok_or_else(|| fence("provider conversation context missing"))?;
     let mut client = StepClient::new(
         Arc::clone(&lane.transport),
         lane.module_id.clone(),
         project.to_string(),
-        key.to_string(),
+        context.session.clone(),
     );
     let mut params = Map::new();
     params.insert("serializer_profile".into(), SERIALIZER_PROFILE.into());
@@ -942,14 +1027,14 @@ async fn client_for(
             transform::subscription::DeclareRequest::new(params)
                 .with_composition(Map::new())
                 .with_claude_code(lane.expected_bundle.clone()),
-            key.to_string(),
+            context.session.clone(),
             lane.budgets.attach,
         )
         .await
         .map_err(|failure| role_stop("attach", failure))?;
     let plan = client.plan()?.clone();
     let mut request = compaction::setup::SetupRequest::new(
-        key,
+        &context.session,
         HARNESS_CLAUDE_CODE,
         request_id(&format!("{lineage}-setup")),
         plan.composition.clone(),
@@ -1194,6 +1279,11 @@ async fn step(
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::STATUS);
     let actor = held.actor();
+    let context = lane
+        .provider_contexts
+        .load(&actor.lineage_id())
+        .map_err(|error| unavailable(format!("provider context: {error}")))?
+        .ok_or_else(|| fence("provider conversation context missing"))?;
     let plan = client.plan()?.clone();
     let usage = lane.usage_store.latest(key);
     loop {
@@ -1229,6 +1319,9 @@ async fn step(
                 now: now_ms(),
             },
         )?;
+        status.descends_from = context.descends_from.as_ref().map(|parent| {
+            compaction::status::DescendsFrom::new(&parent.lineage_id, parent.through_ordinal)
+        });
         status.mid_turn = Some(input.mid_turn);
         status = status.with_last_applied(applied.compaction_id.clone(), applied.version);
         if let Some(not_applied) = state.not_applied.as_ref() {
@@ -1403,15 +1496,18 @@ fn view_messages(view: &AppliedView) -> Result<Vec<IngestMessage>, String> {
         .collect()
 }
 
-/// Render one source with its frozen hook answer replayed, if it has one; a source
-/// without one is served exactly as admitted.
+/// Replay frozen hook operations on this turn's equivalent native wire form when
+/// available, otherwise on the immutable ledger source. Never update source identity.
 fn render_source<'a>(
     source: &'a SourceMessage,
     frozen: Option<&FrozenAnswer>,
     sources: &[SourceMessage],
+    current: Option<&'a RawValue>,
 ) -> Result<std::borrow::Cow<'a, RawValue>, Stop> {
-    let raw: &RawValue =
-        serde_json::from_slice(&source.ingest).map_err(|_| fence("source is not JSON"))?;
+    let raw: &RawValue = match current {
+        Some(raw) if super::source::same_source(&source.ingest, raw.get().as_bytes()) => raw,
+        _ => serde_json::from_slice(&source.ingest).map_err(|_| fence("source is not JSON"))?,
+    };
     let Some(FrozenAnswer {
         outcome: MessageOutcome::Applied(subjects),
         ..
@@ -1420,7 +1516,7 @@ fn render_source<'a>(
         return Ok(std::borrow::Cow::Borrowed(raw));
     };
     let message: Value =
-        serde_json::from_slice(&source.ingest).map_err(|_| fence("source is not JSON"))?;
+        serde_json::from_str(raw.get()).map_err(|_| fence("source is not JSON"))?;
     let specs = render::subjects(&message, |id| tool_name_in(sources, id));
     let mut current = std::borrow::Cow::Borrowed(raw);
     for subject in subjects {
@@ -1481,15 +1577,19 @@ fn render_turn(
         if frozen.is_some() {
             served.push(source.mid.clone());
         }
-        let rendered = render_source(source, frozen, sources)?;
-        let original = native
-            .and_then(|(first, messages)| {
-                source
-                    .ordinal
-                    .checked_sub(first)
-                    .and_then(|index| messages.get(index as usize))
-            })
-            .filter(|message| message.raw().get() == rendered.get());
+        let native_message = native.and_then(|(first, messages)| {
+            source
+                .ordinal
+                .checked_sub(first)
+                .and_then(|index| messages.get(index as usize))
+        });
+        let rendered = render_source(
+            source,
+            frozen,
+            sources,
+            native_message.map(IngestMessage::raw),
+        )?;
+        let original = native_message.filter(|message| message.raw().get() == rendered.get());
         // This request's native message already passed codec validation. Reuse it
         // only if frozen hook replay left its bytes unchanged; changed hook output
         // still goes through normalization and validation.
