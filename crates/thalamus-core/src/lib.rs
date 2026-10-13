@@ -49,6 +49,7 @@ pub mod proxy;
 pub mod reduce_intercept;
 pub mod response_observation;
 pub mod row_version;
+pub mod thinking_binding;
 pub mod tool_surface;
 pub mod transcript_read;
 pub mod transform;

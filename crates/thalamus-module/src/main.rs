@@ -1199,6 +1199,9 @@ impl StatusView {
                     "turns_observed": s.turns_observed(),
                     "refusals": s.refusals(),
                     "upstream_429": s.upstream_429(),
+                    "binding_controls_set": s.binding_controls_set(),
+                    "binding_controls_preserved": s.binding_controls_preserved(),
+                    "binding_controls_failed": s.binding_controls_failed(),
                 })
             }),
             "deadline_trips": self.deadline_stats.lock().ok().and_then(|g| g.clone()).map(|s| {

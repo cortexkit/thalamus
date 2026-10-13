@@ -182,6 +182,15 @@ pub struct TransformStats {
     /// than derived from it, so an unrecognised label leaves this higher than the sum
     /// instead of vanishing into the fallback arm.
     turns_observed: AtomicU64,
+    /// Turns forwarded with the provider's thinking-binding drop-block control added by
+    /// this gateway (body member and `anthropic-beta` token together).
+    binding_controls_set: AtomicU64,
+    /// Turns that qualified for the control but already carried the client's own
+    /// `thinking.block_binding`, which was forwarded untouched.
+    binding_controls_preserved: AtomicU64,
+    /// Turns that qualified for the control but could not take it safely, and were
+    /// forwarded exactly as they would have been without it.
+    binding_controls_failed: AtomicU64,
 }
 
 impl TransformStats {
@@ -251,6 +260,34 @@ impl TransformStats {
     /// Record that the provider answered a forwarded request with 429.
     pub fn record_upstream_429(&self) {
         self.upstream_429.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that the thinking-binding control was added to a forwarded turn.
+    pub fn record_binding_controls_set(&self) {
+        self.binding_controls_set.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that a qualifying turn kept the client's own thinking-binding choice.
+    pub fn record_binding_controls_preserved(&self) {
+        self.binding_controls_preserved
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that a qualifying turn could not take the thinking-binding control.
+    pub fn record_binding_controls_failed(&self) {
+        self.binding_controls_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn binding_controls_set(&self) -> u64 {
+        self.binding_controls_set.load(Ordering::Relaxed)
+    }
+
+    pub fn binding_controls_preserved(&self) -> u64 {
+        self.binding_controls_preserved.load(Ordering::Relaxed)
+    }
+
+    pub fn binding_controls_failed(&self) -> u64 {
+        self.binding_controls_failed.load(Ordering::Relaxed)
     }
 
     pub fn upstream_429(&self) -> u64 {

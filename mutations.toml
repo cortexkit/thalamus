@@ -246,3 +246,29 @@ expect_red = ["endpoint_errors_fail_closed_before_core_compaction"]
 expect_message = "CORE SUMMARY"
 platforms = ["macos"]
 timeout_s = 120
+
+[[control]]
+id = "thinking-binding-supported-pairs-only"
+guards = "Sonnet accepts block_binding only with adaptive thinking, not enabled or unknown types"
+file = "crates/thalamus-core/src/thinking_binding.rs"
+old = '(Some("sonnet" | "haiku"), Some("adaptive"))'
+new = '(Some("sonnet" | "haiku"), Some("adaptive" | "enabled")) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/thinking_binding.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["thinking_binding::tests::sonnet_5_5_non_adaptive_types_are_untouched", "thinking_binding::tests::haiku_5_5_gets_the_control_only_with_adaptive_thinking"]
+expect_message = "NotApplicable"
+
+[[control]]
+id = "thinking-binding-model-must-be-supported"
+guards = "Unknown model families cannot receive undocumented block_binding controls"
+file = "crates/thalamus-core/src/thinking_binding.rs"
+old = "(prefix_bound_thinking_family(model), thinking_type),"
+new = '(prefix_bound_thinking_family(model).or(Some("opus")), thinking_type), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/thinking_binding.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["thinking_binding::tests::nothing_is_applied_outside_the_qualifying_shape"]
+expect_message = "NotApplicable"
