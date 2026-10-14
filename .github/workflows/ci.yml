@@ -24,7 +24,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
-  CK_MUTATE_REV: 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e
+  CK_MUTATE_REV: be120e9254c4972191b39b2e6814987918206afc
 
 # Jobs run on Avrea's hosted runners (images built from GitHub's own runner images),
 # pinned to Ubuntu 24.04 like the GitHub-hosted runners they replace, so a runner image
