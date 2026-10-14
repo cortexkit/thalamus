@@ -90,6 +90,7 @@ struct FakeMc {
     /// Every role call fails as an outage (`store_unavailable`) while set.
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
+    post_tool_hooks: std::sync::atomic::AtomicBool,
     call_delays_ms: [std::sync::atomic::AtomicU64; 3],
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
@@ -358,7 +359,8 @@ impl StepTransport for FakeMc {
                 }
                 describe
             }
-            "transform.declare" => json!({
+            "transform.declare" => {
+                let mut declaration = json!({
                 "claude_code": self.bundle(),
                 "subscriptions": [
                     {"hook": "pre_user", "ops": ["prepend", "append", "replace"],
@@ -366,7 +368,18 @@ impl StepTransport for FakeMc {
                     {"hook": "post_assistant", "ops": ["prepend", "append", "replace"],
                      "budget_ms": 1500, "on_unavailable": "pass"},
                 ],
-            }),
+                });
+                if self.post_tool_hooks.load(Ordering::SeqCst) {
+                    declaration["subscriptions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({
+                            "hook": "post_tool", "ops": ["prepend", "append", "replace"],
+                            "budget_ms": 1500, "on_unavailable": "pass"
+                        }));
+                }
+                declaration
+            }
             "compaction.setup" => {
                 let count = self.setups.fetch_add(1, Ordering::SeqCst) + 1;
                 self.setup_requests.lock().unwrap().push(params.clone());
@@ -944,6 +957,101 @@ async fn a_form_flip_replays_frozen_hooks_on_the_current_wire_form() {
 #[tokio::test]
 async fn retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage() {
     retained_prefix_fork(None).await;
+}
+
+#[tokio::test]
+async fn retained_prefix_fork_hooks_declare_the_steps_descent() {
+    let rig = rig().await;
+    rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    let first = r#"[{"role":"assistant","content":[{"type":"tool_use","id":"inherited-call","name":"Read","input":{"file_path":"source.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"inherited-call","content":"old source bytes"}]}]"#;
+    let edited = r#"[{"role":"assistant","content":[{"type":"tool_use","id":"inherited-call","name":"Read","input":{"file_path":"source.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"inherited-call","content":"new source bytes"}]},{"role":"assistant","content":"continued"},{"role":"user","content":"next"}]"#;
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    let response = rig.turn(edited).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "{response}; decisions: {:?}",
+        rig.decision_rows(2).await
+    );
+
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses.len(), 2);
+    assert_ne!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    let expected = json!({"lineage_id": statuses[0]["lineage_id"], "through_ordinal": 0});
+    assert_eq!(statuses[1]["descends_from"], expected);
+    let hooks = rig.mc.hooks.lock().unwrap();
+    let fork_hooks: Vec<_> = hooks
+        .iter()
+        .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
+        .collect();
+    assert_eq!(fork_hooks.len(), 3);
+    assert_eq!(fork_hooks[0]["hook"], "post_tool");
+    assert_eq!(fork_hooks[0]["tool_call_id"], "inherited-call");
+    assert_eq!(fork_hooks[1]["hook"], "post_assistant");
+    assert_eq!(fork_hooks[2]["hook"], "pre_user");
+    for hook in fork_hooks {
+        assert_eq!(hook["descends_from"], expected, "{}", hook["hook"]);
+        assert_eq!(hook["session"], statuses[1]["session"]);
+    }
+    assert!(rig
+        .mc
+        .setup_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|setup| setup.get("descends_from").is_none()));
+}
+
+#[tokio::test]
+async fn no_retained_prefix_fork_hooks_omit_descent() {
+    let rig = rig().await;
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    assert!(rig
+        .turn(r#"[{"role":"user","content":"old"},{"role":"assistant","content":"reply"}]"#)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let response = rig
+        .turn(r#"[{"role":"user","content":"after clear"},{"role":"assistant","content":"fresh reply"},{"role":"user","content":"fresh next"}]"#)
+        .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_ne!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_ne!(statuses[0]["session"], statuses[1]["session"]);
+    assert!(statuses[1].get("descends_from").is_none());
+    let hooks = rig.mc.hooks.lock().unwrap();
+    let fresh_hooks: Vec<_> = hooks
+        .iter()
+        .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
+        .collect();
+    assert_eq!(fresh_hooks.len(), 3);
+    for hook in fresh_hooks {
+        assert!(hook.get("descends_from").is_none());
+        assert_eq!(hook["session"], statuses[1]["session"]);
+    }
+}
+
+#[tokio::test]
+async fn same_lineage_turn_hooks_omit_descent() {
+    let rig = rig().await;
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    assert!(rig
+        .turn(r#"[{"role":"user","content":"hello"}]"#)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let response = rig
+        .turn(r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]"#)
+        .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
+    assert_eq!(statuses[0]["session"], statuses[1]["session"]);
+    let hooks = rig.mc.hooks.lock().unwrap();
+    assert_eq!(hooks.len(), 3);
+    for hook in hooks.iter() {
+        assert_eq!(hook["lineage_id"], statuses[0]["lineage_id"]);
+        assert!(hook.get("descends_from").is_none());
+    }
 }
 
 #[tokio::test]

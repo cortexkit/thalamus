@@ -645,6 +645,21 @@ timeout_s = 300
 build_timeout_s = 1800
 
 [[control]]
+id = "cc-step-retained-prefix-hooks-send-descent"
+guards = "Every hook on a retained-prefix fork declares the same ancestry as its step before the provider judges inherited tool results."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'call.descends_from = descent.clone();'
+new = 'call.descends_from = None; /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::retained_prefix_fork_hooks_declare_the_steps_descent"]
+select = "expected"
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
 id = "cc-step-no-prefix-needs-fresh-provider-session"
 guards = "A source-ledger fork with no retained prefix is a fresh provider conversation, even when MID classification kept the same key."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"

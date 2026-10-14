@@ -1020,8 +1020,9 @@ fn admit(
     Ok(sources)
 }
 
-// Both setup and step use the persisted byte-identical prefix, not a provider view's
-// coverage. Sharing the conversion keeps their parent and inclusive cut identical.
+// Setup, hooks and step inherit only source messages kept byte-for-byte when the
+// lineage forked, not everything covered by a compaction. Convert the saved parent
+// lineage and last retained ordinal in one place so all three declare the same history.
 fn provider_descent(
     context: &thalamus_core::mid::provider_context::ProviderContext,
 ) -> Option<compaction::status::DescendsFrom> {
@@ -1144,6 +1145,14 @@ async fn run_hooks(
 ) -> Result<(), Stop> {
     let _profile = super::profile::phase(super::profile::HOOKS);
     let actor = held.actor();
+    let context = lane
+        .provider_contexts
+        .load(&actor.lineage_id())
+        .map_err(|error| unavailable(format!("provider context: {error}")))?
+        .ok_or_else(|| fence("provider conversation context missing"))?;
+    let descent = provider_descent(&context).map(|parent| {
+        transform::hook::DescendsFrom::new(parent.lineage_id, parent.through_ordinal)
+    });
     let lane_state = actor.lane().map_err(ledger_error)?;
     let applied = lane_state
         .applied
@@ -1234,6 +1243,10 @@ async fn run_hooks(
                     .with_raw_message(raw.clone())
                     .with_message(message.clone())
                     .with_item(plan.preset.clone(), plan.params.clone());
+            // Hooks run before compaction.step: the provider needs the parent lineage
+            // and retained ordinal now to recognize inherited tool calls. Repeat those
+            // unchanged values on every hook so retries declare the same history.
+            call.descends_from = descent.clone();
             if spec.hook == transform::subscription::Hook::PostTool {
                 call = call.with_subject_part(spec.part.clone());
             }
