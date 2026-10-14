@@ -2,6 +2,7 @@
 """Replay private Claude Code captures; only allowlisted aggregate fields leave /tmp."""
 import argparse
 import collections
+import concurrent.futures
 import hashlib
 import http.client
 import http.server
@@ -199,6 +200,7 @@ class ReplayServer(http.server.ThreadingHTTPServer):
     private: Path
     mode: str
     records: list
+    records_lock: threading.Lock
 
 
 class FakeUpstream(http.server.BaseHTTPRequestHandler):
@@ -215,12 +217,13 @@ class FakeUpstream(http.server.BaseHTTPRequestHandler):
         mode = server.mode
         trace = {'received': received, 'body_read': body_read}
         if mode == 'gateway':
-            index = len(server.records)
-            path = server.private / ('forward-%05d.json' % index)
-            path.write_bytes(body)
-            headers = list(self.headers.items())
-            path.with_suffix('.headers.json').write_text(json.dumps(headers))
-            server.records.append((path, headers, trace))
+            with server.records_lock:
+                index = len(server.records)
+                path = server.private / ('forward-%05d.json' % index)
+                path.write_bytes(body)
+                headers = list(self.headers.items())
+                path.with_suffix('.headers.json').write_text(json.dumps(headers))
+                server.records.append((path, headers, trace))
         usage = max(1, len(body) // 4)
         message = {'id': 'msg_replay', 'type': 'message', 'role': 'assistant', 'model': 'claude-replay',
                    'content': [], 'stop_reason': None, 'stop_sequence': None,
@@ -392,8 +395,105 @@ def table_growth(before, after, turns):
 
 
 def decision_rows(state_dir):
+    # Other sessions may still be appending a row. An unterminated last line is
+    # retried on the next snapshot, rather than treated as a corrupt decision.
     return [json.loads(line) for path in sorted((state_dir / 'decisions').glob('*.jsonl'))
-            for line in path.read_text().splitlines()]
+            for line in path.read_text().splitlines(keepends=True) if line.endswith('\n')]
+
+
+def session_records(server, sid):
+    with server.records_lock:
+        return [record for record in server.records
+                if dict((k.lower(), v) for k, v in record[1]).get('x-claude-code-session-id') == sid]
+
+
+def run_sessions(corpus, worker, concurrent_pass):
+    # A worker consumes one entire session in capture order. Parallelism is only
+    # between sessions, so no two turns of the same session can race.
+    if concurrent_pass:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(corpus)) as pool:
+            return list(pool.map(worker, corpus))
+    results = []
+    for item in corpus:
+        result = worker(item)
+        results.append(result)
+        if result.get('stopped_at_refusal'):
+            break
+    return results
+
+
+TIMING_FIELDS = ('total_us', 'gateway_local_us', 'mc_wait_us', 'setup_wait_us', 'setup_count',
+                 'compaction_step_wait_us', 'compaction_step_count', 'transform_hook_wait_us',
+                 'transform_hook_count', 'other_mc_wait_us', 'other_mc_count', 'first_step_after_setup')
+
+
+def decision_timing(row):
+    timing = row.get('step_timing')
+    if not isinstance(timing, dict):
+        return None
+    if any(name not in timing for name in TIMING_FIELDS):
+        return None
+    if type(timing['first_step_after_setup']) is not bool:
+        return None
+    if any(type(timing[name]) is not int or timing[name] < 0 for name in TIMING_FIELDS[:-1]):
+        return None
+    return {name: timing[name] for name in TIMING_FIELDS}
+
+
+def distribution(values):
+    return {'count': len(values), 'p50_us': percentile(values, .5), 'p99_us': percentile(values, .99)}
+
+
+def timing_breakdown(rows):
+    timings = [value for row in rows if (value := decision_timing(row)) is not None]
+    calls = {}
+    for kind, prefix in (('compaction.setup', 'setup'), ('compaction.step', 'compaction_step'),
+                         ('transform.hook', 'transform_hook'), ('other', 'other_mc')):
+        active = [t for t in timings if t[prefix + '_count']]
+        calls[kind] = {**distribution([t[prefix + '_wait_us'] for t in active]),
+                       'rpc_count': sum(t[prefix + '_count'] for t in active)}
+        for phase, first in (('first_after_setup', True), ('steady_state', False)):
+            subset = [t for t in active if t['first_step_after_setup'] is first]
+            calls[kind][phase] = {**distribution([t[prefix + '_wait_us'] for t in subset]),
+                                 'rpc_count': sum(t[prefix + '_count'] for t in subset)}
+    return {'decision_rows': len(rows), 'missing_timing_rows': len(rows) - len(timings),
+            'gateway_local': distribution([t['gateway_local_us'] for t in timings]),
+            'mc_wait': distribution([t['mc_wait_us'] for t in timings]), 'mc_calls': calls,
+            'sample_scope': 'per_decision_summed_RPC_wait_by_kind_not_individual_page_percentiles',
+            'first_scope': 'first_step_attempt_after_successful_setup_includes_refused_steps',
+            'gateway_scope': 'plan_elapsed_minus_instrumented_MC_wait'}
+
+
+def view_measurement(view):
+    if not view:
+        return None
+    return {name: view.get(name) for name in ('version', 'sha256', 'range_from', 'range_to', 'byte_length')}
+
+
+def view_change(old, new, same_lineage):
+    if new is None or (same_lineage and old == new):
+        return None
+    if not same_lineage or old is None:
+        return 'initial_head_insertion' if new.get('range_to', 0) else 'empty_view_initialization'
+    if new.get('range_to', 0) > old.get('range_to', 0):
+        return 'covered_range_advance'
+    if old.get('sha256') != new.get('sha256'):
+        return 'covered_view_replacement'
+    return 'view_metadata_change'
+
+
+def shrink_reason(transition, changed, effect):
+    if transition:
+        return transition['cause']
+    if changed:
+        return 'cacheable_' + '_and_'.join(changed) + '_bytes_changed'
+    return effect or 'unexplained'
+
+
+def mid_change_field(transition):
+    # Nothing-retained forks allocate fresh MIDs; retained-prefix forks must
+    # preserve MIDs for the source messages inherited from their parent.
+    return 'source_mid_fork_resets' if transition and not transition['retained_source_prefix'] else 'source_mid_mismatches'
 
 
 def provider_evidence(current):
@@ -533,6 +633,7 @@ def refusal_fingerprint(reason):
     # source content or identifiers, so export a fingerprint for those instead.
     local = re.fullmatch(r'[a-z_]+: ([a-z_]+): \1', reason)
     fixed = reason in ('compaction.step: invalid_params: context_window must be known and positive',
+                       'compaction.step: invalid_params: invalid provider lineage_id',
                        'compaction.step: misconfigured: native block removal requires a complete covered message',
                        'managed_summary_requires_compaction_hook')
     return {'reason': reason if local or fixed else 'provider_diagnostic_redacted',
@@ -544,6 +645,7 @@ def replay(args):
     private = Path(tempfile.mkdtemp(prefix='cc-step-replay-', dir='/tmp'))
     processes = []
     server = None
+    baseline_server = None
     try:
         groups = load_inventory(args.captures)
         selected = select_sessions(groups, args.sessions)
@@ -566,9 +668,14 @@ def replay(args):
         bundle_path = private / 'bundle.json'
         stage_bundle(args.bundle, bundle_path, args.repo)
         server = ReplayServer(('127.0.0.1', 0), FakeUpstream)
-        server.private, server.mode, server.records = private, 'baseline', []
+        server.private, server.mode, server.records = private, 'gateway', []
+        server.records_lock = threading.Lock()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         upstream = '127.0.0.1:%d' % server.server_port
+        baseline_server = ReplayServer(('127.0.0.1', 0), FakeUpstream)
+        baseline_server.mode = 'baseline'
+        threading.Thread(target=baseline_server.serve_forever, daemon=True).start()
+        baseline_upstream = '127.0.0.1:%d' % baseline_server.server_port
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_'))}
         env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
@@ -611,24 +718,27 @@ def replay(args):
         bound = status['bound_addr']
         describe_raw = subprocess.check_output([str(args.control), 'describe', str(connection),
                                                  str(private / 'project')], timeout=90)
-        describe = json.loads(describe_raw)
         advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
-        summary = {'format': 4, 'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
+        summary = {'format': 5, 'pass': 'concurrent' if args.concurrent else 'sequential',
+                   'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
                    'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
                    'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
                                          'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
-                   'mc_description': describe, 'usage_is_synthetic': True,
+                    'mc_description_fields': field_fingerprints(describe_raw), 'usage_is_synthetic': True,
                    'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
                    'replay_feature': args.replay_feature}
         stopped_at_attach = False
         stopped_at_refusal = False
-        rewritten_before = status['transform'].get('rewritten', 0)
         initial_sizes = store_sizes(private / 'data')
         initial_tables = store_tables(private / 'data')
         initial_files = store_files(private / 'data')
         all_latencies = []
         validated_paths = []
-        for sid, requests in corpus:
+        stop_event = threading.Event()
+
+        def run_session(item):
+            sid, requests = item
+            stopped_at_refusal = stopped_at_attach = False
             report = {'session_sha256': digest(sid.encode()), 'requests': len(requests), 'input_bytes': 0,
                       'max_input_bytes': 0, 'max_messages': 0, 'corpus_sha256': '', 'served': 0,
                       'refusals': [], 'signed_blocks': {'thinking': 0, 'redacted_thinking': 0},
@@ -637,24 +747,31 @@ def replay(args):
                        'prefix_missing': 0, 'prefix_changes': [], 'lineage_changes': [],
                        'expected_summary_refusals': 0, 'post_summary_transitions': [], 'managed_lineage_transitions': [],
                        'agent_requests': 0, 'agent_lineages': {}, 'side_candidates': [],
-                       'turns': [], 'hook_cuts': [], 'managed_rewrites': 0, 'pass_through': 0,
+                        'turns': [], 'hook_cuts': [], 'managed_rewrites': 0, 'pass_through': 0,
+                        'nonmanaged_byte_identical': 0, 'nonmanaged_changed': 0,
                        'cache_prefix_samples': [], 'cache_prefix_shrinks': [],
                        'forwarded_receipts': {'bootstrap': 0, 'channel2': 0},
-                       'source_mid_comparisons': 0, 'source_mid_mismatches': [],
+                        'source_mid_comparisons': 0, 'source_mid_mismatches': [],
+                        'source_mid_fork_resets': [],
+                        'view_changes': [],
                        'signed_fidelity': {k: {'forwarded': 0, 'matches': 0, 'mismatches': 0}
                                            for k in ('thinking', 'redacted_thinking')}}
             corpus_hash = hashlib.sha256()
             previous_prefix = previous_view = previous_main = previous_lineage = None
             before_sizes = store_sizes(private / 'data')
             before_tables = store_tables(private / 'data')
+            before_files = store_files(private / 'data')
             latencies = []
             last_by_agent = {}
             previous_cache = {}
             previous_sources = {}
             previous_managed = {}
             pending_summary = {}
+            previous_lane_view = {}
             known_messages = None
             for turn, (body_path, meta_path) in enumerate(requests, 1):
+                if stop_event.is_set():
+                    break
                 raw = body_path.read_bytes()
                 meta = json.loads(meta_path.read_bytes())
                 headers = safe_headers(meta)
@@ -677,11 +794,10 @@ def replay(args):
                 report['max_messages'] = max(report['max_messages'], len(obj['messages']))
                 corpus_hash.update(hashlib.sha256(raw).digest())
                 corpus_hash.update(hashlib.sha256(meta_path.read_bytes()).digest())
-                server.mode = 'baseline'
-                _, _, baseline_ms = http_post(upstream, meta['path'], raw, headers)
-                server.mode = 'gateway'
-                count = len(server.records)
-                decisions_before = len(decision_rows(private / 'state'))
+                _, _, baseline_ms = http_post(baseline_upstream, meta['path'], raw, headers)
+                count = len(session_records(server, sid))
+                decisions_before = {row['exchange_id'] for row in decision_rows(private / 'state')
+                                    if row['session_id'] == sid}
                 loopback_trace = {}
                 status_code, response, gateway_ms = http_post(bound, meta['path'], raw, headers, loopback_trace)
                 added = gateway_ms - baseline_ms
@@ -689,9 +805,9 @@ def replay(args):
                 all_latencies.append(added)
                 live = json.loads(subprocess.check_output(
                     [str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
-                rewritten_now = live['transform'].get('rewritten', 0)
-                managed = rewritten_now > rewritten_before
-                rewritten_before = rewritten_now
+                new_decisions = [row for row in decision_rows(private / 'state')
+                                 if row['session_id'] == sid and row['exchange_id'] not in decisions_before]
+                managed = any(row['outcome'] == 'rewritten' for row in new_decisions)
                 state = snapshot(private / 'data')
                 candidates = [(lid, value) for lid, value in state.items()
                               if conversation_matches(value['scope']['conversation_key'], sid, agent)]
@@ -716,6 +832,7 @@ def replay(args):
                             for lid, current in candidates:
                                 if current['scope']['epoch'] == head.get('fork'):
                                     lineage, view = lid, current.get('lane', {}).get('applied')
+                                    break
                     except sqlite3.OperationalError:
                         pass
                     finally:
@@ -730,13 +847,24 @@ def replay(args):
                                  'applied_range_from': (view or {}).get('range_from'),
                                  'applied_range_to': (view or {}).get('range_to'),
                                  'applied_bytes': (view or {}).get('byte_length')}
-                new_decisions = decision_rows(private / 'state')[decisions_before:]
                 turn_report['plan_wall_ms'] = [row['wall_ms'] for row in new_decisions]
+                turn_report['step_timing'] = [decision_timing(row) for row in new_decisions]
+                turn_report['decision_outcomes'] = [row['outcome'] for row in new_decisions]
                 turn_report['gateway_header_ms'] = round(gateway_ms, 3)
                 provider = provider_context(private / 'data', lineage)
                 turn_report['provider_context'] = provider
                 turn_report['answered_step_status'] = provider_evidence(current)
                 old = previous_managed.get(agent)
+                prior_view = previous_lane_view.get(agent)
+                observed_view = view_measurement(view)
+                effect = view_change(prior_view[1] if prior_view else None, observed_view,
+                                     bool(prior_view and prior_view[0] == lineage))
+                if effect:
+                    report['view_changes'].append({'turn': turn, 'kind': effect,
+                                                    'before': prior_view[1] if prior_view else None,
+                                                    'after': observed_view, 'managed_forward': managed})
+                if observed_view:
+                    previous_lane_view[agent] = (lineage, observed_view)
                 transition = None
                 sources_ordered = source_prefix(private / 'data', lineage)
                 if old and old['lineage'] != lineage and lineage is not None:
@@ -771,8 +899,9 @@ def replay(args):
                 else:
                     report['served'] += 1
                     report['managed_rewrites' if managed else 'pass_through'] += 1
-                records = server.records[count:]
+                records = session_records(server, sid)[count:]
                 assert len(records) <= 1, 'gateway retried or sent duplicate upstream bodies'
+                assert bool(records) == (200 <= status_code < 300), 'missing forwarded session correlation'
                 if records:
                     forwarded_path, sent_headers, upstream_trace = records[0]
                     turn_report['loopback_timing_ms'] = {
@@ -780,12 +909,16 @@ def replay(args):
                         'upstream_body_read': round((upstream_trace['body_read'] - upstream_trace['received']) * 1000, 3),
                         'upstream_body_read_to_headers_sent': round((upstream_trace['headers_sent'] - upstream_trace['body_read']) * 1000, 3)}
                     forwarded = forwarded_path.read_bytes()
+                    if not managed:
+                        turn_report['pass_through_byte_identical'] = forwarded == raw
+                        report['nonmanaged_byte_identical' if forwarded == raw else 'nonmanaged_changed'] += 1
                     turn_report['forwarded_bytes'] = len(forwarded)
                     turn_report['forwarded_sha256'] = digest(forwarded)
                     validated_paths.append(forwarded_path)
                     rendered = parse_spans(forwarded)
                     assert isinstance(rendered.children, dict)
                     turn_report['forwarded_receipts'] = receipt_counts(rendered.value)
+                    turn_report['dropped_placeholders'] = len(re.findall(rb'\[dropped (?:\xc2\xa7|\\u00a7)[0-9]+(?:\xc2\xa7|\\u00a7)\]', forwarded))
                     for kind, amount in turn_report['forwarded_receipts'].items():
                         report['forwarded_receipts'][kind] += amount
                     wire_signed = signed_blocks(rendered)
@@ -829,8 +962,7 @@ def replay(args):
                                 parts = rendered.children
                                 changed = [name for name in ('tools', 'system')
                                            if old_parts.get(name) != (parts[name].raw() if name in parts else None)]
-                                cause = transition['cause'] if transition else (
-                                    'cacheable_' + '_and_'.join(changed) + '_bytes_changed' if changed else 'unexplained')
+                                cause = shrink_reason(transition, changed, effect)
                                 report['cache_prefix_shrinks'].append({**sample, 'reason': cause})
                         else:
                             shared = None
@@ -872,23 +1004,29 @@ def replay(args):
                     for source_hash in sources.keys() & old_sources.keys():
                         report['source_mid_comparisons'] += 1
                         if sources[source_hash] != old_sources[source_hash]:
-                            report['source_mid_mismatches'].append({'turn': turn, 'source_sha256': source_hash,
-                                                                    'mid_sha256': sources[source_hash]})
+                            field = mid_change_field(transition)
+                            report[field].append({'turn': turn, 'source_sha256': source_hash,
+                                                  'mid_sha256': sources[source_hash]})
                     previous_sources[agent] = sources
                 report['turns'].append(turn_report)
                 last_by_agent[agent] = (raw, headers)
                 reason = normal_stop_refusal(live, label, status_code, args.replay_feature)
                 if reason:
+                    if new_decisions and new_decisions[-1].get('reason'):
+                        reason = new_decisions[-1]['reason']
                     fingerprint = refusal_fingerprint(reason)
                     report['refusals'][-1].update(fingerprint)
-                    summary['stop_refusal'] = {'session_sha256': report['session_sha256'],
-                                               'turn': turn, 'status': status_code, **fingerprint}
+                    report['stop_refusal'] = {'session_sha256': report['session_sha256'],
+                                              'turn': turn, 'status': status_code, **fingerprint,
+                                              'step_timing': turn_report['step_timing']}
                     stopped_at_attach = attachment_refusal(live, label) is not None
                     if stopped_at_attach:
-                        summary['attach_refusal'] = summary['stop_refusal']
+                        report['attach_refusal'] = report['stop_refusal']
                     stopped_at_refusal = True
+                    stop_event.set()
+                    print('stopping refusal', reason, 'decision timing', turn_report['step_timing'], flush=True)
                     break
-            for agent, (raw, headers) in ([] if stopped_at_refusal else last_by_agent.items()):
+            for agent, (raw, headers) in ([] if stop_event.is_set() else last_by_agent.items()):
                 cut = {'protocol_version': 2, 'session_id': sid, 'agent_id': agent,
                        'trigger': 'manual', 'messages': cut_transcript(raw)}
                 status_code, response, elapsed = http_post(bound, '/thalamus/v1/compaction-cut',
@@ -906,12 +1044,26 @@ def replay(args):
             report['store_growth_bytes'] = {k: after_sizes[k] - before_sizes[k] for k in after_sizes}
             after_tables = store_tables(private / 'data')
             report['store_table_growth'] = table_growth(before_tables, after_tables, len(report['turns']))
+            after_files = store_files(private / 'data')
+            report['store_file_growth'] = {module: {name: size - before_files[module][name]
+                                                   for name, size in files.items()}
+                                           for module, files in after_files.items()}
+            report['store_growth_scope'] = 'overlapping_shared_store_window_not_session_attributable' if args.concurrent else 'isolated_session_window_includes_end_hook_cuts'
+            report['latency_breakdown'] = timing_breakdown([
+                {'step_timing': timing} for turn in report['turns'] for timing in turn['step_timing']])
+            report['stopped_at_refusal'], report['stopped_at_attach'] = stopped_at_refusal, stopped_at_attach
             report['pending_summary_transitions'] = len(pending_summary)
             report['agent_lineages'] = {k: sorted(set(v), key=str) for k, v in report['agent_lineages'].items()}
-            summary['sessions'].append(report)
             print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
-            if stopped_at_refusal:
-                break
+            return report
+
+        summary['sessions'] = run_sessions(corpus, run_session, args.concurrent)
+        stopped_at_refusal = any(s['stopped_at_refusal'] for s in summary['sessions'])
+        stopped_at_attach = any(s['stopped_at_attach'] for s in summary['sessions'])
+        for report in summary['sessions']:
+            for name in ('stop_refusal', 'attach_refusal'):
+                if name in report:
+                    summary[name] = report[name]
         validation = subprocess.run([str(args.control), 'validate'],
                                     input=''.join(str(p) + '\n' for p in validated_paths).encode(),
                                     stdout=subprocess.PIPE, check=True)
@@ -926,6 +1078,8 @@ def replay(args):
                                'served': sum(s['served'] for s in summary['sessions']),
                                'managed_rewrites': sum(s['managed_rewrites'] for s in summary['sessions']),
                                 'pass_through': sum(s['pass_through'] for s in summary['sessions']),
+                                'nonmanaged_byte_identical': sum(s['nonmanaged_byte_identical'] for s in summary['sessions']),
+                                'nonmanaged_changed': sum(s['nonmanaged_changed'] for s in summary['sessions']),
                                 'expected_summary_refusals': sum(s['expected_summary_refusals'] for s in summary['sessions']),
                                'cache_prefix_pairs': sum(len(s['cache_prefix_samples']) for s in summary['sessions']),
                                'cache_prefix_shrinks': sum(len(s['cache_prefix_shrinks']) for s in summary['sessions']),
@@ -943,8 +1097,8 @@ def replay(args):
         for path in private.rglob('*.log'):
             text = path.read_text(errors='replace')
             for token in ('missing or unsupported frozen bundle', 'REPLAY ONLY', 'setup_missing',
-                          'invalid_params', 'raw_view', 'profile_generation', 'provider_generation',
-                          'principal', 'subscription'):
+                           'invalid_params', 'raw_view', 'profile_generation', 'provider_generation',
+                          'principal', 'subscription', 'unfrozen_insertion'):
                 tokens[token] += text.count(token)
         summary['diagnostic_token_counts'] = dict(tokens)
         live = json.loads(subprocess.check_output([str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
@@ -966,6 +1120,7 @@ def replay(args):
                                                   'outcome': row.get('outcome', 'unknown'),
                                                   'exchange_id': row.get('exchange_id'),
                                                   'wall_ms': row.get('wall_ms'),
+                                                  'step_timing': decision_timing(row),
                                                  **refusal_fingerprint(reason)})
                 if reason == 'setup: raw_view: raw_view':
                     decisions['raw_only_fence: setup: raw_view: raw_view'] += 1
@@ -996,19 +1151,7 @@ def replay(args):
                                  'growth': {module: {name: size - initial_files[module][name]
                                                     for name, size in files.items()}
                                             for module, files in final_files.items()}}
-        walls = [ms for session in summary['sessions'] for turn in session['turns'] if turn['managed_rewrite']
-                 for ms in turn['plan_wall_ms']]
-        summary['latency_breakdown'] = {
-            'combined_transform_plan': {'count': len(walls), 'p50_ms': percentile(walls, .5), 'p99_ms': percentile(walls, .99)},
-            'gateway_local_ms': None, 'mc_wait_ms': None,
-            'mc_calls': {kind: {phase: {'count': None, 'p50_ms': None, 'p99_ms': None}
-                               for phase in ('first_after_setup', 'steady_state')}
-                         for kind in ('compaction.setup', 'compaction.step', 'transform.hook')},
-            'missing_fields': ['decision.gateway_local_ms', 'decision.mc_wait_ms', 'rpc.method', 'rpc.elapsed_ms',
-                               'rpc.call_count', 'rpc.setup_generation', 'rpc.first_after_setup'],
-            'wall_ms_scope': 'combined_transform_and_plan_including_MC_wait_not_gateway_only',
-            'loopback_scope': 'HTTP_boundary_timestamps_not_MC_RPC_boundaries',
-            'dbstat_scope': 'allocated_pages_and_payload_per_SQLite_object_not_WAL_write_volume'}
+        summary['latency_breakdown'] = timing_breakdown(summary['decision_rows'])
         args.output.write_text(json.dumps(summary, indent=2) + '\n')
         print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
     finally:
@@ -1025,6 +1168,9 @@ def replay(args):
         if server:
             server.shutdown()
             server.server_close()
+        if baseline_server:
+            baseline_server.shutdown()
+            baseline_server.server_close()
         shutil.rmtree(private)
         print('private corpus, forwarded bodies, stores and logs deleted', flush=True)
 
@@ -1043,5 +1189,6 @@ if __name__ == '__main__':
     parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--replay-feature', action='store_true')
+    parser.add_argument('--concurrent', action='store_true', help='Parallel sessions; turns within each session remain sequential')
     parser.add_argument('--bundle', type=Path, help='Actual advertised bundle; omit only for the authorized vector-bundle replay')
     replay(parser.parse_args())

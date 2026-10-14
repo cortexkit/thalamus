@@ -3,6 +3,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
+from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, mid_change_field, decision_rows
 
 
 class WireMeasurements(unittest.TestCase):
@@ -188,6 +189,98 @@ class WireMeasurements(unittest.TestCase):
 
     def test_known_context_window_diagnostic_is_an_exact_label_not_a_pattern(self):
         reason = 'compaction.step: invalid_params: context_window must be known and positive'
+        self.assertEqual(refusal_fingerprint(reason)['reason'], reason)
+        self.assertEqual(refusal_fingerprint(reason + ': private')['reason'], 'provider_diagnostic_redacted')
+
+    def test_new_decision_timings_preserve_counts_and_summed_page_waits(self):
+        timing = {'total_us': 200, 'gateway_local_us': 20, 'mc_wait_us': 180,
+                  'setup_wait_us': 30, 'setup_count': 1, 'compaction_step_wait_us': 90,
+                  'compaction_step_count': 3, 'transform_hook_wait_us': 50, 'transform_hook_count': 1,
+                  'other_mc_wait_us': 10, 'other_mc_count': 2, 'first_step_after_setup': True}
+        self.assertEqual(decision_timing({'step_timing': timing}), timing)
+        steady = {**timing, 'compaction_step_wait_us': 40, 'compaction_step_count': 1,
+                  'first_step_after_setup': False, 'setup_count': 0, 'setup_wait_us': 0}
+        result = timing_breakdown([{'step_timing': timing}, {'step_timing': steady}, {}])
+        steps = result['mc_calls']['compaction.step']
+        self.assertEqual((steps['count'], steps['rpc_count'], steps['p50_us'], steps['p99_us']), (2, 4, 40, 90))
+        self.assertEqual(steps['first_after_setup']['p50_us'], 90)
+        self.assertEqual(steps['steady_state']['p99_us'], 40)
+        self.assertEqual(result['gateway_local']['count'], 2)
+        self.assertEqual(result['missing_timing_rows'], 1)
+        self.assertEqual(result['mc_calls']['compaction.setup']['rpc_count'], 1)
+
+    def test_missing_decision_timing_is_unknown_not_zero(self):
+        for row in ({}, {'step_timing': None}, {'step_timing': {'gateway_local_us': 4}}):
+            self.assertIsNone(decision_timing(row))
+        result = timing_breakdown([{}])
+        self.assertEqual(result['missing_timing_rows'], 1)
+        self.assertEqual(result['gateway_local'], {'count': 0, 'p50_us': None, 'p99_us': None})
+
+    def test_decision_reader_ignores_only_an_unfinished_concurrent_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'decisions').mkdir()
+            path = root / 'decisions/rows.jsonl'
+            path.write_text('{"exchange_id":1}\n{"exchange_id":')
+            self.assertEqual(decision_rows(root), [{'exchange_id': 1}])
+            path.write_text('{"exchange_id":1}\n{"exchange_id":2}\n')
+            self.assertEqual(decision_rows(root), [{'exchange_id': 1}, {'exchange_id': 2}])
+
+    def test_concurrent_sessions_keep_turn_order_and_overlap(self):
+        import threading
+        barrier = threading.Barrier(2)
+        seen = []
+        lock = threading.Lock()
+        def worker(item):
+            sid, turns = item
+            barrier.wait(timeout=5)
+            for turn in turns:
+                with lock:
+                    seen.append((sid, turn))
+            return {'session': sid}
+        reports = run_sessions([('a', [1, 2, 3]), ('b', [1, 2, 3])], worker, True)
+        self.assertEqual(reports, [{'session': 'a'}, {'session': 'b'}])
+        self.assertEqual([turn for sid, turn in seen if sid == 'a'], [1, 2, 3])
+        self.assertEqual([turn for sid, turn in seen if sid == 'b'], [1, 2, 3])
+
+    def test_sequential_sessions_stop_before_starting_the_next_session(self):
+        seen = []
+        def worker(item):
+            seen.append(item)
+            return {'stopped_at_refusal': True}
+        self.assertEqual(len(run_sessions(['a', 'b'], worker, False)), 1)
+        self.assertEqual(seen, ['a'])
+
+    def test_concurrent_forwarded_records_are_correlated_by_captured_session_header(self):
+        import threading
+        server = ReplayServer(('127.0.0.1', 0), FakeUpstream)
+        try:
+            server.records_lock = threading.Lock()
+            server.records = [('first', [('X-Claude-Code-Session-Id', 'a')], {}),
+                              ('other', [('x-claude-code-session-id', 'b')], {}),
+                              ('last', [('x-claude-code-session-id', 'a')], {})]
+            self.assertEqual([record[0] for record in session_records(server, 'a')], ['first', 'last'])
+        finally:
+            server.server_close()
+
+    def test_prefix_shrink_attribution_distinguishes_head_range_and_summary_fork(self):
+        empty = {'range_to': 0, 'sha256': 'empty'}
+        head = {'range_to': 1, 'sha256': 'head'}
+        self.assertEqual(view_change(None, head, False), 'initial_head_insertion')
+        self.assertEqual(view_change(empty, head, True), 'covered_range_advance')
+        self.assertEqual(view_change(head, {**head, 'sha256': 'fold'}, True), 'covered_view_replacement')
+        self.assertEqual(view_change(empty, empty, False), 'empty_view_initialization')
+        self.assertEqual(shrink_reason({'cause': 'post_native_summary_history'}, [], None), 'post_native_summary_history')
+        self.assertEqual(shrink_reason(None, [], 'initial_head_insertion'), 'initial_head_insertion')
+        self.assertEqual(shrink_reason(None, [], None), 'unexplained')
+
+    def test_mid_reset_is_expected_only_for_a_nothing_retained_fork(self):
+        self.assertEqual(mid_change_field(None), 'source_mid_mismatches')
+        self.assertEqual(mid_change_field({'retained_source_prefix': 1}), 'source_mid_mismatches')
+        self.assertEqual(mid_change_field({'retained_source_prefix': 0}), 'source_mid_fork_resets')
+
+    def test_lineage_diagnostic_is_allowlisted_exactly_without_source_suffixes(self):
+        reason = 'compaction.step: invalid_params: invalid provider lineage_id'
         self.assertEqual(refusal_fingerprint(reason)['reason'], reason)
         self.assertEqual(refusal_fingerprint(reason + ': private')['reason'], 'provider_diagnostic_redacted')
 
