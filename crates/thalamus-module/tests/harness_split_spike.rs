@@ -5,6 +5,8 @@
 mod common;
 #[path = "support/pinned_daemon.rs"]
 mod pinned_daemon;
+#[path = "support/process_listing.rs"]
+mod process_listing;
 
 use cortexkit_test_support::ckdev_binary;
 use std::{
@@ -16,7 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Barrier, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -90,26 +92,44 @@ impl std::ops::DerefMut for KillChild {
 }
 impl Drop for KillChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        terminate_child(&mut self.0);
         let _ = self.0.wait();
     }
 }
 
+fn terminate_child(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let _ = Command::new("/bin/kill")
+        .args(["-TERM", "--", &child.id().to_string()])
+        .status();
+    let grace_deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < grace_deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Runtime children may be spinning or deadlocked, so the grace period must end
+    // with an uncatchable signal before waiting to reap the process.
+    let _ = child.kill();
+}
+
 fn child_process(mode: &str, path: &Path) -> KillChild {
-    KillChild(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "runtime_child", "--nocapture"])
-            .env("SPLIT_SPIKE_MODE", mode)
-            .env("SPLIT_SPIKE_RIG", path)
-            .stdout(Stdio::from(
-                std::fs::File::create(path.join("child.log")).unwrap(),
-            ))
-            .stderr(Stdio::from(
-                std::fs::File::create(path.join("child.err")).unwrap(),
-            ))
-            .spawn()
-            .unwrap(),
-    )
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "runtime_child", "--nocapture"])
+        .env("SPLIT_SPIKE_MODE", mode)
+        .env("SPLIT_SPIKE_RIG", path)
+        .stdout(Stdio::from(
+            std::fs::File::create(path.join("child.log")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            std::fs::File::create(path.join("child.err")).unwrap(),
+        ))
+        .spawn()
+        .unwrap();
+    KillChild(child)
 }
 
 #[test]
@@ -457,15 +477,86 @@ struct DaemonRig {
     connection: PathBuf,
 }
 
+impl DaemonRig {
+    fn signal_group_if_leader_running(&mut self, signal: libc::c_int) {
+        let group = self.group;
+        let _ = signal_if_leader_running(
+            || self.child.try_wait().map(|status| status.is_none()),
+            || signal_process_group(group, signal),
+        );
+    }
+}
+
 impl Drop for DaemonRig {
     fn drop(&mut self) {
-        // Kill only the process group created for this disposable daemon.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", self.group)])
-            .status();
+        let marker = self.path.to_string_lossy().into_owned();
+        self.signal_group_if_leader_running(libc::SIGTERM);
+        signal_marked_processes(&marker, libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(100));
+        self.signal_group_if_leader_running(libc::SIGKILL);
+        signal_marked_processes(&marker, libc::SIGKILL);
         let _ = self.child.start_kill();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
         println!("MEASURE daemon evidence={}", self.path.display());
     }
+}
+
+fn signal_if_leader_running(
+    leader_is_running: impl FnOnce() -> std::io::Result<bool>,
+    signal_group: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if !leader_is_running()? {
+        return Ok(false);
+    }
+    signal_group()?;
+    Ok(true)
+}
+
+#[allow(unsafe_code)]
+fn signal_process_group(group: u32, signal: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: killpg accepts integer identifiers; the group belongs to the live child.
+    if unsafe { libc::killpg(group as libc::pid_t, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[test]
+fn daemon_rig_does_not_signal_group_after_leader_reaped() {
+    let mut leader = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut signal_attempts = 0;
+    let signalled_while_running = signal_if_leader_running(
+        || leader.try_wait().map(|status| status.is_none()),
+        || {
+            signal_attempts += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(signalled_while_running);
+    assert_eq!(signal_attempts, 1);
+
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    let signalled_after_reap = signal_if_leader_running(
+        || leader.try_wait().map(|status| status.is_none()),
+        || {
+            signal_attempts += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!signalled_after_reap);
+    assert_eq!(
+        signal_attempts, 1,
+        "a reaped leader's process group must not be signalled"
+    );
 }
 
 async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> DaemonRig {
@@ -507,20 +598,24 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
     let child = command.spawn().unwrap();
     let group = child.id().unwrap();
     let connection = path.join("runtime/subc-connection.json");
-    let deadline = Instant::now() + common::DAEMON_START_TIMEOUT;
-    while !connection.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "daemon did not publish connection file"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let daemon = DaemonRig {
+    let mut daemon = DaemonRig {
         child,
         group,
         path,
         connection,
     };
+    let deadline = Instant::now() + common::DAEMON_START_TIMEOUT;
+    while !daemon.connection.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not publish connection file"
+        );
+        assert!(
+            daemon.child.try_wait().unwrap().is_none(),
+            "daemon exited before publishing its connection file"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let mut witness = common::connect_consumer(&daemon.connection).await;
     let frame = common::control_rpc(
         &mut witness,
@@ -537,7 +632,7 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
     let provenance: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(
         provenance["daemon"]["daemon_build"]["build_git_sha"],
-        "9b4fcb842716356c4352fc5d16b19f78a3fffb2e"
+        pinned_daemon::pinned_revision()
     );
     println!(
         "MEASURE pinned-daemon build_git_sha={}",
@@ -624,10 +719,10 @@ async fn real_gateway_slow_store_op_measurement() {
     let qroute = common::route_open(&mut query, &daemon.path, "query", 3).await;
     let mut health = common::connect_consumer(&daemon.connection).await;
     let mut binds = common::connect_consumer(&daemon.connection).await;
-    let mut lock = Command::new("python3").args(["-u", "-c",
+    let mut lock = KillChild(Command::new("python3").args(["-u", "-c",
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('BEGIN IMMEDIATE'); print('locked',flush=True); sys.stdin.readline(); c.rollback()",
         status["storage"]["store_path"].as_str().unwrap()])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
     let mut line = String::new();
     std::io::BufRead::read_line(
         &mut std::io::BufReader::new(lock.stdout.take().unwrap()),
@@ -891,6 +986,112 @@ fn control_child() {
             }
         }
     });
+}
+
+#[allow(unsafe_code)]
+fn signal_process(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: kill accepts integer identifiers and sends only the requested signal.
+    if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn signal_marked_processes(marker: &str, signal: libc::c_int) {
+    if let Some(pids) = process_ids_with_marker(marker) {
+        for pid in pids {
+            if pid != std::process::id() {
+                let _ = signal_process(pid, signal);
+            }
+        }
+    }
+}
+
+fn process_ids_with_marker(marker: &str) -> Option<Vec<u32>> {
+    process_listing::process_listing(Path::new("/")).map(|listing| {
+        listing
+            .lines()
+            .filter(|line| line.contains(marker))
+            .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+            .collect()
+    })
+}
+
+fn wait_for_process_marker(marker: &str, present: bool, timeout: Duration) -> Option<Vec<u32>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let pids = process_ids_with_marker(marker)?;
+        if (!pids.is_empty()) == present || Instant::now() >= deadline {
+            return Some(pids);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn term_resistant_runtime_child(path: &Path, marker: &str) -> KillChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' TERM; exec \"$@\"", "split-spike-child"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "runtime_child", "--nocapture"])
+        .env("SPLIT_SPIKE_MODE", "block")
+        .env("SPLIT_SPIKE_RIG", path)
+        .env("SPLIT_SPIKE_MARKER", marker)
+        .stdout(Stdio::from(
+            std::fs::File::create(path.join("child.log")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            std::fs::File::create(path.join("child.err")).unwrap(),
+        ));
+    KillChild(command.spawn().unwrap())
+}
+
+#[test]
+#[ignore = "opt-in process-child cleanup regression"]
+fn control_child_dies_when_test_panics() {
+    let path = rig("harness-control-child-panic");
+    let marker = format!(
+        "split-spike-panic-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let child = term_resistant_runtime_child(&path, &marker);
+    let child_pid = child.id();
+    let children = wait_for_process_marker(&marker, true, Duration::from_secs(5))
+        .expect("kernel process listing was unavailable");
+    assert_eq!(children, [child_pid], "expected one marked control child");
+
+    let panic_thread = std::thread::spawn(move || {
+        let _child = child;
+        panic!("intentional panic to exercise child-guard cleanup");
+    });
+    let exited_during_unwind = wait_for_process_marker(&marker, false, Duration::from_secs(2))
+        .is_some_and(|remaining| remaining.is_empty());
+    if !exited_during_unwind {
+        // Keep a failed regression from leaving its deliberately TERM-resistant child behind.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &child_pid.to_string()])
+            .status();
+    }
+    let panic_result = panic_thread.join();
+    let child_gone = wait_for_process_marker(&marker, false, Duration::from_secs(2))
+        .is_some_and(|remaining| remaining.is_empty());
+    assert!(
+        panic_result.is_err(),
+        "the worker must unwind through the guard"
+    );
+    assert!(
+        exited_during_unwind,
+        "control child {child_pid} with marker {marker} survived test panic"
+    );
+    assert!(
+        child_gone,
+        "control child {child_pid} was not gone after cleanup"
+    );
 }
 
 async fn open_raw(

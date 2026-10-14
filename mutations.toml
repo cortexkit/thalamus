@@ -1427,7 +1427,7 @@ expect_message = "run for a live owner should be retained"
 [[control]]
 id = "real-daemon-linux-multiline-environment"
 guards = "Linux daemon ownership survives multiline environment values before the XDG run marker"
-file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+file = "crates/thalamus-module/tests/support/process_listing.rs"
 old = '''String::from_utf8_lossy(raw)
         .replace('\n', "\\n")
         .replace('\r', "\\r")'''
@@ -1443,7 +1443,7 @@ expect_message = "daemon marker missing after multiline environment"
 [[control]]
 id = "real-daemon-macos-multiline-fields"
 guards = "Darwin daemon ownership survives multiline argv and environment values before the XDG run marker"
-file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+file = "crates/thalamus-module/tests/support/process_listing.rs"
 old = '''String::from_utf8_lossy(raw)
         .replace('\n', "\\n")
         .replace('\r', "\\r")'''
@@ -3750,3 +3750,18 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "split-spike-control-child-cleanup"
+guards = "The split-spike child guard kills and reaps a TERM-resistant control child when its test panics"
+file = "crates/thalamus-module/tests/harness_split_spike.rs"
+old = "        terminate_child(&mut self.0);"
+new = "        let _ = &self.0; // NON-VACUITY BREAK: omit child termination"
+test_file = "crates/thalamus-module/tests/harness_split_spike.rs"
+runner = "nextest"
+package = "thalamus-module"
+target = "--test harness_split_spike"
+features = ["split-spike"]
+ignored = "only"
+expect_red = ["control_child_dies_when_test_panics"]
+expect_message = "survived test panic"
