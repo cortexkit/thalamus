@@ -77,6 +77,7 @@ enum StepScript {
 #[derive(Default)]
 struct FakeMc {
     selected_bundle: Option<Value>,
+    setup_descends_from: Mutex<Option<bool>>,
     script: Mutex<VecDeque<StepScript>>,
     statuses: Mutex<Vec<Value>>,
     hooks: Mutex<Vec<Value>>,
@@ -352,6 +353,9 @@ impl StepTransport for FakeMc {
                     "stability": "alpha",
                 }));
                 describe["claude_code"] = self.bundle();
+                if let Some(enabled) = *self.setup_descends_from.lock().unwrap() {
+                    describe["setup_descends_from"] = enabled.into();
+                }
                 describe
             }
             "transform.declare" => json!({
@@ -939,7 +943,22 @@ async fn a_form_flip_replays_frozen_hooks_on_the_current_wire_form() {
 
 #[tokio::test]
 async fn retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage() {
+    retained_prefix_fork(None).await;
+}
+
+#[tokio::test]
+async fn setup_descent_matches_step_when_declared() {
+    retained_prefix_fork(Some(true)).await;
+}
+
+#[tokio::test]
+async fn setup_descent_is_omitted_when_declared_false() {
+    retained_prefix_fork(Some(false)).await;
+}
+
+async fn retained_prefix_fork(setup_descends_from: Option<bool>) {
     let rig = rig().await;
+    *rig.mc.setup_descends_from.lock().unwrap() = setup_descends_from;
     rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
     rig.mc.empty_hooks.store(true, Ordering::SeqCst);
     rig.mc.push(StepScript::Fold);
@@ -967,9 +986,12 @@ async fn retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage() {
     );
     assert_eq!(statuses[0]["messages"][0], statuses[1]["messages"][0]);
     let setups = rig.mc.setup_requests.lock().unwrap().clone();
-    assert!(setups
-        .iter()
-        .all(|setup| setup.get("descends_from").is_none()));
+    assert!(setups[0].get("descends_from").is_none());
+    if setup_descends_from == Some(true) {
+        assert_eq!(setups[1]["descends_from"], statuses[1]["descends_from"]);
+    } else {
+        assert!(setups[1].get("descends_from").is_none());
+    }
     assert_eq!(
         rig.mc.setup_answers.lock().unwrap()[1]["initial"]["compaction_id"],
         "fold"
@@ -984,11 +1006,18 @@ async fn retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage() {
     let restarted = rig.mc.statuses.lock().unwrap().last().unwrap().clone();
     assert_eq!(restarted["session"], statuses[1]["session"]);
     assert_eq!(restarted["descends_from"], statuses[1]["descends_from"]);
+    let setups = rig.mc.setup_requests.lock().unwrap();
+    if setup_descends_from == Some(true) {
+        assert_eq!(setups[2]["descends_from"], restarted["descends_from"]);
+    } else {
+        assert!(setups[2].get("descends_from").is_none());
+    }
 }
 
 #[tokio::test]
 async fn no_retained_prefix_gets_a_fresh_stable_provider_conversation() {
     let rig = rig().await;
+    *rig.mc.setup_descends_from.lock().unwrap() = Some(true);
     rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
     rig.mc.empty_hooks.store(true, Ordering::SeqCst);
     rig.mc.push(StepScript::Fold);
@@ -1019,6 +1048,13 @@ async fn no_retained_prefix_gets_a_fresh_stable_provider_conversation() {
         answers[1]["initial"]["compaction_id"],
         answers[2]["initial"]["compaction_id"]
     );
+    assert!(rig
+        .mc
+        .setup_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|setup| setup.get("descends_from").is_none()));
 }
 
 #[tokio::test]

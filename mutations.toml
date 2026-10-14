@@ -619,8 +619,8 @@ build_timeout_s = 1800
 id = "cc-step-retained-prefix-sends-descent"
 guards = "A lineage replacing later source history declares only its byte-identically retained prefix to the provider's applied lineage."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'status.descends_from = context.descends_from.as_ref().map(|parent| {'
-new = 'status.descends_from = context.descends_from.as_ref().filter(|_| false /* NON-VACUITY BREAK */).map(|parent| {'
+old = 'status.descends_from = provider_descent(&context);'
+new = 'status.descends_from = None; /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -630,6 +630,21 @@ select = "expected"
 timeout_s = 300
 build_timeout_s = 1800
 
+
+[[control]]
+id = "cc-step-setup-descent-requires-provider-declaration"
+guards = "Setup inherits a retained prefix only when role.describe explicitly enables setup_descends_from; step ancestry remains independent."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'if plan.setup_descends_from {'
+new = 'if true /* NON-VACUITY BREAK: send setup ancestry without provider support. */ {'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::setup_descent_is_omitted_when_declared_false"]
+select = "expected"
+timeout_s = 300
+build_timeout_s = 1800
 
 [[control]]
 id = "cc-step-no-prefix-needs-fresh-provider-session"

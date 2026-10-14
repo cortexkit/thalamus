@@ -67,6 +67,7 @@ pub struct FrozenPlan {
     pub params: Map<String, Value>,
     pub composition: Map<String, Value>,
     pub bundle: transform::claude_code::ClaudeCodeCapabilities,
+    pub setup_descends_from: bool,
     pub declaration: transform::subscription::Declaration,
 }
 
@@ -244,7 +245,7 @@ impl StepClient {
             .await?;
         let step = serde_json::from_value(discovery.clone())
             .map_err(|_| Failure::local("role.describe"))?;
-        let comp =
+        let comp: compaction::describe::RoleDescribe =
             serde_json::from_value(discovery).map_err(|_| Failure::local("role.describe"))?;
         let bundle = crate::attach_check::freeze_step_bundle(&step, &comp, expected)
             .map_err(|_| Failure::local("claude_code"))?;
@@ -275,6 +276,7 @@ impl StepClient {
             params: request.params,
             composition: request.composition.unwrap_or_default(),
             bundle,
+            setup_descends_from: comp.setup_descends_from,
             declaration,
         });
         self.plan()

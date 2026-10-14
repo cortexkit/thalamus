@@ -1020,6 +1020,16 @@ fn admit(
     Ok(sources)
 }
 
+// Both setup and step use the persisted byte-identical prefix, not a provider view's
+// coverage. Sharing the conversion keeps their parent and inclusive cut identical.
+fn provider_descent(
+    context: &thalamus_core::mid::provider_context::ProviderContext,
+) -> Option<compaction::status::DescendsFrom> {
+    context.descends_from.as_ref().map(|parent| {
+        compaction::status::DescendsFrom::new(&parent.lineage_id, parent.through_ordinal)
+    })
+}
+
 /// The declared and set-up role client for a lineage, created on first use.
 async fn client_for(
     lane: &LaneInner,
@@ -1074,6 +1084,9 @@ async fn client_for(
     request.params = plan.params.clone();
     request.claude_code = Some(plan.bundle.clone());
     request.lineage_id = Some(lineage.clone());
+    if plan.setup_descends_from {
+        request.descends_from = provider_descent(&context);
+    }
     request.newest = sources.last().map(|source| compaction::status::MessageRef {
         ordinal: source.ordinal,
         mid: source.mid.clone(),
@@ -1351,9 +1364,7 @@ async fn step(
                 now: now_ms(),
             },
         )?;
-        status.descends_from = context.descends_from.as_ref().map(|parent| {
-            compaction::status::DescendsFrom::new(&parent.lineage_id, parent.through_ordinal)
-        });
+        status.descends_from = provider_descent(&context);
         status.mid_turn = Some(input.mid_turn);
         status = status.with_last_applied(applied.compaction_id.clone(), applied.version);
         if let Some(not_applied) = state.not_applied.as_ref() {

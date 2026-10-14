@@ -216,9 +216,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-compaction-provider"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b7853183defc73283fb364a236fee470f0a30254222411706b53634533c7493"
+checksum = "242b8847f5cd869ae7a1695389f41bf11b3a013b326c850102c44c3760e53db9"
 dependencies = [
  "cortexkit-role-llm-runner",
  "cortexkit-role-step-transform-provider",
