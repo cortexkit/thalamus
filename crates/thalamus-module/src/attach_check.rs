@@ -136,6 +136,15 @@ pub fn classify_status(resp: &[u8]) -> AttachCheck {
     }
 }
 
+/// The provider-role crate versions this build links, keyed as in a Claude Code
+/// bundle's `package_versions`. A bundle naming any other version describes code
+/// this gateway was not built against, so attachment refuses it. A test checks
+/// these against `Cargo.lock`, so bumping a role crate without updating them fails.
+pub const LINKED_ROLE_PACKAGES: [(&str, &str); 2] = [
+    ("step-transform-provider", "0.2.1"),
+    ("compaction-provider", "0.2.2"),
+];
+
 /// Check both advertised role descriptions against the expected Claude Code
 /// capabilities. Every selected epoch, generation and policy must agree;
 /// changing any selected value requires declaring a new attachment.
@@ -167,9 +176,9 @@ pub fn freeze_step_bundle(
     expected
         .validate()
         .map_err(|error| error.field.to_string())?;
-    for role in ["step-transform-provider", "compaction-provider"] {
+    for (role, version) in LINKED_ROLE_PACKAGES {
         if expected.wire_majors.get(role).map(String::as_str) != Some("v1")
-            || expected.package_versions.get(role).map(String::as_str) != Some("0.2.0")
+            || expected.package_versions.get(role).map(String::as_str) != Some(version)
         {
             return Err(format!("claude_code: unsupported {role} wire/package pin"));
         }
@@ -198,6 +207,27 @@ compile_error!("replay-harness is debug-only and must never be built for release
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_role_packages_match_the_lockfile() {
+        // Cargo.lock lists each package as a `[[package]]` table whose first two
+        // lines are its name and version.
+        let lock = include_str!("../../../Cargo.lock");
+        for (role, version) in LINKED_ROLE_PACKAGES {
+            let name_line = format!("name = \"cortexkit-role-{role}\"");
+            let locked: Vec<&str> = lock
+                .split("[[package]]")
+                .filter(|entry| entry.lines().any(|line| line == name_line))
+                .filter_map(|entry| {
+                    entry
+                        .lines()
+                        .find_map(|line| line.strip_prefix("version = \""))
+                        .and_then(|rest| rest.strip_suffix('"'))
+                })
+                .collect();
+            assert_eq!(locked, [version], "{name_line} in Cargo.lock");
+        }
+    }
 
     #[test]
     fn unadvertised_step_bundle_refuses_without_replay_feature() {
