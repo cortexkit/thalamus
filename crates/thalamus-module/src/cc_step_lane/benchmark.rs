@@ -220,7 +220,7 @@ fn real_shaped_message(index: usize, bytes: usize) -> Value {
     } else {
         json!({"role":"user","content":[{"type":"tool_result","tool_use_id":format!("tool-{}", index-1),"content":"output"}]})
     };
-    let target = if index.is_multiple_of(32) {
+    let target = if index >= 3 && (index - 1).is_multiple_of(32) {
         bytes + 8 * 1024
     } else {
         bytes
@@ -235,6 +235,27 @@ fn real_shaped_message(index: usize, bytes: usize) -> Value {
     };
     *text = format!("{}{}", text.as_str().unwrap(), "x".repeat(padding)).into();
     message
+}
+
+#[test]
+fn real_shaped_control_pairs_large_results_with_signed_calls() {
+    let call = real_shaped_message(32, 1600);
+    let result = real_shaped_message(33, 1600);
+    assert_eq!(call["content"][0]["type"], "thinking");
+    assert_eq!(call["content"][0]["signature"].as_str().unwrap().len(), 256);
+    assert_eq!(result["content"][0]["type"], "tool_result");
+    assert_eq!(
+        result["content"][0]["tool_use_id"],
+        call["content"][2]["id"]
+    );
+    assert_eq!(serde_json::to_vec(&call).unwrap().len(), 1600);
+    assert_eq!(serde_json::to_vec(&result).unwrap().len(), 1600 + 8 * 1024);
+    assert_eq!(
+        serde_json::to_vec(&real_shaped_message(35, 1600))
+            .unwrap()
+            .len(),
+        1600
+    );
 }
 
 async fn turn(lane: &StepLane, input: &TransformInput) -> u64 {
