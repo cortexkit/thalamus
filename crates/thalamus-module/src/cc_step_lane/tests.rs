@@ -91,6 +91,7 @@ struct FakeMc {
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
     post_tool_hooks: std::sync::atomic::AtomicBool,
+    enforce_pairing: std::sync::atomic::AtomicBool,
     call_delays_ms: [std::sync::atomic::AtomicU64; 3],
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
@@ -420,9 +421,36 @@ impl StepTransport for FakeMc {
                 answer
             }
             "transform.hook" => {
-                self.hooks.lock().unwrap().push(params.clone());
+                let paired = {
+                    let mut hooks = self.hooks.lock().unwrap();
+                    let paired = params["hook"] != "post_tool"
+                        || hooks.iter().any(|hook| {
+                            hook["hook"] == "post_assistant"
+                                && hook["session"] == params["session"]
+                                && hook["lineage_id"] == params["lineage_id"]
+                                && hook["message"]["content"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|block| {
+                                        block["type"] == "tool_use"
+                                            && block["id"] == params["tool_call_id"]
+                                    })
+                        });
+                    hooks.push(params.clone());
+                    paired
+                };
+                if self.enforce_pairing.load(Ordering::SeqCst) && !paired {
+                    return Err(CallError::Module(subc_protocol::ErrorBody {
+                        code: "unpaired_tool_result".into(),
+                        message: "No post_assistant for this tool call in this lineage".into(),
+                        detail: None,
+                    }));
+                }
                 let tag = self.hook_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                if self.empty_hooks.load(Ordering::SeqCst) {
+                if self.empty_hooks.load(Ordering::SeqCst)
+                    || params["blocks"].as_array().is_some_and(Vec::is_empty)
+                {
                     json!({"answer": "ops", "ops": []})
                 } else {
                     json!({"answer": "ops", "ops": [{"op": "prepend", "block": 0, "text": format!("§{tag}§ ")}]})
@@ -499,6 +527,7 @@ async fn provider() -> Provider {
 
 struct Rig {
     plugin_secret: String,
+    dir: std::path::PathBuf,
     credentials:
         Arc<std::sync::RwLock<Option<Arc<thalamus_core::upstream_credential::GatewayCredentials>>>>,
     inner: Arc<super::LaneInner>,
@@ -524,6 +553,14 @@ async fn rig() -> Rig {
 
 async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     let dir = thalamus_core::test_scratch_dir("step-lane");
+    let mc = Arc::new(FakeMc {
+        selected_bundle: Some(selected_bundle.clone()),
+        ..FakeMc::default()
+    });
+    rig_in_dir(dir, selected_bundle, mc).await
+}
+
+async fn rig_in_dir(dir: std::path::PathBuf, selected_bundle: Value, mc: Arc<FakeMc>) -> Rig {
     std::fs::create_dir_all(&dir).unwrap();
     let descriptor = cortexkit_store_types::StorageDescriptor {
         module_id: "thalamus".into(),
@@ -535,10 +572,6 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     };
     let mids = Arc::new(MidStore::open(&descriptor).unwrap());
     let commands = Arc::new(DeferredCommandStore::from_shared(mids.shared_store()).unwrap());
-    let mc = Arc::new(FakeMc {
-        selected_bundle: Some(selected_bundle.clone()),
-        ..FakeMc::default()
-    });
     let usage = UsageStore::new();
     let lane = StepLane::new(StepLaneConfig {
         transport: Arc::clone(&mc) as Arc<dyn StepTransport>,
@@ -596,6 +629,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     });
     Rig {
         plugin_secret,
+        dir,
         credentials,
         inner,
         mc,
@@ -734,6 +768,25 @@ impl Rig {
         serde_json::to_value(journal.load(&held.actor()).unwrap()).unwrap()
     }
 
+    async fn hook_outcomes(&self) -> Vec<thalamus_core::mid::cc_step_state::MessageOutcome> {
+        let key = self
+            .mids
+            .current_conversation_key("step-session", None)
+            .unwrap();
+        let scope = self.inner.ledger.current_scope("/w/p", &key).unwrap();
+        self.inner
+            .ledger
+            .hold(scope)
+            .await
+            .unwrap()
+            .actor()
+            .steps()
+            .unwrap()
+            .into_iter()
+            .filter_map(|step| step.answer.map(|answer| answer.outcome))
+            .collect()
+    }
+
     fn forwarded(&self) -> Vec<Value> {
         self.provider
             .bodies
@@ -770,6 +823,144 @@ fn texts(body: &Value) -> Vec<String> {
             _ => String::new(),
         })
         .collect()
+}
+
+const ASSISTANT_TOOL_TURN: &str = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"text","text":"reading"},{"type":"tool_use","id":"call-1","name":"Read","input":{"file_path":"source.rs"}},{"type":"text","text":"now"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"source bytes"}]}]"#;
+
+#[tokio::test]
+async fn post_assistant_pairs_tool_results_and_replays_edits() {
+    let rig = rig().await;
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
+    assert!(rig
+        .turn(ASSISTANT_TOOL_TURN)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let outcomes = rig.hook_outcomes().await;
+    assert!(
+        outcomes.iter().all(|outcome| matches!(
+            outcome,
+            thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
+        )),
+        "both hooks must pass, not freeze unavailable: {outcomes:?}"
+    );
+    assert_eq!(outcomes.len(), 2);
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0]["hook"], "post_assistant");
+    assert_eq!(hooks[0]["blocks"], json!(["reading", "now"]));
+    assert_eq!(hooks[1]["hook"], "post_tool");
+    assert_eq!(hooks[1]["blocks"], json!(["source bytes"]));
+    assert_eq!(hooks[0]["lineage_id"], hooks[1]["lineage_id"]);
+    let forwarded = rig.forwarded();
+    let content = &forwarded[0]["messages"][0]["content"];
+    assert_eq!(content[1]["text"], "§1§ reading");
+    assert_eq!(content[3]["text"], "now");
+    assert_eq!(content[0], hooks[0]["message"]["content"][0]);
+    assert_eq!(content[2], hooks[0]["message"]["content"][2]);
+    assert_eq!(
+        forwarded[0]["messages"][1]["content"][0]["content"],
+        "§2§ source bytes"
+    );
+    assert!(rig
+        .turn(ASSISTANT_TOOL_TURN)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    assert_eq!(rig.mc.hooks.lock().unwrap().as_slice(), hooks.as_slice());
+    assert_eq!(rig.forwarded_raw()[0], rig.forwarded_raw()[1]);
+}
+
+#[tokio::test]
+async fn post_assistant_order_is_per_message() {
+    let rig = rig().await;
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
+    let messages = r#"[{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"tool_use","id":"call-1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"one"}]},{"role":"assistant","content":[{"type":"text","text":"second"},{"type":"tool_use","id":"call-2","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":"two"}]}]"#;
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    let order: Vec<_> = hooks
+        .iter()
+        .map(|hook| (hook["hook"].clone(), hook["subject_ordinal"].clone()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (json!("post_assistant"), json!(0)),
+            (json!("post_tool"), json!(1)),
+            (json!("post_assistant"), json!(2)),
+            (json!("post_tool"), json!(3)),
+        ]
+    );
+    assert_eq!(hooks[1]["tool_call_id"], "call-1");
+    assert_eq!(hooks[3]["tool_call_id"], "call-2");
+    let outcomes = rig.hook_outcomes().await;
+    assert_eq!(outcomes.len(), 4);
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
+    )));
+}
+
+#[tokio::test]
+async fn post_assistant_empty_subject_still_pairs_tool_results() {
+    let rig = rig().await;
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
+    let messages = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"tool_use","id":"call-1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"source bytes"}]}]"#;
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0]["hook"], "post_assistant");
+    assert_eq!(hooks[0]["blocks"], json!([]));
+    assert_eq!(hooks[1]["hook"], "post_tool");
+    let outcomes = rig.hook_outcomes().await;
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
+    )));
+    let original: Value = serde_json::from_str(messages).unwrap();
+    assert_eq!(rig.forwarded()[0]["messages"][0], original[0]);
+    assert_eq!(
+        rig.forwarded()[0]["messages"][1]["content"][0]["content"],
+        "§2§ source bytes"
+    );
+}
+
+#[tokio::test]
+async fn post_assistant_frozen_outcomes_survive_restart() {
+    let mut rig = rig().await;
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
+    assert!(rig
+        .turn(ASSISTANT_TOOL_TURN)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 2);
+    let bytes = rig.forwarded_raw()[0].clone();
+    let outcomes = rig.hook_outcomes().await;
+    let dir = rig.dir.clone();
+    let mc = Arc::clone(&rig.mc);
+    rig.proxy.abort();
+    rig.provider.task.abort();
+    let _ = (&mut rig.proxy).await;
+    let _ = (&mut rig.provider.task).await;
+    drop(rig);
+    // Reopen SQLite and build a new lane and proxy, without retaining any client,
+    // actor, or message cache from the old gateway.
+    let restarted = rig_in_dir(dir, bundle(), mc).await;
+    assert!(restarted
+        .turn(ASSISTANT_TOOL_TURN)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    assert_eq!(restarted.mc.setups.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        restarted.mc.hooks.lock().unwrap().as_slice(),
+        hooks.as_slice()
+    );
+    assert_eq!(restarted.hook_outcomes().await, outcomes);
+    assert_eq!(restarted.forwarded_raw()[0], bytes);
 }
 
 #[tokio::test]
@@ -992,6 +1183,7 @@ async fn retained_prefix_fork_hooks_declare_the_steps_descent() {
     rig.mc.enforce_lineage.store(true, Ordering::SeqCst);
     rig.mc.empty_hooks.store(true, Ordering::SeqCst);
     rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
     let first = r#"[{"role":"assistant","content":[{"type":"tool_use","id":"inherited-call","name":"Read","input":{"file_path":"source.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"inherited-call","content":"old source bytes"}]}]"#;
     let edited = r#"[{"role":"assistant","content":[{"type":"tool_use","id":"inherited-call","name":"Read","input":{"file_path":"source.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"inherited-call","content":"new source bytes"}]},{"role":"assistant","content":"continued"},{"role":"user","content":"next"}]"#;
     assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
@@ -1012,11 +1204,13 @@ async fn retained_prefix_fork_hooks_declare_the_steps_descent() {
         .iter()
         .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
         .collect();
-    assert_eq!(fork_hooks.len(), 3);
-    assert_eq!(fork_hooks[0]["hook"], "post_tool");
-    assert_eq!(fork_hooks[0]["tool_call_id"], "inherited-call");
-    assert_eq!(fork_hooks[1]["hook"], "post_assistant");
-    assert_eq!(fork_hooks[2]["hook"], "pre_user");
+    assert_eq!(fork_hooks.len(), 4);
+    assert_eq!(fork_hooks[0]["hook"], "post_assistant");
+    assert_eq!(fork_hooks[0]["blocks"], json!([]));
+    assert_eq!(fork_hooks[1]["hook"], "post_tool");
+    assert_eq!(fork_hooks[1]["tool_call_id"], "inherited-call");
+    assert_eq!(fork_hooks[2]["hook"], "post_assistant");
+    assert_eq!(fork_hooks[3]["hook"], "pre_user");
     for hook in fork_hooks {
         assert_eq!(hook["descends_from"], expected, "{}", hook["hook"]);
         assert_eq!(hook["session"], statuses[1]["session"]);

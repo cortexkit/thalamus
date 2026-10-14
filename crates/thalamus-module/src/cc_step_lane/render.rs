@@ -83,7 +83,10 @@ pub(super) fn subjects(
             }
         }
     }
-    if texts.is_empty() {
+    // Even a tool-only assistant message completes an assistant step (§3 of the
+    // step-transform-provider contract). Its empty text subject still lets the
+    // provider ingest the tool calls before the corresponding post_tool hooks.
+    if texts.is_empty() && role != "assistant" {
         return Vec::new();
     }
     vec![SubjectSpec {
@@ -211,5 +214,27 @@ mod tests {
         let edited = apply_ops(&raw(message), &specs[1], &ops).unwrap();
         assert!(edited.get().contains(r#"{"type":"text","text":"b!"}"#));
         assert!(edited.get().contains(r#""content":"out""#));
+    }
+
+    #[test]
+    fn assistant_without_text_has_one_empty_subject() {
+        for content in [
+            serde_json::json!([]),
+            serde_json::json!([{"type": "thinking", "thinking": "private", "signature": "signed"}]),
+            serde_json::json!([{"type": "tool_use", "id": "call", "name": "Read", "input": {}}]),
+        ] {
+            let message = serde_json::json!({"role": "assistant", "content": content});
+            let specs = subjects(&message, |_| None);
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].part, "assistant");
+            assert_eq!(specs[0].hook, Hook::PostAssistant);
+            assert!(specs[0].blocks.is_empty());
+            assert!(specs[0].paths.is_empty());
+            let original = raw(&message.to_string());
+            assert_eq!(
+                apply_ops(&original, &specs[0], &[]).unwrap().get(),
+                original.get()
+            );
+        }
     }
 }

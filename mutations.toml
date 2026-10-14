@@ -1,6 +1,38 @@
 # Each control injects an independent regression; never apply these edits to production.
 
 [[control]]
+id = "cc-step-post-assistant-required-for-tool-pairing"
+guards = "A completed assistant message must reach the provider before its tool results, including when it has no text."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = 'if texts.is_empty() && role != "assistant" {'
+new = 'if role == "assistant" || texts.is_empty() { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::post_assistant_pairs_tool_results_and_replays_edits"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-post-assistant-precedes-post-tool"
+guards = "Each assistant message's post_assistant runs before its post_tool results, in source order."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {"
+new = '''let mut reordered: Vec<_> = sources.iter().filter(|s| s.ordinal >= applied.range_to).collect();
+reordered.sort_by_key(|source| serde_json::from_slice::<serde_json::Value>(&source.ingest).unwrap()["role"] == "assistant"); /* NON-VACUITY BREAK */
+for source in reordered {'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::post_assistant_order_is_per_message"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "cc-step-ingest-cache-exact-wire-key"
 guards = "Cached ingest validation is reusable only for the exact original message bytes."
 file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"

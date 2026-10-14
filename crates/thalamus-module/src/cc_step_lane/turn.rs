@@ -1171,6 +1171,11 @@ async fn run_hooks(
             .map_err(|_| unavailable("message cache poisoned"))?;
         super::tool_names::index(sources, &mut cache)
     };
+    // Source order puts post_assistant before its tool results' post_tool hooks
+    // (§3 of the step-transform-provider contract). pre_tool acts on what will
+    // execute, before execution (§3, §6); this gateway only sees completed calls
+    // in the next request, so it cannot mutate, validate or approve them and does
+    // not synthesize a retrospective pre_tool call.
     for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
         let existing = steps.get(source.mid.as_str()).copied();
         if existing.is_some_and(|step| step.answer.is_some()) {
