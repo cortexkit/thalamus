@@ -1,89 +1,93 @@
 # thalamus
 
-Magic Context for harnesses we do not own. A local, subc-supervised module that
-manages conversation context and prompt-cache stability for AI coding harnesses
-(Claude Code first, Codex later), giving their users the same compartment-based
-context management our own harness gets, without modifying the harness.
+thalamus brings Magic Context, CortexKit's context manager, to coding harnesses
+that CortexKit does not own. It ships two modules supervised by the subconscious
+daemon (`ck-subc`). `ck-thalamus` is a loopback HTTP gateway that Claude Code
+reaches through `ANTHROPIC_BASE_URL`. It replaces each managed conversation with
+the message array Magic Context returns, plans prompt-cache markers, validates the
+result and forwards it to Anthropic. When it cannot produce a managed request, it
+refuses the turn with a retryable error instead of sending the harness's own array.
+`ck-thalamus-harness` launches and drives OpenCode, Pi and headless Claude Code
+sessions for the daemon. It records every message delivered into a session in a
+durable receipt ledger and moves sessions between machines through the
+`agent-data/v1` contract.
 
-It runs as a loopback gateway the harness talks to instead of the provider
-directly: it reads each outbound conversation, applies Magic Context's complete
-returned message array, plans bounded prompt-cache anchors, and relays the result
-to the provider. When the transform is unavailable it forwards
-the conversation unchanged, so the harness never stalls.
+## Repository map
 
-## Shape
+| Crate | Role |
+|---|---|
+| `thalamus-core` | Gateway library: listener, forwarding, capture, message identity and lineage, outbound validation, steer ledger and compaction-cut service. No subc dependency. |
+| `thalamus-module` | `ck-thalamus`: daemon handshake, management surface, Magic Context transform client and gateway credential clients. |
+| `thalamus-harness` | Harness adapter contract, process identity and the durable delivery-receipt ledger. |
+| `thalamus-harness-module` | `ck-thalamus-harness`: supervised harness control, management operations, host bridges and the `agent-data/v1` participant. |
+| `thalamus-harness-opencode` | OpenCode adapter: host process lifecycle and runners for the OpenCode 1 and OpenCode 2 lanes. |
+| `thalamus-harness-pi` | Pi adapter: per-session RPC host, JSON-lines client and runner. |
+| `thalamus-harness-claude` | Claude Code adapter: headless host, stream-json protocol, runner, transcript reader and MCP front. |
+| `thalamus-test-procinfo` | Test-only helper that reads process owners for the real-daemon tests' orphan sweep. |
 
-A standalone cargo workspace, subc module per the 2-crate template:
+The JavaScript host bridges sit beside the crates: `opencode-plugin/thalamus`,
+`pi-extension/thalamus` and `claude-plugin/thalamus`, the Claude Code plugin
+that supplies the compaction and steer hooks. See [Architecture](docs/architecture.md)
+for the data flow and the rules that hold it together.
 
-- **`thalamus-core`**: pure logic, no subc dependency. The byte-honest gateway
-  spine (loopback HTTP listener → verbatim relay over TLS → streamed SSE
-  passthrough), the request/response capture seam, durable failure-state
-  reporting, conversation-identity extraction, durable message identity, and the
-  transform-or-current-raw decision. Unit-testable in isolation.
-- **`thalamus-module`**: the subc wire binary `ck-thalamus`. HELLO-registers a
-  ManagementSurface exposing `proxy.status` and `session.resolve`, launches the gateway listener, opens
-  its managed MID/lineage store from the daemon-delivered storage descriptor under
-  a single-writer lease, and is spawned + supervised by a real `ck-subc` daemon.
+## Build and test
 
-## How Claude Code reaches the gateway
+Cargo resolves three dependencies from the private `cortexkit/broca`
+repository at pinned revisions, so a build needs read access to it. Everything
+else comes from crates.io through the committed `Cargo.lock`. With that access,
+building and running the library and binary tests needs only a stable Rust
+toolchain:
 
-Claude Code honors `ANTHROPIC_BASE_URL`. Point it at the gateway's loopback
-listener:
-
-```
-ANTHROPIC_BASE_URL=http://127.0.0.1:8378 claude
-```
-
-The gateway relays each conversation to `api.anthropic.com` and streams the SSE
-response back unchanged, preserving the provider's own auth and prompt-cache
-behavior. (Verified live against Claude Code: plain-HTTP localhost, Bearer OAuth
-auth passed through untouched, SSE streamed intact.)
-
-## What it manages
-
-- **Context compaction.** Magic Context returns the complete canonical message array
-  on every healthy pass. Thalamus renders that array through the shared Anthropic
-  encoder, while preserving the request's non-message top-level bytes. This supports
-  folds, durable tags, tail reclaim, and queued reductions without a second mutation path.
-- **Prompt-cache stability.** Message identities are kept stable turn-over-turn so
-  the provider's prompt cache keeps hitting (continuation turns stay ~99% cached),
-  which is where most of the cost and latency savings come from.
-- **Never-stall degrade.** If the transform is down or a response fails an
-  integrity check, the current raw conversation is relayed with non-reduction
-  guidance. Transformed requests are never cached or replayed because their bytes
-  depend on durable Magic Context state. The harness keeps running; correctness is
-  never traded for a fold.
-- **Session lineage.** Parent sessions, subagents, and post-`/clear` restarts are
-  tracked as separate conversations so one never overwrites another's compaction
-  history.
-- **Agent-directed reduction.** When the exact authorized `ctx_reduce` tool is present
-  on a request, full guidance, tags, tail reclaim, and response interception activate
-  together after one untagged transition pass. Completed calls are read from the
-  response stream and queued asynchronously under the exact conversation lineage.
-  Magic Context owns range parsing, command idempotency, newest-20 protection, and
-  application on a later eligible producer pass.
-
-## Development
-
-Before implementing a contribution, open an issue and obtain an explicit
-maintainer go-ahead. See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-```
+```sh
+cargo build --locked -p thalamus-module -p thalamus-harness-module
 cargo test --locked --workspace --lib --bins
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
-The daemon integration tests build a real `ck-subc` and bind loopback ports.
-Set `THALAMUS_SUBCONSCIOUS_ROOT` to a clean, isolated subconscious checkout at the
-exact revision in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. Then run the integration gate with
-[cargo-nextest](https://nexte.st/), including the ignored daemon tests:
+The build produces `target/debug/ck-thalamus` and `target/debug/ck-thalamus-harness`.
+Both are started by the daemon with `--subc <connection-file>`, not run by hand.
+[`examples/subc.jsonc`](examples/subc.jsonc) is an example daemon entry for the
+gateway, and the [module surface](docs/module-surface.md) lists what each module
+serves.
 
+The bridge unit tests need Node 22:
+
+```sh
+node pi-extension/thalamus/check.mjs
+node --test pi-extension/thalamus/test/unit.test.mjs
+node opencode-plugin/thalamus/check.mjs
+node --test opencode-plugin/thalamus/test/*.test.mjs
 ```
+
+The integration tests, including the `#[ignore]`d tests that start a real daemon,
+run under [cargo-nextest](https://nexte.st/). They build `ck-subc` from a
+subconscious checkout at the revision in `Cargo.toml`'s
+`[workspace.metadata.subc-test-daemon]` table, named by `THALAMUS_SUBCONSCIOUS_ROOT`:
+
+```sh
+git clone https://github.com/cortexkit/subconscious ../subconscious
+git -C ../subconscious checkout 668dfbde461d30aa63580dd032c91cf3f1b75f5f
+export THALAMUS_SUBCONSCIOUS_ROOT="$PWD/../subconscious"
 cargo nextest run --locked --workspace -E 'kind(test)' --run-ignored=all
 ```
 
-It is hermetic: a loopback mock stands in for `api.anthropic.com` (no network, no
-TLS, no real Claude Code). The live real-CC drive is verified separately.
+These tests are hermetic: a loopback mock stands in for `api.anthropic.com`, so
+they need no network, TLS or real Claude Code. The daemon refuses to publish its
+connection file under a directory another user can write to, so the data home
+(`$XDG_DATA_HOME`, or `~/.local/share`) and its parents must not be group- or
+world-writable. [CONTRIBUTING.md](CONTRIBUTING.md) lists the full gate.
 
-Library dependencies resolve through the committed `Cargo.lock`. A floating
-sibling checkout is not a substitute for the pinned daemon fixture above.
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): both modules, a turn's flow and the rules that bite.
+- [docs/module-surface.md](docs/module-surface.md): management operations, health, `proxy.status` and command-line flags.
+- [docs/refusal-contract.md](docs/refusal-contract.md): what the gateway answers when it does not forward a turn.
+- [docs/outbound-contract.md](docs/outbound-contract.md): the request shape the gateway guarantees to Anthropic.
+- [docs/delivery-receipt-contract.md](docs/delivery-receipt-contract.md): harness delivery states and transitions.
+- [docs/harness-core-wire-vectors.md](docs/harness-core-wire-vectors.md): exact harness wire bytes.
+- [docs/agent-data.md](docs/agent-data.md): moving harness sessions between machines through `agent-data/v1`.
+- [docs/data-model.md](docs/data-model.md): stores, migration chains and the rollback floor.
+- [docs/deploy-and-rollback.md](docs/deploy-and-rollback.md), [docs/reading-proxy-status.md](docs/reading-proxy-status.md), [docs/captures-and-diagnostics.md](docs/captures-and-diagnostics.md): operator guides.
+- [CONTRIBUTING.md](CONTRIBUTING.md): contribution workflow, the gate and where code goes.
+- [SECURITY.md](SECURITY.md): private reporting and the local threat model.
