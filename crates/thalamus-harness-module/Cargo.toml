@@ -45,7 +45,7 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 cortexkit-role-llm-runner = { workspace = true }
-cortexkit-test-support = "0.1.3"
+cortexkit-test-support = "0.1.6"
 libc = "0.2"
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
