@@ -3,10 +3,40 @@ import unittest
 import tempfile
 import json
 import sqlite3
+import stat
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
 from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, decision_rows, phase_profiles
 from replay import active_lineage, MidContinuity, digest
+from replay import build_parser, write_discovered_bundle
+
+
+class BundleDiscovery(unittest.TestCase):
+    def test_discovery_arguments_select_bundle_output_without_replay_report(self):
+        args = build_parser().parse_args([
+            '--daemon', 'daemon', '--mc', 'mc', '--mc-store', 'store.db',
+            '--gateway', 'gateway', '--control', 'control', '--discover-bundle', 'bundle.json'])
+        self.assertEqual(args.discover_bundle, Path('bundle.json'))
+        self.assertIsNone(args.output)
+
+    def test_discovery_writes_advertised_raw_bytes_unchanged(self):
+        describe = b'{"claude_code": {  "format" : 1, "label": "x"  }, "other": 2}'
+        expected = b'{  "format" : 1, "label": "x"  }'
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'bundle.json'
+            write_discovered_bundle(describe, output)
+            self.assertEqual(output.read_bytes(), expected)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+
+    def test_missing_advertised_bundle_exits_without_writing_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, describe in [('missing', b'{"other": true}'), ('null', b'{"claude_code": null}')]:
+                output = Path(directory) / (name + '.json')
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(SystemExit, 'did not advertise a claude_code value') as raised:
+                        write_discovered_bundle(describe, output)
+                    self.assertNotEqual(raised.exception.code, 0)
+                    self.assertFalse(output.exists())
 
 
 class LineageMeasurements(unittest.TestCase):

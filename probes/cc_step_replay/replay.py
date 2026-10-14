@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay private Claude Code captures; only allowlisted aggregate fields leave /tmp."""
+"""Replay recorded Claude Code requests, or save the raw `claude_code` JSON value from Magic Context's describe response."""
 import argparse
 import collections
 import concurrent.futures
@@ -686,6 +686,99 @@ def stage_store(source, destination):
             'sqlite_user_version': version}
 
 
+def start_private_daemon(private, args, upstream, processes):
+    for name in ('config/cortexkit', 'runtime', 'data', 'state', 'bin', 'home', 'project'):
+        (private / name).mkdir(parents=True, exist_ok=True)
+    for name, source in [('ckdev-subc', args.daemon), ('ckdev-mc', args.mc), ('ckdev-thalamus', args.gateway)]:
+        shutil.copyfile(source, private / 'bin' / name)
+        (private / 'bin' / name).chmod(0o700)
+    bundle_path = private / 'bundle.json'
+    stage_bundle(args.bundle, bundle_path, args.repo)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_'))}
+    env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
+                'XDG_RUNTIME_DIR': str(private / 'runtime'), 'XDG_DATA_HOME': str(private / 'data'),
+                'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
+    context_db = private / 'data/cortexkit/magic-context/context.db'
+    store_fixture = None
+    if args.mc_store:
+        store_fixture = stage_store(args.mc_store, context_db)
+    else:
+        provision = subprocess.run(['bun', 'run', 'packages/cli/src/index.ts', 'doctor', 'store', 'init'],
+                                   cwd=args.mc_source, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if provision.returncode:
+            raise RuntimeError('offline MC store provisioning failed: ' + provision.stderr.decode(errors='replace')[:500])
+    if not context_db.exists():
+        raise RuntimeError('MC doctor did not provision the private context.db')
+    config = {'version': 1, 'storage': {'backend': 'sqlite', 'data_home': str(private / 'data')},
+              'modules': {
+                  'magic-context': {'program': str(private / 'bin/ckdev-mc'), 'args': [],
+                                    'env': {'MAGIC_CONTEXT_STORAGE_DIR': str(private / 'data/cortexkit/magic-context')}},
+                  'thalamus': {'program': str(private / 'bin/ckdev-thalamus'), 'reserved': True, 'args': [],
+                               'env': {'AIPROXY_LISTEN': '127.0.0.1:0', 'AIPROXY_CAPTURE_DIR': str(private / 'gateway-captures'),
+                                       'AIPROXY_STATE_DIR': str(private / 'state'), 'AIPROXY_UPSTREAM_HTTP': upstream,
+                                       'CK_LOG': 'debug',
+                                       'AIPROXY_TRANSFORM_TARGET': 'magic-context',
+                                       'AIPROXY_CC_STEP_BUNDLE': str(bundle_path)}}}}
+    if getattr(args, 'profile', False):
+        config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
+    (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
+    log = open(private / 'daemon.log', 'wb')
+    daemon = subprocess.Popen([str(private / 'bin/ckdev-subc')], env=env, stdout=log, stderr=log,
+                              start_new_session=True)
+    processes.append(daemon)
+    connection = private / 'runtime/subc-connection.json'
+    deadline = time.monotonic() + 60
+    while not connection.exists():
+        if daemon.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('private daemon failed to start; no corpus escaped')
+        time.sleep(0.05)
+    status = json.loads(subprocess.check_output([str(args.control), 'status', str(connection),
+                                                 str(private / 'project')], timeout=150))
+    describe_raw = subprocess.check_output([str(args.control), 'describe', str(connection),
+                                             str(private / 'project')], timeout=90)
+    advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
+    return env, connection, status, describe_raw, advertised, bundle_path, store_fixture
+
+
+def write_discovered_bundle(describe_raw, output):
+    advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
+    if advertised is None or advertised.value is None:
+        raise SystemExit('Magic Context did not advertise a claude_code value')
+    raw = advertised.raw()
+    output.write_bytes(raw)
+    output.chmod(0o600)
+    print('discovered Claude Code bundle', len(raw), 'bytes sha256', digest(raw), flush=True)
+
+
+def stop_private_processes(processes):
+    for child in processes:
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            child.wait(timeout=10)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=5)
+            except ProcessLookupError:
+                pass
+
+
+def discover_bundle(args):
+    os.umask(0o077)
+    private = Path(tempfile.mkdtemp(prefix='cc-step-replay-'))
+    processes = []
+    try:
+        # The daemon requires an upstream address, but discovery only calls its
+        # control socket, so keep this unused endpoint local and start no server.
+        setup = start_private_daemon(private, args, '127.0.0.1:1', processes)
+        write_discovered_bundle(setup[3], args.discover_bundle)
+    finally:
+        stop_private_processes(processes)
+        shutil.rmtree(private)
+        print('private daemon, copied store and logs deleted', flush=True)
+
+
 def attachment_refusal(live, label):
     transform = live.get('transform', {})
     field = 'last_raw_only_fence_reason' if label == 'raw_only_fence' else 'last_unavailable_reason'
@@ -747,7 +840,7 @@ def phase_profiles(private):
 
 def replay(args):
     os.umask(0o077)
-    private = Path(tempfile.mkdtemp(prefix='cc-step-replay-', dir='/tmp'))
+    private = Path(tempfile.mkdtemp(prefix='cc-step-replay-'))
     processes = []
     server = None
     baseline_server = None
@@ -765,13 +858,6 @@ def replay(args):
                 shutil.copyfile(entry['meta'], meta)
                 requests.append((body, meta))
             corpus.append((sid, requests))
-        for name in ('config/cortexkit', 'runtime', 'data', 'state', 'bin', 'home', 'project'):
-            (private / name).mkdir(parents=True, exist_ok=True)
-        for name, source in [('ckdev-subc', args.daemon), ('ckdev-mc', args.mc), ('ckdev-thalamus', args.gateway)]:
-            shutil.copyfile(source, private / 'bin' / name)
-            (private / 'bin' / name).chmod(0o700)
-        bundle_path = private / 'bundle.json'
-        stage_bundle(args.bundle, bundle_path, args.repo)
         server = ReplayServer(('127.0.0.1', 0), FakeUpstream)
         server.private, server.mode, server.records = private, 'gateway', []
         server.records_lock = threading.Lock()
@@ -781,52 +867,9 @@ def replay(args):
         baseline_server.mode = 'baseline'
         threading.Thread(target=baseline_server.serve_forever, daemon=True).start()
         baseline_upstream = '127.0.0.1:%d' % baseline_server.server_port
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_'))}
-        env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
-                    'XDG_RUNTIME_DIR': str(private / 'runtime'), 'XDG_DATA_HOME': str(private / 'data'),
-                    'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
-        context_db = private / 'data/cortexkit/magic-context/context.db'
-        store_fixture = None
-        if args.mc_store:
-            store_fixture = stage_store(args.mc_store, context_db)
-        else:
-            provision = subprocess.run(['bun', 'run', 'packages/cli/src/index.ts', 'doctor', 'store', 'init'],
-                                       cwd=args.mc_source, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if provision.returncode:
-                raise RuntimeError('offline MC store provisioning failed: ' + provision.stderr.decode(errors='replace')[:500])
-        if not context_db.exists():
-            raise RuntimeError('MC doctor did not provision the private context.db')
-        config = {'version': 1, 'storage': {'backend': 'sqlite', 'data_home': str(private / 'data')},
-                  'modules': {
-                      'magic-context': {'program': str(private / 'bin/ckdev-mc'), 'args': [],
-                                        'env': {'MAGIC_CONTEXT_STORAGE_DIR': str(private / 'data/cortexkit/magic-context')}},
-                      'thalamus': {'program': str(private / 'bin/ckdev-thalamus'), 'reserved': True, 'args': [],
-                                   'env': {'AIPROXY_LISTEN': '127.0.0.1:0', 'AIPROXY_CAPTURE_DIR': str(private / 'gateway-captures'),
-                                           'AIPROXY_STATE_DIR': str(private / 'state'), 'AIPROXY_UPSTREAM_HTTP': upstream,
-                                           'CK_LOG': 'debug',
-                                           'AIPROXY_TRANSFORM_TARGET': 'magic-context',
-                                           'AIPROXY_CC_STEP_BUNDLE': str(bundle_path)}}}}
-        (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
-        if args.profile:
-            config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
-            (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
-        log = open(private / 'daemon.log', 'wb')
-        daemon = subprocess.Popen([str(private / 'bin/ckdev-subc')], env=env, stdout=log, stderr=log,
-                                  start_new_session=True)
-        processes.append(daemon)
-        connection = private / 'runtime/subc-connection.json'
-        deadline = time.monotonic() + 60
-        while not connection.exists():
-            if daemon.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError('private daemon failed to start; no corpus escaped')
-            time.sleep(0.05)
-        status = json.loads(subprocess.check_output([str(args.control), 'status', str(connection),
-                                                     str(private / 'project')], timeout=150))
+        env, connection, status, describe_raw, advertised, bundle_path, store_fixture = start_private_daemon(
+            private, args, upstream, processes)
         bound = status['bound_addr']
-        describe_raw = subprocess.check_output([str(args.control), 'describe', str(connection),
-                                                 str(private / 'project')], timeout=90)
-        advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
         summary = {'format': 5, 'pass': 'concurrent' if args.concurrent else 'sequential',
                    'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
                    'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
@@ -1245,16 +1288,7 @@ def replay(args):
         args.output.write_text(json.dumps(summary, indent=2) + '\n')
         print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
     finally:
-        for child in processes:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-                child.wait(timeout=10)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait(timeout=5)
-                except ProcessLookupError:
-                    pass
+        stop_private_processes(processes)
         if server:
             server.shutdown()
             server.server_close()
@@ -1265,7 +1299,7 @@ def replay(args):
         print('private corpus, forwarded bodies, stores and logs deleted', flush=True)
 
 
-if __name__ == '__main__':
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--captures', type=Path, default=Path.home() / '.local/share/cortexkit/thalamus/aiproxy-dump')
@@ -1277,9 +1311,24 @@ if __name__ == '__main__':
     parser.add_argument('--gateway', type=Path, required=True)
     parser.add_argument('--control', type=Path, required=True)
     parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
-    parser.add_argument('--output', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path, help='Write the replay report here')
+    mode.add_argument('--discover-bundle', type=Path, metavar='OUT',
+                      help='Write the exact advertised claude_code bytes and exit')
     parser.add_argument('--replay-feature', action='store_true')
     parser.add_argument('--concurrent', action='store_true', help='Parallel sessions; turns within each session remain sequential')
     parser.add_argument('--profile', action='store_true', help='Opt-in numeric gateway phase timers')
     parser.add_argument('--bundle', type=Path, help='Actual advertised bundle; omit only for the authorized vector-bundle replay')
-    replay(parser.parse_args())
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.discover_bundle:
+        discover_bundle(args)
+    else:
+        replay(args)
+
+
+if __name__ == '__main__':
+    main()
