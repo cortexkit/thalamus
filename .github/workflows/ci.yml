@@ -11,15 +11,24 @@ on:
   # so the code that was never checked stays unchecked until something unrelated
   # happens to follow it.
   workflow_dispatch:
+  # Audit the full catalogue against every package test target, not just each
+  # row's selected target, to reveal newly broad or unrelated catches.
+  schedule:
+    - cron: '23 3 * * *'
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A master push must not cancel the nightly breadth audit.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: true
+  CK_MUTATE_REV: 0c99c7e16d8ae22b6e114136b6b7b68be6f1394e
 
+# Jobs run on Avrea's hosted runners (images built from GitHub's own runner images),
+# pinned to Ubuntu 24.04 like the GitHub-hosted runners they replace, so a runner image
+# rollout can't change the toolchain under a gate.
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
   # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
@@ -27,7 +36,7 @@ jobs:
   # development platform (local cargo test + clippy).
   test:
     name: Test (ubuntu)
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-4-vcpu
     # A stalled step otherwise runs until the platform's own six-hour default, burning
     # runner time and leaving a red mark that says nothing about what stopped. The
     # integration slice carries its own per-test cap, but the unit and binary tests run
@@ -44,11 +53,12 @@ jobs:
         with:
           path: thalamus
 
-      # Cargo resolves Git-revision dependencies from cortexkit/broca; the commons and
-      # subc crates come from crates.io. The real-daemon E2E also builds subc-core from
-      # a sibling cortexkit/subconscious checkout. The default GITHUB_TOKEN is scoped to
-      # this repo, so mint a short-lived token from the org-installed cortexkit-ci GitHub
-      # App (Contents: read) for the repositories this job fetches.
+      # Cargo resolves Git-revision dependencies from cortexkit/broca; the commons
+      # and subc crates come from crates.io. broca is private and the default
+      # GITHUB_TOKEN is scoped to this repo, so mint a
+      # short-lived token from the org-installed cortexkit-ci GitHub App (Contents: read)
+      # for broca alone. The rewrite below sends it to every github.com fetch, which is
+      # harmless for the public repositories.
       # Pinned to an immutable commit rather than a moving tag so a compromised or
       # retagged upstream cannot silently change what runs here. The trailing comment
       # is the human-readable version; update both together.
@@ -66,7 +76,7 @@ jobs:
           client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
           owner: cortexkit
-          repositories: subconscious,commons,broca
+          repositories: broca
 
       - name: Authenticate Cargo Git dependencies
         env:
@@ -78,14 +88,14 @@ jobs:
 
       # The E2E harness builds this exact sibling source tree directly. Keep the checkout
       # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], the
-      # commit the workspace's subc crates were published from.
+      # commit the workspace's subc crates were published from. subconscious is public,
+      # so the checkout needs no token.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: 887e6f6340edacc496eb305ae960dcf02e6550b4
+          ref: 668dfbde461d30aa63580dd032c91cf3f1b75f5f
           path: subconscious
-          token: ${{ steps.app-token.outputs.token }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -96,6 +106,11 @@ jobs:
 
       - name: Format check
         run: cargo fmt --all -- --check
+
+      # Nothing internal may be tracked under .cortexkit/. The script first proves the
+      # ignore block works, so it can't pass vacuously when the block is missing.
+      - name: CortexKit layout allowlist
+        run: scripts/check-cortexkit-layout.sh
 
       # Every cargo step below passes --locked so the dependency graph is the one in
       # Cargo.lock rather than whatever resolves freshest here. Without it a patch
@@ -121,6 +136,27 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
 
+      - name: Set up Node for bridge unit tests
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Pi bridge extension syntax and unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          node pi-extension/thalamus/check.mjs
+          node --test pi-extension/thalamus/test/unit.test.mjs
+
+      - name: OpenCode bridge syntax and unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          node --version
+          node opencode-plugin/thalamus/check.mjs
+          node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs opencode-plugin/thalamus/test/transport.test.mjs opencode-plugin/thalamus/test/bridge-v2.test.mjs opencode-plugin/thalamus/test/native-tools-v2.test.mjs
+          python3 probes/mc_import_boundary.py
+          python3 -m unittest probes/test_mc_import_boundary.py
+
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and
       # the value-leg transform e2es are all exercised. Hermetic — a loopback mock
@@ -133,6 +169,11 @@ jobs:
       # rather than testing. Building it once here turns every in-test build into a
       # cache hit. The command deliberately matches the one the test runs, so both
       # resolve identically and share the same artifacts.
+      # The subc daemon refuses to publish its connection file under a directory another
+      # user could write to. Avrea's runner image ships ~/.local/share group-writable (0775),
+      # which a real home never is, and the real-daemon tests keep their runs below it.
+      - name: Make the runner's data home owner-writable only
+        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
       - name: Pre-build the supervisor the daemon tests spawn
         if: ${{ !cancelled() }}
         run: cargo build --locked --bin ck-subc
@@ -159,6 +200,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/pin_reachability.py
 
+      # A dependency taken by path from a sibling checkout builds from whatever that
+      # checkout holds, so a new release there leaves this Cargo.lock stale and every
+      # --locked gate fails until someone refreshes it. The fleet rule is crates.io for
+      # published crates and a full-commit git pin for the rest. The probe asks Cargo
+      # which packages it took from a path and refuses any outside this repository,
+      # after first proving it refuses a planted one.
+      - name: No path dependency outside the repository
+        if: ${{ !cancelled() }}
+        run: python3 probes/no_external_path_deps.py
+
       # A slot written once and read forever turns a temporary failure into a permanent
       # one, but only when it holds a verdict about whether something works. The probe
       # sorts every such slot into verdict, diagnostic and publication shapes and fails
@@ -183,6 +234,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/ignored_unit_tests.py
 
+      # Keep integration tests from launching production-named binaries beside the gateway.
+      - name: Test binaries use development names
+        if: ${{ !cancelled() }}
+        run: python3 probes/ckdev_test_names.py
+
       - name: Cache retention watcher tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes -p 'test_cache*.py'
@@ -194,6 +250,174 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_rollback_floor_check.py
 
+      # The placement check that refuses a gateway binary without hardened runtime. Like
+      # the rollback floor check it runs only at placement, so its parsing is tested here.
+      - name: Hardened signing check tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_hardened_signing_check.py
+
       - name: Native compaction calibration unit tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest -v e2e/test_native_compaction_calibration.py
+
+  # Always validate anchors and exact guarding test names. A stale catalogue
+  # must fail even on a change that selects no rows for the diff replay.
+  mutation-check:
+    runs-on: avrea-ubuntu-24.04-4-vcpu
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Mint dependency read token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
+          owner: cortexkit
+          repositories: broca
+      - name: Authenticate Cargo Git dependencies
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          git config --global
+          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
+          "https://github.com/"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-
+      - uses: actions/cache@v4
+        id: mutate-cache
+        with:
+          path: ~/.cargo/bin/ckdev-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
+      - name: Install reviewed mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+      # One catalogue row runs under nextest rather than plain cargo test, and `check`
+      # resolves that row's expected test name from nextest's own test listing. Without
+      # nextest installed the listing cannot run and `check` fails for a missing tool,
+      # not for a stale catalogue. Listing only compiles the tests; it starts no daemon,
+      # so this job needs nothing else the real-daemon tests use.
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - run: ckdev-mutate --version
+      - run: ckdev-mutate check
+      - name: Verify planted scan controls
+        run: python3 -m unittest -v probes.test_mutation_scan_controls
+
+  # Train pushes replay only touched proofs against origin/master. Master
+  # pushes replay every row, and nightly runs widen each row to the package.
+  # Every replay owns its checkout; it never shares a mutable tree with checks.
+  mutation-replay:
+    if: >-
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: mutation-check
+    runs-on: avrea-ubuntu-24.04-8-vcpu
+    # The daemon-close row's guarding test starts a real subconscious daemon, which it
+    # builds from the checkout this names (the same value the real-daemon step in the
+    # test job passes). Set for the whole job because every replay step below can select
+    # that row, and a test that cannot find the checkout fails at baseline, which the
+    # runner grades ERROR rather than a catch.
+    env:
+      THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # The daemon the real-daemon tests start is built from this source tree, pinned to
+      # the revision in Cargo.toml's [workspace.metadata.subc-test-daemon] exactly as in
+      # the test job. This job checks thalamus out at the workspace root, so the
+      # subconscious tree lands inside it as an untracked directory; that is harmless
+      # because its own Cargo workspace stops Cargo walking up, and the restoration
+      # check at the end of the job ignores untracked files. It must come after the
+      # thalamus checkout, whose clean step would otherwise delete it.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          ref: 668dfbde461d30aa63580dd032c91cf3f1b75f5f
+          path: subconscious
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Mint dependency read token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
+          owner: cortexkit
+          repositories: broca
+      - name: Authenticate Cargo Git dependencies
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          git config --global
+          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
+          "https://github.com/"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-
+      - uses: actions/cache@v4
+        id: mutate-cache
+        with:
+          path: ~/.cargo/bin/ckdev-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
+      - name: Install reviewed mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+      # The daemon-close row replays its guarding test through nextest, so the runner
+      # needs it installed here as well as in the check job.
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - run: ckdev-mutate --version
+      # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
+      # above. On a cold cache that compiles the daemon's whole dependency tree inside the
+      # test, and the tests running beside it queue on Cargo's lock, so a test can spend
+      # its time budget waiting rather than testing. Building once here, with the same
+      # command the tests run, turns every in-test build into a cache hit. It is a
+      # workflow step rather than a catalogue prebuild because a catalogue prebuild runs
+      # for every replay session and again after every mutant build: every row and every
+      # local `ckdev-mutate check` would then need the subconscious checkout, for an
+      # artifact no thalamus mutation can change.
+      # The subc daemon refuses to publish its connection file under a directory another
+      # user could write to. Avrea's runner image ships ~/.local/share group-writable (0775),
+      # which a real home never is, and the real-daemon tests keep their runs below it.
+      - name: Make the runner's data home owner-writable only
+        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: Pre-build the supervisor the daemon tests spawn
+        run: cargo build --locked --bin ck-subc
+        working-directory: subconscious
+      - name: Prepare mutation report directory
+        run: mkdir -p target/mutations
+      - name: Replay touched rows on train pushes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/')
+        run: ckdev-mutate run --diff origin/master --report target/mutations/diff.json
+      - name: Replay the full catalogue on master
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: ckdev-mutate run --all --report target/mutations/all.json
+      # A manual dispatch runs the same audit, so it can be checked without waiting
+      # for the schedule, which GitHub may delay or skip on a busy night.
+      - name: Audit package-wide catch breadth nightly
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: ckdev-mutate run --all --broad --report target/mutations/broad.json
+      - name: Source restoration is complete
+        if: always()
+        run: git diff --exit-code && test -z "$(git status --porcelain --untracked-files=no)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-${{ github.event_name }}-${{ github.sha }}
+          path: target/mutations/*.json

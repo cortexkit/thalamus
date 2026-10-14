@@ -1,0 +1,87 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createBridge } from "../bridge.mjs";
+import { fakeModule, envFor, history } from "./helpers.mjs";
+
+const tools = [{ name: "bash", description: "Owner's exact bash description", input_schema: {
+  type: "object", properties: { command: { type: "string", description: "command bytes" }, wait: { type: "boolean" } },
+  required: ["command"], additionalProperties: false,
+}, reply: { max_ms: 180_000 } }, { name: "read", description: "Owner's exact read description", input_schema: {
+  type: "object", properties: { filePath: { type: "string" }, range: { anyOf: [{ type: "integer" }, { type: "string" }] } },
+  required: ["filePath"], additionalProperties: false,
+} }];
+
+async function fixture(t, decide = () => ({})) {
+  const module = await fakeModule(async (request, response, body) => {
+    if (request.url.endsWith("/catalog")) return { catalog: { owner: "aft", tools, fallback_ms: 120_000, relay_margin_ms: 10 } };
+    if (request.url.endsWith("/execute")) return decide(body);
+    return {};
+  });
+  t.after(() => module.close());
+  const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
+  await bridge.initializeNativeTools();
+  return { module, bridge };
+}
+
+test("native plugin executes only through authenticated module", async (t) => {
+  const { module, bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: { content: [{ type: "text", text: "OWNER" }] } } }));
+  const result = await bridge.hooks.tool.bash.execute({ command: "printf probe", wait: true }, { sessionID: "ses_host", callID: "call_exact" });
+  assert.equal(result, "OWNER");
+  const calls = module.requests.filter((r) => r.path.endsWith("/execute"));
+  assert.equal(calls.length, 1, "plugin bypassed module execution");
+  assert.equal(calls[0].headers.authorization, "Bearer private-test-token");
+  assert.deepEqual(calls[0].body.args, { command: "printf probe", wait: true });
+  assert.equal(calls[0].body.call_id, "call_exact");
+  assert.equal(calls[0].body.session_id, "ses_host");
+  const admission = module.requests.find((r) => r.path.endsWith("/admit"));
+  assert.equal(admission.body.capabilities.native_tools, true);
+});
+
+test("native definitions remain owner-exact across model steps and outage", async (t) => {
+  const { bridge } = await fixture(t, () => ({ result: { outcome: "provider_unavailable", provider: "aft" } }));
+  const snapshot = () => Object.entries(bridge.hooks.tool).map(([name, definition]) => {
+    const output = {};
+    bridge.hooks["tool.definition"]({ toolID: name }, output);
+    return { name, description: definition.description, schema: output.jsonSchema };
+  });
+  const before = JSON.stringify(snapshot());
+  assert.deepEqual(snapshot(), tools.map((t) => ({ name: t.name, description: t.description, schema: t.input_schema })));
+  assert.equal(await bridge.hooks.tool.read.execute({ filePath: "absent" }, { sessionID: "ses_host", callID: "call_down" }), "provider_unavailable: aft");
+  for (let i = 0; i < 3; i++) {
+    await bridge.hooks["experimental.chat.messages.transform"]({}, history("ses_host"));
+    assert.equal(JSON.stringify(snapshot()), before);
+  }
+});
+
+test("native execution does not use the one-second gate budget", async (t) => {
+  const { bridge } = await fixture(t, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    return { result: { outcome: "completed", result: "long-running-result" } };
+  });
+  assert.equal(await bridge.hooks.tool.bash.execute({ command: "wait" }, { sessionID: "ses_host", callID: "call_long" }), "long-running-result");
+});
+
+test("native flag off does not discover tools or alter capabilities", async (t) => {
+  const module = await fakeModule();
+  t.after(() => module.close());
+  const bridge = createBridge({ env: envFor(module.url), report() {} });
+  await bridge.initializeNativeTools();
+  assert.equal(bridge.hooks.tool, undefined);
+  assert.equal(bridge.hooks["tool.definition"], undefined);
+  assert.equal(module.requests.length, 0);
+  await bridge.hooks["experimental.chat.messages.transform"]({}, history());
+  assert.equal(module.requests[0].body.capabilities.native_tools, false);
+  assert.equal(module.requests.some((r) => r.path.includes("native-tools")), false);
+});
+
+test("native first-party images and sidecars reach OpenCode result slots", async (t) => {
+  const { bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: {
+    content: [{ type: "text", text: "image preview" }, { type: "image", mimeType: "image/png", data: "aW1hZ2U=" }],
+    structuredContent: { success: true, image: "fixture" },
+  } } }));
+  const result = await bridge.hooks.tool.read.execute({ filePath: "fixture.png" }, { sessionID: "ses_host", callID: "call_image" });
+  assert.deepEqual(result, {
+    output: "image preview", attachments: [{ type: "file", mime: "image/png", url: "data:image/png;base64,aW1hZ2U=" }],
+    metadata: { aft: { success: true, image: "fixture" } },
+  });
+});

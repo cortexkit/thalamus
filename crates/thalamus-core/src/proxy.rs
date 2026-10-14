@@ -1,20 +1,26 @@
 //! The byte-honest context gateway engine.
 //!
 //! Accept a Claude Code request on a plain-HTTP loopback listener, capture the
-//! inbound bytes, apply an optional complete-array context transform, append frozen
+//! inbound bytes, apply an optional context transform, append frozen
 //! guidance, forward over TLS, and stream the response unchanged while teeing a
 //! bounded side copy for diagnostics and response-tool interception plus an incremental,
 //! bounded usage-event collector.
 //!
-//! Two classes of request skip the transform entirely and are forwarded unchanged.
 //! Anything that is not a `POST` to `/v1/messages` is not a conversational turn, so it
-//! is forwarded without being planned. A request in which Claude Code asks the model to
-//! summarise the conversation so far leaves even earlier, before its session identity is
-//! resolved: the transform is where this crate writes everything that outlives a single
-//! request, so planning a summary request would advance that stored state as though a
-//! turn had been taken. Both decisions read the body that has already been parsed, and
-//! both happen before the point where an outcome could be recorded, so neither leaves a
-//! row in [`crate::decision_log::DecisionLog`].
+//! skips the transform and is forwarded unchanged. A request in which Claude Code asks
+//! the model to summarise the conversation so far never reaches the provider on a
+//! gateway that manages context: Claude Code compacts through the Thalamus hook, which
+//! installs Magic Context's exact replacement instead of a provider summary, so a summary
+//! request means the session runs without that hook and is refused with a retryable 503
+//! (see [`managed_summary_refused`]). Both decisions read the body that has already been parsed,
+//! and both happen before the point where an outcome could be recorded, so neither leaves
+//! a row in [`crate::decision_log::DecisionLog`].
+//!
+//! A few paths are answered by the gateway itself and never forwarded:
+//! `POST /thalamus/v1/compaction-cut`, the loopback endpoint the compaction hook calls
+//! (see [`crate::hook_cut`]), and `POST /thalamus/v1/steers/take`, `.../report` and
+//! `.../unreported`, through which the Thalamus plugin collects and reports messages
+//! sent into a running conversation (see [`crate::steer_ledger`]).
 //!
 //! Byte-honesty rules:
 //!   - The request body is forwarded verbatim; only hop-by-hop headers and the
@@ -237,6 +243,11 @@ fn upstream_response_header_timeout() -> Duration {
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT)
 }
+pub fn configured_upstream_header_timeout_ms() -> u64 {
+    upstream_response_header_timeout()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
 
 /// Hop-by-hop headers that must not be forwarded (RFC 9110 §7.6.1), the two we
 /// always recompute (`host`, `content-length`), and the proxy-internal instance
@@ -354,27 +365,68 @@ impl Upstream {
     }
 }
 
+/// Fixed health/refusal reason for an empty or unusable native CA store.
+pub const MISSING_NATIVE_TLS_ROOTS: &str = "upstream TLS unavailable: no usable native CA roots";
+
 /// The HTTPS client used to forward to the upstream. Built once, cloned per
 /// request (cheap: it wraps an Arc'd connection pool).
-pub type UpstreamClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+#[derive(Clone)]
+pub struct UpstreamClient {
+    inner: Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>,
+    unavailable_reason: Option<&'static str>,
+}
+
+impl UpstreamClient {
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        self.unavailable_reason
+    }
+
+    pub async fn request(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<Response<Incoming>, hyper_util::client::legacy::Error> {
+        self.inner.request(request).await
+    }
+}
 
 /// Build the rustls-backed client for upstream forwarding. Allows both `https`
 /// (the real Anthropic path) and `http` (loopback mock upstreams in hermetic
 /// tests); the real config always points at an `https` upstream.
 pub fn build_upstream_client(upstream: &Upstream) -> UpstreamClient {
-    let builder = hyper_rustls::HttpsConnectorBuilder::new();
-    let builder = if upstream.scheme == "http" {
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-        builder.with_tls_config(tls)
+    build_upstream_client_with_root_loader(upstream, || {
+        let native = rustls_native_certs::load_native_certs();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(native.certs);
+        roots
+    })
+}
+
+/// Inject native root loading without changing the machine's trust store.
+/// An empty store keeps the listener alive but blocks dispatch; substituting bundled
+/// roots would silently change which certificate authorities the gateway trusts.
+pub fn build_upstream_client_with_root_loader(
+    upstream: &Upstream,
+    load_roots: impl FnOnce() -> rustls::RootCertStore,
+) -> UpstreamClient {
+    let roots = if upstream.scheme == "http" {
+        rustls::RootCertStore::empty()
     } else {
-        builder
-            .with_native_roots()
-            .expect("native root certificates must load for upstream TLS")
+        load_roots()
     };
-    let https = builder.https_or_http().enable_http1().build();
-    Client::builder(TokioExecutor::new()).build(https)
+    let unavailable_reason =
+        (upstream.scheme != "http" && roots.is_empty()).then_some(MISSING_NATIVE_TLS_ROOTS);
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    UpstreamClient {
+        inner: Client::builder(TokioExecutor::new()).build(https),
+        unavailable_reason,
+    }
 }
 
 /// Shared per-proxy state handed to each connection.
@@ -383,6 +435,11 @@ pub struct ProxyState {
     pub upstream: Upstream,
     pub client: UpstreamClient,
     pub capture: CaptureSink,
+    /// Gateway-owned authentication for module-launched Claude Code sessions.
+    /// Empty unless credential substitution is explicitly enabled in module config;
+    /// installation does not depend on the Magic Context transform being available.
+    pub credentials:
+        Arc<std::sync::RwLock<Option<Arc<crate::upstream_credential::GatewayCredentials>>>>,
     pub failure: Arc<Mutex<FailureSink>>,
     /// The transform-or-current-raw pipeline, behind a
     /// shared slot filled AFTER the module's HELLO_ACK (the pipeline needs the
@@ -426,10 +483,10 @@ pub struct ProxyState {
     pub subagent_parse_miss: Arc<AtomicU64>,
     /// Requests recognised as the harness asking for a summary of its own conversation.
     ///
-    /// Such a request is set aside rather than transformed, which leaves no trace in the
-    /// per-turn decision record. Counting it is what makes the skip observable at all, and
-    /// a count that stays flat while conversations are visibly being compacted means the
-    /// instruction text has moved and the requests are being treated as turns again.
+    /// On a gateway that manages context such a request is refused, which leaves no trace
+    /// in the per-turn decision record, so this count is the only sign that a session is
+    /// running without the compaction hook. On a plain forwarder it is forwarded and
+    /// counted the same way.
     pub compaction_seen: Arc<AtomicU64>,
     /// Summary requests recognised here, waiting for the turn that follows them.
     ///
@@ -440,8 +497,10 @@ pub struct ProxyState {
     /// that decides whether the earlier conversation's history is carried forward or
     /// deliberately left behind.
     ///
-    /// Empty when nothing consumes it, in which case every replacement reports as
-    /// unexplained, which is the safe direction.
+    /// The request path no longer records into it: a gateway that manages context refuses
+    /// summary requests, so no replacement follows one, and a plain forwarder has no
+    /// transform to consume a note. It therefore stays empty, and every replacement
+    /// reports as unexplained, which is the safe direction.
     pub compaction_observations: crate::compaction_observation::CompactionObservations,
     /// Reads by the model of the harness's own conversation transcript, split by whether
     /// the conversation had already been compacted.
@@ -588,6 +647,11 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
     if req.method() == hyper::Method::POST && req.uri().path() == COMPACTION_CUT_PATH {
         return compaction_cut(req, &state).await;
     }
+    if req.method() == hyper::Method::POST {
+        if let Some(endpoint) = SteerEndpoint::for_path(req.uri().path()) {
+            return steers(endpoint, req, &state).await;
+        }
+    }
     match forward(req, &state).await {
         Ok(resp) => resp,
         Err(ForwardError::Local(resp)) => *resp,
@@ -601,6 +665,226 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
                 bad_gateway(&reason)
             }
         }
+    }
+}
+
+/// The loopback endpoint the Thalamus plugin calls to collect the sends waiting for a
+/// conversation. See [`crate::steer_ledger`].
+pub const STEERS_TAKE_PATH: &str = "/thalamus/v1/steers/take";
+/// The loopback endpoint the plugin reports a collected send's outcome to.
+pub const STEERS_REPORT_PATH: &str = "/thalamus/v1/steers/report";
+/// The loopback endpoint the plugin asks, after a restart, for the sends it collected and
+/// never reported.
+pub const STEERS_UNREPORTED_PATH: &str = "/thalamus/v1/steers/unreported";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerEndpoint {
+    Take,
+    Report,
+    Unreported,
+}
+
+impl SteerEndpoint {
+    fn for_path(path: &str) -> Option<Self> {
+        match path {
+            STEERS_TAKE_PATH => Some(SteerEndpoint::Take),
+            STEERS_REPORT_PATH => Some(SteerEndpoint::Report),
+            STEERS_UNREPORTED_PATH => Some(SteerEndpoint::Unreported),
+            _ => None,
+        }
+    }
+}
+
+/// The conversation a take or an unreported query is about. `agent_id` null or absent is
+/// the main conversation. `delivery` limits a take to one mode, so a step boundary can
+/// take steers and leave queued sends for the end of the turn; absent takes both.
+#[derive(Debug, serde::Deserialize)]
+struct SteerConversationRequest {
+    session_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    delivery: Option<crate::steer_ledger::SendDelivery>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SteerReportRequest {
+    session_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    send_id: String,
+    outcome: serde_json::Value,
+}
+
+/// What the plugin says happened to a send it collected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SteerOutcome {
+    /// `{as: "step" | "turn", ref?}`: it reached the conversation.
+    Delivered(crate::steer_ledger::DeliveredAs, Option<String>),
+    /// `{as: "unknown"}`: the plugin cannot tell whether it did.
+    Unknown,
+    /// `{release: true}`: Claude Code refused it and stored nothing; hand it out again.
+    Release,
+}
+
+fn parse_steer_outcome(outcome: &serde_json::Value) -> Result<SteerOutcome, String> {
+    let unreadable = || format!("unreadable outcome {outcome}");
+    let object = outcome.as_object().ok_or_else(unreadable)?;
+    if object.get("release").is_some() {
+        return if object.len() == 1 && object["release"] == serde_json::Value::Bool(true) {
+            Ok(SteerOutcome::Release)
+        } else {
+            Err(unreadable())
+        };
+    }
+    let row_ref = match object.get("ref") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(row_ref)) => Some(row_ref.clone()),
+        Some(_) => return Err(unreadable()),
+    };
+    match object.get("as").and_then(serde_json::Value::as_str) {
+        Some("step") => Ok(SteerOutcome::Delivered(
+            crate::steer_ledger::DeliveredAs::Step,
+            row_ref,
+        )),
+        Some("turn") => Ok(SteerOutcome::Delivered(
+            crate::steer_ledger::DeliveredAs::Turn,
+            row_ref,
+        )),
+        Some("unknown") if row_ref.is_none() => Ok(SteerOutcome::Unknown),
+        _ => Err(unreadable()),
+    }
+}
+
+fn json_response(status: StatusCode, body: serde_json::Value) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(HeaderName::from_static("content-type"), "application/json")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(body.to_string()))))
+        .expect("static steer response is always valid")
+}
+
+fn steer_bad_request(reason: String) -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header(HeaderName::from_static("content-type"), "text/plain")
+        .body(ProxyBody::Fixed(Full::new(Bytes::from(format!(
+            "thalamus could not read the steer request: {reason}"
+        )))))
+        .expect("static bad-request response is always valid")
+}
+
+/// The work one steer request asks of the ledger, read from its body before the ledger is
+/// looked up so an unreadable body is a 400 whether or not steering is installed.
+enum SteerCall {
+    Take(SteerConversationRequest),
+    Unreported(SteerConversationRequest),
+    Report(SteerReportRequest, SteerOutcome),
+}
+
+/// Answer the Thalamus plugin's steer endpoints from the steer ledger.
+///
+/// Served here and never forwarded, like the compaction-cut endpoint. A take or an
+/// unreported query answers `{steers: [{send_id, delivery, text}]}`; a report answers
+/// `{ok: true}`, or a 409 with the reason when the ledger refuses it (which changes
+/// nothing, so the plugin stops retrying it). A body the gateway cannot read is a 400, and
+/// a gateway with no ledger installed answers 503 so the plugin keeps what it holds and
+/// tries again later.
+async fn steers(
+    endpoint: SteerEndpoint,
+    req: Request<Incoming>,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    use crate::steer_ledger::SteerLedgerError;
+    let body = match collect_request_body_with_limits(
+        req.into_body(),
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(err) => return rejected_request(err),
+    };
+    let call = match endpoint {
+        SteerEndpoint::Take => serde_json::from_slice(&body)
+            .map(SteerCall::Take)
+            .map_err(|e| e.to_string()),
+        SteerEndpoint::Unreported => serde_json::from_slice(&body)
+            .map(SteerCall::Unreported)
+            .map_err(|e| e.to_string()),
+        SteerEndpoint::Report => serde_json::from_slice::<SteerReportRequest>(&body)
+            .map_err(|e| e.to_string())
+            .and_then(|report| {
+                let outcome = parse_steer_outcome(&report.outcome)?;
+                Ok(SteerCall::Report(report, outcome))
+            }),
+    };
+    let call = match call {
+        Ok(call) => call,
+        Err(reason) => return steer_bad_request(reason),
+    };
+    let ledger = state
+        .pipeline
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .and_then(|pipeline| pipeline.steer_ledger());
+    let Some(ledger) = ledger else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "steering is not installed on this gateway" }),
+        );
+    };
+    // The ledger is a SQLite store behind a mutex; its calls block, so they run off the
+    // threads serving connections.
+    let answer = tokio::task::spawn_blocking(move || match call {
+        SteerCall::Take(request) => ledger
+            .take(
+                &request.session_id,
+                request.agent_id.as_deref(),
+                request.delivery,
+            )
+            .map(|steers| serde_json::json!({ "steers": steers })),
+        SteerCall::Unreported(request) => ledger
+            .unreported(&request.session_id, request.agent_id.as_deref())
+            .map(|steers| serde_json::json!({ "steers": steers }))
+            .map_err(SteerLedgerError::Store),
+        SteerCall::Report(report, outcome) => {
+            let (session, agent, send_id) = (
+                report.session_id.as_str(),
+                report.agent_id.as_deref(),
+                report.send_id.as_str(),
+            );
+            match outcome {
+                SteerOutcome::Delivered(delivered_as, row_ref) => ledger.report_delivered(
+                    session,
+                    agent,
+                    send_id,
+                    delivered_as,
+                    row_ref.as_deref(),
+                ),
+                SteerOutcome::Unknown => ledger.report_unknown(session, agent, send_id),
+                SteerOutcome::Release => ledger.release(session, agent, send_id),
+            }
+            .map(|()| serde_json::json!({ "ok": true }))
+        }
+    })
+    .await;
+    match answer {
+        Ok(Ok(body)) => json_response(StatusCode::OK, body),
+        Ok(Err(SteerLedgerError::Refused(refusal))) => json_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "ok": false, "reason": refusal.to_string() }),
+        ),
+        Ok(Err(SteerLedgerError::Store(error))) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("steer ledger store: {error:?}") }),
+        ),
+        Err(join) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": format!("steer ledger call failed: {join}") }),
+        ),
     }
 }
 
@@ -716,19 +1000,10 @@ async fn forward(
     state: &ProxyState,
 ) -> Result<Response<ProxyBody>, ForwardError> {
     let request_stamp = state.ingress_allocator.allocate();
-    let exchange_id = state.capture.next_exchange();
-
     let (parts, body) = req.into_parts();
-    let method = parts.method.clone();
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| parts.uri.path().to_string());
-
-    // Buffer the request body verbatim (self-contained Anthropic request), but
-    // bound the local upload by size and total read time so a loopback client
-    // cannot OOM or stall the proxy.
+    // Read even a refused upload before returning its response. Dropping Incoming
+    // with unread TCP data can reset the connection and hide the refusal from the
+    // client. The same size cap and total read timeout bound every upload.
     let body_bytes = collect_request_body_with_limits(
         body,
         request_body_limit_bytes(),
@@ -736,6 +1011,40 @@ async fn forward(
     )
     .await
     .map_err(|err| ForwardError::Local(Box::new(rejected_request(err))))?;
+
+    if let Some(reason) = state.client.unavailable_reason() {
+        return Ok(overloaded_response(format!(
+            "This turn was not sent. Retry later. ({reason})"
+        )));
+    }
+    let credentials = state.credentials.read().ok().and_then(|slot| slot.clone());
+    let registered = if let Some(credentials) = &credentials {
+        match credentials.registry.await_admission(&parts.headers).await {
+            Ok(registered) => registered,
+            Err(error) => return Ok(credential_refused(error)),
+        }
+    } else {
+        if crate::upstream_credential::has_harness_dummy(&parts.headers) {
+            return Ok(credential_refused(
+                crate::upstream_credential::CredentialError::DummyWithoutRegistration,
+            ));
+        }
+        false
+    };
+    // Select before write_request and retain this sink through retries and streaming.
+    // Registered responses can echo provider secrets in either headers or bodies.
+    let capture = if registered {
+        CaptureSink::disabled()
+    } else {
+        state.capture.clone()
+    };
+    let exchange_id = capture.next_exchange();
+    let method = parts.method.clone();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| parts.uri.path().to_string());
 
     // Capture the inbound request (headers in wire order). Sensitive values are
     // redacted in the capture copy only; forwarding uses `parts.headers` verbatim.
@@ -747,7 +1056,7 @@ async fn forward(
     );
     let capture_req_headers = header_pairs_for_capture(&parts.headers);
     if let Some(id) = exchange_id {
-        state.capture.write_request(
+        capture.write_request(
             &RequestMeta {
                 exchange_id: id,
                 method: method.as_str(),
@@ -825,6 +1134,24 @@ async fn forward(
         })
         && !is_summary_request;
 
+    // A configured or installed context manager owns the history even when this
+    // request has no usable project scope. A native summary would discard that
+    // history without the paired hook's exact replacement, so refuse before any
+    // identity or transform work and let the harness keep its transcript.
+    if is_summary_request && (state.transform_required || pipeline.is_some()) {
+        state.compaction_seen.fetch_add(1, Ordering::Relaxed);
+        if let Some(pipeline) = pipeline.as_ref() {
+            pipeline.stats().record_refusal();
+        }
+        let managed = request_identity
+            .as_ref()
+            .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
+        if let Some(refusal) = crate::hook_cut::managed_summary_refusal(managed, true) {
+            return Ok(managed_summary_refused(refusal.code));
+        }
+        return Ok(summary_refused());
+    }
+
     // A managed turn with no unambiguous native system scope cannot be routed safely.
     // Forwarding it raw would also skip lineage resolution and instance-map publication,
     // making the wrapper's session.resolve fail even though the turn reached the gateway.
@@ -856,14 +1183,12 @@ async fn forward(
     // in, and the only trace is a health status nobody is reading.
     //
     // Scoped to what context management would actually have handled. A summary request
-    // bypasses the transform by design and is forwarded byte-identically whether or not a
-    // pipeline exists; single-message side requests and untrusted agents are outside this
-    // pipeline guard, and anything outside the Messages API was never in scope.
+    // was refused above; single-message side requests and untrusted agents are outside
+    // this pipeline guard, and anything outside the Messages API was never in scope.
     if pipeline.is_none() && state.transform_required && messages_body.is_some() {
-        let is_turn = !is_summary_request
-            && request_identity
-                .as_ref()
-                .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
+        let is_turn = request_identity
+            .as_ref()
+            .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
         if is_turn {
             if let Ok(mut sink) = state.failure.lock() {
                 sink.fail(
@@ -872,28 +1197,6 @@ async fn forward(
                 );
             }
             return Ok(transform_unavailable("context management is not installed"));
-        }
-    }
-
-    // A conversation this gateway manages may not be summarised by the harness: the
-    // summary would replace source history with no issued hook record, so the step
-    // ledger could not keep its immutable message identities. The paired compaction hook
-    // installs Magic Context's replacement instead, so a summary request reaching here
-    // means the hook is missing or declined; refuse it (retryable) before any identity
-    // or transform work. This deliberately replaces the earlier behaviour of forwarding
-    // managed summaries raw. Unmanaged summaries (no context management configured, no
-    // project scope, or an untrusted agent) still forward byte-for-byte below.
-    if is_summary_request {
-        let managed = state.transform_required
-            && request_identity
-                .as_ref()
-                .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
-        if let Some(refusal) = crate::hook_cut::managed_summary_refusal(managed, true) {
-            state.compaction_seen.fetch_add(1, Ordering::Relaxed);
-            if let Some(pipeline) = pipeline.as_ref() {
-                pipeline.stats().record_refusal();
-            }
-            return Ok(managed_summary_refused(refusal.code));
         }
     }
 
@@ -907,39 +1210,11 @@ async fn forward(
                 .get("messages")
                 .and_then(serde_json::Value::as_array)
                 .map_or(usize::MAX, Vec::len);
-            // The harness's request to summarise its own conversation arrives on this
-            // endpoint and carries this conversation, but it is not a turn in it: nobody
-            // said anything, and the reply is consumed by the harness rather than shown to
-            // anyone.
-            //
-            // It bypasses the transform for reasons of state rather than etiquette. The
-            // instruction rides as an extra part on the last message, so treating it as a
-            // turn changes that message's identity and reissues its stable id; and
-            // rewriting the request would have the summary built from our projection of
-            // the conversation instead of the harness's own history, leaving a turn in the
-            // record nobody ever took. Both are silent, so the request is set aside before
-            // the transform can run rather than compensated for afterwards. It is then
-            // forwarded exactly as it arrived.
-            if is_summary_request {
-                state.compaction_seen.fetch_add(1, Ordering::Relaxed);
-                // Noted against the conversation rather than the request, because what
-                // consumes it is the NEXT request: the one whose history the harness has
-                // rebuilt. Identity has not been resolved at this point and cannot be —
-                // resolving it is inside the transform this request is bypassing — so the
-                // session and agent are read from the headers, which is what the claim on
-                // the far side is keyed on too. A subagent's turn cannot consume the
-                // parent's note, and vice versa.
-                if let (Some(identity), Some(stamp)) =
-                    (request_identity.as_ref(), request_stamp.as_ref())
-                {
-                    state.compaction_observations.record(
-                        &identity.session_id,
-                        identity.agent.agent_id(),
-                        stamp.request_sequence,
-                        stamp.request_observed_at_ms as i64,
-                    );
-                }
-            } else if let Some(identity) = request_identity.as_ref() {
+            // A summary request never gets here: it was refused above, before identity.
+            // It is therefore never noted as explaining the replacement that follows it,
+            // which is right, because a refused summary replaces nothing; a note left
+            // behind would misdescribe a later `/clear` as a compaction.
+            if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
                 if state.reduce_stats.record_tool_surface(reduce_surface) {
                     // Inspect every matching declaration, including duplicates, but never
@@ -1275,7 +1550,57 @@ async fn forward(
     // RFC 9110 §7.6.1: headers named in the `Connection` header are themselves
     // hop-by-hop and must not be forwarded, on top of the fixed hop-by-hop set.
     let connection_nominated = connection_nominated_headers(&parts.headers);
-    let build_upstream = |body: Bytes| -> Result<Request<Full<Bytes>>, ForwardError> {
+    let mut credential_request = if registered {
+        use crate::upstream_credential::{InstanceRegistry, OutboundRequest, RequestPlan};
+        let beta = anthropic_beta_override
+            .as_ref()
+            .and_then(|value| value.to_str().ok());
+        let additional: Vec<_> = beta.into_iter().collect();
+        match credentials
+            .as_ref()
+            .expect("registered boundary")
+            .registry
+            .prepare(OutboundRequest {
+                headers: &parts.headers,
+                path: &path,
+                body: &forward_bytes,
+                additional_betas: &additional,
+            })
+            .await
+        {
+            RequestPlan::Registered(request) => Some(request),
+            RequestPlan::Refused(error) => return Ok(credential_refused(error)),
+            RequestPlan::Passthrough(_) => {
+                return Ok(credential_refused(
+                    crate::upstream_credential::CredentialError::IdentityMismatch,
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let mut credential_dispatch = if let Some(request) = &credential_request {
+        let model = messages_body
+            .as_ref()
+            .and_then(|body| body.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match credentials
+            .as_ref()
+            .expect("registered boundary")
+            .dispatch
+            .admit(request.binding(), model, forward_bytes.len() as u64)
+            .await
+        {
+            Ok(dispatch) => Some(dispatch),
+            Err(error) => return Ok(credential_refused(error)),
+        }
+    } else {
+        None
+    };
+    let build_upstream = |body: Bytes,
+                          registered: Option<&crate::upstream_credential::RegisteredRequest>|
+     -> Result<Request<Full<Bytes>>, ForwardError> {
         // Capture the exact bytes going upstream (post-transform, post-guidance) when
         // capture is enabled — the only on-disk view of the outbound wire.
         //
@@ -1283,14 +1608,29 @@ async fn forward(
         // runs once and the file keeps its ordinary name. What marks a rejected body is
         // written where the refusal is decided, since only there is the verdict known.
         if let Some(id) = exchange_id {
-            state.capture.write_forwarded(id, &body);
+            capture.write_forwarded(id, &body);
         }
         let mut builder = Request::builder().method(method.clone()).uri(format!(
             "{}://{}{}",
             state.upstream.scheme, state.upstream.host, path
         ));
-        for (name, value) in parts.headers.iter() {
-            if should_strip_request_header(name.as_str(), &connection_nominated) {
+        let headers = match registered {
+            Some(request) => request
+                .headers()
+                .map_err(|error| ForwardError::Local(Box::new(credential_refused(error))))?,
+            None => &parts.headers,
+        };
+        for (name, value) in headers.iter() {
+            if registered.is_none()
+                && should_strip_request_header(name.as_str(), &connection_nominated)
+            {
+                continue;
+            }
+            // A replacement value covers every `anthropic-beta` line the client sent.
+            if registered.is_none()
+                && anthropic_beta_override.is_some()
+                && name.as_str().eq_ignore_ascii_case("anthropic-beta")
+            {
                 continue;
             }
             // A replacement value covers every `anthropic-beta` line the client sent.
@@ -1301,7 +1641,10 @@ async fn forward(
             }
             builder = builder.header(name, value);
         }
-        if let Some(beta) = anthropic_beta_override.as_ref() {
+        if let Some(beta) = anthropic_beta_override
+            .as_ref()
+            .filter(|_| registered.is_none())
+        {
             builder = builder.header("anthropic-beta", beta.clone());
         }
         builder = builder.header(
@@ -1324,9 +1667,12 @@ async fn forward(
     // rewrite is not re-sent, so this always describes the bytes a later token estimate
     // is anchored on.
     let forwarded_bytes_len = forward_bytes.len() as u64;
-    let upstream_resp = match tokio::time::timeout(
+    let mut upstream_resp = match tokio::time::timeout(
         timeout,
-        state.client.request(build_upstream(forward_bytes.clone())?),
+        state.client.request(build_upstream(
+            forward_bytes.clone(),
+            credential_request.as_ref(),
+        )?),
     )
     .await
     {
@@ -1345,6 +1691,55 @@ async fn forward(
             )));
         }
     };
+    if let Some(dispatch) = credential_dispatch.as_mut() {
+        dispatch.observe(upstream_resp.status().as_u16(), upstream_resp.headers());
+    }
+    if upstream_resp.status() == StatusCode::UNAUTHORIZED {
+        if let Some(request) = credential_request.as_mut() {
+            let registry = &credentials.as_ref().expect("registered boundary").registry;
+            if let Err(error) = registry
+                .reread_after_401(request, &path, &forward_bytes)
+                .await
+            {
+                return Ok(credential_refused(error));
+            }
+            // The retry uses identical validated body bytes and the same fenced account.
+            upstream_resp = match tokio::time::timeout(
+                timeout,
+                state
+                    .client
+                    .request(build_upstream(forward_bytes.clone(), Some(request))?),
+            )
+            .await
+            {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    return Err(ForwardError::Upstream(format!(
+                        "upstream request to {}: {error}",
+                        state.upstream.host
+                    )))
+                }
+                Err(_) => {
+                    return Err(ForwardError::Upstream(format!(
+                        "upstream response headers timed out after {}s waiting on {}",
+                        timeout.as_secs(),
+                        state.upstream.host
+                    )))
+                }
+            };
+            if let Some(dispatch) = credential_dispatch.as_mut() {
+                dispatch.observe(upstream_resp.status().as_u16(), upstream_resp.headers());
+            }
+            if upstream_resp.status() == StatusCode::UNAUTHORIZED {
+                let error = registry
+                    .reread_after_401(request, &path, &forward_bytes)
+                    .await
+                    .err()
+                    .unwrap_or(crate::upstream_credential::CredentialError::AuthRetryExhausted);
+                return Ok(credential_refused(error));
+            }
+        }
+    }
 
     let accepted_plan = forward_plan.as_ref();
     let status = upstream_resp.status().as_u16();
@@ -1379,7 +1774,7 @@ async fn forward(
         // exactly the pass whose bytes are worth having, since the provider rejected them
         // and nothing else on disk holds a copy.
         if let Some(id) = exchange_id {
-            state.capture.mark_forwarded_rejected(id, status);
+            capture.mark_forwarded_rejected(id, status);
         }
         if let Ok(mut sink) = state.failure.lock() {
             sink.fail(format!(
@@ -1485,7 +1880,7 @@ async fn forward(
         .and_then(ForwardPlan::take_lineage_request);
     let tee = TeeBody::new(
         resp_body,
-        state.capture.clone(),
+        capture,
         exchange_id,
         resp_parts.status.as_u16(),
         resp_headers,
@@ -1495,6 +1890,9 @@ async fn forward(
             lineage: lineage_request,
         },
     );
+    let mut tee = tee;
+    tee.credential_request = credential_request;
+    tee.credential_dispatch = credential_dispatch;
 
     let mut response = Response::builder().status(resp_parts.status);
     let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
@@ -1715,6 +2113,13 @@ fn transform_unavailable(detail: &str) -> Response<ProxyBody> {
     overloaded_response(message)
 }
 
+fn credential_refused(error: crate::upstream_credential::CredentialError) -> Response<ProxyBody> {
+    overloaded_response(format!(
+        "This turn was not sent. Retry later. ({})",
+        error.public_reason()
+    ))
+}
+
 /// Serve a terminal configuration refusal without changing the peer's message.
 fn peer_refused_response(message: &str) -> Response<ProxyBody> {
     let body = serde_json::json!({
@@ -1735,6 +2140,19 @@ fn managed_summary_refused(code: &str) -> Response<ProxyBody> {
         "This conversation's context is managed, so Claude Code's own summary was not sent; \
          compaction needs the Thalamus compaction hook. ({code})"
     ))
+}
+
+/// Refuse a request in which Claude Code asks the provider to summarise the conversation.
+///
+/// Return a retryable overload response so Claude Code reports a failed compaction and
+/// keeps its whole history rather than treating the session as broken.
+fn summary_refused() -> Response<ProxyBody> {
+    overloaded_response(
+        "This Claude Code session is running without the Thalamus compaction hook, so its \
+         compaction request was not sent. Compaction needs the hook; the conversation is \
+         unchanged."
+            .to_string(),
+    )
 }
 
 fn provider_rejected_rewrite(status: u16) -> Response<ProxyBody> {
@@ -1828,6 +2246,8 @@ pub struct TeeBody<B = Incoming> {
     reduce_record: Option<ReduceRecord>,
     /// Exactly-once terminal ownership for requests that resolved a lineage.
     lineage_request: Option<LineageRequest>,
+    credential_request: Option<crate::upstream_credential::RegisteredRequest>,
+    credential_dispatch: Option<Box<dyn crate::upstream_credential::CredentialDispatch>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1882,6 +2302,8 @@ impl<B> TeeBody<B> {
             delivered_since_yield: 0,
             reduce_record: records.reduce,
             lineage_request: records.lineage,
+            credential_request: None,
+            credential_dispatch: None,
         }
     }
 
@@ -2120,6 +2542,12 @@ pub fn parse_listen_addr(spec: &str) -> Result<SocketAddr, String> {
 
 #[cfg(test)]
 mod tests {
+    static UPSTREAM_HEADER_TIMEOUT_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    mod credential_tests {
+        include!("proxy/credential_tests.rs");
+    }
 
     /// Guidance is appended and the anchor follows it, still inside the provider's budget.
     ///
@@ -2495,7 +2923,6 @@ mod tests {
 
     #[tokio::test]
     async fn capture_redacts_authorization_while_upstream_receives_real_value() {
-        use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2503,14 +2930,9 @@ mod tests {
         struct UpstreamAuth(Arc<StdMutex<Option<String>>>);
         let auth_sink = UpstreamAuth::default();
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let auth_for_server = auth_sink.clone();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let auth = auth_for_server.clone();
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let auth = auth_sink.clone();
+        let (upstream_port, _upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let auth = auth.clone();
                 async move {
                     let token = req
@@ -2527,42 +2949,15 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         let capture_dir = temp_capture_dir("auth-redact");
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
-        tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let mut state = test_proxy_state(upstream_port);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.usage_store = None;
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let secret = "Bearer sk-ant-test-credential";
         let body = br#"{"model":"x","messages":[]}"#;
@@ -2596,14 +2991,15 @@ mod tests {
             Some(secret),
             "upstream must receive the real Authorization value"
         );
+        proxy_task.abort();
         let _ = fs::remove_dir_all(capture_dir);
     }
 
     #[tokio::test]
     async fn upstream_header_timeout_returns_gateway_timeout_not_hang() {
-        use hyper::body::Incoming;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _timeout_lock = UPSTREAM_HEADER_TIMEOUT_TEST_LOCK.lock().await;
         struct TrackingTransform(crate::ResponseObservationStore);
 
         #[async_trait::async_trait]
@@ -2632,20 +3028,13 @@ mod tests {
 
         let _timeout_setting = EnvSetting::set(UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV, "1");
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(|_req: Request<Incoming>| async {
+        let (upstream_port, _upstream_task, _requests) =
+            mock_upstream(false, |_req: Request<Full<Bytes>>| async {
                 std::future::pending::<()>().await;
                 #[allow(unreachable_code)]
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         let observations = crate::ResponseObservationStore::new();
         let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(TrackingTransform(
@@ -2655,38 +3044,14 @@ mod tests {
         *pipeline_slot.write().unwrap() = Some(pipeline);
 
         let capture_dir = temp_capture_dir("upstream-timeout");
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
-        tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let mut state = test_proxy_state(upstream_port);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.usage_store = None;
+        let (_proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
-        let started = std::time::Instant::now();
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
             "POST /v1/messages HTTP/1.1\r\n\
@@ -2700,20 +3065,21 @@ mod tests {
         );
         client.write_all(request.as_bytes()).await.unwrap();
         client.write_all(body).await.unwrap();
+        // The upstream never answers, so only the header timeout can end this exchange.
+        // The deadline below just stops a hang so the test fails by name; the 504 is what
+        // proves the timeout fired, which a loaded host can't change.
         let mut buf = Vec::new();
-        let mut tmp = [0u8; 512];
-        while let Ok(n) = client.read(&mut tmp).await {
-            if n == 0 {
-                break;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut tmp = [0u8; 512];
+            while let Ok(n) = client.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
             }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "handler hung instead of timing out: {:?}",
-            elapsed
-        );
+        })
+        .await
+        .expect("handler hung instead of timing out");
         let head = String::from_utf8_lossy(&buf);
         assert!(
             head.contains("504") || head.to_lowercase().contains("gateway timeout"),
@@ -2734,7 +3100,6 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2746,13 +3111,9 @@ mod tests {
         struct UpstreamRecord(RecordedExchange);
 
         let upstream_record = UpstreamRecord::default();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let record_for_server = upstream_record.clone();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let record = record_for_server.clone();
                 async move {
                     let path = req
@@ -2770,11 +3131,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         struct CountingRewrite(Arc<AtomicUsize>);
         #[async_trait]
@@ -2829,37 +3187,12 @@ mod tests {
             Some(Arc::new(CountingGuidance(Arc::clone(&guidance_calls))));
 
         let failure_dir = temp_capture_dir("count-tokens-passthrough");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: guidance_slot,
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.guidance = guidance_slot;
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
@@ -2913,18 +3246,13 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let upstream_record: Arc<StdMutex<Option<Vec<u8>>>> = Arc::new(StdMutex::new(None));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let record_for_server = Arc::clone(&upstream_record);
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let record = Arc::clone(&record_for_server);
                 async move {
                     let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -2936,11 +3264,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         /// Produces a body the provider rejects: an in-array system message followed by a
         /// user message, which its placement rule forbids.
@@ -2976,37 +3301,11 @@ mod tests {
         ))));
 
         let failure_dir = temp_capture_dir("invalid-rewrite-withheld");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let raw_body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hi"}]}"#;
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
@@ -3064,27 +3363,70 @@ mod tests {
         let _ = fs::remove_dir_all(failure_dir);
     }
 
-    /// A summary request with a transform installed reaches the provider.
+    /// A summary request on a gateway that manages context is refused with the retryable
+    /// 503, and the provider receives zero bytes.
     ///
-    /// The harness replaces its history with whatever comes back, so a request withheld
-    /// here leaves it unable to compact at all. This asserts the provider received the
-    /// request rather than that the code took some branch.
+    /// Claude Code compacts through the Thalamus hook, which installs Magic Context's exact
+    /// replacement; a summary request means the session runs without it. Forwarding would
+    /// discard source history without the context manager's replacement evidence. The
+    /// upstream recorder must see no requests, not just a refusal at the client.
     #[tokio::test]
-    async fn a_summary_request_is_forwarded_to_the_provider() {
-        let (received, upstream_task, port) = recording_upstream().await;
+    async fn a_summary_request_is_refused_and_the_provider_receives_nothing() {
+        // Raw TCP counts connections and bytes even when no complete HTTP request arrives.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream_bytes = Arc::new(AtomicU64::new(0));
+        let upstream_connections = Arc::new(AtomicU64::new(0));
+        let (bytes_seen, connections_seen) = (
+            Arc::clone(&upstream_bytes),
+            Arc::clone(&upstream_connections),
+        );
+        let upstream_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                connections_seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_seen.fetch_add(n as u64, Ordering::SeqCst);
+                }
+            }
+        });
         let mut state = compaction_test_state(port);
         install_passthrough_transform(&mut state);
+        let seen = Arc::clone(&state.compaction_seen);
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
-        send_compaction_request(proxy_port).await;
+        let response = send_compaction_request(proxy_port).await;
 
         assert!(
-            received.lock().unwrap().is_some(),
-            "the provider received nothing; a summary request must be forwarded"
+            response.starts_with("HTTP/1.1 503"),
+            "a summary request must be refused: {}",
+            response.lines().next().unwrap_or("")
+        );
+        assert!(
+            response.contains("overloaded_error")
+                && response.contains("without the Thalamus compaction hook"),
+            "the refusal must be the retryable shape and say why: {response}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            upstream_connections.load(Ordering::SeqCst),
+            0,
+            "the gateway opened a connection to the provider for a refused request"
+        );
+        assert_eq!(upstream_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            1,
+            "the refusal is the only sign of a session without the hook; it must be counted"
         );
 
         proxy_task.abort();
         let _ = proxy_task.await;
+        upstream_task.abort();
         let _ = upstream_task.await;
     }
 
@@ -3158,6 +3500,294 @@ mod tests {
         assert!(response.contains(r#"{"decline":"#), "{response}");
         assert!(received.lock().unwrap().is_none());
 
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    /// POST `body` to one of the gateway's own endpoints and return the status code and
+    /// the JSON body, or `Value::Null` when the body is not JSON.
+    async fn post_local(port: u16, path: &str, body: &str) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status: u16 = text[9..12].parse().unwrap();
+        let json = match (text.find('{'), text.rfind('}')) {
+            (Some(start), Some(end)) => {
+                serde_json::from_str(&text[start..=end]).unwrap_or(serde_json::Value::Null)
+            }
+            _ => serde_json::Value::Null,
+        };
+        (status, json)
+    }
+
+    fn steer_test_ledger(label: &str) -> Arc<crate::steer_ledger::SteerLedger> {
+        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+        let dir = crate::test_scratch_dir(&format!("proxy-steers-{label}"));
+        fs::create_dir_all(&dir).unwrap();
+        let descriptor = StorageDescriptor {
+            module_id: "thalamus".to_string(),
+            storage_namespace: "thalamus".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let store = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
+        Arc::new(crate::steer_ledger::SteerLedger::from_shared(store).unwrap())
+    }
+
+    /// This upstream responds to any request, so a request that leaked to it would be
+    /// recorded rather than fail before the count is read.
+    async fn steer_test_upstream() -> (u16, tokio::task::JoinHandle<()>, UpstreamRequests) {
+        mock_upstream(true, |_req: Request<Full<Bytes>>| async {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+            )
+        })
+        .await
+    }
+
+    /// The plugin's whole conversation with the steer endpoints, through the real
+    /// listener: take (steers alone, then the rest), unreported, the three report
+    /// outcomes, a repeated and a conflicting report. None of it reaches the provider.
+    #[tokio::test]
+    async fn the_steer_endpoints_round_trip_through_the_listener_and_are_never_forwarded() {
+        use crate::steer_ledger::{DeliveredAs, SendDelivery, SendStatus};
+        use serde_json::json;
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let ledger = steer_test_ledger("round-trip");
+        let session = "sess-steer";
+        ledger
+            .accept(session, None, "q1", SendDelivery::Queue, "queued words")
+            .unwrap();
+        ledger
+            .accept(session, None, "s1", SendDelivery::Steer, "steer words")
+            .unwrap();
+        ledger
+            .accept(
+                session,
+                Some("agent-1"),
+                "a1",
+                SendDelivery::Steer,
+                "for the agent",
+            )
+            .unwrap();
+        let state = test_proxy_state(upstream_port);
+        *state.pipeline.write().unwrap() = Some(Arc::new(
+            TransformPipeline::new(Box::new(crate::transform::IdentityTransform))
+                .with_steer_ledger(Arc::clone(&ledger)),
+        ));
+        let (proxy_task, port) = spawn_proxy(state).await;
+        let main = |extra: serde_json::Value| {
+            let mut body = json!({ "session_id": session, "agent_id": null });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body.to_string()
+        };
+
+        // A step boundary takes the steer and leaves the queued send for the turn's end.
+        let steers = post_local(
+            port,
+            STEERS_TAKE_PATH,
+            &main(json!({ "delivery": "steer" })),
+        )
+        .await;
+        assert_eq!(
+            steers,
+            (
+                200,
+                json!({ "steers": [{ "send_id": "s1", "delivery": "steer", "text": "steer words" }] })
+            )
+        );
+        let rest = post_local(port, STEERS_TAKE_PATH, &main(json!({}))).await;
+        assert_eq!(
+            rest,
+            (
+                200,
+                json!({ "steers": [{ "send_id": "q1", "delivery": "queue", "text": "queued words" }] })
+            )
+        );
+        assert_eq!(
+            post_local(port, STEERS_TAKE_PATH, &main(json!({}))).await,
+            (200, json!({ "steers": [] }))
+        );
+        let unreported = post_local(port, STEERS_UNREPORTED_PATH, &main(json!({}))).await;
+        assert_eq!(unreported.0, 200);
+        let unreported_ids: Vec<&str> = unreported.1["steers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["send_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(unreported_ids, vec!["q1", "s1"]);
+
+        let step = main(json!({ "send_id": "s1", "outcome": { "as": "step", "ref": "row-1" } }));
+        assert_eq!(
+            post_local(port, STEERS_REPORT_PATH, &step).await,
+            (200, json!({ "ok": true }))
+        );
+        assert_eq!(
+            post_local(port, STEERS_REPORT_PATH, &step).await,
+            (200, json!({ "ok": true })),
+            "a repeated report is a no-op success"
+        );
+        let conflicting = post_local(
+            port,
+            STEERS_REPORT_PATH,
+            &main(json!({ "send_id": "s1", "outcome": { "as": "unknown" } })),
+        )
+        .await;
+        assert_eq!(conflicting.0, 409);
+        assert_eq!(conflicting.1["ok"], json!(false));
+        assert!(
+            conflicting.1["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("delivered as step")),
+            "{conflicting:?}"
+        );
+        assert_eq!(
+            post_local(
+                port,
+                STEERS_REPORT_PATH,
+                &main(json!({ "send_id": "q1", "outcome": { "as": "turn" } })),
+            )
+            .await,
+            (200, json!({ "ok": true }))
+        );
+        assert_eq!(
+            post_local(port, STEERS_UNREPORTED_PATH, &main(json!({}))).await,
+            (200, json!({ "steers": [] }))
+        );
+
+        // A subagent's conversation: a refused append is released and handed out again,
+        // and then reported unknown.
+        let agent = |extra: serde_json::Value| {
+            let mut body = json!({ "session_id": session, "agent_id": "agent-1" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body.to_string()
+        };
+        let taken = post_local(port, STEERS_TAKE_PATH, &agent(json!({}))).await;
+        assert_eq!(taken.1["steers"][0]["send_id"], json!("a1"));
+        assert_eq!(
+            post_local(
+                port,
+                STEERS_REPORT_PATH,
+                &agent(json!({ "send_id": "a1", "outcome": { "release": true } })),
+            )
+            .await,
+            (200, json!({ "ok": true }))
+        );
+        let again = post_local(port, STEERS_TAKE_PATH, &agent(json!({}))).await;
+        assert_eq!(again.1["steers"][0]["text"], json!("for the agent"));
+        assert_eq!(
+            post_local(
+                port,
+                STEERS_REPORT_PATH,
+                &agent(json!({ "send_id": "a1", "outcome": { "as": "unknown" } })),
+            )
+            .await,
+            (200, json!({ "ok": true }))
+        );
+
+        // A report for a send the ledger does not hold is refused, not accepted silently.
+        let missing = post_local(
+            port,
+            STEERS_REPORT_PATH,
+            &main(json!({ "send_id": "nope", "outcome": { "as": "turn" } })),
+        )
+        .await;
+        assert_eq!(missing.0, 409);
+        // Bodies the gateway cannot read are 400s.
+        for (path, body) in [
+            (STEERS_TAKE_PATH, "not json".to_string()),
+            (STEERS_UNREPORTED_PATH, "{}".to_string()),
+            (
+                STEERS_REPORT_PATH,
+                main(json!({ "send_id": "s1", "outcome": { "as": "sideways" } })),
+            ),
+            (
+                STEERS_REPORT_PATH,
+                main(json!({ "send_id": "s1", "outcome": { "release": false } })),
+            ),
+        ] {
+            assert_eq!(post_local(port, path, &body).await.0, 400, "{path} {body}");
+        }
+
+        assert_eq!(
+            ledger.status(session, None, "s1").unwrap(),
+            Some(SendStatus::Delivered {
+                delivered_as: DeliveredAs::Step,
+                row_ref: Some("row-1".to_string())
+            })
+        );
+        assert_eq!(
+            ledger.status(session, None, "q1").unwrap(),
+            Some(SendStatus::Delivered {
+                delivered_as: DeliveredAs::Turn,
+                row_ref: None
+            })
+        );
+        assert_eq!(
+            ledger.status(session, Some("agent-1"), "a1").unwrap(),
+            Some(SendStatus::Unknown)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            upstream_requests.lock().unwrap().len(),
+            0,
+            "the steer endpoints must never reach the provider"
+        );
+
+        proxy_task.abort();
+        let _ = proxy_task.await;
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    /// A gateway with no ledger installed says so with a 503 the plugin retries later,
+    /// and still forwards nothing.
+    #[tokio::test]
+    async fn the_steer_endpoints_answer_unavailable_without_a_ledger() {
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let mut state = test_proxy_state(upstream_port);
+        install_passthrough_transform(&mut state);
+        let (proxy_task, port) = spawn_proxy(state).await;
+        for path in [STEERS_TAKE_PATH, STEERS_UNREPORTED_PATH] {
+            let (status, body) =
+                post_local(port, path, r#"{"session_id":"s","agent_id":null}"#).await;
+            assert_eq!(status, 503, "{path}");
+            assert_eq!(
+                body["error"],
+                serde_json::json!("steering is not installed on this gateway")
+            );
+        }
+        let (status, _) = post_local(
+            port,
+            STEERS_REPORT_PATH,
+            r#"{"session_id":"s","agent_id":null,"send_id":"x","outcome":{"as":"turn"}}"#,
+        )
+        .await;
+        assert_eq!(status, 503);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(upstream_requests.lock().unwrap().len(), 0);
         proxy_task.abort();
         let _ = proxy_task.await;
         upstream_task.abort();
@@ -3435,43 +4065,93 @@ mod tests {
         std::env::remove_var(NAME);
     }
 
+    type UpstreamRequests = Arc<Mutex<Vec<Request<Bytes>>>>;
+
+    /// Records complete HTTP requests and delegates responses to the test's async handler.
+    /// The handler can return any status, headers and body, or delay indefinitely before
+    /// headers. One-shot servers finish after their connection; repeating servers accept
+    /// concurrent connections until aborted, including retries on a new connection.
+    async fn mock_upstream<F, Fut>(
+        repeat: bool,
+        respond: F,
+    ) -> (u16, tokio::task::JoinHandle<()>, UpstreamRequests)
+    where
+        F: Fn(Request<Full<Bytes>>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, Infallible>>
+            + Send
+            + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let respond = Arc::new(respond);
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let respond = Arc::clone(&respond);
+                let recorded = Arc::clone(&recorded);
+                let connection = async move {
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let respond = Arc::clone(&respond);
+                        let recorded = Arc::clone(&recorded);
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let bytes = body.collect().await.unwrap().to_bytes();
+                            let mut request = Request::new(bytes.clone());
+                            *request.method_mut() = parts.method.clone();
+                            *request.uri_mut() = parts.uri.clone();
+                            *request.headers_mut() = parts.headers.clone();
+                            *request.version_mut() = parts.version;
+                            recorded.lock().unwrap().push(request);
+                            respond(Request::from_parts(parts, Full::new(bytes))).await
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                };
+                if !repeat {
+                    connection.await;
+                    return;
+                }
+                connections.spawn(connection);
+                while connections.try_join_next().is_some() {}
+            }
+        });
+        (port, task, requests)
+    }
+
     /// An upstream that records whether it was called at all.
     async fn recording_upstream() -> (
         Arc<Mutex<Option<Vec<u8>>>>,
         tokio::task::JoinHandle<()>,
         u16,
     ) {
-        use hyper::body::Incoming;
         let record: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let for_server = Arc::clone(&record);
-        let task = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let record = Arc::clone(&for_server);
-                async move {
-                    let body = req.into_body().collect().await.unwrap().to_bytes();
-                    *record.lock().unwrap() = Some(body.to_vec());
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(200)
-                            .body(Full::new(Bytes::from_static(b"data: {}\n\n")))
-                            .unwrap(),
-                    )
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+        let (port, task, _requests) = mock_upstream(false, move |req: Request<Full<Bytes>>| {
+            let record = Arc::clone(&for_server);
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                *record.lock().unwrap() = Some(body.to_vec());
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"data: {}\n\n")))
+                        .unwrap(),
+                )
+            }
+        })
+        .await;
         (record, task, port)
     }
 
-    fn compaction_test_state(upstream_port: u16) -> ProxyState {
+    /// Builds a plain-forwarding state with isolated test sinks and fresh counters.
+    fn test_proxy_state(upstream_port: u16) -> ProxyState {
         let upstream = Upstream::http_loopback(upstream_port);
         ProxyState {
             transform_required: false,
@@ -3479,8 +4159,9 @@ mod tests {
             upstream: upstream.clone(),
             client: build_upstream_client(&upstream),
             capture: CaptureSink::disabled(),
+            credentials: Arc::new(std::sync::RwLock::new(None)),
             failure: Arc::new(Mutex::new(FailureSink::open(
-                temp_capture_dir("compaction-answer").join("f.json"),
+                temp_capture_dir("proxy-state").join("f.json"),
             ))),
             pipeline: empty_pipeline_slot(),
             usage_store: Some(UsageStore::new()),
@@ -3499,6 +4180,10 @@ mod tests {
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
         }
+    }
+
+    fn compaction_test_state(upstream_port: u16) -> ProxyState {
+        test_proxy_state(upstream_port)
     }
 
     async fn spawn_proxy(state: ProxyState) -> (tokio::task::JoinHandle<()>, u16) {
@@ -3555,60 +4240,27 @@ mod tests {
     async fn a_read_of_the_conversation_transcript_is_counted_on_the_request_path() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service =
-                hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
-                    let _ = req.into_body().collect().await;
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(200)
-                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                            .unwrap(),
-                    )
-                });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| async move {
+                let _ = req.into_body().collect().await;
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                        .unwrap(),
+                )
+            })
+            .await;
 
         let before = Arc::new(AtomicU64::new(0));
         let after = Arc::new(AtomicU64::new(0));
         let failure_dir = temp_capture_dir("transcript-read-count");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::clone(&before),
-            transcript_reads_after_compaction: Arc::clone(&after),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.transcript_reads_before_compaction = Arc::clone(&before);
+        state.transcript_reads_after_compaction = Arc::clone(&after);
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         // A compacted conversation whose newest exchange reads the transcript the harness
         // named, plus an ordinary file read that must not be counted.
@@ -3689,33 +4341,11 @@ mod tests {
                 }
             }
         }
-        let requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let requests_for_server = Arc::clone(&requests);
-        let upstream_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let requests = Arc::clone(&requests_for_server);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let requests = Arc::clone(&requests);
-                        async move {
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            requests.lock().unwrap().push(body.to_vec());
-                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"{}"))))
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service)
-                        .await;
-                });
-            }
-        });
-        let mut state = compaction_test_state(upstream_port);
+        let (port, upstream_task, requests) = mock_upstream(true, |_| async {
+            Ok(Response::new(Full::new(Bytes::from_static(b"{}"))))
+        })
+        .await;
+        let mut state = test_proxy_state(port);
         state.transform_required = true;
         let pipeline = Arc::new(TransformPipeline::new(Box::new(Rewrite)));
         let stats = pipeline.stats();
@@ -3777,7 +4407,7 @@ mod tests {
                 );
                 let requests = requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
-                let sent: serde_json::Value = serde_json::from_slice(&requests[0]).unwrap();
+                let sent: serde_json::Value = serde_json::from_slice(requests[0].body()).unwrap();
                 assert_eq!(sent["messages"][0]["content"], "first-transformed");
                 assert_eq!(sent["system"].as_array().unwrap().len(), 2);
                 assert_eq!(stats.turns_observed(), 2);
@@ -3792,51 +4422,33 @@ mod tests {
     /// the turn rather than forwarding the harness's own array.
     ///
     /// The assertion that carries this is on the UPSTREAM, not the status code. A 503 with
-    /// the request forwarded anyway is the exact defect worth catching, and it is what
-    /// every earlier version of this path did: the refusal machinery lives inside the
-    /// pipeline, so with no pipeline the request fell straight past it to the provider.
+    /// the request forwarded anyway is the exact defect worth catching. The pipeline's
+    /// refusal checks cannot protect a request when no pipeline is installed.
     ///
-    /// An unmanaged summary request in the same state is the discriminating control. It
-    /// must still go through, because context management never handled it. A managed
-    /// summary is refused like a turn: forwarding it would let the harness replace source
-    /// history without the paired compaction hook.
+    /// A summary without usable scope is refused too: lack of scope cannot authorize
+    /// replacing the managed harness transcript with a provider summary.
     #[tokio::test]
     async fn a_configured_gateway_with_nothing_installed_refuses_turns_and_managed_summaries() {
-        use hyper::body::Incoming;
         use std::sync::Mutex as StdMutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let seen: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::new(StdMutex::new(Vec::new()));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let seen_for_server = Arc::clone(&seen);
-        let upstream_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(true, move |req: Request<Full<Bytes>>| {
                 let seen = Arc::clone(&seen_for_server);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let seen = Arc::clone(&seen);
-                        async move {
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            seen.lock().unwrap().push(body.to_vec());
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(200)
-                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service)
-                        .await;
-                });
-            }
-        });
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    seen.lock().unwrap().push(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
 
         // Configured to manage context, and nothing installed to do it: the state a
         // failed attach leaves behind.
@@ -3844,11 +4456,7 @@ mod tests {
         state.transform_required = true;
         *state.pipeline.write().unwrap() = None;
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         async fn send(port: u16, body: &[u8]) -> String {
             let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -3897,20 +4505,19 @@ mod tests {
             "a refused managed summary must send nothing upstream"
         );
 
-        // The control: an unmanaged summary (no project scope) in the identical state
-        // still goes through byte-for-byte.
+        // Missing project scope does not permit a summary on a configured gateway.
         let unmanaged = br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise please\n\nREMINDER: Do NOT call any tools."}]}]}"#;
         let unmanaged_response = send(proxy_port, unmanaged).await;
 
         assert!(
-            unmanaged_response.starts_with("HTTP/1.1 200"),
-            "an unmanaged summary request bypasses the transform and must not be refused: {}",
+            unmanaged_response.starts_with("HTTP/1.1 503"),
+            "an unscoped summary on a configured gateway must be refused: {}",
             unmanaged_response.lines().next().unwrap_or("")
         );
         assert_eq!(
             seen.lock().unwrap().len(),
-            1,
-            "exactly the unmanaged summary request should have reached the provider"
+            0,
+            "no summary on a configured gateway may reach the provider"
         );
 
         proxy_task.abort();
@@ -4029,7 +4636,6 @@ mod tests {
     #[tokio::test]
     async fn managed_scope_miss_sends_zero_upstream_bytes_while_side_requests_bypass() {
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4043,35 +4649,22 @@ mod tests {
         }
 
         let seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let seen_for_server = Arc::clone(&seen);
-        let upstream_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(true, move |req: Request<Full<Bytes>>| {
                 let seen = Arc::clone(&seen_for_server);
-                tokio::spawn(async move {
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let seen = Arc::clone(&seen);
-                        async move {
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            seen.lock().unwrap().push(body.to_vec());
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(200)
-                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    seen.lock().unwrap().push(body.to_vec());
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let state = compaction_test_state(upstream_port);
@@ -4122,12 +4715,14 @@ mod tests {
         assert!(single_response.starts_with(b"HTTP/1.1 200"));
 
         let summary = br#"{"model":"m","system":"summary request","messages":[{"role":"user","content":"earlier"},{"role":"user","content":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nsummarise\n\nREMINDER: Do NOT call any tools."}]}"#;
+        // The compaction hook must install an exact replacement; a provider summary
+        // cannot substitute for it, even when this request lacks project scope.
         let summary_response = send(proxy_port, summary).await;
-        assert!(summary_response.starts_with(b"HTTP/1.1 200"));
+        assert!(summary_response.starts_with(b"HTTP/1.1 503"));
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![single.to_vec(), summary.to_vec()],
-            "single-message side requests and summaries must remain byte-honest bypasses"
+            vec![single.to_vec()],
+            "single-message side requests remain byte-honest bypasses; the summary sends nothing"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -4137,35 +4732,31 @@ mod tests {
         let _ = upstream_task.await;
     }
 
-    /// A request asking for a summary of the conversation must not be treated as a turn.
+    /// A request asking for a summary of the conversation is neither treated as a turn nor
+    /// forwarded.
     ///
     /// It arrives on the same endpoint carrying the same conversation, so only its content
     /// distinguishes it. Letting it reach the transform would change the last message's
-    /// identity and reissue its stable id, and would build the summary from our projection
-    /// of the conversation rather than the harness's own history. Neither leaves a trace,
-    /// so this asserts the absence directly: the transform is never invoked, and the
-    /// request reaches the provider exactly as it arrived.
+    /// identity and reissue its stable id. With the compaction hook it should never be
+    /// sent at all, so the gateway refuses it: the transform is never invoked, nothing
+    /// reaches the provider, and no note is left claiming a compaction explains the next
+    /// replacement, since a refused summary replaces nothing.
     #[tokio::test]
-    async fn a_request_to_summarise_the_conversation_bypasses_the_transform() {
+    async fn a_request_to_summarise_the_conversation_is_refused_without_touching_the_transform() {
         use crate::{
             pipeline::TransformPipeline,
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         type RecordedExchange = Arc<StdMutex<Option<Vec<u8>>>>;
 
         let upstream_record: RecordedExchange = Arc::new(StdMutex::new(None));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let record_for_server = Arc::clone(&upstream_record);
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(false, move |req: Request<Full<Bytes>>| {
                 let record = Arc::clone(&record_for_server);
                 async move {
                     let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -4177,11 +4768,8 @@ mod tests {
                             .unwrap(),
                     )
                 }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         struct CountingTransform(Arc<AtomicUsize>);
         #[async_trait]
@@ -4211,37 +4799,12 @@ mod tests {
         let compaction_seen = Arc::new(AtomicU64::new(0));
         let state_observations = crate::compaction_observation::CompactionObservations::new();
         let failure_dir = temp_capture_dir("compaction-bypass");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::clone(&compaction_seen),
-            compaction_observations: state_observations.clone(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
-
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.compaction_seen = Arc::clone(&compaction_seen);
+        state.compaction_observations = state_observations.clone();
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         // The instruction appended to a message that already held a tool result, which is
         // where it arrives: as a later part, never the first.
@@ -4273,25 +4836,26 @@ mod tests {
         assert_eq!(
             compaction_seen.load(Ordering::Relaxed),
             1,
-            "the request was skipped but not counted, leaving the skip unobservable"
+            "the request was refused but not counted, leaving the refusal unobservable"
         );
         assert!(
-            state_observations.would_claim("sess-compact", None, u64::MAX),
-            "the summary request left no note, so the turn that follows it cannot tell a \
-             compaction from a rewind and will decline to carry the history forward"
+            !state_observations.would_claim("sess-compact", None, u64::MAX),
+            "a refused summary request left a note claiming it explains the next replacement"
         );
-        let forwarded = upstream_record
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the provider must still receive the request");
-        assert_eq!(
-            forwarded, raw_body,
-            "a bypassed request must reach the provider exactly as it arrived"
+        let response = String::from_utf8_lossy(&response).into_owned();
+        assert!(
+            response.starts_with("HTTP/1.1 503"),
+            "the summary request must be refused: {}",
+            response.lines().next().unwrap_or("")
+        );
+        assert!(
+            upstream_record.lock().unwrap().is_none(),
+            "a refused summary request reached the provider"
         );
 
         proxy_task.abort();
         let _ = proxy_task.await;
+        upstream_task.abort();
         let _ = upstream_task.await;
         let _ = fs::remove_dir_all(failure_dir);
     }
@@ -4331,6 +4895,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_native_tls_roots_refuses_every_turn_without_upstream_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_bytes = Arc::new(AtomicU64::new(0));
+        let recorded = Arc::clone(&upstream_bytes);
+        // Count transport bytes, including a TLS ClientHello: an HTTP request recorder
+        // alone would miss an attempted dispatch whose TLS handshake failed.
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                recorded.fetch_add(count as u64, Ordering::SeqCst);
+            }
+        });
+
+        for transform_required in [false, true] {
+            let mut state = test_proxy_state(upstream_port);
+            state.transform_required = transform_required;
+            state.upstream.scheme = "https".into();
+            state.client = build_upstream_client_with_root_loader(
+                &state.upstream,
+                rustls::RootCertStore::empty,
+            );
+            let (proxy_task, proxy_port) = spawn_proxy(state).await;
+            let client = build_upstream_client(&Upstream::http_loopback(proxy_port));
+            // A second response proves the missing trust store did not kill the listener.
+            for body in [
+                r#"{"model":"m","messages":[{"role":"user","content":"next"}]}"#,
+                r#"{"model":"m","system":"Working directory: /w/p","messages":[{"role":"user","content":"next"}]}"#,
+            ] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(format!("http://127.0.0.1:{proxy_port}/v1/messages"))
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+                    .unwrap();
+                let response =
+                    tokio::time::timeout(Duration::from_secs(5), client.request(request))
+                        .await
+                        .expect("missing-roots refusal did not complete")
+                        .expect("listener must stay up without native TLS roots");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "missing-roots refusal HTTP status"
+                );
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({
+                        "type": "error",
+                        "error": { "type": "overloaded_error", "message": "This turn was not sent. Retry later. (upstream TLS unavailable: no usable native CA roots)" }
+                    })
+                );
+                assert_eq!(
+                    upstream_bytes.load(Ordering::SeqCst),
+                    0,
+                    "refusal emitted upstream transport bytes"
+                );
+            }
+            assert!(!proxy_task.is_finished(), "listener exited after refusal");
+            proxy_task.abort();
+            let _ = proxy_task.await;
+        }
+        upstream_task.abort();
+        let _ = upstream_task.await;
+    }
+
+    #[test]
+    fn http_loopback_does_not_require_native_tls_roots() {
+        let client = build_upstream_client_with_root_loader(&Upstream::http_loopback(1), || {
+            panic!("HTTP loopback must not inspect the platform trust store")
+        });
+        assert_eq!(client.unavailable_reason(), None);
+    }
+
+    #[tokio::test]
     async fn unknown_peer_error_returns_503_without_upstream() {
         assert_transform_refusal(
             crate::TransformOutcome::RawOnlyFence("transform error: some_new_code — unknown".into()),
@@ -4341,6 +4985,19 @@ mod tests {
                     "type": "overloaded_error",
                     "message": "Context management is unavailable, so this turn was not sent. Retry later. (raw_only_fence)",
                 },
+            }),
+            false,
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_transform_returns_503_without_upstream() {
+        assert_transform_refusal(
+            crate::TransformOutcome::Unavailable("peer is down".into()),
+            503,
+            serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "message": "Context management is unavailable, so this turn was not sent. Retry later. (unavailable)" },
             }),
             false,
         ).await;
@@ -4364,47 +5021,17 @@ mod tests {
             }
         }
 
-        // An upstream that only counts connections: any request reaching it is the bug.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&connections);
-        let upstream_task = tokio::spawn(async move {
-            while listener.accept().await.is_ok() {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-        let capture_dir = temp_capture_dir("peer-refusal");
-        let failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        let (upstream_port, upstream_task, requests) = mock_upstream(true, |_| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"unexpected"))))
+        })
+        .await;
+        let state = test_proxy_state(upstream_port);
+        let failure = Arc::clone(&state.failure);
         let before = failure.lock().unwrap().state().clone();
+        let unavailable = matches!(outcome, crate::TransformOutcome::Unavailable(_));
         let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(Refuse(outcome))));
         let stats = pipeline.stats();
-        let slot = empty_pipeline_slot();
-        *slot.write().unwrap() = Some(pipeline);
-        let state = ProxyState {
-            transform_required: true,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::disabled(),
-            failure: Arc::clone(&failure),
-            pipeline: slot,
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        *state.pipeline.write().unwrap() = Some(pipeline);
         let (proxy_task, proxy_port) = spawn_proxy(state).await;
         let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]}"#;
         let client = build_upstream_client(&Upstream::http_loopback(proxy_port));
@@ -4415,14 +5042,22 @@ mod tests {
             .header("content-type", "application/json")
             .body(Full::new(Bytes::copy_from_slice(body)))
             .unwrap();
-        let response = client.request(request).await.unwrap();
-        assert_eq!(response.status().as_u16(), status);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let response = tokio::time::timeout(Duration::from_secs(5), client.request(request))
+            .await
+            .expect("refusal request did not complete")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "refusal HTTP status");
+        let body = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+            .await
+            .expect("refusal body did not complete")
+            .unwrap()
+            .to_bytes();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            expected_body
+            expected_body,
+            "refusal body must preserve the peer message or name the outage"
         );
-        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        assert_eq!(requests.lock().unwrap().len(), 0);
         assert_eq!(stats.turns_observed(), 1);
         assert_eq!(
             stats.peer_refused.load(Ordering::Relaxed),
@@ -4430,9 +5065,12 @@ mod tests {
         );
         assert_eq!(
             stats.raw_only_fence.load(Ordering::Relaxed),
-            u64::from(!peer_refused)
+            u64::from(!peer_refused && !unavailable)
         );
-        assert_eq!(stats.unavailable.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stats.unavailable.load(Ordering::Relaxed),
+            u64::from(unavailable)
+        );
         let after = failure.lock().unwrap().state().clone();
         if peer_refused {
             assert_eq!(after.failure_count, before.failure_count);
@@ -4454,7 +5092,6 @@ mod tests {
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
         };
         use async_trait::async_trait;
-        use hyper::body::Incoming;
         use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4467,45 +5104,33 @@ mod tests {
         );
         let row_versions = crate::RowVersionTracker::default();
         let gate_was_held = Arc::new(StdMutex::new(Vec::new()));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
         let calls_server = calls.clone();
-        let rows_server = row_versions.clone();
-        let gate_checks_server = Arc::clone(&gate_was_held);
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let calls = calls_server.clone();
-                let rows = rows_server.clone();
-                let gate_checks = Arc::clone(&gate_checks_server);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let calls = calls.clone();
-                        let rows = rows.clone();
-                        let gate_checks = Arc::clone(&gate_checks);
-                        async move {
-                            let n = calls.0.fetch_add(1, Ordering::Relaxed);
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            calls.1.lock().unwrap().push(body.to_vec());
-                            gate_checks
-                                .lock()
-                                .unwrap()
-                                .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
-                            let (status, content_type, response_body) = if n == 0 {
-                                (
-                                    rejected_status,
-                                    "text/plain",
-                                    Bytes::from_static(b"rejected"),
-                                )
-                            } else {
-                                (
-                                    200,
-                                    "text/event-stream",
-                                    Bytes::from_static(
-                                        br#"data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":22000,"cache_creation_input_tokens":9}}}
+        let rows = row_versions.clone();
+        let gate_checks = Arc::clone(&gate_was_held);
+        let (upstream_port, _upstream_task, _requests) = mock_upstream(true, move |req: Request<Full<Bytes>>| {
+            let calls = calls_server.clone();
+            let rows = rows.clone();
+            let gate_checks = Arc::clone(&gate_checks);
+            async move {
+                let n = calls.0.fetch_add(1, Ordering::Relaxed);
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                calls.1.lock().unwrap().push(body.to_vec());
+                gate_checks
+                    .lock()
+                    .unwrap()
+                    .push(rows.send_gate("sess-retry").try_lock_owned().is_err());
+                let (status, content_type, response_body) = if n == 0 {
+                    (
+                        rejected_status,
+                        "text/plain",
+                        Bytes::from_static(b"rejected"),
+                    )
+                } else {
+                    (
+                        200,
+                        "text/event-stream",
+                        Bytes::from_static(
+                            br#"data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":22000,"cache_creation_input_tokens":9}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_retry_reduce","name":"mcp__subc__magic-context_ctx_reduce"}}
 
@@ -4516,24 +5141,18 @@ data: {"type":"content_block_stop","index":0}
 data: {"type":"message_stop"}
 
 "#,
-                                    ),
-                                )
-                            };
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(status)
-                                    .header("content-type", content_type)
-                                    .body(Full::new(response_body))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service)
-                        .await;
-                });
+                        ),
+                    )
+                };
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", content_type)
+                        .body(Full::new(response_body))
+                        .unwrap(),
+                )
             }
-        });
+        }).await;
 
         struct FixedGuidance;
         #[async_trait]
@@ -4601,36 +5220,16 @@ data: {"type":"message_stop"}
         let reduce_stats = Arc::new(ReduceStats::default());
         let guidance = empty_guidance_slot();
         *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(upstream_port),
-            client: build_upstream_client(&Upstream::http_loopback(upstream_port)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: slot,
-            usage_store: Some(usage_store.clone()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance,
-            reduce_sink: reduce_sink_slot,
-            reduce_stats: Arc::clone(&reduce_stats),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.pipeline = slot;
+        state.usage_store = Some(usage_store.clone());
+        state.guidance = guidance;
+        state.reduce_sink = reduce_sink_slot;
+        state.reduce_stats = Arc::clone(&reduce_stats);
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (_proxy_task, proxy_port) = spawn_proxy(state).await;
 
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let request = format!(
@@ -4863,6 +5462,7 @@ data: {"type":"message_stop"}
             "the next transform request reported the wrong Channel-2 delivery id"
         );
         {
+            // Scoped so the lock is released before the tasks are awaited below.
             let upstream_bodies = upstream_bodies.lock().unwrap();
             assert_eq!(upstream_bodies.len(), 2);
             assert!(upstream_bodies
@@ -4918,6 +5518,7 @@ data: {"type":"message_stop"}
             }
         }
 
+        // A custom accept loop injects the transient error that a real listener cannot supply.
         let inner = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = inner.local_addr().unwrap().port();
         let flaky = Arc::new(FlakyListener {
@@ -4925,30 +5526,10 @@ data: {"type":"message_stop"}
             inner,
         });
         let capture_dir = temp_capture_dir("accept-retry");
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: Upstream::http_loopback(1),
-            client: build_upstream_client(&Upstream::http_loopback(1)),
-            capture: CaptureSink::to_dir(&capture_dir),
-            failure: Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json")))),
-            pipeline: empty_pipeline_slot(),
-            usage_store: None,
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: empty_guidance_slot(),
-            reduce_sink: empty_reduce_sink_slot(),
-            reduce_stats: Arc::new(ReduceStats::default()),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(1);
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
+        state.usage_store = None;
         let flaky_run = Arc::clone(&flaky);
         let state_run = state.clone();
         let serve = tokio::spawn(async move {
@@ -5044,15 +5625,10 @@ data: {"type":"message_stop"}
     /// that nothing was queued.
     #[tokio::test]
     async fn a_declaration_this_build_refuses_cannot_arm_the_destructive_path() {
-        use hyper::body::Incoming;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let upstream_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+        let (upstream_port, upstream_task, _requests) =
+            mock_upstream(true, move |req: Request<Full<Bytes>>| async move {
                 let _ = req.into_body().collect().await;
                 Ok::<_, Infallible>(
                     Response::builder()
@@ -5061,11 +5637,8 @@ data: {"type":"message_stop"}
                         .body(Full::new(Bytes::from(reduce_sse())))
                         .unwrap(),
                 )
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
+            })
+            .await;
 
         let sink = Arc::new(RecordingReduceSink::default());
         let sink_slot = empty_reduce_sink_slot();
@@ -5122,37 +5695,14 @@ data: {"type":"message_stop"}
         *guidance_slot.write().unwrap() = Some(Arc::new(UsableGuidance));
 
         let failure_dir = temp_capture_dir("unauthorized-cannot-arm");
-        let upstream = Upstream::http_loopback(upstream_port);
-        let state = ProxyState {
-            transform_required: false,
-            channel2_ledger: Default::default(),
-            upstream: upstream.clone(),
-            client: build_upstream_client(&upstream),
-            capture: CaptureSink::disabled(),
-            failure: Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json")))),
-            pipeline: pipeline_slot,
-            usage_store: Some(UsageStore::new()),
-            instance_map: None,
-            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-            subagent_parse_miss: Arc::new(AtomicU64::new(0)),
-            compaction_seen: Arc::new(AtomicU64::new(0)),
-            compaction_observations: Default::default(),
-            transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
-            transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
-            decision_log: DecisionLog::disabled(),
-            context_1m_seen: Arc::new(AtomicU64::new(0)),
-            connection_semaphore: default_connection_semaphore(),
-            guidance: guidance_slot,
-            reduce_sink: sink_slot,
-            reduce_stats: Arc::clone(&stats),
-            ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
-        };
+        let mut state = test_proxy_state(upstream_port);
+        state.failure = Arc::new(Mutex::new(FailureSink::open(failure_dir.join("f.json"))));
+        state.pipeline = pipeline_slot;
+        state.guidance = guidance_slot;
+        state.reduce_sink = sink_slot;
+        state.reduce_stats = Arc::clone(&stats);
 
-        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_task = tokio::spawn(async move {
-            let _ = run_listener(proxy_listener, state).await;
-        });
+        let (proxy_task, proxy_port) = spawn_proxy(state).await;
 
         // The agreed schema with one field loosened: it now permits arguments beyond the
         // single one this build knows how to act on.
@@ -5203,13 +5753,34 @@ data: {"type":"message_stop"}
             "no pass may report itself watched when the declaration was refused"
         );
 
-        // A refused declaration also raises the health signal. Recovery on a later
-        // canonical declaration is covered by the reduce_intercept unit tests: this
-        // test's upstream accepts a single connection.
         assert!(stats.snapshot().tool_refused_now);
+
+        // A tool-less turn gives no evidence of recovery; the canonical declaration does.
+        let mut canonical: serde_json::Value = serde_json::from_slice(drifted).unwrap();
+        canonical["tools"][0]["input_schema"]["additionalProperties"] = false.into();
+        let mut absent = canonical.clone();
+        absent.as_object_mut().unwrap().remove("tools");
+        for (body, expected_refused) in [(absent, true), (canonical, false)] {
+            let body = serde_json::to_vec(&body).unwrap();
+            let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            let request = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+                 X-Claude-Code-Session-Id: sess-drift\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.write_all(&body).await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(stats.snapshot().tool_refused_now, expected_refused);
+            assert_eq!(stats.snapshot().tool_unauthorized, 1);
+        }
 
         proxy_task.abort();
         let _ = proxy_task.await;
+        upstream_task.abort();
         let _ = upstream_task.await;
         let _ = fs::remove_dir_all(failure_dir);
     }
@@ -5338,6 +5909,46 @@ data: {"type":"message_stop"}
         );
         assert!(tee.collect().await.is_err());
         assert!(sink.0.lock().unwrap().is_empty());
+        assert_eq!(stats.snapshot().intercepted, 0);
+    }
+
+    /// Dropping the runtime joins the finite side-copy parser tasks, so absence of a
+    /// queued call is observed after processing, not before a background task gets CPU.
+    #[test]
+    fn non_200_response_never_queues_reduce_after_processing_finishes() {
+        let sink = Arc::new(RecordingReduceSink::default());
+        let stats = Arc::new(ReduceStats::default());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let upstream = StreamBody::new(iter(vec![Ok::<Frame<Bytes>, io::Error>(Frame::data(
+                Bytes::from(reduce_sse()),
+            ))]));
+            TeeBody::new(
+                upstream,
+                CaptureSink::disabled(),
+                None,
+                503,
+                Vec::new(),
+                ResponseRecords {
+                    usage: None,
+                    reduce: Some((
+                        sink.clone(),
+                        Arc::clone(&stats),
+                        "scope".into(),
+                        crate::tool_surface::CTX_REDUCE_TOOL_NAME.into(),
+                    )),
+                    lineage: None,
+                },
+            )
+            .collect()
+            .await
+            .unwrap();
+        });
+        drop(runtime);
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "non-200 response enqueued a destructive call"
+        );
         assert_eq!(stats.snapshot().intercepted, 0);
     }
 
@@ -5748,66 +6359,6 @@ data: {"type":"message_stop"}
             "a response header named by Connection must be stripped"
         );
         assert!(forwarded.contains(&"content-type"));
-    }
-
-    type UpstreamRequests = Arc<Mutex<Vec<Request<Bytes>>>>;
-
-    /// Records complete HTTP requests and delegates responses to the test's async handler.
-    /// The handler can return any status, headers and body, or delay indefinitely before
-    /// headers. One-shot servers finish after their connection; repeating servers accept
-    /// concurrent connections until aborted, including retries on a new connection.
-    async fn mock_upstream<F, Fut>(
-        repeat: bool,
-        respond: F,
-    ) -> (u16, tokio::task::JoinHandle<()>, UpstreamRequests)
-    where
-        F: Fn(Request<Full<Bytes>>) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, Infallible>>
-            + Send
-            + 'static,
-    {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        let respond = Arc::new(respond);
-        let task = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let respond = Arc::clone(&respond);
-                let recorded = Arc::clone(&recorded);
-                let connection = async move {
-                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let respond = Arc::clone(&respond);
-                        let recorded = Arc::clone(&recorded);
-                        async move {
-                            let (parts, body) = req.into_parts();
-                            let bytes = body.collect().await.unwrap().to_bytes();
-                            let mut request = Request::new(bytes.clone());
-                            *request.method_mut() = parts.method.clone();
-                            *request.uri_mut() = parts.uri.clone();
-                            *request.headers_mut() = parts.headers.clone();
-                            *request.version_mut() = parts.version;
-                            recorded.lock().unwrap().push(request);
-                            respond(Request::from_parts(parts, Full::new(bytes))).await
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                };
-                if !repeat {
-                    connection.await;
-                    return;
-                }
-                connections.spawn(connection);
-                while connections.try_join_next().is_some() {}
-            }
-        });
-        (port, task, requests)
     }
 
     mod thinking_binding_wire_tests {

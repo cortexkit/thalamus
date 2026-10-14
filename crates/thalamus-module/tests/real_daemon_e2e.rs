@@ -1,12 +1,12 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-//! End-to-end supervision + forwarding proof: a real ck-subc daemon supervises
+//! End-to-end supervision + forwarding proof: a real ckdev-subc daemon supervises
 //! the thalamus module, and real HTTP traffic flows THROUGH the proxy
 //! byte-verbatim to a mock upstream, captured to disk.
 //!
 //! What this proves:
-//!   - the standalone `ck-subc` binary reads a `subc.jsonc`, spawns + supervises
-//!     `ck-thalamus` as a child it owns, and the module HELLO-registers;
+//!   - the standalone `ck-subc` binary, staged as `ckdev-subc`, reads a `subc.jsonc`,
+//!     spawns + supervises `ckdev-thalamus`, and the module HELLO-registers;
 //!   - `proxy.status` routes end-to-end (real spawn + route), reporting the
 //!     module's live bound listener address;
 //!   - a real HTTP request sent to that listener is forwarded VERBATIM to the
@@ -22,6 +22,11 @@
 mod common;
 #[path = "support/evidence.rs"]
 mod evidence;
+#[path = "support/orphan_sweep.rs"]
+mod orphan_sweep;
+#[path = "support/pinned_daemon.rs"]
+mod pinned_daemon;
+use pinned_daemon::build_ck_subc;
 
 use std::{
     convert::Infallible,
@@ -36,6 +41,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use cortexkit_test_support::ckdev_binary;
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::{
     body::{Frame, Incoming},
@@ -62,9 +68,7 @@ use common::{
 /// via AIPROXY_TRANSFORM_TARGET).
 const MOCK_TRANSFORM_ID: &str = "mock-transform";
 
-const SUBCONSCIOUS_REL: &str = "../../../subconscious";
-
-/// A real `ck-subc` daemon process plus its isolated rig dir; killed on drop.
+/// A real `ckdev-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
     child: Child,
     process_group: u32,
@@ -99,41 +103,23 @@ impl Drop for RealDaemon {
     }
 }
 
-fn subconscious_root() -> PathBuf {
-    std::env::var_os("THALAMUS_SUBCONSCIOUS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(SUBCONSCIOUS_REL))
-        .canonicalize()
-        .expect("pinned subconscious checkout must exist for the real-daemon test")
+/// Reap daemons and gateways that killed earlier runs of this harness left behind, once
+/// per test process and before this process starts a daemon of its own.
+///
+/// `RealDaemon`'s `Drop` is the ordinary cleanup, and a harness killed outright never
+/// runs it, so the only point that reliably follows such a death is the next start.
+fn sweep_orphans_from_earlier_runs() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        let runs_root = evidence::runs_root();
+        orphan_sweep::sweep(&runs_root);
+        orphan_sweep::prune_finished_runs(&runs_root);
+    });
 }
 
-fn build_ck_subc() -> PathBuf {
-    let root = subconscious_root();
-    // Ask cargo where it put the binary rather than assuming `target/debug` under the
-    // crate root. That assumption is wrong whenever a target directory is configured
-    // elsewhere, which is common for shared build caches, and it fails as a missing
-    // binary long after the build itself succeeded.
-    let output = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args([
-            "build",
-            "--locked",
-            "--bin",
-            "ck-subc",
-            "--message-format=json-render-diagnostics",
-        ])
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("run cargo build for ck-subc");
-    assert!(output.status.success(), "building ck-subc failed");
-    let bin = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|msg| msg["reason"] == "compiler-artifact")
-        .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
-        .expect("cargo reported no executable for ck-subc");
-    assert!(bin.exists(), "ck-subc binary missing at {}", bin.display());
-    bin
+fn new_real_daemon_run(label: &str) -> PathBuf {
+    sweep_orphans_from_earlier_runs();
+    evidence::new_run(label)
 }
 
 /// A loopback mock upstream that records the request it received and streams back
@@ -225,15 +211,14 @@ async fn mock_respond(
     builder.body(StreamBody::new(stream).boxed()).unwrap()
 }
 
-/// Launch a real ck-subc daemon whose subc.jsonc supervises our freshly-built
-/// ck-thalamus, configured to bind an ephemeral proxy port, capture to a dump
+/// Launch a real ckdev-subc daemon whose subc.jsonc supervises our freshly-built
+/// ckdev-thalamus, configured to bind an ephemeral proxy port, capture to a dump
 /// dir, and forward to the mock upstream. `transform_target` sets
 /// AIPROXY_TRANSFORM_TARGET: `None` disables the transform (pure pass-through, for
 /// the supervision/storage tests); `Some(id)` routes the pipeline to that module.
 async fn start_real_daemon(upstream_port: u16, transform_target: Option<&str>) -> RealDaemon {
-    let thalamus_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
-    assert!(thalamus_module.exists());
-    let rig = evidence::new_run("http");
+    let rig = new_real_daemon_run("http");
+    let thalamus_module = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
     start_real_daemon_running(upstream_port, transform_target, thalamus_module, rig).await
 }
 
@@ -246,14 +231,15 @@ async fn start_real_daemon_running(
     thalamus_module: PathBuf,
     rig: PathBuf,
 ) -> RealDaemon {
-    let ck_subc = build_ck_subc();
+    sweep_orphans_from_earlier_runs();
+    let ck_subc = ckdev_binary(build_ck_subc());
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     let capture_dir = rig.join("captures");
     let data_home = rig.join("data");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::create_dir_all(&runtime_dir).unwrap();
-    std::fs::create_dir_all(&data_home).unwrap();
+    common::create_private_dir_all(&config_dir).unwrap();
+    common::create_private_dir_all(&runtime_dir).unwrap();
+    common::create_private_dir_all(&data_home).unwrap();
     // The operator-selected step bundle: the same one `step_bundle()` returns and the
     // mock Magic Context advertises, so the attach-time comparison finds them equal.
     let bundle_path = rig.join("cc-step-bundle.json");
@@ -301,22 +287,25 @@ async fn start_real_daemon_running(
     // to set up that log file) still surfaces in the test output directly.
     let daemon_log = rig.join("daemon.log");
     let log = std::fs::File::create(&daemon_log).unwrap();
-    let child = Command::new(&ck_subc)
+    let mut child = Command::new(&ck_subc);
+    child
         .process_group(0)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_DATA_HOME", &data_home)
         .env("SUBC_PORT", "0")
         .stdout(log)
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    common::set_test_child_umask(child.as_std_mut());
+    let child = child
         .kill_on_drop(true)
         .spawn()
-        .expect("spawn real ck-subc daemon");
+        .expect("spawn real ckdev-subc daemon");
 
     let process_group = child.id().expect("spawned daemon must have a process id");
     let connection_file = runtime_dir.join("subc-connection.json");
     // Allow far longer than a daemon needs to publish its connection file. The first
-    // execution of a freshly linked binary can stall for several seconds on systems
+    // execution of a freshly copied test binary can stall for several seconds on systems
     // that verify executables on first launch, and that delay lands inside this window
     // rather than at build time. The generous budget absorbs it; a daemon that is
     // genuinely failing to start still trips the assertion with a clear message.
@@ -392,6 +381,7 @@ async fn drive_through_proxy(proxy_addr: &str, body: &[u8]) -> Vec<u8> {
 #[cfg(unix)]
 fn descriptor_only_gateway(rig: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
+    let gateway = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
     let wrapper = rig.join("descriptor-only-gateway.sh");
     // Remove the transitional environment copy so HELLO must use the cached
     // reader of the inherited, single-read nonce pipe, not the old env lookup.
@@ -399,7 +389,7 @@ fn descriptor_only_gateway(rig: &Path) -> PathBuf {
         &wrapper,
         format!(
             "#!/bin/sh\nunset SUBC_LAUNCH_NONCE\nexec '{}' \"$@\"\n",
-            env!("CARGO_BIN_EXE_ck-thalamus").replace('\'', "'\\''")
+            gateway.to_str().unwrap().replace('\'', "'\\''")
         ),
     )
     .unwrap();
@@ -411,7 +401,7 @@ fn descriptor_only_gateway(rig: &Path) -> PathBuf {
 #[tokio::test]
 #[ignore = "builds ck-subc in the pinned checkout and binds loopback ports"]
 async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
-    let rig = evidence::new_run("descriptor-nonce");
+    let rig = new_real_daemon_run("descriptor-nonce");
     let wrapper = descriptor_only_gateway(&rig);
     let (upstream_port, _) = spawn_mock_upstream().await;
     let daemon = start_real_daemon_running(upstream_port, None, wrapper, rig).await;
@@ -429,7 +419,7 @@ async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
         "gateway must declare descriptor provenance: {provenance}"
     );
     let project_root = unique_temp_dir("descriptor-nonce-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let channel = route_open(&mut consumer, &project_root, "descriptor-nonce", 2).await;
     let _status = proxy_status(&mut consumer, channel, 3).await;
 }
@@ -447,7 +437,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
 
     // 2. route.open + proxy.status routes end-to-end, revealing the bound listener.
     let project_root = unique_temp_dir("thalamus-e2e-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-e2e", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     // This key-authenticated client presents no consumer identity to the daemon.
@@ -613,7 +603,7 @@ async fn real_daemon_unknown_method_returns_error_frame() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-e2e-err");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-err", 1).await;
 
     let frame = common::raw_route_frame(
@@ -1058,7 +1048,7 @@ async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("thalamus-epoch-recheck");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route = route_open(&mut consumer, &project_root, "sess-epoch-recheck", 1).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut corr = 2;
@@ -1263,7 +1253,7 @@ async fn guidance_recheck_recovers_from_store_opening_and_transforms_later_turn(
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("thalamus-guidance-recheck");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route = route_open(&mut consumer, &project_root, "sess-guidance-recheck", 1).await;
     wait_installed(&mut consumer, route).await;
     let startup = proxy_status(&mut consumer, route, 100).await;
@@ -1341,7 +1331,7 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
 
     // Discover the proxy's bound listener + confirm the pipeline installed.
     let project_root = unique_temp_dir("thalamus-p2-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-p2", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
@@ -1506,7 +1496,7 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
     let project_root = unique_temp_dir("thalamus-reduce-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route_channel = route_open(&mut consumer, &project_root, "sess-reduce", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
@@ -1579,7 +1569,7 @@ async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-wrapup-e2e");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let route = route_open(&mut consumer, &project_root, "management", 1).await;
     let enqueued = common::raw_route_request(
         &mut consumer,
@@ -1691,7 +1681,7 @@ async fn usage_signal_across_turns(gzip: bool) {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-usage-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-usage", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
@@ -1830,7 +1820,7 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
 
     let project_root = unique_temp_dir("thalamus-resolve-project");
-    std::fs::create_dir_all(&project_root).unwrap();
+    common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
     let route_channel = route_open(&mut consumer, &project_root, "sess-resolve", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
@@ -1977,7 +1967,7 @@ async fn ordinary_managed_turn_is_transformed_and_forwarded_with_only_the_transf
 #[tokio::test]
 #[ignore = "builds the pinned daemon and binds loopback ports"]
 async fn real_daemon_descriptor_nonce_transforms_and_forwards_outbound_turn() {
-    let rig = evidence::new_run("descriptor-outbound");
+    let rig = new_real_daemon_run("descriptor-outbound");
     let wrapper = descriptor_only_gateway(&rig);
     let (upstream_port, upstream_record) = spawn_mock_upstream().await;
     let daemon =
@@ -2059,11 +2049,11 @@ struct WitnessedGateway {
 
 async fn start_witnessed_gateway() -> WitnessedGateway {
     let (upstream_port, _) = spawn_mock_upstream().await;
-    let rig = evidence::new_run("lifecycle");
+    let rig = new_real_daemon_run("lifecycle");
     let pid_file = rig.join("gateway.pid");
     let exit_file = rig.join("gateway.exit");
     let wrapper = rig.join("gateway-wrapper.sh");
-    let gateway = PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus"));
+    let gateway = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
     // Backgrounded then waited on, so `$!` names the gateway itself rather than a
     // subshell, and `$?` after `wait` is its exit status: its own code for an exit,
     // 128 plus the signal number for a death by signal.
@@ -2171,5 +2161,301 @@ async fn gateway_dies_by_signal_on_sigterm() {
         status,
         Some(128 + 15),
         "gateway pid {gateway_pid} did not die by SIGTERM (None means it is still running)"
+    );
+}
+
+/// Whether `pid` is still a running process. A zombie counts as ended: it has exited and
+/// holds nothing, and one this test process spawned stays in the table as a zombie
+/// because the test deliberately never waits on it.
+fn process_is_running(pid: u32) -> bool {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+fn print_orphan_sweep_timeout(
+    daemon_pid: u32,
+    gateway_pid: u32,
+    before_sweep: &str,
+    marker: &str,
+    reaped: &[orphan_sweep::Reaped],
+) {
+    let signalled: Vec<_> = reaped.iter().map(|r| (r.pid, &r.line)).collect();
+    eprintln!("orphan sweep timeout: reaped (pid, line) = {signalled:?}");
+    let daemon_before = orphan_sweep::parse_listing(before_sweep)
+        .into_iter()
+        .find(|p| p.pid == daemon_pid);
+    eprintln!(
+        "daemon {daemon_pid} in pre-sweep listing = {}, daemon_run_owner = {:?}, line = {:?}",
+        daemon_before.is_some(),
+        daemon_before
+            .as_ref()
+            .and_then(|p| orphan_sweep::daemon_run_owner(&p.command, marker)),
+        daemon_before.as_ref().map(|p| &p.command),
+    );
+    for pid in [daemon_pid, gateway_pid] {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        match std::fs::read_to_string(proc_dir.join("status")) {
+            Ok(status) => {
+                for line in status.lines().filter(|line| {
+                    [
+                        "State:", "PPid:", "Pgid:", "NSpgid:", "SigBlk:", "SigIgn:", "SigCgt:",
+                    ]
+                    .iter()
+                    .any(|field| line.starts_with(field))
+                }) {
+                    eprintln!("/proc/{pid}/status {line}");
+                }
+            }
+            Err(error) => eprintln!("/proc/{pid}/status unavailable: {error}"),
+        }
+        match std::fs::read(proc_dir.join("cmdline")) {
+            Ok(cmdline) => eprintln!(
+                "/proc/{pid}/cmdline = {:?}",
+                String::from_utf8_lossy(&cmdline).replace('\0', " ")
+            ),
+            Err(error) => eprintln!("/proc/{pid}/cmdline unavailable: {error}"),
+        }
+        // Linux status has NSpgid rather than Pgid; ps also supplies the group on macOS.
+        let identity = std::process::Command::new("/bin/ps")
+            .args([
+                "-o",
+                "pid=,ppid=,pgid=,stat=,command=",
+                "-p",
+                &pid.to_string(),
+            ])
+            .output();
+        eprintln!("pid {pid} identity (pid, ppid, pgid, stat, command) = {identity:?}");
+        // /bin/kill -0 calls kill(pid, 0) without delivering a signal to the process.
+        let probe = std::process::Command::new("/bin/kill")
+            .args(["-0", "--", &pid.to_string()])
+            .output();
+        eprintln!("kill({pid}, 0) = {probe:?}");
+    }
+}
+
+/// The production daemon and gateway in a listing, if they are running: the processes
+/// the sweep must never touch however it is changed.
+fn production_processes(listing: &str) -> Vec<(u32, String)> {
+    let home = std::env::var("HOME").expect("HOME");
+    let daemon = format!("{home}/.local/share/cortexkit/bin/ck-subc");
+    let gateway = format!(
+        "{home}/.local/share/cortexkit/bin/ck-thalamus --subc {home}/.local/share/cortexkit/run/subc-connection.json"
+    );
+    orphan_sweep::parse_listing(listing)
+        .into_iter()
+        .filter(|p| {
+            p.command.split_whitespace().next() == Some(daemon.as_str())
+                || p.command.starts_with(&format!("{gateway} "))
+                || p.command == gateway
+        })
+        .map(|p| (p.pid, p.command))
+        .collect()
+}
+
+/// A daemon whose harness died is reaped by the startup sweep, its gateway goes with
+/// it, and nothing outside this harness's runs root is touched.
+///
+/// The harness's death is staged rather than performed: the run directory names as its
+/// owner a stand-in process rather than this test, the `RealDaemon` is forgotten so its
+/// `Drop` never runs, and the stand-in is then killed, which leaves exactly what a killed
+/// harness leaves. Everything else is the ordinary rig. The stand-in lives until setup is
+/// done because other tests' startup sweeps run concurrently and would, correctly, reap
+/// a daemon whose owner was already dead while this test was still starting it.
+///
+/// A concurrent sweep may also reap the daemon in the moment between the stand-in's
+/// death and this test's own sweep, so what is asserted is that the daemon and gateway
+/// are gone, not which sweep signalled them.
+#[tokio::test]
+#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
+async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else() {
+    let runs_root = evidence::runs_root();
+    let marker = runs_root.to_str().expect("runs root is UTF-8").to_string();
+    let at_start = orphan_sweep::process_listing(&runs_root).expect("process listing");
+    let production = production_processes(&at_start);
+    eprintln!("production processes at start: {production:?}");
+
+    let mut stand_in = std::process::Command::new("/bin/sleep")
+        .arg("600")
+        .spawn()
+        .expect("spawn the stand-in harness");
+    let dead_owner = stand_in.id();
+    sweep_orphans_from_earlier_runs();
+    let rig = evidence::new_run_owned_by("orphan", dead_owner);
+    let (upstream_port, _) = spawn_mock_upstream().await;
+    let gateway = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
+    let daemon = start_real_daemon_running(upstream_port, None, gateway, rig).await;
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    drop(consumer);
+
+    let daemon_pid = daemon.process_group;
+    let subc_arg = format!("--subc {}", daemon.connection_file.display());
+    let before_sweep = orphan_sweep::process_listing(&runs_root).expect("process listing");
+    let gateway_pid = orphan_sweep::parse_listing(&before_sweep)
+        .into_iter()
+        .find(|p| {
+            orphan_sweep::gateway_run_owner(&p.command, &marker) == Some(dead_owner)
+                && p.command.contains(&subc_arg)
+        })
+        .map(|p| p.pid)
+        .expect("the registered gateway is in the listing");
+    // Never dropped, so the daemon is left running exactly as a killed harness leaves it.
+    std::mem::forget(daemon);
+    stand_in.kill().expect("kill the stand-in harness");
+    // Reaped so it leaves the process table rather than lingering as a zombie that would
+    // still look like a running owner.
+    stand_in.wait().expect("reap the stand-in harness");
+
+    let reaped = orphan_sweep::sweep(&runs_root);
+    let reaped_pids: Vec<u32> = reaped.iter().map(|r| r.pid).collect();
+    for r in &reaped {
+        assert!(
+            orphan_sweep::daemon_run_owner(&r.line, &marker).is_some()
+                || orphan_sweep::gateway_run_owner(&r.line, &marker).is_some(),
+            "the sweep signalled pid {} which is not under the runs root: {}",
+            r.pid,
+            r.line
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while process_is_running(daemon_pid) || process_is_running(gateway_pid) {
+        if tokio::time::Instant::now() >= deadline {
+            print_orphan_sweep_timeout(daemon_pid, gateway_pid, &before_sweep, &marker, &reaped);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "within 10 s of the sweep: daemon {daemon_pid} running = {}, gateway {gateway_pid} running = {}",
+            process_is_running(daemon_pid),
+            process_is_running(gateway_pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after = orphan_sweep::process_listing(&runs_root).expect("process listing");
+    let still_there: Vec<(u32, String)> = production_processes(&after);
+    for process in &production {
+        assert!(
+            still_there.contains(process),
+            "production process {process:?} changed across the sweep; now {still_there:?}"
+        );
+    }
+    // Processes come and go on a shared machine, so a vanished pid alone proves nothing;
+    // what must hold is that none that vanished from outside the runs root was one the
+    // sweep signalled.
+    let after_pids: std::collections::HashSet<u32> = orphan_sweep::parse_listing(&after)
+        .into_iter()
+        .map(|p| p.pid)
+        .collect();
+    let vanished_outside: Vec<u32> = orphan_sweep::parse_listing(&before_sweep)
+        .into_iter()
+        .filter(|p| !after_pids.contains(&p.pid))
+        .filter(|p| {
+            orphan_sweep::daemon_run_owner(&p.command, &marker).is_none()
+                && orphan_sweep::gateway_run_owner(&p.command, &marker).is_none()
+        })
+        .map(|p| p.pid)
+        .collect();
+    let touched_outside: Vec<&u32> = vanished_outside
+        .iter()
+        .filter(|pid| reaped_pids.contains(pid))
+        .collect();
+    assert!(
+        touched_outside.is_empty(),
+        "the sweep signalled processes outside the runs root: {touched_outside:?}"
+    );
+    eprintln!(
+        "signalled {reaped_pids:?}; {} unrelated processes ended on their own meanwhile",
+        vanished_outside.len()
+    );
+}
+
+/// A conversation body with the given messages and a project scope the gateway can read.
+async fn post_gateway_json(
+    proxy_addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::to_vec(body).unwrap();
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut buf))
+        .await
+        .expect("the gateway must answer its own endpoint")
+        .unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status: u16 = text[9..12].parse().unwrap();
+    let json =
+        serde_json::from_str(&text[text.find('{').unwrap()..=text.rfind('}').unwrap()]).unwrap();
+    (status, json)
+}
+
+/// The gateway the module installs answers the plugin's steer endpoints from a real steer
+/// ledger in its own store, not with the answer a gateway without one gives. The take
+/// finds nothing and a report for a send the ledger does not hold is refused by the
+/// ledger itself, and neither reaches the provider.
+#[tokio::test]
+#[ignore = "builds the pinned daemon and binds loopback ports"]
+async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
+    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
+    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
+    spawn_mock_transform_handler(
+        &daemon.connection_file,
+        MockTransform {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            status_failures_remaining: Arc::default(),
+            guidance_failures_remaining: Arc::default(),
+            usage_seen: Arc::new(Mutex::new(Vec::new())),
+            reduce_seen: Arc::new(Mutex::new(Vec::new())),
+            transform_seen: Arc::new(Mutex::new(Vec::new())),
+            first_messages: Arc::default(),
+        },
+    );
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
+    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, &daemon.rig, "steers", 1).await;
+    let bound = wait_installed(&mut consumer, route).await;
+
+    let (status, take) = post_gateway_json(
+        &bound,
+        "/thalamus/v1/steers/take",
+        &serde_json::json!({ "session_id": "steer-e2e", "agent_id": null }),
+    )
+    .await;
+    assert_eq!(
+        (status, take.clone()),
+        (200, serde_json::json!({ "steers": [] })),
+        "the installed gateway must have a steer ledger: {take}"
+    );
+    let (status, report) = post_gateway_json(
+        &bound,
+        "/thalamus/v1/steers/report",
+        &serde_json::json!({
+            "session_id": "steer-e2e",
+            "agent_id": null,
+            "send_id": "never-accepted",
+            "outcome": { "as": "turn" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 409, "{report}");
+    assert_eq!(report["ok"], serde_json::json!(false));
+    assert!(
+        upstream_record.lock().unwrap().is_none(),
+        "the steer endpoints must never reach the provider"
     );
 }

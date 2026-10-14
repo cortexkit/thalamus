@@ -26,7 +26,26 @@
 #                    port), used to point ANTHROPIC_BASE_URL at the gateway. Dev rigs
 #                    pin a nonstandard port EXPLICITLY (e.g. 8377); the default points
 #                    at prod so a bare invocation never silently routes to a rig.
+#   THALAMUS_PLUGIN_DIR  the Thalamus Claude Code plugin to load (default: the
+#                    repository's claude-plugin/thalamus beside this script).
 set -euo pipefail
+
+# Locate the repository through any symlink this script was installed as.
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do
+  link="$(readlink "$source_path")"
+  case "$link" in
+    /*) source_path="$link" ;;
+    *)  source_path="$(dirname "$source_path")/$link" ;;
+  esac
+done
+script_dir="$(cd "$(dirname "$source_path")" && pwd)"
+plugin_dir="${THALAMUS_PLUGIN_DIR:-$script_dir/../claude-plugin/thalamus}"
+if [ ! -f "$plugin_dir/hooks/hooks.json" ]; then
+  echo "ck-claude: no Thalamus plugin at $plugin_dir" >&2
+  exit 1
+fi
+plugin_dir="$(cd "$plugin_dir" && pwd)"
 
 # Mint a per-launch token. Prefer uuidgen; fall back to /proc-independent randomness.
 if command -v uuidgen >/dev/null 2>&1; then
@@ -75,6 +94,8 @@ if [ ! -f "${plugin_dir}/.claude-plugin/plugin.json" ]; then
     "set CK_THALAMUS_PLUGIN_DIR to the claude-plugin/thalamus directory" >&2
   exit 1
 fi
+
+export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
 
 # Merge our header into any existing ANTHROPIC_CUSTOM_HEADERS (newline-separated).
 instance_header="x-ck-instance: ${instance_token}"

@@ -1,0 +1,10 @@
+//! Host-independent harness contracts. No adapter, daemon, or process is wired here;
+//! `process_identity` reads and signals processes a host has already launched.
+pub mod contract;
+pub mod ledger;
+pub mod liveness;
+pub mod process_identity;
+
+pub use contract::*;
+pub use ledger::{Ledger, LedgerError, LedgerRefusal};
+pub mod agent_data;

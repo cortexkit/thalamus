@@ -1,0 +1,580 @@
+use crate::{
+    cli,
+    core_client::{spawn_drainer, SubcCoreClient},
+    health::Health,
+    management::{self, Request, SharedLedger},
+    Error, MODULE_ID,
+};
+use cortexkit_store::SqliteStore;
+use cortexkit_store_types::StorageDescriptor;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subc_protocol::{
+    manifest::*,
+    session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
+    PROTOCOL_VERSION,
+};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use thalamus_harness::ledger::{HoldLimit, Ledger};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::mpsc,
+};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+const QUEUE_CAPACITY: usize = 64;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const DECLARE_AGENT_DATA: bool = true;
+
+fn agent_data_roles(declare_agent_data: bool) -> Vec<ProviderRole> {
+    if !declare_agent_data {
+        return Vec::new();
+    }
+    vec![ProviderRole::InternalService {
+        service_id: cortexkit_role_agent_data::SERVICE_ID.into(),
+        transport: InternalTransport::Bulk,
+        agent_facing: false,
+        operations: cortexkit_role_agent_data::REQUIRED_OPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    }]
+}
+
+pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
+    manifest_declaring(nonce, DECLARE_AGENT_DATA)
+}
+
+/// Allow tests to exercise discovery with the agent-data participant declared or omitted.
+pub(crate) fn manifest_declaring(
+    nonce: Option<subc_os::LaunchNonceSource>,
+    declare_agent_data: bool,
+) -> ModuleManifest {
+    ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
+        .trust_tier(Some(TrustTier::FirstParty))
+        .capabilities(Some(CapabilityDeclarations {
+            provides: if declare_agent_data {
+                vec![cortexkit_role_agent_data::PROVIDES.into()]
+            } else {
+                vec![]
+            },
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
+        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
+            operations: vec![
+                ManagementOperation {
+                    name: "harness.describe".into(),
+                    kind: ManagementOperationKind::Query,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: "harness.open".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.close".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.interrupt".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.deliver".into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+            ],
+            // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
+            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
+            observability: vec![],
+            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+            concurrency: Concurrency::ModuleManaged,
+        }]).collect())
+        .bindings(Some(Bindings {
+            storage: StorageBinding {
+                kind: StorageKind::Sqlite,
+                scope: StorageScope::Project,
+                owns_schema: true,
+            },
+            vault_grants: vec![],
+            identity: IdentityBinding {
+                requires: vec![],
+                optional: vec![],
+            },
+        }))
+        .provenance(Some(cli::provenance(nonce)))
+        .build()
+}
+fn flags() -> Flags {
+    Flags::new(false, Priority::Passive, false)
+}
+
+pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    nonce: Option<&subc_os::LaunchNonce>,
+) -> Result<ModuleHelloAckBody, Error> {
+    let body = serde_json::to_vec(&ModuleHelloBody {
+        manifest: manifest(nonce.map(|n| n.source())),
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: Some(vec![
+            subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()
+        ]),
+        launch_nonce: nonce.map(|n| n.value().to_owned()),
+    })?;
+    let hello = Frame::build(FrameType::Hello, flags(), 0, 0, 1, body)?;
+    tokio::time::timeout(HELLO_TIMEOUT, async {
+        write_frame(stream, &hello).await?;
+        let frame = read_frame(stream)
+            .await?
+            .ok_or("daemon closed before HELLO_ACK")?;
+        match frame.header.ty {
+            FrameType::HelloAck => Ok(serde_json::from_slice(&frame.body)?),
+            FrameType::Error => {
+                let error: ErrorBody = serde_json::from_slice(&frame.body)?;
+                Err(format!("HELLO refused: {} — {}", error.code, error.message).into())
+            }
+            other => Err(format!("expected HELLO_ACK, got {other:?}").into()),
+        }
+    })
+    .await
+    .map_err(|_| "HELLO_ACK timed out")?
+}
+
+/// The host-readiness reason when the OpenCode adapter has no usable configuration.
+pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
+
+pub fn open_ledger(
+    ack: &ModuleHelloAckBody,
+) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    let descriptor: StorageDescriptor = serde_json::from_value(
+        ack.storage
+            .clone()
+            .ok_or("HELLO_ACK has no storage descriptor")?,
+    )?;
+    if descriptor.module_id != MODULE_ID {
+        return Err("storage descriptor belongs to another module".into());
+    }
+    let root = match &descriptor.backend {
+        cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path)
+            .parent()
+            .ok_or("store path has no parent")?
+            .to_path_buf(),
+        _ => return Err("harness ledger requires sqlite storage".into()),
+    };
+    let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);
+    let mut ledger = Ledger::open(store.clone(), HoldLimit(60_000))?;
+    ledger.restart_sweep(crate::now())?;
+    Ok((store, Arc::new(Mutex::new(ledger)), root))
+}
+
+pub(crate) fn configure_opencode(
+    config: Result<crate::opencode::Config, Error>,
+    root: PathBuf,
+    ledger: SharedLedger,
+    client: Arc<dyn crate::core_client::CoreClient>,
+    health: Arc<Health>,
+) -> Option<Arc<crate::opencode::Manager>> {
+    match config.and_then(|config| {
+        crate::opencode::Manager::new(config, root, ledger, client, health.clone())
+    }) {
+        Ok(manager) => Some(Arc::new(manager)),
+        Err(_) => {
+            health.host(Some(OPENCODE_CONFIG_UNAVAILABLE.into()));
+            // No session has been launched, so there is no handshake failure to report.
+            // Configuration failure belongs to host readiness, not bridge handshake health.
+            None
+        }
+    }
+}
+
+pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
+    // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
+    // It caches the daemon's secret because the inherited pipe is readable only once.
+    let nonce = subc_os::launch_nonce()?;
+    let connection = connection_file::read(&connection_file_path)?;
+    let endpoint = connection
+        .endpoints
+        .first()
+        .ok_or("connection file has no endpoints")?;
+    let mut stream = tokio::time::timeout(
+        HELLO_TIMEOUT,
+        TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port)),
+    )
+    .await??;
+    authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
+    let ack = handshake(&mut stream, nonce.as_ref()).await?;
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
+    let (ledger, drainer, manager, door) = match boot {
+        Ok((store, ledger, root)) => {
+            health.storage(None);
+            let door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync> = Arc::new(
+                crate::engram_door::EngramDoor::new(crate::engram_door::LiveClient::new(
+                    connection_file_path.clone(),
+                    root.clone(),
+                    nonce.as_ref(),
+                )),
+            );
+            let client = Arc::new(SubcCoreClient::new(connection_file_path, root.clone()));
+            let manager = configure_opencode(
+                crate::opencode::Config::from_env(),
+                root,
+                ledger.clone(),
+                client.clone(),
+                health.clone(),
+            );
+            let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
+            (Some(ledger), Some(drainer), manager, door)
+        }
+        Err(e) => {
+            health.storage(Some(e.to_string()));
+            (
+                None,
+                None,
+                None,
+                Arc::new(thalamus_harness::agent_data::UnwiredDoor)
+                    as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+            )
+        }
+    };
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
+    let mut writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
+        }
+        Ok::<_, Error>(())
+    });
+    let result = tokio::select! {
+        result = serve_with_door(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door) => result,
+        result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
+    };
+    if let Some(manager) = manager {
+        manager.shutdown().await;
+    }
+    health.connected(false);
+    if let Some(task) = drainer {
+        task.abort();
+    }
+    writer_task.abort();
+    if let Some(ledger) = ledger {
+        tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .restart_sweep(crate::now())?;
+            Ok(())
+        })
+        .await??;
+    }
+    result
+}
+
+fn reply(request: &Frame, ty: FrameType, value: serde_json::Value) -> Result<Frame, Error> {
+    Ok(Frame::build_with_version(
+        request.header.ver,
+        ty,
+        flags(),
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        serde_json::to_vec(&value)?,
+    )?)
+}
+fn error(request: &Frame, code: &str, message: &str) -> Result<Frame, Error> {
+    reply(
+        request,
+        FrameType::Error,
+        serde_json::json!({"code":code,"message":message}),
+    )
+}
+async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
+    tokio::time::timeout(WRITE_TIMEOUT, tx.send(frame))
+        .await
+        .map_err(|_| "control egress congested")?
+        .map_err(|_| "control writer closed")?;
+    Ok(())
+}
+
+struct Job {
+    frame: Frame,
+    request: Request,
+    caller: Option<String>,
+    principal: Option<subc_protocol::Principal>,
+}
+struct Worker(tokio::task::JoinHandle<()>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub async fn serve<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+) -> Result<(), Error> {
+    serve_with_manager(reader, tx, ledger, health, None).await
+}
+pub async fn serve_with_manager<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+) -> Result<(), Error> {
+    serve_with_door(
+        reader,
+        tx,
+        ledger,
+        health,
+        manager,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+    )
+    .await
+}
+
+pub async fn serve_with_door<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+) -> Result<(), Error> {
+    let mut routes = std::collections::BTreeMap::<
+        (u16, u32),
+        (
+            String,
+            Option<subc_protocol::Principal>,
+            subc_protocol::RouteTarget,
+        ),
+    >::new();
+    let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
+    let egress = tx.clone();
+    let worker_health = health.clone();
+    let worker_ledger = ledger.clone();
+    let _worker = Worker(tokio::spawn(async move {
+        let mut jobs = tokio::task::JoinSet::new();
+        loop {
+            let job = tokio::select! {
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                job = work_rx.recv(), if jobs.len() < QUEUE_CAPACITY => match job { Some(job) => job, None => break },
+            };
+            let shared = worker_ledger.clone();
+            let manager = manager.clone();
+            let worker_health = worker_health.clone();
+            let egress = egress.clone();
+            jobs.spawn(async move {
+                let result = match job.request {
+                    Request::Open { ref params }
+                        if params
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| Some(&scope.owner) != job.principal.as_ref()) =>
+                    {
+                        // Only the daemon-attested scope owner may assign its scope
+                        // to a host; otherwise a local caller could borrow the module's
+                        // carrier authority for another agent's provider tools.
+                        Ok(serde_json::json!({"ok":false,"error":"scope_owner_mismatch"}))
+                    }
+                    Request::Describe {} => {
+                        let mut description = management::describe();
+                        if let Some(manager) = manager.as_ref() {
+                            description["admitted_adapters"] =
+                                serde_json::json!(manager.admitted_count().await);
+                            description["adapters"][0]["capabilities"]["magic_context"] =
+                                serde_json::json!(manager.magic_context_admitted().await);
+                            description["sessions"] = serde_json::json!(manager.sessions().await);
+                        }
+                        let (status, reason, metrics) = worker_health.report();
+                        if let Some(native) = metrics["components"].get("native_tools") {
+                            description["adapters"][0]["native_tools"] = native.clone();
+                            description["adapters"][0]["capabilities"]["native_tools"] =
+                                native["offered"].clone();
+                            if native["offered"] == true {
+                                description["adapters"][0]["capabilities"]["tools"] =
+                                    serde_json::json!("native");
+                            }
+                        }
+                        description["health"] =
+                            serde_json::json!({"status":status,"reason":reason,"metrics":metrics});
+                        Ok(description)
+                    }
+                    request => match manager {
+                        Some(manager) => {
+                            management::dispatch_live(request, job.caller.as_deref(), &manager)
+                                .await
+                        }
+                        None => tokio::task::spawn_blocking(move || {
+                            management::dispatch(request, &shared.ok_or("ledger unavailable")?)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.into())),
+                    },
+                };
+                let response = match result {
+                    Ok(value) => reply(
+                        &job.frame,
+                        FrameType::Response,
+                        serde_json::json!({"result":value}),
+                    ),
+                    Err(e) => error(&job.frame, "delivery_refused", &e.to_string()),
+                };
+                if let Ok(frame) = response {
+                    let _ = send(&egress, frame).await;
+                }
+            });
+        }
+    }));
+    let mut agent_jobs = tokio::task::JoinSet::new();
+    loop {
+        let frame = match read_frame(reader).await? {
+            Some(frame) => frame,
+            None => return Ok(()),
+        };
+        match frame.header.ty {
+            FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
+            FrameType::Ping if frame.header.channel == 0 => {
+                let pong = Frame::build_with_version(
+                    frame.header.ver,
+                    FrameType::Pong,
+                    frame.header.flags,
+                    0,
+                    frame.header.epoch,
+                    frame.header.corr,
+                    vec![],
+                )?;
+                send(tx, pong).await?;
+            }
+            FrameType::Request if frame.header.channel == 0 => {
+                let response = control(&frame, &health);
+                if response.is_ok() {
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
+                        if body["op"] == "route.bind" {
+                            if let Some(channel) = body["route_channel"]
+                                .as_u64()
+                                .and_then(|n| u16::try_from(n).ok())
+                            {
+                                // The authenticated daemon stamps scope/principal on route.bind.
+                                // Use those stamps to isolate callers, never identity claimed in an RPC body.
+                                let caller = if body["scope"].is_null() {
+                                    format!("route:{channel}:{}", body["epoch"])
+                                } else {
+                                    serde_json::json!({"scope":body["scope"],"principal":body["principal"]}).to_string()
+                                };
+                                if let Some(epoch) =
+                                    body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
+                                {
+                                    let principal =
+                                        serde_json::from_value(body["principal"].clone()).ok();
+                                    if let Ok(target) =
+                                        serde_json::from_value(body["target"].clone())
+                                    {
+                                        routes
+                                            .insert((channel, epoch), (caller, principal, target));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let response =
+                    response.or_else(|e| error(&frame, "invalid_request", &e.to_string()));
+                send(tx, response?).await?;
+            }
+            FrameType::Request => {
+                let binding = routes
+                    .get(&(frame.header.channel, frame.header.epoch))
+                    .cloned();
+                if binding.as_ref().is_some_and(|(_, _, target)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
+                    let principal = binding.and_then(|(_, p, _)| p);
+                    if !crate::agent_data::admitted(principal.as_ref()) {
+                        send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
+                        continue;
+                    }
+                    while agent_jobs.try_join_next().is_some() {}
+                    if agent_jobs.len() >= QUEUE_CAPACITY {
+                        send(tx, error(&frame, "unavailable", "bounded agent-data queue full")?).await?;
+                        continue;
+                    }
+                    let shared = ledger.clone();
+                    let egress = tx.clone();
+                    let door = door.clone();
+                    agent_jobs.spawn(async move {
+                        let bytes = frame.body.clone();
+                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_door(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref())).await;
+                        let result = result.unwrap_or_else(|e| Err(cortexkit_role_agent_data::errors::ErrorBody::new(cortexkit_role_agent_data::errors::RefusalCode::Unavailable, e.to_string())));
+                        let response = match result {
+                            Ok(value) => reply(&frame, FrameType::Response, serde_json::json!({"result":value})),
+                            Err(body) => serde_json::to_value(body).map_err(Error::from).and_then(|body| reply(&frame, FrameType::Error, body)),
+                        };
+                        if let Ok(response) = response { let _ = send(&egress, response).await; }
+                    });
+                    continue;
+                }
+                let parsed = if frame.body.len() <= MAX_REQUEST_BYTES {
+                    serde_json::from_slice::<Request>(&frame.body).map_err(|e| e.to_string())
+                } else {
+                    Err("request exceeds 64 KiB".into())
+                };
+                match parsed {
+                    Ok(request) => {
+                        if let Err(job) = work_tx.try_send(Job {
+                            frame,
+                            request,
+                            caller: binding.as_ref().map(|(caller, _, _)| caller.clone()),
+                            principal: binding.and_then(|(_, principal, _)| principal),
+                        }) {
+                            send(
+                                tx,
+                                error(
+                                    &job.into_inner().frame,
+                                    "busy",
+                                    "bounded dispatch queue full",
+                                )?,
+                            )
+                            .await?;
+                        }
+                    }
+                    Err(e) => send(tx, error(&frame, "invalid_request", &e)?).await?,
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
+    let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
+    if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
+        // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
+        // Remove it before parsing the closed route-bind DTO so new metadata attributes from
+        // a newer daemon do not prevent an otherwise valid connection.
+        if let Some(object) = body.as_object_mut() {
+            object.remove("scope");
+        }
+    }
+    let request: ModuleControlRequest = serde_json::from_value(body)?;
+    let response = match request {
+        ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
+        ModuleControlRequest::HealthCheck {} => {
+            let (status, detail, metrics) = health.report();
+            debug_assert!(status != HealthStatus::Failing);
+            ModuleControlResponse::HealthCheck {
+                status,
+                detail,
+                metrics: Some(metrics),
+            }
+        }
+    };
+    reply(frame, FrameType::Response, serde_json::to_value(response)?)
+}

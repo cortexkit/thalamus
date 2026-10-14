@@ -25,9 +25,12 @@ import os
 import re
 import sys
 
+# A field declaration, not a struct literal that initializes one: `flag: AtomicBool,` is a
+# slot, `flag: AtomicBool::new(false),` in a constructor is the same slot again and would be
+# counted twice.
 SLOT = re.compile(
     r"^\s*(?:pub(?:\(crate\))?\s+)?(\w+)\s*:\s*"
-    r"(Mutex<Option<|RwLock<Option<|OnceCell<|OnceLock<|AtomicBool)"
+    r"(Mutex<Option<|RwLock<Option<|OnceCell<|OnceLock<|AtomicBool(?!\s*::))"
 )
 
 # Slots whose verdict latching is intended, with the reason it may never clear.
@@ -44,60 +47,198 @@ KNOWN_VERDICT_LATCHES = {
 }
 
 
-def exclusion_rule_holds(path):
-    """Whether cutting at the first test marker can lose shipped code in this file.
+# Slots that hold a live state rewritten on every transition, keyed by file and name
+# because the name alone ("control") says nothing about whether it latches.
+LIVE_STATES = {
+    ("crates/thalamus-harness-module/src/claude.rs", "gateway"): "published opt-in "
+    "gateway client, not a cached availability verdict; every registration, admission "
+    "report and renewal performs a bounded RPC and failures stop that child",
+    ("crates/thalamus-harness-module/src/health.rs", "control"): "daemon connection "
+    "state: set true on connect and false on disconnect, never held after it changes",
+    ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "
+    "reopened after disconnect and cleared on close, never a verdict that the owner is healthy",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "roster"): "refreshable roster "
+    "snapshot: reused for less than 60 seconds and replaced on successful listing; "
+    "background renewal forces a refresh every 55 seconds; failed refreshes return an "
+    "error and are retried, not latched",
+    ("crates/thalamus-harness-module/src/claude.rs", "allowed"): "per-child launch state: "
+    "revoked on init refusal, confirmed exit or close; every launch gets a fresh state",
+    ("crates/thalamus-harness-module/src/claude.rs", "initialized"): "per-child init state: "
+    "set only after validating that child's init, never reused by another launch; "
+    "the paired launch permission is revoked at stop",
+    ("crates/thalamus-harness-module/src/claude.rs", "runner"): "published session handle: "
+    "installed for one child and cleared on exit or close, not a cached health verdict",
+    ("crates/thalamus-harness-module/src/claude.rs", "admission"): "published per-child "
+    "admission handle: its launch permission is revoked at stop and the handle is "
+    "discarded on close, never reused across launches",
+}
 
-    The cut is only sound while nothing but test modules follows the first marker. A
-    file that declared ordinary code after it would be scanned short, and the audit
-    would report a clean result about a region it never read.
 
-    Checked rather than assumed because the cut point was wrong once already: the
-    earlier rule cut at the LAST marker, six of seven multi-marker files agreed with
-    it, and the single file that disagreed held eighteen test functions the scanner
-    was reading as shipped code.
+TEST_MARKER = "#[cfg(test)]"
+
+
+def _skip_literal(text, i):
+    """If a comment, string or char literal starts at `i`, the index just past it.
+
+    Braces inside literals and comments must not count toward an item's extent: test
+    modules here hold JSON fixtures in raw strings, and one unbalanced brace in a
+    fixture would otherwise end (or run past) the module.
     """
-    text = open(path).read()
-    marker = "#[cfg(test)]"
-    if marker not in text:
-        return True, []
-    tail = text[text.index(marker):]
-    modules = re.findall(r"^\s*(?:pub )?mod (\w+)\s*\{", tail, re.M)
-    # The marker annotates a test module, so that module's own name is expected here;
-    # anything else means real code lives past the cut.
-    stray = [name for name in modules if "test" not in name]
-    return not stray, stray
+    if text.startswith("//", i):
+        end = text.find("\n", i)
+        return len(text) if end < 0 else end
+    if text.startswith("/*", i):
+        end = text.find("*/", i + 2)
+        return len(text) if end < 0 else end + 2
+    raw = re.match(r'b?r(#*)"', text[i:i + 12])
+    if raw and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+        close = '"' + raw.group(1)
+        end = text.find(close, i + raw.end())
+        return len(text) if end < 0 else end + len(close)
+    if text[i] == '"' or text.startswith('b"', i):
+        j = i + (2 if text[i] == "b" else 1)
+        while j < len(text) and text[j] != '"':
+            j += 2 if text[j] == "\\" else 1
+        return j + 1
+    # A char literal, told apart from a lifetime by its closing quote.
+    char = re.match(r"'(?:\\.[^']*|[^'\\])'", text[i:i + 12])
+    if char:
+        return i + char.end()
+    return None
+
+
+def bracket_end(text, open_at):
+    """The index just past the bracket that closes the one at `open_at`."""
+    depth, i = 0, open_at
+    while i < len(text):
+        past = _skip_literal(text, i)
+        if past is not None:
+            i = past
+            continue
+        if text[i] in "([{":
+            depth += 1
+        elif text[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def find_marker(text, i):
+    """The next `#[cfg(test)]` at or after `i` that is code, not inside a comment or literal."""
+    while i < len(text):
+        past = _skip_literal(text, i)
+        if past is not None:
+            i = past
+            continue
+        if text.startswith(TEST_MARKER, i):
+            return i
+        i += 1
+    return -1
+
+
+def item_end(text, start):
+    """Where the item that begins at `start` ends: past its body, `;`, or `,`.
+
+    The item is whatever a `#[cfg(test)]` annotates: a module, a function, a `use`, a
+    struct field, a statement. It ends at the brace that closes its first top-level
+    block, or at a `;` or `,` outside any bracket. Running into a closing bracket that
+    opened before the item (the last field of a struct) ends it without consuming it.
+    """
+    depth, i, opened_block = 0, start, False
+    while i < len(text):
+        past = _skip_literal(text, i)
+        if past is not None:
+            i = past
+            continue
+        c = text[i]
+        if c in "([{":
+            if c == "{" and depth == 0:
+                opened_block = True
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+            if depth == 0 and c == "}" and opened_block:
+                return i + 1
+        elif c in ";," and depth == 0:
+            return i + 1
+        i += 1
+    return len(text)
+
+
+def strip_test_items(text):
+    """Source with each `#[cfg(test)]` item removed and everything else kept.
+
+    Removes only the item each marker annotates. Cutting at the first marker, as an
+    earlier version did, threw away the rest of the file: six files here have shipped
+    code after an item-level marker, `thalamus-module/src/main.rs` among them with the
+    gateway's own verdict slots, so the audit reported on a fraction of the source.
+    """
+    out, i = [], 0
+    while True:
+        at = find_marker(text, i)
+        if at < 0:
+            out.append(text[i:])
+            return "".join(out)
+        out.append(text[i:at])
+        j = at + len(TEST_MARKER)
+        removed_from = at
+        # Further attributes on the same item belong to it.
+        while True:
+            k = j
+            while k < len(text) and text[k].isspace():
+                k += 1
+            if not text.startswith("#[", k):
+                break
+            j = bracket_end(text, k + 1)
+        i = item_end(text, j)
+        # Keep the removed item's line breaks so reported line numbers stay true.
+        out.append("\n" * text.count("\n", removed_from, i))
+
+
+def parent_module_file(path):
+    """The file that declares `path` as a module (`mod <stem>;`), or None for a crate root."""
+    directory, base = os.path.split(path)
+    stem = os.path.splitext(base)[0]
+    if stem in {"lib", "main", "mod"} or os.path.basename(os.path.dirname(path)) == "bin":
+        return None, stem
+    if base == "mod.rs":
+        return None, stem
+    for candidate in (directory + ".rs", os.path.join(directory, "mod.rs"),
+                      os.path.join(directory, "lib.rs"), os.path.join(directory, "main.rs")):
+        if os.path.isfile(candidate):
+            return candidate, stem
+    return None, stem
+
+
+def declared_test_only(parent_text, stem):
+    """Whether `parent_text` declares module `stem` only under `#[cfg(test)]`.
+
+    A file such as `runner/tests.rs`, pulled in by `#[cfg(test)] mod tests;`, is test code
+    as a whole; nothing in it ships, so its fakes are not slots in shipped code.
+    """
+    shipped = strip_test_items(parent_text)
+    declared = re.compile(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + re.escape(stem) + r"\s*;")
+    return bool(declared.search(parent_text)) and not declared.search(shipped)
 
 
 def shipped_source(path):
-    """Source with every test module removed.
-
-    Cuts at the FIRST `#[cfg(test)]`, because a file may hold several test modules and
-    everything from the first one onward is test code. Cutting at the last would scan
-    the modules in between: one file here declares `mod tests` and then
-    `mod concurrency_tests`, with eighteen test functions between the two markers.
-
-    Measured before choosing: seven files carry more than one marker, and in six of
-    them the choice makes no difference at all -- so the one file that discriminates is
-    the only evidence, and a rule picked without it would have looked equally correct.
-    """
-    text = open(path).read()
-    marker = "#[cfg(test)]"
-    if marker in text:
-        return text[: text.index(marker)]
-    return text
-
-
-def assignments(body, name):
-    """How many places assign Some(...) into this slot."""
-    return len(re.findall(rf"{name}\s*\.lock\(\)[^;]*?=\s*Some", body, re.S)) + len(
-        re.findall(rf"\*slot\s*=\s*Some", body)
-    ) * 0
+    """The file's source with its test-only items removed; empty for a test-only file."""
+    parent, stem = parent_module_file(path)
+    if parent is not None and declared_test_only(open(parent).read(), stem):
+        return ""
+    return strip_test_items(open(path).read())
 
 
 def classify(path, body, name):
     """Which of the three shapes this slot is."""
     if name in KNOWN_VERDICT_LATCHES:
         return "verdict", KNOWN_VERDICT_LATCHES[name]
+    if (path, name) in LIVE_STATES:
+        return "live", LIVE_STATES[(path, name)]
     if name.startswith("last_"):
         return "diagnostic", "most-recent semantics: the next occurrence replaces it"
     if name.endswith("_stats") or name in {"storage", "store_guard", "command_store"}:
@@ -105,30 +246,120 @@ def classify(path, body, name):
     return "UNCLASSIFIED", "no rule matches: decide whether it holds a verdict"
 
 
+# Planted lines the audit must read correctly before its verdict on the real tree counts.
+# A clean result is only evidence if the same run shows the matcher finds slots and the
+# classifier can say UNCLASSIFIED; a pattern that drifted to match nothing would
+# otherwise report "0 one-shot slots" and pass.
+CONTROL_SLOTS = [
+    ("    probe_ready: OnceLock<bool>,", "probe_ready", "UNCLASSIFIED"),
+    ("    pub(crate) last_error: Mutex<Option<String>>,", "last_error", "diagnostic"),
+    ("    pub value_leg: RwLock<Option<String>>,", "value_leg", "verdict"),
+    ("    reduce_stats: OnceCell<Arc<ReduceStats>>,", "reduce_stats", "publication"),
+    ("    enabled: AtomicBool,", "enabled", "UNCLASSIFIED"),
+]
+# The live-state rule must match the file and name together, not the name alone.
+CONTROL_LIVE = [
+    ("crates/thalamus-harness-module/src/health.rs", "control", "live"),
+    ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
+    ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
+    ("crates/other/src/native_tools.rs", "route", "UNCLASSIFIED"),
+]
+CONTROL_NON_SLOTS = [
+    "    name: String,",
+    "    cache: Mutex<HashMap<String, u64>>,",
+    "    // probe_ready: OnceLock<bool> was removed",
+    "            control: AtomicBool::new(false),",
+]
+# A file mixing shipped and test-only code in the shapes this repo uses: a test-only
+# helper before shipped code, a test-only struct field, a test module holding raw
+# strings (one ends in a backslash, which only raw-string handling reads as closing;
+# one holds an unbalanced brace), and a marker that is only a comment.
+CONTROL_SOURCE = '''fn shipped() {}
+#[cfg(test)]
+fn helper() { let s = "}"; }
+struct S {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    probe: OnceLock<bool>,
+    ready: OnceLock<bool>,
+}
+#[cfg(test)]
+mod tests {
+    const J: &str = r"\\"; const K: &str = r#"{"a":"}"}"#;
+    struct T { hidden: OnceLock<bool> }
+}
+// #[cfg(test)] in a comment marks nothing
+struct U {
+    after_comment: OnceLock<bool>,
+}
+'''
+CONTROL_SHIPPED = ["ready", "after_comment"]
+# A parent that pulls in one module file only under `#[cfg(test)]` and another always:
+# the first file is test code as a whole, the second ships.
+CONTROL_PARENT = """mod shipped_child;
+#[cfg(test)]
+mod tests;
+// #[cfg(test)] mod commented;
+mod commented;
+"""
+CONTROL_TEST_ONLY = {"tests": True, "shipped_child": False, "commented": False}
+CONTROL_LINES = {"ready": 8, "after_comment": 17}
+
+
+def control_failures():
+    """Every way the planted controls were misread; empty means the audit can see."""
+    failures = []
+    for line, name, kind in CONTROL_SLOTS:
+        match = SLOT.match(line)
+        if not match or match.group(1) != name:
+            failures.append(f"slot not found: {line.strip()}")
+            continue
+        got, _ = classify("<control>", "", name)
+        if got != kind:
+            failures.append(f"{name} classified {got}, expected {kind}")
+    for path, name, kind in CONTROL_LIVE:
+        got, _ = classify(path, "", name)
+        if got != kind:
+            failures.append(f"{path}:{name} classified {got}, expected {kind}")
+    for line in CONTROL_NON_SLOTS:
+        if SLOT.match(line):
+            failures.append(f"not a one-shot slot, but matched: {line.strip()}")
+    found = {}
+    for lineno, line in enumerate(strip_test_items(CONTROL_SOURCE).splitlines(), 1):
+        match = SLOT.match(line)
+        if match:
+            found[match.group(1)] = lineno
+    if sorted(found) != sorted(CONTROL_SHIPPED):
+        failures.append(f"test-code removal kept {sorted(found)}, expected {CONTROL_SHIPPED}")
+    elif found != CONTROL_LINES:
+        failures.append(f"line numbers moved: {found}, expected {CONTROL_LINES}")
+    for stem, expected in CONTROL_TEST_ONLY.items():
+        if declared_test_only(CONTROL_PARENT, stem) != expected:
+            failures.append(f"module file {stem} read as test-only={not expected}")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default="crates", help="source root to scan")
     args = parser.parse_args()
+
+    failures = control_failures()
+    if failures:
+        print("  THE AUDIT IS BLIND: its planted controls were misread, so a clean")
+        print("  result below would mean nothing.")
+        for failure in failures:
+            print(f"    {failure}")
+        return 2
+    print(f"  controls: {len(CONTROL_SLOTS)} planted slots, {len(CONTROL_NON_SLOTS)} non-slots "
+          "and a mixed shipped/test file read correctly")
 
     files = sorted(glob.glob(os.path.join(args.root, "*/src/**/*.rs"), recursive=True))
     if not files:
         print(f"  no sources under {args.root}")
         return 2
 
-    unsound = []
-    for path in files:
-        holds, stray = exclusion_rule_holds(path)
-        if not holds:
-            unsound.append((path, stray))
-    if unsound:
-        print("  THE TEST-CODE CUT IS UNSOUND IN THESE FILES:")
-        for path, stray in unsound:
-            print(f"    {path}: non-test module(s) after the first marker: {stray}")
-        print("  Everything past the cut went unread, so the classification below")
-        print("  describes only part of the source.")
-        return 1
-
-    buckets = {"verdict": [], "diagnostic": [], "publication": [], "UNCLASSIFIED": []}
+    buckets = {"verdict": [], "diagnostic": [], "publication": [], "live": [], "UNCLASSIFIED": []}
     for path in files:
         body = shipped_source(path)
         for lineno, line in enumerate(body.splitlines(), 1):
@@ -142,7 +373,7 @@ def main():
     total = sum(len(v) for v in buckets.values())
     print(f"  {total} one-shot slot(s) in shipped code\n")
 
-    for kind in ("verdict", "UNCLASSIFIED", "diagnostic", "publication"):
+    for kind in ("verdict", "UNCLASSIFIED", "diagnostic", "publication", "live"):
         rows = buckets[kind]
         if not rows:
             continue

@@ -53,6 +53,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bitflags"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -97,6 +103,12 @@ dependencies = [
  "serde_json",
  "tokio",
 ]
+
+[[package]]
+name = "bumpalo"
+version = "3.20.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "bytes"
@@ -146,24 +158,60 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
-name = "cortexkit-lease"
-version = "0.1.1"
+name = "cortexkit-anthropic-policy"
+version = "0.1.0"
+source = "git+https://github.com/cortexkit/broca.git?rev=9c617aaa95cc982c33273b3808dbc4ed6f6e8feb#9c617aaa95cc982c33273b3808dbc4ed6f6e8feb"
+dependencies = [
+ "httpdate",
+ "serde_json",
+]
+
+[[package]]
+name = "cortexkit-claustrum-client"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd9e3ef6e6a961a66a62b57ed9c6670501236b14114e3bf8a3810623c2604ff7"
+checksum = "9af3cac7efedb93152beabeee2b21468dd9d7244bd4d1994b490b49767e6788e"
+dependencies = [
+ "base64",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
+]
+
+[[package]]
+name = "cortexkit-lease"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d02256247fecd266c7d853cf63d85270367abce9925e52c9ee01ac4994ed2293"
 dependencies = [
  "fs2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "cortexkit-log"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d75f333ade3e19da329eecd3aafb0af8ffab2ae3f915242f0d3216c31c0a248"
+checksum = "0c237e3dbd3b9bc5b7bd77e4899c660d8f5773192a0b98a35bab9f68307feffe"
 dependencies = [
  "chrono",
+ "cortexkit-lease",
  "regex",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cortexkit-role-agent-data"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f17fa4a4f8512840e3f08eb24bbc38784b859ddb343984f1d4dba3d9c6730d4c"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -202,10 +250,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortexkit-store"
-version = "0.2.2"
+name = "cortexkit-role-tool-provider"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcbeb02dbf9ac736edd19b3ca6ce4b2685902d94f5c417d0bc409a7ec524d143"
+checksum = "60e9b39e9efd8d14b6705fc362a9c6afae7ad4ffb4179787e6dbd0c723ba27a9"
+dependencies = [
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "subc-protocol",
+]
+
+[[package]]
+name = "cortexkit-store"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9270d5a7cdc0d91dd9357b50fd5272c17d6c60fcf9d663488ef3ea944a545240"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-store-types",
@@ -219,6 +280,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94feb32be066be355bd3191fdf3de1f733a54a9cb84932413145b7b7f4b2135e"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "cortexkit-test-support"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d951bdc40116dceabd9787e65db602d10d0a0b5cf0b1b324d49eed8b1252dbb"
+dependencies = [
+ "rustix",
+ "sha2",
+ "subc-os",
+ "tokio",
 ]
 
 [[package]]
@@ -533,6 +606,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "js-sys"
+version = "0.3.106"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5"
+dependencies = [
+ "cfg-if",
+ "futures-util",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,6 +909,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ryu-js"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6518fc26bced4d53678a22d6e423e9d8716377def84545fe328236e3af070e7f"
+
+[[package]]
 name = "schannel"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -887,6 +983,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_jcs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3a60f3fda61525e439ef6d67422118f11e986566997d9021c56867ad814a0aa"
+dependencies = [
+ "ryu-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -898,6 +1005,12 @@ dependencies = [
  "serde_core",
  "zmij",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -965,9 +1078,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.26.1"
+version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d671a838c7777805070da19080045ef5149882636b3bd8193c5e913a590c7315"
+checksum = "a289dc82f587c0e33ef36835b4ae20aabdac96689a854caff187315bc366bab4"
 dependencies = [
  "async-trait",
  "serde",
@@ -983,9 +1096,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.28.0"
+version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cb088c665dcce2507c7e480087b2d0235caa5e9adbfb2277545022869b909de"
+checksum = "85053ab416524b6736ce128d3ff5ad4c32bf88e869f28bb2a0c649b5dbabad7c"
 dependencies = [
  "serde",
  "serde_json",
@@ -994,19 +1107,20 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.5"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c0ef4799271438331fb4a0b94eca21c8fc9ed09adf870f5dd57f6eac941140a"
+checksum = "a11e335d083934ba54cf8c689252986ea6ca1c6cfac6894b46c83dbc394a8136"
 dependencies = [
  "libc",
  "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "subc-protocol"
-version = "0.29.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d65caff6df13f6ccbc6fc855e9826af4cbcd13fcaf26ae9ce26871ed4429e471"
+checksum = "2b6252f827f7763153d01487298f9163d26a58432c5a5d6acba7303ad2390dc2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1014,9 +1128,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.10.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1edb5dfb8ff70b1f585c2d13337dbabab75a06a20531eedfba31ceee3a565047"
+checksum = "c174608340d9619c9db01ee322a791d7533da98a5655c6aa0d31735a5c89c03c"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
@@ -1024,6 +1138,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subc-os",
  "subc-protocol",
  "subtle",
  "tokio",
@@ -1085,6 +1200,7 @@ dependencies = [
  "rand",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -1095,6 +1211,115 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-harness"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortexkit-role-agent-data",
+ "cortexkit-role-llm-runner",
+ "cortexkit-store",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio-stream",
+]
+
+[[package]]
+name = "thalamus-harness-claude"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cortexkit-store",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thalamus-harness",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+]
+
+[[package]]
+name = "thalamus-harness-module"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cortexkit-role-agent-data",
+ "cortexkit-role-llm-runner",
+ "cortexkit-role-tool-provider",
+ "cortexkit-store",
+ "cortexkit-store-types",
+ "cortexkit-test-support",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "subc-client-rs",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "thalamus-harness",
+ "thalamus-harness-claude",
+ "thalamus-harness-opencode",
+ "thalamus-harness-pi",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "thalamus-harness-opencode"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "cortexkit-store",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thalamus-core",
+ "thalamus-harness",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "thalamus-harness-pi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortexkit-store",
+ "libc",
+ "rand",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thalamus-harness",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "thalamus-module"
 version = "0.1.0"
 dependencies = [
@@ -1102,15 +1327,20 @@ dependencies = [
  "broca-ck",
  "broca-provider",
  "bytes",
+ "cortexkit-anthropic-policy",
+ "cortexkit-claustrum-client",
  "cortexkit-log",
  "cortexkit-role-compaction-provider",
  "cortexkit-role-step-transform-provider",
  "cortexkit-store",
  "cortexkit-store-types",
+ "cortexkit-test-support",
  "flate2",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -1119,9 +1349,18 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "thalamus-core",
+ "thalamus-harness-module",
+ "thalamus-test-procinfo",
  "tokio",
  "tokio-stream",
  "tracing",
+]
+
+[[package]]
+name = "thalamus-test-procinfo"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -1179,6 +1418,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1287,6 +1527,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "uuid"
+version = "1.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
+dependencies = [
+ "getrandom 0.4.3",
+ "js-sys",
+ "serde_core",
+ "sha1_smol",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1318,6 +1571,51 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.129"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bb54f33acc68fd454578d9820b0bde1a1a3d17aa17bb7b6595806d02886d409"
+dependencies = [
+ "cfg-if",
+ "once_cell",
+ "rustversion",
+ "wasm-bindgen-macro",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-macro"
+version = "0.2.129"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e29d0c35b16e224a7eeb5cd2d25e3e1968fbd65604117b44d3b789d00ee8535"
+dependencies = [
+ "quote",
+ "wasm-bindgen-macro-support",
+]
+
+[[package]]
+name = "wasm-bindgen-macro-support"
+version = "0.2.129"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f501a8bc3719dba86ef8ae4728879c08001bea749eb1333ac5b91e040e2a6b7"
+dependencies = [
+ "bumpalo",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-shared"
+version = "0.2.129"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
+dependencies = [
+ "unicode-ident",
+]
 
 [[package]]
 name = "winapi"

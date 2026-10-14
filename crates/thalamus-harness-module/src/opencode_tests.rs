@@ -1,0 +1,1416 @@
+use super::*;
+#[path = "lane_tests.rs"]
+mod lanes;
+use crate::tests::scratch;
+use crate::{
+    core_client::{CoreError, RECEIPT_OP},
+    tests::open,
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use thalamus_harness::ledger::*;
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+struct Managed(Option<Arc<Manager>>);
+impl Managed {
+    fn new(manager: Manager) -> Self {
+        Self(Some(Arc::new(manager)))
+    }
+}
+impl std::ops::Deref for Managed {
+    type Target = Manager;
+    fn deref(&self) -> &Manager {
+        self.0.as_deref().unwrap()
+    }
+}
+impl Drop for Managed {
+    fn drop(&mut self) {
+        if let Some(manager) = self.0.take() {
+            // Waiting synchronously here stops the test runtime from polling Pi's pipes.
+            // Bound that wait so a failed assertion cannot deadlock on an in-flight RPC;
+            // dropping the retained process handles still stops any remaining children.
+            let _ = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await;
+                    });
+            })
+            .join();
+        }
+    }
+}
+struct Core(std::sync::Mutex<Vec<(String, Vec<u8>)>>);
+#[async_trait]
+impl CoreClient for Core {
+    async fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+        self.0.lock().unwrap().push((op.into(), body));
+        Ok(if op == core_client::CURRENT_OP {
+            br#"{"current":true}"#.to_vec()
+        } else {
+            br#"{"ok":true}"#.to_vec()
+        })
+    }
+}
+fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = root.join("opencode");
+    fs::write(
+        &executable,
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join("options.json"),
+        json!({"bridge":bridge}).to_string(),
+    )
+    .unwrap();
+    let plugin = root.join("plugin.mjs");
+    fs::write(&plugin, "export default async function() { return {} }").unwrap();
+    Config {
+        opencode2: None,
+        pi: None,
+        claude_code: None,
+        executable,
+        plugin,
+        providers: json!({}),
+        magic_context: Default::default(),
+        native_tools: Default::default(),
+    }
+}
+#[tokio::test]
+async fn configured_module_without_sessions_reports_healthy() {
+    use subc_protocol::session::HealthStatus;
+    let root = Scratch(scratch::scratch("idle-opencode-health"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    health.storage(None);
+    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
+    let mut config = fake_config(&root.0, true);
+    config.plugin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
+    let path = root.0.join("harness.json");
+    fs::write(
+        &path,
+        json!({"executable":config.executable,"plugin":config.plugin}).to_string(),
+    )
+    .unwrap();
+    let manager = Managed(Some(
+        crate::wire::configure_opencode(
+            Config::from_path(path),
+            root.0.clone(),
+            ledger,
+            core.clone(),
+            health.clone(),
+        )
+        .expect("valid configuration did not initialize the adapter"),
+    ));
+    assert_eq!(manager.admitted_count().await, 0);
+    assert!(
+        !root.0.join("hosts").exists(),
+        "idle configuration spawned a host"
+    );
+    assert!(core.0.lock().unwrap().is_empty());
+    let (status, reason, metrics) = health.report();
+    assert_eq!(
+        status,
+        HealthStatus::Ok,
+        "configured idle module degraded: {metrics}"
+    );
+    assert_eq!(reason, None);
+    for component in ["host_readiness", "bridge_handshake", "observation_quality"] {
+        assert_eq!(metrics["components"][component]["ready"], true, "{metrics}");
+    }
+}
+
+#[tokio::test]
+async fn missing_opencode_configuration_degrades_host_not_handshake() {
+    use subc_protocol::session::HealthStatus;
+    let root = Scratch(scratch::scratch("missing-opencode-config-health"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    health.storage(None);
+    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
+    assert!(crate::wire::configure_opencode(
+        Config::from_path(root.0.join("absent-harness.json")),
+        root.0.clone(),
+        ledger,
+        core.clone(),
+        health.clone(),
+    )
+    .is_none());
+    let (status, reason, metrics) = health.report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(
+        reason.as_deref(),
+        Some("OpenCode configuration missing or unreadable")
+    );
+    assert_eq!(metrics["components"]["host_readiness"]["ready"], false);
+    assert_eq!(
+        metrics["components"]["host_readiness"]["reason"],
+        "OpenCode configuration missing or unreadable"
+    );
+    assert_eq!(
+        metrics["components"]["bridge_handshake"]["ready"], true,
+        "no launch means no failed handshake"
+    );
+    assert_eq!(
+        metrics["components"]["bridge_handshake"]["reason"],
+        Value::Null
+    );
+    assert!(core.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_host_start_does_not_report_a_failed_bridge_handshake() {
+    use subc_protocol::session::HealthStatus;
+    let root = Scratch(scratch::scratch("failed-host-handshake-health"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    health.storage(None);
+    let config = fake_config(&root.0, true);
+    fs::write(
+        root.0.join("options.json"),
+        json!({"version":"unsupported"}).to_string(),
+    )
+    .unwrap();
+    let manager = Managed::new(
+        Manager::new(
+            config,
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(std::sync::Mutex::new(vec![]))),
+            health.clone(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        manager.open("caller", None, false).await,
+        Err(Refusal::HostUnavailable)
+    );
+    let (status, _, metrics) = health.report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(metrics["components"]["host_readiness"]["ready"], false);
+    assert_eq!(
+        metrics["components"]["bridge_handshake"]["ready"], true,
+        "host startup failed before any plugin handshake"
+    );
+    assert_eq!(
+        metrics["components"]["bridge_handshake"]["reason"],
+        Value::Null
+    );
+}
+
+fn request(
+    session: &SessionHandle,
+    id: &str,
+    class: DeliveryClass,
+    origin: DeliveryOrigin,
+) -> DeliveryRequest {
+    DeliveryRequest {
+        delivery_id: DeliveryId(id.into()),
+        session: session.id.clone(),
+        class,
+        origin,
+        text: if origin == DeliveryOrigin::SystemNotice {
+            "<notice>LOCAL_NOTICE</notice>"
+        } else {
+            id
+        }
+        .into(),
+        caller: DeliveryCaller::Core,
+        hold_limit: None,
+    }
+}
+async fn receipts(manager: &Manager, session: &SessionHandle, ledger: &SharedLedger) {
+    for (id, class, origin) in [
+        ("PERSON_STEER", DeliveryClass::Steer, DeliveryOrigin::Person),
+        (
+            "QUEUED_MESSAGE",
+            DeliveryClass::Queue,
+            DeliveryOrigin::Person,
+        ),
+    ] {
+        let receipt = manager
+            .deliver("caller", request(session, id, class, origin))
+            .await
+            .unwrap();
+        assert!(matches!(
+            receipt.state,
+            ReceiptState::Landed { .. } | ReceiptState::HandedToHost | ReceiptState::Accepted
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let landed = ledger
+            .lock()
+            .unwrap()
+            .session_receipts(&session.id)
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    ReceiptState::Landed {
+                        evidence: LandedEvidence::HostHistory { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        if landed == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "person/queue receipts did not land"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Let the queued model step finish before a noReply notice changes its assistant parent.
+    let slot = manager.slot("caller").await;
+    loop {
+        let guard = slot.lock().await;
+        let live = guard.as_ref().unwrap();
+        if live.runner.session_status(session).await.unwrap() == runner::SessionStatus::Idle {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let notice = manager
+        .deliver(
+            "caller",
+            request(
+                session,
+                "NOTICE",
+                DeliveryClass::Steer,
+                DeliveryOrigin::SystemNotice,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            notice.state,
+            ReceiptState::Landed {
+                via: LandedVia::Emulated,
+                evidence: LandedEvidence::HostHistory { .. }
+            }
+        ),
+        "notice lacks host-history evidence: {:?}",
+        notice.state
+    );
+    let all = ledger
+        .lock()
+        .unwrap()
+        .session_receipts(&session.id)
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|r| matches!(
+        r.state,
+        ReceiptState::Landed {
+            evidence: LandedEvidence::HostHistory { .. },
+            ..
+        }
+    )));
+}
+#[tokio::test]
+async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
+    let root = Scratch(scratch::scratch("fake-opencode-wiring"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    health.storage(None);
+    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            core.clone(),
+            health.clone(),
+        )
+        .unwrap(),
+    );
+    let session = manager
+        .open("caller", None, false)
+        .await
+        .unwrap_or_else(|error| panic!("open {error:?}: {:?}", health.report()));
+    assert_eq!(manager.open("caller", None, false).await.unwrap(), session);
+    assert_eq!(
+        manager
+            .open("caller", Some(&session.native_id), false)
+            .await
+            .unwrap(),
+        session
+    );
+    assert_eq!(
+        manager
+            .open("caller", Some(&NativeSessionId("other".into())), false)
+            .await,
+        Err(Refusal::ResumeUnsupported)
+    );
+    assert_eq!(
+        manager
+            .open("new-scope", Some(&session.native_id), false)
+            .await,
+        Err(Refusal::ResumeUnsupported)
+    );
+    assert_eq!(
+        manager.open("magic-context", None, true).await,
+        Err(Refusal::UnsupportedPolicy)
+    );
+    receipts(&manager, &session, &ledger).await;
+    assert!(manager
+        .deliver(
+            "another-caller",
+            request(
+                &session,
+                "WRONG",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person
+            )
+        )
+        .await
+        .is_err());
+    let pending = ledger.lock().unwrap().pending_callbacks().unwrap().len();
+    assert_eq!(
+        core_client::drain_once(&ledger, core.as_ref(), &health)
+            .await
+            .unwrap(),
+        pending
+    );
+    let landed_callbacks: Vec<Callback> = core
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, _)| op == RECEIPT_OP)
+        .map(|(_, body)| serde_json::from_slice::<Callback>(body).unwrap())
+        .filter(|callback| {
+            matches!(
+                callback.receipt.state,
+                ReceiptState::Landed {
+                    evidence: LandedEvidence::HostHistory { .. },
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        landed_callbacks.len(),
+        3,
+        "core did not receive all history-backed landing receipts"
+    );
+    assert_eq!(
+        core.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| op.as_str() == RECEIPT_OP)
+            .count(),
+        3
+    );
+    manager.interrupt("caller", &session.id).await.unwrap();
+    manager.close("caller", &session.id).await.unwrap();
+    assert!(manager
+        .deliver(
+            "caller",
+            request(
+                &session,
+                "CLOSED",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person
+            )
+        )
+        .await
+        .is_err());
+    manager.shutdown().await;
+    assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 0);
+}
+#[tokio::test]
+async fn missing_plugin_never_admits_or_dispatches_a_session() {
+    let root = Scratch(scratch::scratch("missing-opencode-plugin"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
+    let health = Arc::new(Health::default());
+    let mut config = fake_config(&root.0, false);
+    let manager = Managed::new(
+        Manager::new(
+            config.clone(),
+            root.0.clone(),
+            ledger.clone(),
+            core.clone(),
+            health.clone(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        manager.open("caller", None, false).await,
+        Err(Refusal::NotAdmitted)
+    );
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .pending_callbacks()
+        .unwrap()
+        .is_empty());
+    assert!(
+        core.0.lock().unwrap().is_empty(),
+        "missing plugin reached delivery currentness"
+    );
+    assert_eq!(
+        health.report().2["components"]["bridge_handshake"]["ready"],
+        false
+    );
+    manager.shutdown().await;
+    config.plugin = root.0.join("missing.mjs");
+    assert!(Manager::new(config, root.0.clone(), ledger, core, health).is_err());
+    assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 0);
+}
+
+fn provider() -> (ChildGuard, u16) {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../probes/opencode/mock_provider.py");
+    let mut child = ChildGuard(
+        Command::new("python3")
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (
+        child,
+        line.trim()
+            .parse()
+            .expect("fake provider did not publish its private port"),
+    )
+}
+async fn provider_report(port: u16) -> Value {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .uri("/")
+                .header("Host", format!("127.0.0.1:{port}"))
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    task.abort();
+    value
+}
+async fn provider_requests(port: u16) -> u64 {
+    provider_report(port).await["requests"].as_u64().unwrap()
+}
+fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
+    Config {
+        opencode2: None,
+        pi: None,
+        claude_code: None,
+        executable,
+        plugin,
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
+        magic_context: Default::default(),
+        native_tools: Default::default(),
+    }
+}
+struct TieClock(std::sync::atomic::AtomicU64);
+impl runner::Clock for TieClock {
+    fn now(&self) -> Timestamp {
+        let fixed = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        if fixed == 0 {
+            crate::now()
+        } else {
+            Timestamp(fixed)
+        }
+    }
+}
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE_BIN; private real-host bridge/runner proof with the quota-free Mock provider"]
+async fn real_opencode_bridge_delivery_and_tied_history_order() {
+    let executable = PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE_BIN")
+            .expect("set THALAMUS_OPENCODE_BIN to the installed OpenCode"),
+    );
+    let operator = || {
+        Command::new("lsof")
+            .args(["-nP", "-iTCP:9999", "-sTCP:LISTEN"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let before = operator();
+    let root = Scratch(scratch::scratch("real-opencode-wiring"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let (_provider, port) = provider();
+    let plugin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
+    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
+    let health = Arc::new(Health::default());
+    let clock = Arc::new(TieClock(std::sync::atomic::AtomicU64::new(0)));
+    let mut instance = Manager::new(
+        real_config(executable.clone(), plugin, port),
+        root.0.clone(),
+        ledger.clone(),
+        core.clone(),
+        health.clone(),
+    )
+    .unwrap();
+    instance.clock = clock.clone();
+    let manager = Managed::new(instance);
+    let session = manager
+        .open("caller", None, false)
+        .await
+        .unwrap_or_else(|error| panic!("open {error:?}: {:?}", health.report()));
+    receipts(&manager, &session, &ledger).await;
+    assert!(
+        provider_requests(port).await >= 2,
+        "positive delivery never reached Mock"
+    );
+    let pending = ledger.lock().unwrap().pending_callbacks().unwrap().len();
+    assert_eq!(
+        core_client::drain_once(&ledger, core.as_ref(), &health)
+            .await
+            .unwrap(),
+        pending
+    );
+    let landed_callbacks: Vec<Callback> = core
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, _)| op == RECEIPT_OP)
+        .map(|(_, body)| serde_json::from_slice::<Callback>(body).unwrap())
+        .filter(|callback| {
+            matches!(
+                callback.receipt.state,
+                ReceiptState::Landed {
+                    evidence: LandedEvidence::HostHistory { .. },
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        landed_callbacks.len(),
+        3,
+        "core did not receive all history-backed landing receipts"
+    );
+    let slot = manager.slot("caller").await;
+    let guard = slot.lock().await;
+    let live = guard.as_ref().unwrap();
+    let history = live.runner.history(&session).await.unwrap();
+    let receipt = ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId("NOTICE".into()))
+        .unwrap()
+        .unwrap();
+    let delivered = &receipt.host_metadata.unwrap().message_id.0;
+    let delivered_index = history
+        .iter()
+        .position(|row| row["info"]["id"] == *delivered)
+        .unwrap();
+    assert_eq!(
+        delivered_index + 1,
+        history.len(),
+        "delivery did not append after preceding host messages"
+    );
+    // Only the disposable host database is changed. Equal stored timestamps force the real
+    // host's secondary ordering, rather than relying on two HTTP writes beating the clock.
+    let database = live
+        .host
+        .record()
+        .unwrap()
+        .state_dir
+        .join("data/opencode/opencode.db");
+    assert!(
+        database.is_file(),
+        "private OpenCode database missing: {}",
+        database.display()
+    );
+    let database = rusqlite::Connection::open(&database).unwrap();
+    let tied = crate::now().0;
+    let changed = database.execute("UPDATE message SET time_created=?1, data=json_set(data,'$.time.created',?1) WHERE session_id=?2", rusqlite::params![tied, session.native_id.0]).unwrap();
+    assert_eq!(
+        changed,
+        history.len(),
+        "tie fixture did not reach every stored message"
+    );
+    drop(database);
+    let prior = live.runner.history(&session).await.unwrap();
+    assert!(prior
+        .iter()
+        .all(|row| row["info"]["time"]["created"] == tied));
+    clock.0.store(tied, std::sync::atomic::Ordering::SeqCst);
+    let database_path = live
+        .host
+        .record()
+        .unwrap()
+        .state_dir
+        .join("data/opencode/opencode.db");
+    drop(guard);
+    let receipt = manager
+        .deliver(
+            "caller",
+            request(
+                &session,
+                "TIE_NOTICE",
+                DeliveryClass::Steer,
+                DeliveryOrigin::SystemNotice,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        receipt.state,
+        ReceiptState::Landed {
+            evidence: LandedEvidence::HostHistory { .. },
+            ..
+        }
+    ));
+    let tied_delivery = receipt.host_metadata.unwrap().message_id.0;
+    let database = rusqlite::Connection::open(database_path).unwrap();
+    assert_eq!(database.execute("UPDATE message SET time_created=?1, data=json_set(data,'$.time.created',?1) WHERE id=?2", rusqlite::params![tied, tied_delivery]).unwrap(), 1);
+    drop(database);
+    let guard = slot.lock().await;
+    let live = guard.as_ref().unwrap();
+    let tied_history = live.runner.history(&session).await.unwrap();
+    assert!(
+        tied_history
+            .iter()
+            .all(|row| row["info"]["time"]["created"] == tied),
+        "real history timestamps did not tie"
+    );
+    assert_eq!(
+        tied_history.last().unwrap()["info"]["id"],
+        tied_delivery,
+        "tied timestamp reordered delivered message before its handoff predecessors"
+    );
+    for previous in &prior {
+        assert!(
+            tied_history
+                .iter()
+                .position(|row| row["info"]["id"] == previous["info"]["id"])
+                .unwrap()
+                < tied_history.len() - 1
+        );
+    }
+    println!(
+        "REAL_OPENCODE: 3 landed host-history receipts + 1 tie control; {} tied rows preserve handoff order",
+        tied_history.len()
+    );
+    drop(guard);
+    manager.close("caller", &session.id).await.unwrap();
+    manager.shutdown().await;
+    let (_negative_provider, port) = provider();
+    let missing = root.0.join("no-hooks.mjs");
+    fs::write(&missing, "export default async function() { return {} }").unwrap();
+    let negative = Managed::new(
+        Manager::new(
+            real_config(executable, missing, port),
+            root.0.clone(),
+            ledger.clone(),
+            core,
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        negative.open("caller", None, false).await,
+        Err(Refusal::NotAdmitted),
+        "missing plugin bypassed outer admission fence"
+    );
+    assert_eq!(
+        provider_requests(port).await,
+        0,
+        "missing plugin reached the fake model provider"
+    );
+    negative.shutdown().await;
+    let mut unreadable = negative.config.clone();
+    unreadable.plugin = root.0.join("absent-plugin.mjs");
+    assert!(Manager::new(
+        unreadable,
+        root.0.clone(),
+        ledger.clone(),
+        negative.core.clone(),
+        Arc::new(Health::default())
+    )
+    .is_err());
+    assert_eq!(provider_requests(port).await, 0);
+    assert_eq!(
+        fs::read_dir(root.0.join("hosts")).unwrap().count(),
+        0,
+        "private hosts were not fully reaped"
+    );
+    assert_eq!(
+        operator(),
+        before,
+        "operator OpenCode listener on port 9999 changed"
+    );
+    println!(
+        "REAL_OPENCODE: missing bridge refused; Mock requests=0; operator port 9999 unchanged"
+    );
+}
+
+#[tokio::test]
+async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+    use subc_transport::write_frame;
+    let root = Scratch(scratch::scratch("opencode-management-wiring"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    let managed = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Core(std::sync::Mutex::new(vec![]))),
+            health.clone(),
+        )
+        .unwrap(),
+    );
+    let manager = managed.0.as_ref().unwrap().clone();
+    let (mut daemon, mut reader) = tokio::io::duplex(64 * 1024);
+    let (tx, mut replies) = tokio::sync::mpsc::channel(64);
+    let serve = tokio::spawn(async move {
+        crate::wire::serve_with_manager(&mut reader, &tx, Some(ledger), health, Some(manager)).await
+    });
+    async fn rpc(
+        daemon: &mut tokio::io::DuplexStream,
+        replies: &mut tokio::sync::mpsc::Receiver<Frame>,
+        channel: u16,
+        epoch: u32,
+        corr: u64,
+        body: Value,
+    ) -> Value {
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            epoch,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        write_frame(daemon, &frame).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.header.corr, corr);
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        serde_json::from_slice(&reply.body).unwrap()
+    }
+    let unbound = rpc(
+        &mut daemon,
+        &mut replies,
+        3,
+        7,
+        1,
+        json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0}}),
+    )
+    .await;
+    assert_eq!(unbound["result"]["error"], "not_admitted");
+    let bound = rpc(&mut daemon, &mut replies, 0, 0, 2, json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":crate::MODULE_ID},"identity":{"project_root":root.0,"harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":{"id":"scope_one"}})).await;
+    assert_eq!(bound["op"], "route.bind");
+    let opened = rpc(
+        &mut daemon,
+        &mut replies,
+        3,
+        7,
+        3,
+        json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0}}),
+    )
+    .await;
+    assert_eq!(opened["result"]["ok"], true);
+    let session: SessionHandle =
+        serde_json::from_value(opened["result"]["session"].clone()).unwrap();
+    let stale = rpc(&mut daemon, &mut replies, 3, 6, 4, json!({"method":"harness.deliver","params":request(&session,"STALE",DeliveryClass::Steer,DeliveryOrigin::Person)})).await;
+    assert_eq!(stale["result"]["error"], "not_admitted");
+    let delivered = rpc(&mut daemon, &mut replies, 3, 7, 5, json!({"method":"harness.deliver","params":request(&session,"MANAGEMENT",DeliveryClass::Steer,DeliveryOrigin::Person)})).await;
+    assert_eq!(delivered["result"]["receipt"]["state"]["state"], "landed");
+    let describe = rpc(
+        &mut daemon,
+        &mut replies,
+        3,
+        7,
+        6,
+        json!({"method":"harness.describe"}),
+    )
+    .await;
+    assert_eq!(describe["result"]["admitted_adapters"], 1);
+    for (corr, method) in [(7, "harness.interrupt"), (8, "harness.close")] {
+        let reply = rpc(
+            &mut daemon,
+            &mut replies,
+            3,
+            7,
+            corr,
+            json!({"method":method,"params":{"session":session.id}}),
+        )
+        .await;
+        assert_eq!(reply["result"]["ok"], true);
+    }
+    drop(daemon);
+    assert!(serve.await.unwrap().is_ok());
+}
+
+#[test]
+fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
+    let config = MagicContextConfig::default();
+    assert!(!config.enabled);
+    assert!(serde_json::from_value::<MagicContextConfig>(
+        json!({"enabled":true,"allowMigration":true})
+    )
+    .is_err());
+    assert!(config.launch().unwrap().is_none());
+    let enabled = MagicContextConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(enabled.launch().is_err());
+    let relative = MagicContextConfig {
+        enabled: true,
+        host_runner: Some("host-runner.js".into()),
+        project_root: Some("/project".into()),
+        connection_file: Some("/subc.json".into()),
+        storage_dir: Some("/store".into()),
+        config_path: Some("/mc.jsonc".into()),
+    };
+    assert!(relative
+        .launch()
+        .unwrap_err()
+        .to_string()
+        .contains("absolute"));
+}
+
+#[test]
+#[ignore = "requires real OpenCode, the pinned MC dist, a local MC/daemon binary and a throwaway v100 fixture"]
+fn real_opencode_magic_context_lane() {
+    for variable in [
+        "THALAMUS_OPENCODE_BIN",
+        "THALAMUS_MC_HOST_RUNNER",
+        "THALAMUS_MC_BIN",
+        "THALAMUS_MC_CONTEXT_FIXTURE",
+        "THALAMUS_SUBC_BIN",
+    ] {
+        assert!(
+            std::env::var_os(variable).is_some(),
+            "set {variable} for the local-only MC proof"
+        );
+    }
+    let output = Command::new("python3")
+        .arg(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../opencode-plugin/thalamus/test/magic-context-live.py"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+}
+
+async fn native_fixture(
+    budget_ms: u64,
+) -> (
+    Scratch,
+    Managed,
+    Arc<crate::native_tools::tests::FakeAft>,
+    SessionHandle,
+    SharedLedger,
+) {
+    let root = Scratch(scratch::scratch("fake-native-tools"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger.clone(),
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        health,
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(budget_ms);
+    instance.config.native_tools.enabled = true;
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let session = manager
+        .open_with_scope(
+            "caller",
+            None,
+            false,
+            Some(&crate::native_tools::tests::scope()),
+        )
+        .await
+        .unwrap();
+    (root, manager, owner, session, ledger)
+}
+
+async fn native_http(manager: &Manager, path: &str, mut body: Value) -> Value {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    let slot = manager.slot("caller").await;
+    let live_guard = slot.lock().await;
+    let live = live_guard.as_ref().unwrap();
+    let token = live.launch.token.clone();
+    body["session_id"] = json!(live.session.native_id.0);
+    drop(live_guard);
+    body["protocol_version"] = json!(2);
+    body["request_id"] = json!("00000000-0000-0000-0000-000000000001");
+    let address = manager.bridge.url.strip_prefix("http://").unwrap();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("Host", address)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let reply =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    task.abort();
+    reply
+}
+
+#[tokio::test]
+async fn native_call_reaches_owner_with_host_call_id() {
+    let (_root, manager, owner, session, _) = native_fixture(1000).await;
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_host_exact","args":{"filePath":"src/main.rs"}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "completed");
+    let requests = owner.requests.lock().unwrap();
+    let (bound, call) = requests
+        .iter()
+        .find(|(_, body)| body["name"] == "read")
+        .expect("module did not forward to AFT");
+    assert_eq!(bound, &session.native_id.0);
+    assert_eq!(
+        call["tool_call_id"], "call_host_exact",
+        "host call id changed"
+    );
+    assert_eq!(call["call_key"], "call_host_exact");
+    assert_eq!(call["preset"], "head");
+    assert_eq!(call["arguments"], json!({"filePath":"src/main.rs"}));
+    assert_eq!(call["schema_pin"], format!("tp1:read:{}:1", "a".repeat(64)));
+    assert_eq!(
+        *owner.opens.lock().unwrap(),
+        vec![
+            (None, crate::native_tools::tests::scope()),
+            (
+                Some(session.native_id.0.clone()),
+                crate::native_tools::tests::scope()
+            )
+        ]
+    );
+}
+
+#[tokio::test]
+async fn native_owner_outage_never_changes_frozen_catalog() {
+    let (_root, manager, owner, _, _) = native_fixture(1000).await;
+    let before = native_http(&manager, "/bridge/v2/native-tools/catalog", json!({})).await
+        ["catalog"]
+        .clone();
+    owner.mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_down","args":{}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "provider_unavailable");
+    assert_eq!(reply["result"]["message"], "provider_unavailable: aft");
+    for _ in 0..3 {
+        let after = native_http(&manager, "/bridge/v2/native-tools/catalog", json!({})).await
+            ["catalog"]
+            .clone();
+        assert_eq!(
+            after["tools"],
+            crate::native_tools::tests::catalog(1000)["tools"],
+            "owner outage removed tools"
+        );
+        assert_eq!(
+            after.to_string().as_bytes(),
+            before.to_string().as_bytes(),
+            "session tool bytes changed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_execution_honors_owner_deadline_not_fixed_budget() {
+    let (_root, manager, owner, _, _) = native_fixture(25).await;
+    owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let reply = tokio::time::timeout(
+        Duration::from_millis(500),
+        native_http(
+            &manager,
+            "/bridge/v2/native-tools/execute",
+            json!({"tool":"bash","call_id":"call_deadline","args":{"command":"hold","wait":true}}),
+        ),
+    )
+    .await
+    .expect("fixed module deadline replaced AFT deadline");
+    assert_eq!(reply["result"]["outcome"], "deadline_exceeded");
+}
+
+#[tokio::test]
+async fn native_push_enters_ledger_as_system_notice() {
+    let (_root, manager, owner, session, ledger) = native_fixture(1000).await;
+    owner.mode.store(5, std::sync::atomic::Ordering::SeqCst);
+    native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"bash","call_id":"call_notice","args":{"command":"background"}}),
+    )
+    .await;
+    let receipt = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let receipt = {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .session_receipts(&session.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }))
+            };
+            if let Some(receipt) = receipt {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Push never reached delivery ledger");
+    assert_eq!(receipt.request.origin, DeliveryOrigin::SystemNotice);
+    assert_eq!(receipt.request.class, DeliveryClass::Steer);
+    assert!(receipt.request.text.contains("NOTICE_MARKER"));
+    assert!(
+        matches!(receipt.request.caller, DeliveryCaller::Provider { ref provider, ref scope, .. } if provider.0 == "aft" && *scope == crate::native_tools::tests::scope().ledger_id())
+    );
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .pending_callbacks()
+        .unwrap()
+        .iter()
+        .any(|callback| callback.receipt.request.delivery_id == receipt.request.delivery_id));
+}
+
+#[tokio::test]
+async fn native_execution_outlives_gate_and_connection_budgets() {
+    let (_root, manager, owner, _, _) = native_fixture(3000).await;
+    owner.mode.store(4, std::sync::atomic::Ordering::SeqCst);
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"bash","call_id":"call_long","args":{"command":"long","wait":true}}),
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["outcome"], "completed",
+        "gate/connection budget truncated tool execution"
+    );
+}
+
+#[tokio::test]
+async fn native_missing_scope_offers_no_provider_tools_or_bare_fallback() {
+    let root = Scratch(scratch::scratch("native-missing-scope"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let health = Arc::new(Health::default());
+    health.native_tools_configured(true);
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        health.clone(),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    instance.config.native_tools.enabled = true;
+    instance.health.native_tools_configured(true);
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let session = manager.open("caller", None, false).await.unwrap();
+    assert!(
+        owner.opens.lock().unwrap().is_empty(),
+        "missing scope opened a bare provider route"
+    );
+    assert!(owner.requests.lock().unwrap().is_empty());
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_missing","args":{}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "session_scope_missing");
+    let slot = manager.slot("caller").await;
+    let live = slot.lock().await;
+    let state = live
+        .as_ref()
+        .unwrap()
+        .host
+        .record()
+        .unwrap()
+        .state_dir
+        .clone();
+    let env: Value =
+        serde_json::from_slice(&fs::read(state.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(env["THALAMUS_NATIVE_TOOLS"], Value::Null);
+    assert_eq!(
+        health.report().2["components"]["native_tools"]["sessions"]["caller"]["reason"],
+        "no session scope: provider tools not offered"
+    );
+    assert_eq!(live.as_ref().unwrap().session, session);
+}
+
+#[tokio::test]
+async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
+    let root = Scratch(scratch::scratch("native-catalog-outage"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    owner.mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    instance.config.native_tools.enabled = true;
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
+    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true})
+    );
+    assert!(
+        !root.0.join("hosts").exists(),
+        "catalog outage launched a partial-tool host"
+    );
+    assert_eq!(
+        owner.opens.lock().unwrap()[0].1,
+        crate::native_tools::tests::scope()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE_BIN; private real OpenCode and quota-free fake AFT/provider routes"]
+async fn real_opencode_native_tools_off_and_on_provider_envelope() {
+    let executable = PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN"),
+    );
+    let plugin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
+    for enabled in [false, true] {
+        for model in ["probe", "gpt-5-probe"] {
+            let root = Scratch(scratch::scratch("real-native-tools"));
+            let (_store, ledger) = open(&root.0.join("ledger.db"));
+            let (_provider, port) = provider();
+            let mut config = real_config(executable.clone(), plugin.clone(), port);
+            config.providers["model"] = json!(format!("probe/{model}"));
+            config.providers["provider"]["probe"]["models"][model] =
+                json!({"name":model,"limit":{"context":32768,"output":1024}});
+            let mut instance = Manager::new(
+                config,
+                root.0.clone(),
+                ledger,
+                Arc::new(Core(std::sync::Mutex::new(vec![]))),
+                Arc::new(Health::default()),
+            )
+            .unwrap();
+            let owner = crate::native_tools::tests::FakeAft::new(3000);
+            instance.config.native_tools.enabled = enabled;
+            instance.native_provider =
+                enabled.then(|| owner.clone() as Arc<dyn crate::native_tools::Provider>);
+            let manager = Managed::new(instance);
+            let session = manager
+                .open_with_scope(
+                    "caller",
+                    None,
+                    false,
+                    Some(&crate::native_tools::tests::scope()),
+                )
+                .await
+                .unwrap();
+            manager
+                .deliver(
+                    "caller",
+                    DeliveryRequest {
+                        delivery_id: DeliveryId("tool-turn".into()),
+                        session: session.id.clone(),
+                        class: DeliveryClass::Steer,
+                        origin: DeliveryOrigin::Person,
+                        text: "TOOL_TURN".into(),
+                        caller: DeliveryCaller::Core,
+                        hold_limit: None,
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while provider_requests(port).await < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("host never completed tool loop");
+            let captures = provider_report(port).await["captures"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let definitions =
+                |capture: &Value| capture["body"]["tools"].as_array().unwrap().clone();
+            assert_eq!(
+                definitions(&captures[0]),
+                definitions(&captures[1]),
+                "tool definitions changed across model steps"
+            );
+            let defs = definitions(&captures[0]);
+            let names: Vec<_> = defs
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect();
+            let unique: std::collections::HashSet<_> = names.iter().collect();
+            assert_eq!(
+                unique.len(),
+                names.len(),
+                "duplicate builtin names in outgoing request"
+            );
+            assert!(!names.contains(&"shell") && !names.contains(&"patch"));
+            assert!(names.contains(&"read") && names.contains(&"bash"));
+            assert_eq!(names.contains(&"edit"), model == "probe");
+            assert_eq!(names.contains(&"write"), model == "probe");
+            assert_eq!(names.contains(&"apply_patch"), model != "probe");
+            if enabled {
+                for name in ["read", "bash", "outline"] {
+                    let def = defs.iter().find(|t| t["function"]["name"] == name).unwrap();
+                    assert_eq!(def["function"]["description"], format!("AFT OWNER {name}"));
+                    let catalog = crate::native_tools::tests::catalog(3000);
+                    let expected = catalog["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["name"] == name)
+                        .unwrap();
+                    // OpenCode may add a $schema marker, but must preserve the owner's
+                    // properties and additionalProperties restriction sent to the model.
+                    assert_eq!(
+                        def["function"]["parameters"]["properties"],
+                        expected["input_schema"]["properties"]
+                    );
+                    assert_eq!(def["function"]["parameters"]["additionalProperties"], false);
+                }
+                let calls = owner.requests.lock().unwrap();
+                let (native, call) = calls
+                    .iter()
+                    .find(|(_, call)| call["name"] == "bash")
+                    .expect("real host bypassed module/AFT route");
+                assert_eq!(native, &session.native_id.0);
+                assert_eq!(call["tool_call_id"], "call_probe");
+                assert!(captures[1]["body"]["messages"]
+                    .to_string()
+                    .contains("AFT_MODULE_EXECUTED"));
+            } else {
+                assert!(
+                    owner.opens.lock().unwrap().is_empty(),
+                    "flag-off connected to AFT"
+                );
+                assert!(!names.contains(&"outline"));
+                let bash = defs
+                    .iter()
+                    .find(|t| t["function"]["name"] == "bash")
+                    .unwrap();
+                assert_ne!(bash["function"]["description"], "AFT OWNER bash");
+                assert!(captures[1]["body"]["messages"]
+                    .to_string()
+                    .contains("PROBE_TOOL"));
+            }
+            println!("OpenCode 1.18.35 native_tools={enabled} model={model}: {} captured requests, {} unique tools; builtin and module-call controls passed", captures.len(), names.len());
+            manager.shutdown().await;
+        }
+    }
+}

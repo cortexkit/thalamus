@@ -94,7 +94,7 @@ if ! in_container python3 /e2e/stack_ready.py \
   exit 2
 fi
 
-stage "a conversation grows, compacts, and the summary request is passed through untouched" \
+stage "a conversation grows, and a summary request is refused without reaching the provider" \
   in_container bash -c 'cd /state/work && python3 /e2e/drive.py --turns 14 --corpus /corpus >/dev/null 2>&1; python3 /e2e/assert_compaction.py'
 
 # Reads the compactions the stage above already drove, rather than driving its own. The

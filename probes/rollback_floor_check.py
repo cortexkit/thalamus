@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -64,18 +65,33 @@ def binary_chains(binary: str) -> dict[str, int]:
     return chains
 
 
+def read_versions(uri: str) -> list[tuple[str, int]]:
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        return conn.execute(
+            "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
 def store_versions(path: str) -> dict[str, int]:
     # Read-only URI: the live gateway holds this store, and the check must not write to it.
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            rows = conn.execute(
-                "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace"
-            ).fetchall()
-        finally:
-            conn.close()
+        rows = read_versions(f"file:{path}?mode=ro")
     except sqlite3.Error as err:
-        raise CannotMeasure(f"{path}: {err}") from err
+        # A fresh `sqlite3 .backup` of the store keeps its WAL journal mode but has no
+        # -shm file, and a read-only open cannot create one, so it fails with "unable
+        # to open database file". With no -wal file beside it there is nothing
+        # unmerged, so reading the file as immutable sees exactly what is on disk.
+        # With a -wal present that could hide committed data, so fail instead.
+        if os.path.exists(f"{path}-wal"):
+            raise CannotMeasure(f"{path}: {err}") from err
+        try:
+            rows = read_versions(f"file:{path}?mode=ro&immutable=1")
+        except sqlite3.Error as retry_err:
+            raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
+        print(f"{path}: read as immutable (WAL-mode copy with no -wal file)")
     if not rows:
         raise CannotMeasure(f"{path}: cortexkit_schema_version holds no rows")
     return {namespace: int(version) for namespace, version in rows}

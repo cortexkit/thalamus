@@ -19,5 +19,5 @@ pub use assign::{
 };
 pub use store::{
     AtomicCommandBind, MidLatencyMetricSnapshot, MidLatencySnapshot, MidLatencyStats, MidStore,
-    MID_LATENCY_SAMPLE_CAP,
+    PassFps, MID_LATENCY_SAMPLE_CAP,
 };

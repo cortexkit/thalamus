@@ -61,6 +61,7 @@ struct FakeMc {
     calls: Mutex<Vec<Value>>,
     frozen: Mutex<Option<(FrozenView, String)>>,
     wrong_digest: bool,
+    page_fault: Option<&'static str>,
 }
 impl FakeMc {
     fn new() -> Self {
@@ -69,6 +70,7 @@ impl FakeMc {
             calls: Mutex::new(Vec::new()),
             frozen: Mutex::new(None),
             wrong_digest: false,
+            page_fault: None,
         }
     }
     fn push(&self, method: &'static str, reply: Value) {
@@ -113,6 +115,22 @@ impl StepTransport for FakeMc {
             if self.wrong_digest {
                 if let compaction::view::ViewReadAnswer::Page { view, .. } = &mut page {
                     view.sha256 = "0".repeat(64);
+                }
+            }
+            if let compaction::view::ViewReadAnswer::Page {
+                bytes,
+                next_byte_cursor,
+                ..
+            } = &mut page
+            {
+                match self.page_fault {
+                    Some("corrupt") if request.byte_cursor == 0 => {
+                        bytes.replace_range(0..1, "x");
+                    }
+                    Some("short") if next_byte_cursor.is_none() => {
+                        bytes.pop();
+                    }
+                    _ => {}
                 }
             }
             return Ok(serde_json::to_vec(&page).unwrap());
@@ -607,6 +625,61 @@ async fn wrong_page_digest_is_refused() {
         .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
         .await;
     assert!(matches!(result, Err(Failure::Refused { code, .. }) if code == "digest_mismatch"));
+}
+
+async fn assert_page_bytes_refused(fault: &'static str) {
+    let mut fake = FakeMc::new();
+    fake.page_fault = Some(fault);
+    let fake = Arc::new(fake);
+    let client = ready(fake.clone()).await;
+    reference_reply(&fake);
+    let view = fake
+        .frozen
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .0
+        .view
+        .clone();
+    let result = client
+        .read_view(&view, Instant::now() + Duration::from_secs(2))
+        .await;
+    assert!(
+        matches!(result, Err(Failure::Refused { code, .. }) if code == "digest_mismatch"),
+        "unchecked page bytes were admitted"
+    );
+}
+
+#[tokio::test]
+async fn corrupted_page_bytes_are_refused() {
+    assert_page_bytes_refused("corrupt").await;
+}
+
+#[tokio::test]
+async fn pages_shorter_than_the_announced_length_are_refused() {
+    assert_page_bytes_refused("short").await;
+}
+
+#[test]
+fn protected_tool_results_over_limit_near_miss_is_retryable_refusal() {
+    for code in [
+        "protected_tool_results_over_limit_extra",
+        "protected_tool_results_over_limit ",
+    ] {
+        for provider_code in [None, Some(code)] {
+            assert!(
+                matches!(
+                    peer_failure(code, provider_code, "reason"),
+                    Failure::Refused {
+                        retryable: true,
+                        ..
+                    }
+                ),
+                "near-miss code became a terminal refusal"
+            );
+        }
+    }
 }
 #[tokio::test]
 async fn stale_request_version_generation_and_endpoint_are_refused() {

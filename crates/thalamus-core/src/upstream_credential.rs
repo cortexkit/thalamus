@@ -1,0 +1,511 @@
+//! Process-only credential admission for registered native Claude Code instances.
+//!
+//! Registration binds a launch token and native session to one provider account.
+//! The module verifies the registering owner's identity and supplies authorized
+//! vault access, routing and a body validator backed by captured CLI fixtures.
+//! This seam neither opens a transport nor renders a prompt. A registered request
+//! holds the session lock through its terminal response so concurrent subagents
+//! cannot send on different binding generations during an account switch. Callers
+//! must retain that guard through streaming and never log its assembled headers.
+
+use std::{fmt, sync::Arc};
+
+use async_trait::async_trait;
+use hyper::HeaderMap;
+
+mod headers;
+mod registry;
+pub mod shape;
+pub use headers::{merge_betas, DUMMY_API_KEY, OAUTH_BETA};
+pub use registry::MemoryInstanceRegistry;
+pub fn has_harness_dummy(headers: &HeaderMap) -> bool {
+    headers::has_dummy(headers)
+}
+
+#[cfg(test)]
+mod tests;
+
+pub const REGISTRATION_TTL_MS: u64 = 120_000;
+pub const TOMBSTONE_TTL_MS: u64 = 600_000;
+pub const AUTHORIZATION_TTL_MS: u64 = 60_000;
+pub const VAULT_BUDGET_MS: u64 = 5_000;
+pub const ADMISSION_WAIT_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionStatus {
+    Pending,
+    Admitted,
+    Refused,
+    Unregistered,
+}
+
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthKind {
+    AnthropicOAuth,
+    AnthropicApiKey,
+}
+
+/// Paid platform keys require explicit registration. Exhausting OAuth subscriptions
+/// must refuse the launch rather than start spending on a platform key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountPool {
+    #[default]
+    AnthropicSubscriptions,
+    AnthropicPlatform,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeProtocol {
+    Anthropic,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshAdapter {
+    Anthropic,
+    Other,
+    None,
+}
+
+/// Roster metadata visible under the gateway's vault read grants. The provider
+/// account ID is separate from the credential ID: multiple records can name the
+/// same account and must share its selection and cooldown decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountCandidate {
+    pub credential_id: String,
+    pub account_id: Option<String>,
+    pub auth_kind: AuthKind,
+    pub protocol: NativeProtocol,
+    pub refresh_adapter: RefreshAdapter,
+    pub active: bool,
+    pub can_read: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountBinding {
+    pub native_session_id: String,
+    pub account_id: String,
+    pub credential_id: String,
+    pub auth_kind: AuthKind,
+    pub generation: u64,
+}
+
+impl AccountBinding {
+    pub fn conversation_key(&self) -> String {
+        format!("thalamus:claude-code:{}", self.native_session_id)
+    }
+}
+
+/// Not cloneable or serializable. Bytes stay private to this seam so diagnostic
+/// and persistence code cannot read them; HTTP construction makes sensitive copies.
+pub struct SecretBytes(Box<[u8]>);
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes.into_boxed_slice())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes([REDACTED])")
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        // Keep the scrub observable without unsafe code. This is best effort, not
+        // a promise to erase copies made by the HTTP library or the allocator.
+        std::hint::black_box(&mut self.0);
+    }
+}
+
+#[derive(Debug)]
+pub struct CredentialLease {
+    pub credential_id: String,
+    pub account_id: String,
+    pub auth_kind: AuthKind,
+    pub record_version: u64,
+    pub expires_at_ms: Option<u64>,
+    pub authorized_at_ms: u64,
+    pub secret: SecretBytes,
+}
+
+impl CredentialLease {
+    pub fn min_ttl_ms(header_timeout_ms: u64) -> u64 {
+        600_000.max(header_timeout_ms.saturating_add(60_000))
+    }
+
+    pub fn usable_at(&self, now_ms: u64, header_timeout_ms: u64) -> bool {
+        let margin = 300_000.max(header_timeout_ms.saturating_add(60_000));
+        self.authorized_at_ms <= now_ms
+            && now_ms - self.authorized_at_ms < AUTHORIZATION_TTL_MS
+            && match self.expires_at_ms {
+                Some(expiry) => expiry > now_ms.saturating_add(margin),
+                None => self.auth_kind == AuthKind::AnthropicApiKey,
+            }
+    }
+}
+
+/// Fixed reasons keep errors printable without exposing vault responses or tokens.
+/// Transport adapters must discard source error text when choosing a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialError {
+    InvalidRegistration,
+    RegistrationConflict,
+    OwnerMismatch,
+    IdentityMismatch,
+    RegistrationExpired,
+    DummyWithoutRegistration,
+    Unavailable,
+    Connectivity,
+    NotFound,
+    NeedsReauth,
+    CorruptRecord,
+    AccountMismatch,
+    FreshnessUnsatisfied,
+    InvalidHeader,
+    UnsupportedVersion,
+    UnverifiedNativeShape,
+    AllAccountsLimited,
+    RoutingDenied,
+    UnsafeReplay,
+    StaleGeneration,
+    VersionUnchanged,
+    StaticKeyRejected,
+    AuthRetryExhausted,
+    AdmissionRefused,
+    AdmissionTimeout,
+}
+
+impl CredentialError {
+    pub fn public_reason(self) -> &'static str {
+        // Every variant is listed so a new refusal cannot inherit the generic reason silently.
+        match self {
+            Self::UnverifiedNativeShape => "unverified_native_shape",
+            Self::InvalidRegistration
+            | Self::RegistrationConflict
+            | Self::OwnerMismatch
+            | Self::IdentityMismatch
+            | Self::RegistrationExpired
+            | Self::DummyWithoutRegistration
+            | Self::Unavailable
+            | Self::Connectivity
+            | Self::NotFound
+            | Self::NeedsReauth
+            | Self::CorruptRecord
+            | Self::AccountMismatch
+            | Self::FreshnessUnsatisfied
+            | Self::InvalidHeader
+            | Self::UnsupportedVersion
+            | Self::AllAccountsLimited
+            | Self::RoutingDenied
+            | Self::UnsafeReplay
+            | Self::StaleGeneration
+            | Self::VersionUnchanged
+            | Self::StaticKeyRejected
+            | Self::AuthRetryExhausted
+            | Self::AdmissionRefused
+            | Self::AdmissionTimeout => "upstream_credential_unavailable",
+        }
+    }
+
+    pub fn http_status(self) -> u16 {
+        503
+    }
+}
+
+impl fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.public_reason())
+    }
+}
+
+impl std::error::Error for CredentialError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthFailureReport {
+    pub credential_id: String,
+    pub record_version: u64,
+    pub provider_status: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptClassification {
+    Success,
+    AccountLimit { reset_at_ms: Option<u64> },
+    RateLimited,
+    ShapeEnforcement,
+    AuthenticationFailure,
+    Overload,
+    TransportFailure,
+}
+
+/// The provider policy must distinguish account exhaustion from ordinary throttling
+/// and prompt-shape rejection using quota evidence, not HTTP 429 alone.
+pub trait LimitClassifier: Send + Sync {
+    fn classify(&self, kind: AuthKind, status: u16, headers: &HeaderMap) -> AttemptClassification;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportKind {
+    AdmissionStarted,
+    Attempt,
+    AccountLimitExhausted,
+    RunFinished,
+}
+
+/// Copy the account and generation used for the attempt, not the session's later
+/// binding after an account switch. The reporting adapter separately extracts
+/// approved quota data; raw headers and response bodies cannot enter this record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptReport {
+    pub event_id: String,
+    pub admission_id: String,
+    pub binding: AccountBinding,
+    pub kind: ReportKind,
+    pub classification: AttemptClassification,
+    pub observed_at_ms: u64,
+}
+
+#[async_trait]
+pub trait CredentialProvider: Send + Sync {
+    /// thalamus-module supplies Anthropic auth and beta rules from the shared
+    /// policy library; thalamus-core need not depend on that library or subc.
+    fn auth_header_rules(&self, kind: AuthKind) -> AuthHeaderRules {
+        match kind {
+            AuthKind::AnthropicOAuth => AuthHeaderRules {
+                name: "authorization",
+                prefix: "Bearer ",
+                x_app: Some("cli"),
+            },
+            AuthKind::AnthropicApiKey => AuthHeaderRules {
+                name: "x-api-key",
+                prefix: "",
+                x_app: None,
+            },
+        }
+    }
+
+    fn merge_beta_headers(
+        &self,
+        headers: &mut HeaderMap,
+        additional: &[&str],
+        kind: AuthKind,
+    ) -> Result<(), CredentialError> {
+        merge_betas(headers, additional, kind)
+    }
+
+    async fn roster(&self) -> Result<Vec<AccountCandidate>, CredentialError>;
+    async fn get_scoped(
+        &self,
+        credential_id: &str,
+        min_ttl_ms: u64,
+    ) -> Result<CredentialLease, CredentialError>;
+    async fn report_auth_failure(&self, report: AuthFailureReport) -> Result<(), CredentialError>;
+}
+
+pub struct AuthHeaderRules {
+    pub name: &'static str,
+    pub prefix: &'static str,
+    pub x_app: Option<&'static str>,
+}
+
+#[async_trait]
+pub trait AccountRouter: Send + Sync {
+    async fn select(
+        &self,
+        conversation_key: &str,
+        model: &str,
+        candidates: &[AccountCandidate],
+    ) -> Result<String, CredentialError>;
+    /// Recover the selected session-to-account binding's persisted generation
+    /// after restart. In-memory routers use the registry's proposed generation.
+    async fn selected_generation(
+        &self,
+        _conversation_key: &str,
+        proposed: u64,
+    ) -> Result<u64, CredentialError> {
+        Ok(proposed)
+    }
+    async fn observe(&self, report: AttemptReport) -> Result<(), CredentialError>;
+}
+
+/// Validate the exact outbound bytes against native CLI identity-prefix fixtures.
+/// Finding identity text elsewhere in the body, or inserting a different runner's
+/// generated prompt, does not prove Claude Code's authored block order is valid.
+pub trait NativeShapeGate: Send + Sync {
+    fn validate(&self, auth_kind: AuthKind, body: &[u8]) -> Result<(), CredentialError>;
+
+    fn validate_cross_account_replay(
+        &self,
+        _from: &AccountBinding,
+        _to: &AccountBinding,
+        _body: &[u8],
+    ) -> Result<(), CredentialError> {
+        Err(CredentialError::UnsafeReplay)
+    }
+}
+
+pub struct RejectUnverifiedShape;
+
+impl NativeShapeGate for RejectUnverifiedShape {
+    fn validate(&self, kind: AuthKind, _body: &[u8]) -> Result<(), CredentialError> {
+        match kind {
+            AuthKind::AnthropicOAuth => Err(CredentialError::UnverifiedNativeShape),
+            AuthKind::AnthropicApiKey => Ok(()),
+        }
+    }
+}
+
+/// The owner is taken from an attested RPC envelope, not deserialized request data.
+/// Source/provider/harness are fixed by this native-Anthropic registration type.
+pub struct Registration {
+    pub owner: String,
+    pub instance_token: SecretBytes,
+    pub native_session_id: String,
+    pub model: String,
+    pub lifetime_ms: u64,
+    pub pool: AccountPool,
+}
+
+impl fmt::Debug for Registration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registration")
+            .field("native_session_id", &self.native_session_id)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub struct RegistrationReceipt {
+    pub binding: AccountBinding,
+    pub expires_at_ms: u64,
+}
+
+/// The guard serializes head/subagent requests and survives retries and streaming.
+pub struct RegisteredRequest {
+    guard: tokio::sync::OwnedMutexGuard<registry::SessionState>,
+    registration: Arc<registry::RegistrationState>,
+    headers: HeaderMap,
+    auth_retry_used: bool,
+    clock: Arc<dyn Clock>,
+    header_timeout_ms: u64,
+    body_digest: [u8; 32],
+    path_digest: [u8; 32],
+}
+
+impl RegisteredRequest {
+    pub fn binding(&self) -> &AccountBinding {
+        &self.guard.binding
+    }
+
+    /// Only the outbound builder should consume these sensitive values.
+    pub fn headers(&self) -> Result<&HeaderMap, CredentialError> {
+        let now = self.clock.now_ms();
+        if self.registration.revoked() || now >= self.registration.expires_at_ms() {
+            return Err(CredentialError::RegistrationExpired);
+        }
+        if !self
+            .guard
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.usable_at(now, self.header_timeout_ms))
+        {
+            return Err(CredentialError::Unavailable);
+        }
+        Ok(&self.headers)
+    }
+}
+
+impl fmt::Debug for RegisteredRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisteredRequest")
+            .field("binding", self.binding())
+            .finish_non_exhaustive()
+    }
+}
+
+pub enum RequestPlan {
+    Passthrough(HeaderMap),
+    Registered(RegisteredRequest),
+    Refused(CredentialError),
+}
+
+impl fmt::Debug for RequestPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Passthrough(_) => f.write_str("Passthrough([REDACTED])"),
+            Self::Registered(request) => request.fmt(f),
+            Self::Refused(error) => f.debug_tuple("Refused").field(error).finish(),
+        }
+    }
+}
+
+pub struct OutboundRequest<'a> {
+    pub headers: &'a HeaderMap,
+    pub path: &'a str,
+    pub body: &'a [u8],
+    /// Includes tokens proposed by `thinking_binding::BindingControl`. The final
+    /// merger unions them with client beta lines so auth never erases a feature.
+    pub additional_betas: &'a [&'a str],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaySafety {
+    RejectedBeforeDelivery,
+    PartialOrAmbiguous,
+}
+
+#[async_trait]
+pub trait InstanceRegistry: Send + Sync {
+    async fn register(
+        &self,
+        registration: Registration,
+    ) -> Result<RegistrationReceipt, CredentialError>;
+    /// The module verifies the caller is the registering owner, who must confirm
+    /// the registered Claude Code process has stopped before releasing ownership.
+    async fn unregister(&self, owner: &str, instance_token: &[u8]) -> Result<(), CredentialError>;
+    async fn prepare(&self, request: OutboundRequest<'_>) -> RequestPlan;
+}
+
+pub struct RegistryServices {
+    pub clock: Arc<dyn Clock>,
+    pub credentials: Arc<dyn CredentialProvider>,
+    pub router: Arc<dyn AccountRouter>,
+    pub shape: Arc<dyn NativeShapeGate>,
+    pub header_timeout_ms: u64,
+}
+
+/// Routing reserves capacity for one provider request; the separate Claustrum
+/// lease authorizes use of its credential. A dispatch keeps that reservation until
+/// the response ends. Implementations observe only quota headers and finish on
+/// drop, including local failures before any response arrives.
+pub trait CredentialDispatch: Send + Sync {
+    fn observe(&mut self, status: u16, headers: &HeaderMap);
+}
+
+#[async_trait]
+pub trait CredentialDispatchProvider: Send + Sync {
+    async fn admit(
+        &self,
+        binding: &AccountBinding,
+        model: &str,
+        input_bytes: u64,
+    ) -> Result<Box<dyn CredentialDispatch>, CredentialError>;
+}
+
+pub struct GatewayCredentials {
+    pub registry: Arc<MemoryInstanceRegistry>,
+    pub dispatch: Arc<dyn CredentialDispatchProvider>,
+}

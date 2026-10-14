@@ -1,0 +1,26 @@
+[package]
+name = "thalamus-harness-opencode"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "OpenCode adapter for the harness module: host process lifecycle and the v1 runner"
+
+[dependencies]
+thalamus-harness = { path = "../thalamus-harness" }
+async-trait = { workspace = true }
+base64 = "0.22"
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = "0.2"
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
+tokio-stream = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+cortexkit-store = { workspace = true }
+thalamus-core = { path = "../thalamus-core" }

@@ -1,0 +1,22 @@
+[package]
+name = "thalamus-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure harness adapter contract, liveness merge, and durable delivery receipt ledger"
+
+[dependencies]
+async-trait = { workspace = true }
+libc = "0.2"
+rusqlite = { workspace = true }
+cortexkit-store = { workspace = true }
+cortexkit-role-agent-data = { workspace = true }
+cortexkit-role-llm-runner = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio-stream = { workspace = true }
+
+[dev-dependencies]
+cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
+tempfile = { workspace = true }

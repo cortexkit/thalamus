@@ -1,0 +1,1251 @@
+use super::*;
+use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+use std::{ops::Deref, path::Path};
+
+fn request(id: &str) -> DeliveryRequest {
+    DeliveryRequest {
+        delivery_id: DeliveryId(id.into()),
+        session: SessionId("s".into()),
+        class: DeliveryClass::Steer,
+        origin: DeliveryOrigin::SystemNotice,
+        text: "exact\0text\n".into(),
+        caller: DeliveryCaller::Core,
+        hold_limit: None,
+    }
+}
+fn landed() -> ReceiptState {
+    ReceiptState::Landed {
+        via: LandedVia::Native,
+        evidence: LandedEvidence::HostHistory {
+            message_id: MessageId("host-row".into()),
+        },
+    }
+}
+fn not_sent() -> ReceiptState {
+    ReceiptState::NotSent {
+        reason: NotSentReason::NoLongerCurrent,
+    }
+}
+
+#[test]
+fn absent_host_metadata_preserves_legacy_callback_bytes() {
+    let callback = Callback {
+        sequence: 7,
+        recipient: CallbackRecipient::Core {
+            effect_id: DeliveryId("effect".into()),
+        },
+        receipt: Receipt {
+            request: request("effect"),
+            state: ReceiptState::OutcomeUnknown,
+            accepted_at: Timestamp(0),
+            hold_deadline: Timestamp(100),
+            updated_at: Timestamp(1),
+            host_metadata: None,
+        },
+        resolution: false,
+    };
+    let expected = br#"{"sequence":7,"recipient":{"recipient":"core","effect_id":"effect"},"receipt":{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1},"resolution":false}"#;
+    assert_eq!(serde_json::to_vec(&callback).unwrap(), expected);
+}
+fn anchor(id: &str, sequence: u64) -> TailAnchor {
+    TailAnchor {
+        after_message: MessageId(id.into()),
+        host_sequence: sequence,
+    }
+}
+struct TestStore {
+    store: Arc<SqliteStore>,
+    _directory: Option<tempfile::TempDir>,
+}
+impl Deref for TestStore {
+    type Target = SqliteStore;
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+fn file_store(path: &Path) -> TestStore {
+    let descriptor = StorageDescriptor {
+        module_id: "thalamus".into(),
+        storage_namespace: "thalamus".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    };
+    TestStore {
+        store: Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap()),
+        _directory: None,
+    }
+}
+fn scratch_store() -> TestStore {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = file_store(&directory.path().join("ledger.sqlite"));
+    store._directory = Some(directory);
+    store
+}
+fn open(store: &mut TestStore) -> Ledger {
+    Ledger::open(Arc::clone(&store.store), HoldLimit(100)).unwrap()
+}
+/// Compare every stored column, including outbox acknowledgments, on each refusal.
+fn snapshot(store: &SqliteStore) -> Vec<String> {
+    store
+        .with_conn(|connection| {
+            let mut result = Vec::new();
+            for table in [
+                "harness_delivery",
+                "harness_outbox",
+                "harness_callback_refusal",
+                "harness_emulated_steer",
+                "harness_provider_target",
+                "harness_adapter_checkpoint",
+                "cortexkit_schema_version",
+            ] {
+                let mut statement = connection
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                    .unwrap();
+                let columns = statement.column_count();
+                let rows = statement
+                    .query_map([], |row| {
+                        let mut values = Vec::new();
+                        for column in 0..columns {
+                            values.push(format!("{:?}", row.get_ref(column)?));
+                        }
+                        Ok(format!("{table}: {values:?}"))
+                    })
+                    .unwrap();
+                result.extend(rows.map(|r| r.unwrap()));
+            }
+            Ok(result)
+        })
+        .unwrap()
+}
+fn refused<T: std::fmt::Debug>(
+    ledger: &mut Ledger,
+    expected: LedgerRefusal,
+    operation: impl FnOnce(&mut Ledger) -> Result<T>,
+) {
+    let before = snapshot(&ledger.store);
+    let error = operation(ledger).unwrap_err();
+    match error {
+        LedgerError::Refused(actual) => assert_eq!(actual, expected),
+        other => panic!("expected named refusal, got {other}"),
+    }
+    assert_eq!(
+        snapshot(&ledger.store),
+        before,
+        "refusal changed stored state"
+    );
+}
+
+#[test]
+fn same_id_and_exact_text_returns_the_current_stored_receipt() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let first = ledger.accept(request("effect"), Timestamp(10)).unwrap();
+    assert!(first.created);
+    assert_eq!(first.receipt.hold_deadline, Timestamp(110));
+    let before = snapshot(&ledger.store);
+    let retry = ledger.accept(request("effect"), Timestamp(1000)).unwrap();
+    assert!(!retry.created);
+    assert_eq!(retry.receipt, first.receipt);
+    assert_eq!(snapshot(&ledger.store), before);
+    let handed = ledger
+        .transition(
+            &DeliveryId("effect".into()),
+            ReceiptState::HandedToHost,
+            Timestamp(11),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger
+            .accept(request("effect"), Timestamp(12))
+            .unwrap()
+            .receipt,
+        handed
+    );
+    let terminal = ledger
+        .transition(&DeliveryId("effect".into()), landed(), Timestamp(13))
+        .unwrap();
+    assert_eq!(
+        ledger
+            .accept(request("effect"), Timestamp(14))
+            .unwrap()
+            .receipt,
+        terminal
+    );
+    assert_eq!(ledger.pending_callbacks().unwrap().len(), 1);
+}
+
+#[test]
+fn different_text_is_refused_without_changing_any_stored_state() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    for text in ["exact\0text", "exact\0text\r\n", "é", "e\u{301}"] {
+        let mut changed = request("effect");
+        changed.text = text.into();
+        refused(&mut ledger, LedgerRefusal::DeliveryIdTextMismatch, |l| {
+            l.accept(changed, Timestamp(1))
+        });
+    }
+}
+
+#[test]
+fn retries_cannot_retarget_or_change_delivery_metadata() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    let original = request("effect");
+    let mut changes = vec![original.clone(); 4];
+    changes[0].session = SessionId("other".into());
+    changes[1].class = DeliveryClass::Queue;
+    changes[2].origin = DeliveryOrigin::Person;
+    changes[3].hold_limit = Some(HoldLimit(99));
+    for changed in changes {
+        refused(
+            &mut ledger,
+            LedgerRefusal::DeliveryIdMetadataMismatch,
+            |l| l.accept(changed, Timestamp(1)),
+        );
+    }
+}
+
+#[test]
+fn only_declared_forward_edges_are_allowed_in_api_and_sql() {
+    // List allowed edges without using the store's predicate, so weakening that predicate
+    // cannot also weaken the test. Never-sent refusals and unknown-to-landed corrections
+    // are the only extra edges beyond acceptance, handoff, and a final outcome.
+    let states = [
+        ReceiptState::Accepted,
+        ReceiptState::HandedToHost,
+        landed(),
+        not_sent(),
+        ReceiptState::OutcomeUnknown,
+    ];
+    let allowed = [(0, 1), (0, 3), (1, 2), (1, 3), (1, 4), (4, 2)];
+    for (from_index, from) in states.iter().enumerate() {
+        for (to_index, to) in states.iter().enumerate() {
+            let mut connection = scratch_store();
+            let mut ledger = open(&mut connection);
+            let id = DeliveryId("effect".into());
+            ledger.accept(request("effect"), Timestamp(0)).unwrap();
+            if from_index == 1 || from_index == 2 || from_index == 4 {
+                ledger
+                    .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+                    .unwrap();
+            }
+            if from_index >= 2 {
+                ledger.transition(&id, from.clone(), Timestamp(2)).unwrap();
+            }
+            if allowed.contains(&(from_index, to_index)) {
+                assert_eq!(
+                    ledger
+                        .transition(&id, to.clone(), Timestamp(3))
+                        .unwrap()
+                        .state,
+                    *to
+                );
+            } else {
+                let before = snapshot(&ledger.store);
+                let mut raw = ledger.record(&id).unwrap().unwrap();
+                raw.state = to.clone();
+                assert!(ledger.store.with_conn(|connection| connection.execute("UPDATE harness_delivery SET state = ?1, receipt = ?2 WHERE id = 'effect'", params![to.name(), serde_json::to_string(&raw).unwrap()])).is_err(), "SQL allowed {from_index} → {to_index}");
+                assert_eq!(snapshot(&ledger.store), before);
+                refused(
+                    &mut ledger,
+                    LedgerRefusal::InvalidTransition {
+                        from: from.clone(),
+                        to: to.clone(),
+                    },
+                    |l| l.transition(&id, to.clone(), Timestamp(3)),
+                );
+            }
+        }
+    }
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    refused(&mut ledger, LedgerRefusal::NotFound, |l| {
+        l.transition(&DeliveryId("absent".into()), landed(), Timestamp(3))
+    });
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    ledger
+        .record_emulated(&id, b"rendered", anchor("tail", 1))
+        .unwrap();
+    ledger
+        .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
+        .unwrap();
+    let to = ReceiptState::Landed {
+        via: LandedVia::Emulated,
+        evidence: LandedEvidence::EmulatedProviderCompletion {
+            request_id: RequestId("r".into()),
+        },
+    };
+    refused(
+        &mut ledger,
+        LedgerRefusal::InvalidTransition {
+            from: ReceiptState::OutcomeUnknown,
+            to: to.clone(),
+        },
+        |l| l.transition(&id, to, Timestamp(3)),
+    );
+}
+
+#[test]
+fn unknown_resolves_to_host_history_once_and_queues_ordered_correction() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    ledger
+        .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
+        .unwrap();
+    ledger.transition(&id, landed(), Timestamp(3)).unwrap();
+    let callbacks = ledger.pending_callbacks().unwrap();
+    assert_eq!(callbacks.len(), 2);
+    assert_eq!(callbacks[0].receipt.state, ReceiptState::OutcomeUnknown);
+    assert!(!callbacks[0].resolution);
+    assert_eq!(callbacks[1].receipt.state, landed());
+    assert!(callbacks[1].resolution);
+    assert_eq!(callbacks[0].recipient, callbacks[1].recipient);
+    assert!(callbacks[0].sequence < callbacks[1].sequence);
+    ledger
+        .acknowledge(callbacks[0].sequence, &callbacks[0].recipient)
+        .unwrap();
+    assert_eq!(ledger.pending_callbacks().unwrap(), callbacks[1..]);
+}
+
+fn not_sent_for(reason: NotSentReason) -> ReceiptState {
+    ReceiptState::NotSent { reason }
+}
+/// Every reason, listed here rather than derived from the ledger, so a new reason has to be
+/// placed on one side of the `outcome_unknown` rule deliberately.
+fn every_not_sent_reason() -> Vec<NotSentReason> {
+    vec![
+        NotSentReason::RecheckUnavailable,
+        NotSentReason::NoLongerCurrent,
+        NotSentReason::AdapterRefused {
+            refusal: DeliverError::NoAdapter,
+        },
+        NotSentReason::WithdrawnByInterrupt,
+        NotSentReason::HostExitedBeforeLanding,
+    ]
+}
+
+#[test]
+fn outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing() {
+    for reason in every_not_sent_reason() {
+        let mut connection = scratch_store();
+        let mut ledger = open(&mut connection);
+        let id = DeliveryId("effect".into());
+        ledger.accept(request("effect"), Timestamp(0)).unwrap();
+        ledger
+            .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+            .unwrap();
+        ledger
+            .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
+            .unwrap();
+        let to = not_sent_for(reason.clone());
+        if reason == NotSentReason::HostExitedBeforeLanding {
+            assert_eq!(
+                ledger
+                    .transition(&id, to.clone(), Timestamp(3))
+                    .unwrap()
+                    .state,
+                to
+            );
+            let callbacks = ledger.pending_callbacks().unwrap();
+            assert_eq!(callbacks.len(), 2);
+            assert_eq!(callbacks[1].receipt.state, to);
+            assert!(
+                callbacks[1].resolution,
+                "settling an unknown outcome is a correction core must see as one"
+            );
+            // The settled delivery is terminal: no evidence reopens it.
+            for later in [landed(), ReceiptState::OutcomeUnknown, to.clone()] {
+                refused(
+                    &mut ledger,
+                    LedgerRefusal::InvalidTransition {
+                        from: to.clone(),
+                        to: later.clone(),
+                    },
+                    |l| l.transition(&id, later, Timestamp(4)),
+                );
+            }
+        } else {
+            refused(
+                &mut ledger,
+                LedgerRefusal::InvalidTransition {
+                    from: ReceiptState::OutcomeUnknown,
+                    to: to.clone(),
+                },
+                |l| l.transition(&id, to, Timestamp(3)),
+            );
+        }
+    }
+    // A landed delivery cannot be relabelled as lost with its host either.
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    ledger.transition(&id, landed(), Timestamp(2)).unwrap();
+    let to = not_sent_for(NotSentReason::HostExitedBeforeLanding);
+    refused(
+        &mut ledger,
+        LedgerRefusal::InvalidTransition {
+            from: landed(),
+            to: to.clone(),
+        },
+        |l| l.transition(&id, to, Timestamp(3)),
+    );
+}
+
+#[test]
+fn handed_over_delivery_withdrawn_by_interrupt_is_not_sent() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    let to = not_sent_for(NotSentReason::WithdrawnByInterrupt);
+    assert_eq!(
+        ledger
+            .transition(&id, to.clone(), Timestamp(2))
+            .unwrap()
+            .state,
+        to
+    );
+    let callbacks = ledger.pending_callbacks().unwrap();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].receipt.state, to);
+    assert!(!callbacks[0].resolution);
+}
+
+/// Write a delivery row in any state, bypassing `transition_in`; the trigger guards updates only.
+fn insert_raw(connection: &Connection, id: &str, state: &ReceiptState) {
+    let receipt = Receipt {
+        request: request(id),
+        state: state.clone(),
+        accepted_at: Timestamp(0),
+        hold_deadline: Timestamp(100),
+        updated_at: Timestamp(0),
+        host_metadata: None,
+    };
+    connection
+        .execute(
+            "INSERT INTO harness_delivery (id, session, state, receipt, caller_namespace, caller_id) VALUES (?1, 's', ?2, ?3, 'core', ?1)",
+            params![id, state.name(), serde_json::to_string(&receipt).unwrap()],
+        )
+        .unwrap();
+}
+/// Update a row's state straight in SQLite, so only the trigger can refuse it.
+fn update_raw(connection: &Connection, id: &str, to: &ReceiptState) -> rusqlite::Result<usize> {
+    let mut receipt: Receipt = serde_json::from_str(
+        &connection
+            .query_row(
+                "SELECT receipt FROM harness_delivery WHERE id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    receipt.state = to.clone();
+    connection.execute(
+        "UPDATE harness_delivery SET state = ?2, receipt = ?3 WHERE id = ?1",
+        params![id, to.name(), serde_json::to_string(&receipt).unwrap()],
+    )
+}
+
+#[test]
+fn migrated_trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown() {
+    let mut store = scratch_store();
+    // Start from the version-3 schema, whose trigger refused every move out of
+    // `outcome_unknown` except a host-history landing, then apply the later migrations.
+    store
+        .migrate(HARNESS_LEDGER_NAMESPACE, &MIGRATIONS[..3])
+        .unwrap();
+    let host_exited = not_sent_for(NotSentReason::HostExitedBeforeLanding);
+    store
+        .with_conn(|connection| {
+            insert_raw(connection, "before-v4", &ReceiptState::OutcomeUnknown);
+            assert!(
+                update_raw(connection, "before-v4", &host_exited).is_err(),
+                "version 3 already allowed the host-exit edge, so this test proves nothing"
+            );
+            Ok(())
+        })
+        .unwrap();
+    open(&mut store);
+    let emulated = ReceiptState::Landed {
+        via: LandedVia::Emulated,
+        evidence: LandedEvidence::EmulatedProviderCompletion {
+            request_id: RequestId("r".into()),
+        },
+    };
+    let mut states = vec![
+        ReceiptState::Accepted,
+        ReceiptState::HandedToHost,
+        landed(),
+        emulated,
+        ReceiptState::OutcomeUnknown,
+    ];
+    states.extend(every_not_sent_reason().into_iter().map(not_sent_for));
+    // The edges the trigger must admit, written out independently of its SQL text.
+    let admitted = |from: &ReceiptState, to: &ReceiptState| match (from, to) {
+        (ReceiptState::Accepted, ReceiptState::HandedToHost | ReceiptState::NotSent { .. }) => true,
+        (
+            ReceiptState::HandedToHost,
+            ReceiptState::Landed { .. }
+            | ReceiptState::NotSent { .. }
+            | ReceiptState::OutcomeUnknown,
+        ) => true,
+        (ReceiptState::OutcomeUnknown, to) => *to == landed() || *to == host_exited,
+        _ => false,
+    };
+    store
+        .with_conn(|connection| {
+            let mut row = 0;
+            for from in &states {
+                for to in &states {
+                    row += 1;
+                    let id = format!("edge-{row}");
+                    insert_raw(connection, &id, from);
+                    let result = update_raw(connection, &id, to);
+                    if admitted(from, to) {
+                        assert_eq!(result.unwrap(), 1, "trigger refused {from:?} -> {to:?}");
+                    } else {
+                        let error =
+                            result.expect_err(&format!("trigger allowed {from:?} -> {to:?}"));
+                        assert!(
+                            error.to_string().contains("harness_invalid_transition"),
+                            "{from:?} -> {to:?}: {error}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                update_raw(connection, "before-v4", &host_exited).unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn system_notice_lands_natively_with_host_history_evidence() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("notice".into());
+    let notice = request("notice");
+    assert_eq!(notice.origin, DeliveryOrigin::SystemNotice);
+    ledger.accept(notice, Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    let state = ReceiptState::Landed {
+        via: LandedVia::Native,
+        evidence: LandedEvidence::HostHistory {
+            message_id: MessageId("host-entry".into()),
+        },
+    };
+    ledger.transition(&id, state.clone(), Timestamp(2)).unwrap();
+    let callback = &ledger.pending_callbacks().unwrap()[0];
+    assert_eq!(
+        callback.receipt.request.origin,
+        DeliveryOrigin::SystemNotice
+    );
+    assert_eq!(callback.receipt.state, state);
+}
+
+#[test]
+fn hold_limits_use_the_passed_clock_default_and_explicit_limit() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    ledger.accept(request("default"), Timestamp(10)).unwrap();
+    let mut explicit = request("explicit");
+    explicit.hold_limit = Some(HoldLimit(5));
+    ledger.accept(explicit, Timestamp(10)).unwrap();
+    ledger.accept(request("in-flight"), Timestamp(0)).unwrap();
+    ledger
+        .transition(
+            &DeliveryId("in-flight".into()),
+            ReceiptState::HandedToHost,
+            Timestamp(1),
+        )
+        .unwrap();
+    assert!(ledger.expire_held(Timestamp(15)).unwrap().is_empty());
+    let expired = ledger.expire_held(Timestamp(16)).unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].request.delivery_id.0, "explicit");
+    assert_eq!(
+        expired[0].state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::RecheckUnavailable
+        }
+    );
+    assert!(ledger.expire_held(Timestamp(110)).unwrap().is_empty());
+    assert_eq!(ledger.expire_held(Timestamp(111)).unwrap().len(), 1);
+    assert!(ledger.expire_held(Timestamp(9999)).unwrap().is_empty());
+    assert_eq!(
+        ledger
+            .record(&DeliveryId("in-flight".into()))
+            .unwrap()
+            .unwrap()
+            .state,
+        ReceiptState::HandedToHost
+    );
+    assert_eq!(ledger.pending_callbacks().unwrap().len(), 2);
+    refused(&mut ledger, LedgerRefusal::InvalidHoldLimit, |l| {
+        l.accept(request("overflow"), Timestamp(u64::MAX))
+    });
+}
+
+#[test]
+fn pre_handoff_adapter_refusal_keeps_its_typed_reason() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    let state = ReceiptState::NotSent {
+        reason: NotSentReason::AdapterRefused {
+            refusal: DeliverError::SteerUnsupported,
+        },
+    };
+    assert_eq!(
+        ledger
+            .transition(&id, state.clone(), Timestamp(1))
+            .unwrap()
+            .state,
+        state
+    );
+    assert_eq!(ledger.pending_callbacks().unwrap()[0].receipt.state, state);
+}
+
+#[test]
+fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        for id in [
+            "held", "flight-a", "flight-b", "landed", "not-sent", "unknown",
+        ] {
+            ledger.accept(request(id), Timestamp(0)).unwrap();
+        }
+        for id in ["flight-a", "flight-b", "landed", "unknown"] {
+            ledger
+                .transition(
+                    &DeliveryId(id.into()),
+                    ReceiptState::HandedToHost,
+                    Timestamp(1),
+                )
+                .unwrap();
+        }
+        ledger
+            .transition(&DeliveryId("landed".into()), landed(), Timestamp(2))
+            .unwrap();
+        ledger
+            .transition(&DeliveryId("not-sent".into()), not_sent(), Timestamp(2))
+            .unwrap();
+        ledger
+            .transition(
+                &DeliveryId("unknown".into()),
+                ReceiptState::OutcomeUnknown,
+                Timestamp(2),
+            )
+            .unwrap();
+    }
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        let before = snapshot(&ledger.store);
+        let swept = ledger.restart_sweep(Timestamp(3)).unwrap();
+        assert_eq!(
+            swept
+                .iter()
+                .map(|r| r.request.delivery_id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["flight-a", "flight-b"]
+        );
+        assert!(swept
+            .iter()
+            .all(|r| r.state == ReceiptState::OutcomeUnknown));
+        assert_ne!(snapshot(&ledger.store), before);
+        let after = snapshot(&ledger.store);
+        assert!(ledger.restart_sweep(Timestamp(4)).unwrap().is_empty());
+        assert_eq!(snapshot(&ledger.store), after);
+        assert_eq!(
+            ledger
+                .record(&DeliveryId("held".into()))
+                .unwrap()
+                .unwrap()
+                .state,
+            ReceiptState::Accepted
+        );
+        assert_eq!(
+            ledger
+                .record(&DeliveryId("landed".into()))
+                .unwrap()
+                .unwrap()
+                .state,
+            landed()
+        );
+        assert_eq!(
+            ledger
+                .record(&DeliveryId("not-sent".into()))
+                .unwrap()
+                .unwrap()
+                .state,
+            not_sent()
+        );
+    }
+    let mut connection = file_store(&path);
+    let ledger = open(&mut connection);
+    assert_eq!(ledger.pending_callbacks().unwrap().len(), 5);
+    assert_eq!(
+        ledger
+            .record(&DeliveryId("flight-a".into()))
+            .unwrap()
+            .unwrap()
+            .state,
+        ReceiptState::OutcomeUnknown
+    );
+}
+
+#[test]
+fn every_receipt_state_and_outbox_ack_survives_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let mut expected = Vec::new();
+    let mut callbacks = Vec::new();
+    for (id, terminal) in [
+        ("accepted", None),
+        ("handed", Some(ReceiptState::HandedToHost)),
+        ("landed", Some(landed())),
+        ("not-sent", Some(not_sent())),
+        ("unknown", Some(ReceiptState::OutcomeUnknown)),
+    ] {
+        // Reopen between admission, handoff, and finalization, not only after all writes.
+        {
+            let mut connection = file_store(&path);
+            open(&mut connection)
+                .accept(request(id), Timestamp(0))
+                .unwrap();
+        }
+        if matches!(
+            terminal,
+            Some(ReceiptState::Landed { .. } | ReceiptState::OutcomeUnknown)
+        ) {
+            let mut connection = file_store(&path);
+            open(&mut connection)
+                .transition(
+                    &DeliveryId(id.into()),
+                    ReceiptState::HandedToHost,
+                    Timestamp(1),
+                )
+                .unwrap();
+        }
+        {
+            let mut connection = file_store(&path);
+            let mut ledger = open(&mut connection);
+            if let Some(terminal) = terminal {
+                ledger
+                    .transition(&DeliveryId(id.into()), terminal, Timestamp(2))
+                    .unwrap();
+            }
+            expected.push(ledger.record(&DeliveryId(id.into())).unwrap().unwrap());
+            callbacks = ledger.pending_callbacks().unwrap();
+        }
+    }
+    assert_eq!(callbacks.len(), 3);
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        for receipt in &expected {
+            assert_eq!(
+                ledger.record(&receipt.request.delivery_id).unwrap(),
+                Some(receipt.clone())
+            );
+        }
+        assert_eq!(ledger.pending_callbacks().unwrap(), callbacks);
+        refused(&mut ledger, LedgerRefusal::CallbackNotFound, |l| {
+            l.acknowledge(
+                callbacks[0].sequence,
+                &CallbackRecipient::Core {
+                    effect_id: DeliveryId("other".into()),
+                },
+            )
+        });
+        ledger
+            .acknowledge(callbacks[0].sequence, &callbacks[0].recipient)
+            .unwrap();
+        ledger
+            .acknowledge(callbacks[0].sequence, &callbacks[0].recipient)
+            .unwrap();
+    }
+    let mut connection = file_store(&path);
+    let ledger = open(&mut connection);
+    assert_eq!(ledger.pending_callbacks().unwrap(), callbacks[1..]);
+}
+
+fn provider_request(id: &str) -> DeliveryRequest {
+    DeliveryRequest {
+        caller: DeliveryCaller::Provider {
+            provider: ProviderId("aft".into()),
+            delivery_id: "bash-completed".into(),
+            scope: ScopeId("worker-scope".into()),
+        },
+        ..request(id)
+    }
+}
+#[test]
+fn provider_targets_require_the_exact_durable_provider_session_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        ledger
+            .record_provider_call(
+                &ProviderId("aft".into()),
+                &SessionId("s".into()),
+                &ScopeId("worker-scope".into()),
+            )
+            .unwrap();
+        ledger
+            .record_provider_call(
+                &ProviderId("aft".into()),
+                &SessionId("s".into()),
+                &ScopeId("worker-scope".into()),
+            )
+            .unwrap();
+    }
+    let mut connection = file_store(&path);
+    let mut ledger = open(&mut connection);
+    let mut wrong_session = provider_request("wrong-session");
+    wrong_session.session = SessionId("other".into());
+    let wrong_provider = DeliveryRequest {
+        caller: DeliveryCaller::Provider {
+            provider: ProviderId("mc".into()),
+            delivery_id: "notice".into(),
+            scope: ScopeId("worker-scope".into()),
+        },
+        ..request("wrong-provider")
+    };
+    let wrong_scope = DeliveryRequest {
+        caller: DeliveryCaller::Provider {
+            provider: ProviderId("aft".into()),
+            delivery_id: "notice".into(),
+            scope: ScopeId("head-scope".into()),
+        },
+        ..request("wrong-scope")
+    };
+    for wrong in [wrong_session, wrong_provider, wrong_scope] {
+        refused(&mut ledger, LedgerRefusal::ProviderTargetNotCalled, |l| {
+            l.accept(wrong, Timestamp(0))
+        });
+    }
+    assert!(
+        ledger
+            .accept(provider_request("provider-effect"), Timestamp(1))
+            .unwrap()
+            .created
+    );
+}
+
+#[test]
+fn provider_callbacks_keep_own_id_and_core_also_sees_every_revision() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    ledger
+        .record_provider_call(
+            &ProviderId("aft".into()),
+            &SessionId("s".into()),
+            &ScopeId("worker-scope".into()),
+        )
+        .unwrap();
+    ledger
+        .accept(provider_request("module-tracking-id"), Timestamp(0))
+        .unwrap();
+    refused(&mut ledger, LedgerRefusal::CallerIdReuse, |l| {
+        l.accept(provider_request("another-tracking-id"), Timestamp(0))
+    });
+    let id = DeliveryId("module-tracking-id".into());
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    ledger
+        .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
+        .unwrap();
+    ledger.transition(&id, landed(), Timestamp(3)).unwrap();
+    let callbacks = ledger.pending_callbacks().unwrap();
+    assert_eq!(callbacks.len(), 4);
+    for pair in callbacks.as_chunks::<2>().0 {
+        assert_eq!(
+            pair[0].recipient,
+            CallbackRecipient::Core {
+                effect_id: id.clone()
+            }
+        );
+        assert_eq!(
+            pair[1].recipient,
+            CallbackRecipient::Provider {
+                provider: ProviderId("aft".into()),
+                delivery_id: "bash-completed".into()
+            }
+        );
+        assert_eq!(pair[0].receipt, pair[1].receipt);
+    }
+    assert_eq!(
+        callbacks.iter().map(|c| c.resolution).collect::<Vec<_>>(),
+        [false, false, true, true]
+    );
+    ledger
+        .acknowledge(callbacks[1].sequence, &callbacks[1].recipient)
+        .unwrap();
+    assert_eq!(ledger.pending_callbacks().unwrap().len(), 3);
+}
+
+#[test]
+fn emulated_ids_bytes_anchors_and_order_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let mut originals = Vec::new();
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        for (id, sequence) in [("late", 90), ("early", 10), ("same-anchor", 10)] {
+            ledger.accept(request(id), Timestamp(0)).unwrap();
+            originals.push(
+                ledger
+                    .record_emulated(
+                        &DeliveryId(id.into()),
+                        b"\0stable rendered bytes\n",
+                        anchor(
+                            if sequence == 10 {
+                                "host-early"
+                            } else {
+                                "host-late"
+                            },
+                            sequence,
+                        ),
+                    )
+                    .unwrap(),
+            );
+        }
+        let mut other = request("other-session");
+        other.session = SessionId("other".into());
+        ledger.accept(other, Timestamp(0)).unwrap();
+        ledger
+            .record_emulated(
+                &DeliveryId("other-session".into()),
+                b"elsewhere",
+                anchor("other-tail", 0),
+            )
+            .unwrap();
+    }
+    let mut connection = file_store(&path);
+    let mut ledger = open(&mut connection);
+    let ordered = ledger.steers_to_reinsert(&SessionId("s".into())).unwrap();
+    assert_eq!(
+        ordered,
+        [
+            originals[1].clone(),
+            originals[2].clone(),
+            originals[0].clone()
+        ]
+    );
+    for original in originals {
+        assert_eq!(
+            ledger
+                .record_emulated(
+                    &original.delivery_id,
+                    &original.bytes,
+                    original.anchor.clone()
+                )
+                .unwrap(),
+            original
+        );
+        refused(&mut ledger, LedgerRefusal::EmulationConflict, |l| {
+            l.record_emulated(&original.delivery_id, b"changed", original.anchor.clone())
+        });
+        refused(&mut ledger, LedgerRefusal::EmulationConflict, |l| {
+            l.record_emulated(
+                &original.delivery_id,
+                &original.bytes,
+                anchor("new-tail", 100),
+            )
+        });
+    }
+    assert_eq!(
+        emulated_message_id(&DeliveryId("effect".into())).0,
+        "msg_harness_008c66b6ebf8725c8c4097a73ea6ab56590eecf14c2b56d2ed5cd07cca807320"
+    );
+    assert_ne!(
+        emulated_message_id(&DeliveryId("effect".into())),
+        emulated_message_id(&DeliveryId("other-effect".into()))
+    );
+}
+
+#[test]
+fn hand_over_is_recorded_exactly_once_and_stops_reinsertion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let id = DeliveryId("effect".into());
+    let original;
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        ledger.accept(request("effect"), Timestamp(0)).unwrap();
+        original = ledger
+            .record_emulated(&id, b"rendered", anchor("tail", 1))
+            .unwrap();
+    }
+    {
+        let mut connection = file_store(&path);
+        let mut ledger = open(&mut connection);
+        assert_eq!(
+            ledger.steers_to_reinsert(&SessionId("s".into())).unwrap(),
+            std::slice::from_ref(&original)
+        );
+        let handed = ledger
+            .hand_over(&id, &original.message_id, &original.bytes)
+            .unwrap();
+        assert!(handed.handed_over);
+        assert_eq!(handed.bytes, original.bytes);
+        assert_eq!(handed.message_id, original.message_id);
+        assert!(ledger
+            .steers_to_reinsert(&SessionId("s".into()))
+            .unwrap()
+            .is_empty());
+    }
+    let mut connection = file_store(&path);
+    let mut ledger = open(&mut connection);
+    refused(&mut ledger, LedgerRefusal::AlreadyHandedOver, |l| {
+        l.hand_over(&id, &original.message_id, &original.bytes)
+    });
+    assert!(ledger
+        .steers_to_reinsert(&SessionId("s".into()))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn invalid_emulation_and_hand_over_inputs_leave_records_unchanged() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    refused(&mut ledger, LedgerRefusal::NotFound, |l| {
+        l.record_emulated(&DeliveryId("absent".into()), b"bytes", anchor("tail", 1))
+    });
+    refused(&mut ledger, LedgerRefusal::EmulationNotFound, |l| {
+        l.hand_over(
+            &DeliveryId("absent".into()),
+            &MessageId("x".into()),
+            b"bytes",
+        )
+    });
+    let mut queue = request("queue");
+    queue.class = DeliveryClass::Queue;
+    ledger.accept(queue, Timestamp(0)).unwrap();
+    refused(&mut ledger, LedgerRefusal::EmulationRequiresSteer, |l| {
+        l.record_emulated(&DeliveryId("queue".into()), b"bytes", anchor("tail", 1))
+    });
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    let record = ledger
+        .record_emulated(&id, b"bytes", anchor("tail", 1))
+        .unwrap();
+    refused(&mut ledger, LedgerRefusal::EmulationConflict, |l| {
+        l.hand_over(&id, &MessageId("wrong".into()), &record.bytes)
+    });
+    refused(&mut ledger, LedgerRefusal::EmulationConflict, |l| {
+        l.hand_over(&id, &record.message_id, b"wrong bytes")
+    });
+    ledger.accept(request("ended"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&DeliveryId("ended".into()), not_sent(), Timestamp(1))
+        .unwrap();
+    refused(&mut ledger, LedgerRefusal::EmulationConflict, |l| {
+        l.record_emulated(&DeliveryId("ended".into()), b"bytes", anchor("tail", 1))
+    });
+}
+
+#[test]
+fn emulated_landing_requires_provider_completion_and_a_persisted_steer() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    let state = ReceiptState::Landed {
+        via: LandedVia::Emulated,
+        evidence: LandedEvidence::EmulatedProviderCompletion {
+            request_id: RequestId("completed-request".into()),
+        },
+    };
+    refused(&mut ledger, LedgerRefusal::InvalidLandingEvidence, |l| {
+        l.transition(&id, state.clone(), Timestamp(2))
+    });
+    let record = ledger
+        .record_emulated(&id, b"rendered", anchor("tail", 1))
+        .unwrap();
+    for via in [LandedVia::Native, LandedVia::InterruptRestart] {
+        refused(&mut ledger, LedgerRefusal::InvalidLandingEvidence, |l| {
+            l.transition(
+                &id,
+                ReceiptState::Landed {
+                    via,
+                    evidence: LandedEvidence::EmulatedProviderCompletion {
+                        request_id: RequestId("completed-request".into()),
+                    },
+                },
+                Timestamp(2),
+            )
+        });
+    }
+    let mut queue = request("queue");
+    queue.class = DeliveryClass::Queue;
+    ledger.accept(queue, Timestamp(0)).unwrap();
+    ledger
+        .transition(
+            &DeliveryId("queue".into()),
+            ReceiptState::HandedToHost,
+            Timestamp(1),
+        )
+        .unwrap();
+    refused(&mut ledger, LedgerRefusal::InvalidLandingEvidence, |l| {
+        l.transition(&DeliveryId("queue".into()), state.clone(), Timestamp(2))
+    });
+    let receipt = ledger.transition(&id, state, Timestamp(2)).unwrap();
+    assert_eq!(
+        ledger.steers_to_reinsert(&SessionId("s".into())).unwrap(),
+        std::slice::from_ref(&record)
+    );
+    ledger
+        .hand_over(&id, &record.message_id, &record.bytes)
+        .unwrap();
+    assert_eq!(ledger.record(&id).unwrap(), Some(receipt));
+    assert_eq!(ledger.pending_callbacks().unwrap().len(), 1);
+}
+
+#[test]
+fn revert_removes_steers_past_host_anchors_but_keeps_receipts() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    for (id, tail, sequence) in [
+        ("keep", "host-1", 1),
+        ("remove", "host-2", 2),
+        ("handed", "host-2", 2),
+    ] {
+        ledger.accept(request(id), Timestamp(0)).unwrap();
+        ledger
+            .record_emulated(&DeliveryId(id.into()), b"bytes", anchor(tail, sequence))
+            .unwrap();
+    }
+    let id = DeliveryId("handed".into());
+    let record = ledger.emulated_record(&id).unwrap().unwrap();
+    ledger
+        .hand_over(&id, &record.message_id, &record.bytes)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .revert_to_branch(&SessionId("s".into()), &[MessageId("host-1".into())])
+            .unwrap(),
+        2
+    );
+    assert!(ledger.emulated_record(&id).unwrap().is_none());
+    assert!(ledger.record(&id).unwrap().is_some());
+    assert_eq!(
+        ledger.steers_to_reinsert(&SessionId("s".into())).unwrap()[0]
+            .delivery_id
+            .0,
+        "keep"
+    );
+    assert_eq!(
+        ledger
+            .revert_to_branch(&SessionId("s".into()), &[])
+            .unwrap(),
+        1
+    );
+    assert!(ledger
+        .steers_to_reinsert(&SessionId("s".into()))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn migration_namespace_is_independent_and_newer_schema_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ledger.sqlite");
+    {
+        let mut store = file_store(&path);
+        store.with_conn(|connection| connection.execute_batch("CREATE TABLE steer_send (sentinel TEXT); INSERT INTO steer_send VALUES ('untouched'); PRAGMA user_version = 17;")).unwrap();
+        {
+            let ledger = open(&mut store);
+            assert_eq!(MIGRATIONS.len(), 5);
+            assert_eq!(HARNESS_LEDGER_NAMESPACE, "harness_ledger");
+            ledger.store.with_conn(|connection| {
+                assert_eq!(connection.query_row("SELECT sentinel FROM steer_send", [], |r| r.get::<_, String>(0))?, "untouched");
+                assert_eq!(connection.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 17);
+                assert_eq!(connection.query_row("SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = ?1", [HARNESS_LEDGER_NAMESPACE], |r| r.get::<_, u32>(0))?, MIGRATION_VERSION);
+                assert!(!connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'harness_ledger_migrations')", [], |r| r.get::<_, bool>(0))?);
+                Ok(())
+            }).unwrap();
+        }
+        open(&mut store);
+        store
+            .migrate(
+                HARNESS_LEDGER_NAMESPACE,
+                &[Migration {
+                    version: MIGRATION_VERSION + 1,
+                    statements: "SELECT 1;",
+                }],
+            )
+            .unwrap();
+    }
+    // Reopening must read cortexkit_schema_version and refuse a schema newer than this build.
+    let store = file_store(&path);
+    let before = snapshot(&store);
+    assert!(matches!(
+        Ledger::open(Arc::clone(&store.store), HoldLimit(100)),
+        Err(LedgerError::Refused(LedgerRefusal::SchemaAhead {
+            recorded: 6,
+            supported: 5
+        }))
+    ));
+    assert_eq!(snapshot(&store), before);
+}
+
+#[test]
+fn callback_failure_rolls_back_the_receipt_in_the_fenced_store() {
+    let mut store = scratch_store();
+    let mut ledger = open(&mut store);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    ledger.store.with_conn(|connection| connection.execute_batch("CREATE TRIGGER refuse_callback BEFORE INSERT ON harness_outbox BEGIN SELECT RAISE(ABORT, 'callback unavailable'); END;")).unwrap();
+    let before = snapshot(&ledger.store);
+    assert!(matches!(
+        ledger.transition(&id, landed(), Timestamp(2)),
+        Err(LedgerError::Sqlite(_))
+    ));
+    assert_eq!(snapshot(&ledger.store), before);
+}

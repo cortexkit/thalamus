@@ -12,9 +12,9 @@ The first skips anything marked ignored. The second runs ignored tests, but
 a test marked ignored inside lib or bins is run by NEITHER command, and the
 `--run-ignored=all` sitting in plain view makes it look covered.
 
-Every such test in this workspace today is deliberate: each replays a capture
-corpus that only the development machine holds, and each fails loudly when its
-directory is absent rather than passing vacuously. Their names are listed below.
+Every registered exception below is deliberate: it needs a local capture corpus,
+a pinned third-party executable, or a release-mode measurement. Corpus and host
+tests fail loudly when their required inputs are absent. Their names are listed below.
 They are not the problem. The problem is the next one, added for an ordinary
 reason -- a slow test, a flaky one, one parked mid-refactor -- which will report
 nothing forever while appearing to be part of the suite.
@@ -49,13 +49,71 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # absent, so none can pass without the evidence it claims to check.
 CORPUS_REPLAYS = {
     "thalamus-core reduce_intercept::tests::replay_captured_anthropic_response_is_semantically_complete",
-    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::rebuild_forwarded_body_from_request_and_response",
-    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_anchor_layout_holds_on_every_real_capture",
-    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_pre_u0_defer_is_byte_identical_under_full_array_apply",
-    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_real_captures_emit_module_reqs_and_verify_u0_determinism",
-    "thalamus-module::bin/ck-thalamus subc_transform::replay_tests::replay_real_transform_responses_verify_u0_rendering",
-    "thalamus-module::bin/ck-thalamus subc_transform::tests::plan_outcome_over_real_mc_response",
 }
+
+# Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
+# the program's path from an environment variable and fails when it is absent; they are
+# run by hand on a machine that has the program, and their fake-backed siblings are the
+# CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
+LOCAL_HOST_BINARY = {
+    # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
+    # requests with new empty HOME/config directories and a private Thalamus plugin
+    # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
+    # No operator ~/.claude, production gateway, or provider quota.
+    "thalamus-core upstream_credential::shape::tests::real_claude_dummy_key_native_shape_recording",
+    # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
+    # private HOME/config and the loopback fake provider; no production gateway or quota.
+    "thalamus-harness-module claude::tests::real_claude_module_session",
+    # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
+    "thalamus-harness-opencode host::tests::real_opencode_private_host",
+    # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35): the bridge token stays out of the
+    # model's shell tool and the server's launch environment, and the plugin still completes
+    # its admission handshake with the module, using a loopback model and bridge rig.
+    "thalamus-harness-opencode host::tests::real_opencode_bridge_token_stays_out_of_tool_shell",
+    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 from `probes/opencode2/install.sh`, never
+    # the operator's install. Readiness, auth, stop and failed-bridge refusal; the token proof
+    # above on 2.x; and SIGKILL escalation leaving no detached tool group behind.
+    "thalamus-harness-opencode host::tests::real_opencode2_private_host",
+    "thalamus-harness-opencode host::tests::real_opencode2_refuses_v1_only_bridge",
+    "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
+    "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
+    "thalamus-harness-module opencode::tests::lanes::real_opencode2_module_session",
+    # THALAMUS_PI_BIN must name the pinned 1.1.0 release executable, not its managed
+    # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
+    "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
+    "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
+    # Built Magic Context export, OpenCode/MC/daemon binaries and schema-100 context.db fixture;
+    # every database is a scratch copy so the test cannot migrate a live shared store.
+    "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
+    "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
+    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
+    # with probes/opencode2/host.py's scripted model on a private port and scratch root.
+    "thalamus-harness-opencode runner_v2::live_tests::real_opencode2_runner_private_host",
+    # THALAMUS_PI_BIN: the installed Pi 1.1.0, on a private agent dir against the probes'
+    # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
+    "thalamus-harness-pi host::tests::real_pi_private_host",
+    # THALAMUS_PI_BIN: Pi 1.1.0 with a private agent dir; probes/pi/mock_provider.py is the model.
+    "thalamus-harness-pi runner::live_tests::real_pi_runner_delivery_turns_and_interrupt",
+    # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and the loopback
+    # fake_provider.mjs as the model; init, idle EOF, and cleanup of a busy Claude process
+    # left orphaned after its owner died. No real provider usage or billing is consumed.
+    "thalamus-harness-claude host::tests::real_claude_private_host_init_eof_and_busy_owner_sweep",
+    # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and scrubbed tool env.
+    # Node (THALAMUS_NODE_BIN optionally overrides its path) runs the loopback model in
+    # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
+    # without spending API quota.
+    "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
+}
+
+# These two tests print release-mode timing and write-volume samples, not pass/fail
+# correctness claims. Running them in CI's debug build would measure a different
+# workload; ordinary step-ledger and step-lane regressions remain non-ignored.
+LOCAL_BENCHMARKS = {
+    "thalamus-core mid::cc_step_state::tests::store_cost_per_edit_at_conversation_sizes",
+    "thalamus-module::bin/ck-thalamus cc_step_lane::benchmark::healthy_turn_cost",
+}
+
+REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS
 
 
 def listed(run_ignored: str) -> set[str]:
@@ -101,8 +159,8 @@ def main() -> int:
         )
         return 2
 
-    unlisted = sorted(ignored - CORPUS_REPLAYS)
-    departed = sorted(CORPUS_REPLAYS - ignored)
+    unlisted = sorted(ignored - REGISTERED)
+    departed = sorted(REGISTERED - ignored)
 
     # A registered replay can leave the ignored set two ways, and only one is benign.
     # If the test is still in the full listing it simply lost its #[ignore] and the
@@ -135,7 +193,7 @@ def main() -> int:
     if not unlisted:
         print(
             f"checked {len(every)} unit tests: "
-            f"{len(ignored)} ignored, all known corpus replays"
+            f"{len(ignored)} ignored, all registered (corpus, local binary, or release benchmark)"
         )
         return 0
 

@@ -1,0 +1,173 @@
+import { closeSync, readSync } from "node:fs";
+
+export const PROTOCOL_VERSION = 2;
+export const PLUGIN_VERSION = "0.1.0";
+export const DEADLINE_MS = 1_000;
+export const MAX_BYTES = 1_048_576;
+export const CAPABILITIES = Object.freeze({
+  model_send_gate: true,
+  tool_gate: true,
+  observe_hooks: Object.freeze(["event", "chat.message", "tool.execute.after"]),
+  history_transform: false,
+  magic_context: false,
+  native_tools: false,
+});
+
+export function failure(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
+}
+
+export const MAX_TOKEN_BYTES = 512;
+
+// One token read per process, shared by every copy of this module: the descriptor is closed
+// after the first read, and its number may then be reused by an unrelated file that a later
+// import must never read as a token.
+const INHERITED = Symbol.for("thalamus.bridge.inheritedToken");
+const inherited = (globalThis[INHERITED] ??= new Map());
+
+// The host passes the token through an inherited pipe, never the environment: OpenCode's
+// shell tool inherits the server's environment, so a token there is readable by any command
+// the model runs. Reading to end of file drains the pipe and closing it means no tool started
+// later can inherit the descriptor.
+export function readInheritedToken(fd) {
+  if (!inherited.has(fd)) {
+    let token = null;
+    try {
+      const chunks = [];
+      let size = 0;
+      const buffer = Buffer.alloc(MAX_TOKEN_BYTES + 1);
+      while (true) {
+        const count = readSync(fd, buffer, 0, buffer.length, null);
+        if (count === 0) break;
+        size += count;
+        if (size > MAX_TOKEN_BYTES) throw failure("invalid_launch_settings");
+        chunks.push(Buffer.from(buffer.subarray(0, count)));
+      }
+      token = Buffer.concat(chunks).toString("latin1");
+    } catch {
+      token = null;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Already closed or never open: nothing remains for a tool child to inherit.
+      }
+    }
+    inherited.set(fd, token);
+  }
+  return inherited.get(fd);
+}
+
+export function settingsFromEnv(env, { readToken = readInheritedToken } = {}) {
+  // Descriptors 0-2 are stdio, never the token pipe.
+  const fdText = env.THALAMUS_BRIDGE_TOKEN_FD;
+  const fd = typeof fdText === "string" && /^[0-9]{1,9}$/.test(fdText) && Number(fdText) >= 3
+    ? Number(fdText) : null;
+  // A named descriptor is read, and so closed, even when the launch is refused below, so a
+  // refused launch leaves no token pipe for a tool child to inherit.
+  const token = fd === null ? undefined : readToken(fd);
+  // The token is accepted only from the pipe. One in the environment means a launcher leaked it
+  // to every shell command the model runs, so that launch fails loudly instead of working.
+  if (Object.hasOwn(env, "THALAMUS_BRIDGE_TOKEN")) throw failure("bridge_token_in_environment");
+  const origin = env.THALAMUS_BRIDGE_URL;
+  const match = /^http:\/\/(127\.0\.0\.1|\[::1\]):([0-9]{1,5})\/?$/.exec(origin ?? "");
+  if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) {
+    throw failure("invalid_launch_settings");
+  }
+  const version = env.THALAMUS_OPENCODE_VERSION;
+  if (typeof token !== "string" || !token || /\s/.test(token) || !/^[\x21-\x7e]+$/.test(token) ||
+      typeof version !== "string" || !version.trim()) {
+    throw failure("invalid_launch_settings");
+  }
+  return { origin: new URL(origin).origin, token, version };
+}
+
+export function encode(value) {
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    throw failure("invalid_payload");
+  }
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_BYTES) {
+    throw failure("invalid_payload");
+  }
+  return text;
+}
+
+// One absolute deadline covers admission waits and the entire response body.
+export async function within(promise, deadline, now = () => performance.now()) {
+  const remaining = deadline - now();
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        if (remaining <= 0) reject(failure("deadline"));
+        else timer = setTimeout(() => reject(failure("deadline")), remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function exchange(settings, path, request, deadline, now = () => performance.now()) {
+  const body = encode(request);
+  const controller = new AbortController();
+  const remaining = deadline - now();
+  if (remaining <= 0) throw failure("deadline");
+  const timer = setTimeout(() => controller.abort(), remaining);
+  try {
+    return await within((async () => {
+      const response = await fetch(settings.origin + path, {
+        method: "POST",
+        redirect: "error",
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${settings.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body,
+      });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw failure("http_status");
+      }
+      const reader = response.body?.getReader();
+      if (!reader) throw failure("invalid_reply");
+      const chunks = [];
+      let size = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > MAX_BYTES) throw failure("invalid_reply");
+          chunks.push(value);
+        }
+      } finally {
+        await reader.cancel();
+      }
+      let reply;
+      try {
+        reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        throw failure("invalid_reply");
+      }
+      if (!reply || reply.protocol_version !== PROTOCOL_VERSION || reply.request_id !== request.request_id) {
+        throw failure("invalid_reply");
+      }
+      return reply;
+    })(), deadline, now);
+  } catch (error) {
+    if (now() >= deadline || controller.signal.aborted) throw failure("deadline");
+    throw failure(error?.code === "http_status" || error?.code === "invalid_reply" ? error.code : "unreachable");
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}

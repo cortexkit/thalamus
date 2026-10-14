@@ -1,0 +1,1127 @@
+//! Owns one private server and admitted session per authenticated management caller.
+pub use crate::pi::Config as PiConfig;
+use crate::{
+    bridge::{Bridge, Launch},
+    core_client::{self, CoreClient},
+    health::Health,
+    lanes::{Host, Lane, Runner},
+    management::SharedLedger,
+    Error,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use thalamus_harness::{
+    contract::*,
+    ledger::{DeliveryRequest, LedgerError, LedgerRefusal, Receipt},
+};
+use thalamus_harness_opencode::{
+    host,
+    runner::{self, Admission, RunnerOptions},
+    runner_v2,
+};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub plugin: PathBuf,
+    #[serde(default)]
+    pub opencode2: Option<OpenCode2Config>,
+    #[serde(default)]
+    pub pi: Option<PiConfig>,
+    #[serde(default)]
+    pub claude_code: Option<crate::claude::Config>,
+    #[serde(default = "empty_object")]
+    pub providers: Value,
+    #[serde(default)]
+    pub magic_context: MagicContextConfig,
+    #[serde(default)]
+    pub native_tools: crate::native_tools::Config,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCode2Config {
+    pub executable: PathBuf,
+    pub plugin: PathBuf,
+    #[serde(default = "empty_object")]
+    pub providers: Value,
+}
+
+fn check_plugin(path: &std::path::Path) -> Result<(), Error> {
+    if path.is_dir() {
+        std::fs::read(path.join("server.mjs"))?;
+    } else {
+        std::fs::read(path)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MagicContextConfig {
+    pub enabled: bool,
+    pub host_runner: Option<PathBuf>,
+    pub project_root: Option<PathBuf>,
+    pub connection_file: Option<PathBuf>,
+    pub storage_dir: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+}
+
+impl MagicContextConfig {
+    fn launch(&self) -> Result<Option<host::MagicContextLaunch>, Error> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let path = |value: &Option<PathBuf>| -> Result<PathBuf, Error> {
+            let path = value.as_ref().ok_or("Magic Context launch path missing")?;
+            if !path.is_absolute() {
+                return Err("Magic Context launch paths must be absolute".into());
+            }
+            Ok(path.clone())
+        };
+        let launch = host::MagicContextLaunch {
+            host_runner: path(&self.host_runner)?,
+            project_root: path(&self.project_root)?,
+            connection_file: path(&self.connection_file)?,
+            storage_dir: path(&self.storage_dir)?,
+            config_path: path(&self.config_path)?,
+        };
+        std::fs::read(&launch.host_runner)?;
+        Ok(Some(launch))
+    }
+}
+fn empty_object() -> Value {
+    json!({})
+}
+impl Config {
+    pub fn from_env() -> Result<Self, Error> {
+        let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
+            .ok_or("OpenCode adapter configuration is missing")?;
+        Self::from_path(path.into())
+    }
+    pub(crate) fn from_path(path: PathBuf) -> Result<Self, Error> {
+        let config: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        config.check()?;
+
+        Ok(config)
+    }
+    fn check(&self) -> Result<(), Error> {
+        if !self.providers.is_object()
+            || self
+                .opencode2
+                .as_ref()
+                .is_some_and(|c| !c.providers.is_object())
+        {
+            return Err("provider_configuration_invalid".into());
+        }
+        if !self.executable.as_os_str().is_empty() {
+            check_plugin(&self.plugin)?;
+        }
+        if let Some(config) = &self.opencode2 {
+            check_plugin(&config.plugin)?;
+        }
+        if let Some(config) = &self.pi {
+            std::fs::read(&config.extension)?;
+        }
+        if let Some(config) = &self.claude_code {
+            config.check()?;
+        }
+        if self.executable.as_os_str().is_empty()
+            && self.opencode2.is_none()
+            && self.pi.is_none()
+            && self.claude_code.is_none()
+        {
+            return Err("no harness configured".into());
+        }
+        Ok(())
+    }
+}
+struct Current(Arc<dyn CoreClient>);
+#[async_trait]
+impl runner::Currentness for Current {
+    async fn still_current(
+        &self,
+        id: &DeliveryId,
+        session: &SessionId,
+        class: DeliveryClass,
+    ) -> Result<bool, runner::CurrentnessError> {
+        match core_client::still_current(
+            self.0.as_ref(),
+            &core_client::CurrentRequest {
+                effect_id: id.clone(),
+                session: session.clone(),
+                class,
+            },
+        )
+        .await
+        {
+            core_client::Currentness::Current => Ok(true),
+            core_client::Currentness::NotCurrent { .. } => Ok(false),
+            core_client::Currentness::Unavailable { .. } => {
+                Err(runner::CurrentnessError::Unavailable)
+            }
+        }
+    }
+}
+struct Clock;
+impl runner::Clock for Clock {
+    fn now(&self) -> thalamus_harness::ledger::Timestamp {
+        crate::now()
+    }
+}
+struct Live {
+    host: Host,
+    launch: Launch,
+    runner: Runner,
+    session: SessionHandle,
+    monitor: tokio::task::JoinHandle<()>,
+    scope: Option<crate::management::SessionScope>,
+    /// The accepted root selects the host project and must be repeated on a live reopen.
+    project_root: Option<PathBuf>,
+    model: Option<crate::management::OpenModel>,
+    turn_end_quality: Quality,
+    lane: Lane,
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.launch.revoke();
+        self.monitor.abort();
+    }
+}
+type Slot = Arc<Mutex<Option<Live>>>;
+pub struct Manager {
+    config: Config,
+    root: PathBuf,
+    bridge: Bridge,
+    ledger: SharedLedger,
+    core: Arc<dyn CoreClient>,
+    clock: Arc<dyn runner::Clock>,
+    health: Arc<Health>,
+    callers: Mutex<BTreeMap<String, Slot>>,
+    native_provider: Option<Arc<dyn crate::native_tools::Provider>>,
+    claude: Option<crate::claude::Manager>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    SessionMoving { holder: Option<String> },
+    NoAdapter,
+    ProjectRootNotApplied,
+    NotAdmitted,
+    UnsupportedPolicy,
+    ResumeUnsupported,
+    HostUnavailable,
+    SessionGone,
+    TransportUnavailable,
+    ProviderCatalogUnavailable,
+    ScopeNotCarrier,
+    ProjectRootMismatch(crate::management::RootSource),
+}
+/// Everything one open asks for. `project_root` and `model` are `None` only for in-process
+/// callers predating them; the management wire always supplies a checked root.
+#[derive(Clone, Copy, Default)]
+pub struct OpenOptions<'a> {
+    pub harness: crate::management::OpenHarness,
+    pub native: Option<&'a NativeSessionId>,
+    pub requires_magic_context: bool,
+    pub scope: Option<&'a crate::management::SessionScope>,
+    pub project_root: Option<&'a std::path::Path>,
+    pub model: Option<&'a crate::management::OpenModel>,
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Refusal {}
+impl Manager {
+    #[cfg(test)]
+    pub(crate) fn use_native_provider_for_tests(
+        &mut self,
+        provider: Arc<dyn crate::native_tools::Provider>,
+    ) {
+        self.native_provider = Some(provider);
+    }
+    #[cfg(test)]
+    pub(crate) async fn claude_events_for_tests(
+        &self,
+        caller: &str,
+        id: &SessionId,
+    ) -> tokio::sync::broadcast::Receiver<thalamus_harness_claude::runner::Event> {
+        self.claude
+            .as_ref()
+            .unwrap()
+            .access(caller, id)
+            .await
+            .unwrap()
+            .events()
+    }
+    pub fn new(
+        config: Config,
+        root: PathBuf,
+        ledger: SharedLedger,
+        core: Arc<dyn CoreClient>,
+        health: Arc<Health>,
+    ) -> Result<Self, Error> {
+        config.check()?;
+        let native_provider = if config.opencode2.is_some()
+            || config.claude_code.is_some()
+            || !config.executable.as_os_str().is_empty()
+        {
+            crate::native_tools::SubcProvider::from_config(&config.native_tools)?
+        } else {
+            None
+        };
+        health.native_tools_configured(config.native_tools.enabled);
+        health.magic_context_configured(
+            config.magic_context.enabled
+                && config.opencode2.is_none()
+                && !config.executable.as_os_str().is_empty(),
+            config
+                .magic_context
+                .config_path
+                .as_ref()
+                .is_some_and(|p| p.is_absolute()),
+        );
+        let claude = config
+            .claude_code
+            .clone()
+            .map(|c| {
+                crate::claude::Manager::new(
+                    c,
+                    root.clone(),
+                    ledger.clone(),
+                    core.clone(),
+                    health.clone(),
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            claude,
+            config,
+            root,
+            bridge: Bridge::start(health.clone())?,
+            ledger,
+            core,
+            clock: Arc::new(Clock),
+            health,
+            callers: Mutex::new(BTreeMap::new()),
+            native_provider,
+        })
+    }
+    async fn slot(&self, caller: &str) -> Slot {
+        self.callers
+            .lock()
+            .await
+            .entry(caller.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+    pub async fn open(
+        &self,
+        caller: &str,
+        native: Option<&NativeSessionId>,
+        requires_magic_context: bool,
+    ) -> Result<SessionHandle, Refusal> {
+        self.open_with_scope(caller, native, requires_magic_context, None)
+            .await
+    }
+    pub async fn open_with_scope(
+        &self,
+        caller: &str,
+        native: Option<&NativeSessionId>,
+        requires_magic_context: bool,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<SessionHandle, Refusal> {
+        self.open_session(
+            caller,
+            OpenOptions {
+                native,
+                requires_magic_context,
+                scope,
+                ..OpenOptions::default()
+            },
+        )
+        .await
+    }
+    /// Project roots this configuration is bound to. Magic Context and native tools each
+    /// take a root from module configuration, so an open naming a different root would get
+    /// a session bound to the wrong project.
+    fn configured_roots(&self) -> Vec<(crate::management::RootSource, &std::path::Path)> {
+        use crate::management::RootSource;
+        let mut roots = Vec::new();
+        if self.config.magic_context.enabled && self.config.opencode2.is_none() {
+            if let Some(root) = &self.config.magic_context.project_root {
+                roots.push((RootSource::MagicContext, root.as_path()));
+            }
+        }
+        if self.config.native_tools.enabled {
+            if let Some(root) = &self.config.native_tools.project_root {
+                roots.push((RootSource::NativeTools, root.as_path()));
+            }
+        }
+        roots
+    }
+    pub async fn open_session(
+        &self,
+        caller: &str,
+        options: OpenOptions<'_>,
+    ) -> Result<SessionHandle, Refusal> {
+        if options.harness == crate::management::OpenHarness::ClaudeCode {
+            let slot = self.slot(caller).await;
+            let live = slot.lock().await;
+            if live.is_some() {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+            if let Some(root) = options.project_root {
+                if self.config.native_tools.enabled
+                    && self
+                        .config
+                        .native_tools
+                        .project_root
+                        .as_deref()
+                        .is_some_and(|r| r != root)
+                {
+                    return Err(Refusal::ProjectRootMismatch(
+                        crate::management::RootSource::NativeTools,
+                    ));
+                }
+            }
+            return self
+                .claude
+                .as_ref()
+                .ok_or(Refusal::NoAdapter)?
+                .open(caller, options, self.native_provider.clone())
+                .await;
+        }
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+        }
+        let OpenOptions {
+            harness,
+            native,
+            requires_magic_context,
+            scope,
+            project_root,
+            model,
+        } = options;
+        if (harness == crate::management::OpenHarness::Pi && self.config.pi.is_none())
+            || (harness == crate::management::OpenHarness::Opencode
+                && self.config.opencode2.is_none()
+                && self.config.executable.as_os_str().is_empty())
+        {
+            return Err(Refusal::NoAdapter);
+        }
+        if let Some(root) =
+            project_root.filter(|_| harness == crate::management::OpenHarness::Opencode)
+        {
+            // The management decoder already refused relative roots. Owner routes
+            // bound by configuration must name the same project as the host session.
+            if let Some((source, _)) = self
+                .configured_roots()
+                .into_iter()
+                .find(|(_, configured)| *configured != root)
+            {
+                return Err(Refusal::ProjectRootMismatch(source));
+            }
+        }
+        let pi = harness == crate::management::OpenHarness::Pi;
+        if requires_magic_context
+            && (pi || self.config.opencode2.is_some() || !self.config.magic_context.enabled)
+        {
+            return Err(Refusal::UnsupportedPolicy);
+        }
+        let magic_context = if pi || self.config.opencode2.is_some() {
+            None
+        } else {
+            self.config.magic_context.launch().map_err(|_| {
+                self.health
+                    .magic_context_failure("magic_context_launch_config_invalid");
+                Refusal::UnsupportedPolicy
+            })?
+        };
+        let slot = self.slot(caller).await;
+        let mut live = slot.lock().await;
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+        }
+        if let Some(existing) = live.as_mut() {
+            if existing.session.host.harness != harness.identity() {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+            if existing.scope.as_ref() != scope || existing.model.as_ref() != model {
+                return Err(Refusal::UnsupportedPolicy);
+            }
+            if existing.project_root.as_deref() != project_root {
+                return Err(Refusal::ProjectRootMismatch(
+                    crate::management::RootSource::OpenSession,
+                ));
+            }
+            if native.is_some_and(|id| id != &existing.session.native_id) {
+                return Err(Refusal::ResumeUnsupported);
+            }
+            if !existing.host.healthy().await {
+                self.bridge.revoke(&existing.launch);
+                self.health
+                    .host_for(caller, Some("private host is unavailable".into()));
+                self.health
+                    .bridge_for(caller, Some("launch credential revoked".into()));
+                return Err(Refusal::HostUnavailable);
+            }
+            if !existing.launch.admitted(&existing.session.native_id) {
+                return Err(Refusal::NotAdmitted);
+            }
+            return Ok(existing.session.clone());
+        }
+        if native.is_some() {
+            return Err(Refusal::ResumeUnsupported);
+        }
+        let deadline = tokio::time::Instant::now() + host::STARTUP_BUDGET;
+        self.health
+            .host_for(caller, Some("private host starting".into()));
+        // Waiting for the first admission is not a failed handshake. Preserve any earlier
+        // launch failure until a successful admission clears it, but do not invent one here.
+        // Name the state directory with separate randomness, not the bearer token: directory
+        // paths appear in host logs and must not reveal the credential.
+        let name = format!("launch-{:016x}", rand::random::<u64>());
+        let native_tools = match (&self.native_provider, scope) {
+            _ if pi => None,
+            (Some(provider), Some(scope)) => Some(
+                crate::native_tools::Lane::freeze(
+                    provider.clone(),
+                    self.ledger.clone(),
+                    scope.clone(),
+                )
+                .await
+                .map_err(|outcome| match outcome {
+                    crate::native_tools::Outcome::ProviderError { code, .. }
+                        if code == "scope_not_carrier" =>
+                    {
+                        Refusal::ScopeNotCarrier
+                    }
+                    _ => Refusal::ProviderCatalogUnavailable,
+                })?,
+            ),
+            _ => None,
+        };
+        let offered = native_tools.is_some();
+        if self.config.native_tools.enabled {
+            self.health.native_tools_for(
+                caller,
+                offered,
+                (!offered).then_some(if pi {
+                    crate::pi::NATIVE_TOOLS_UNAVAILABLE
+                } else {
+                    "no session scope: provider tools not offered"
+                }),
+            );
+        }
+        let launch = self
+            .bridge
+            .launch_with_lanes(magic_context.clone(), native_tools)
+            .map_err(|_| Refusal::HostUnavailable)?;
+        launch.require_scope(self.config.native_tools.enabled && scope.is_none());
+        if pi {
+            launch.select(Lane::Pi, self.ledger.clone());
+        }
+        let current: Arc<dyn runner::Currentness> = Arc::new(Current(self.core.clone()));
+        let effective_model = model.cloned().or_else(|| {
+            let providers = self
+                .config
+                .opencode2
+                .as_ref()
+                .map_or(&self.config.providers, |c| &c.providers);
+            providers
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(|s| s.split_once('/'))
+                .map(|(provider, id)| crate::management::OpenModel {
+                    provider: provider.into(),
+                    id: id.into(),
+                })
+        });
+        let (mut host, runner, opened, lane) = if pi {
+            let config = self.config.pi.as_ref().ok_or(Refusal::NoAdapter)?;
+            let project = project_root.ok_or(Refusal::UnsupportedPolicy)?;
+            let (host, stdio, handle, native) = crate::pi::start(
+                config,
+                &self.root,
+                &name,
+                project,
+                model,
+                &self.bridge.url,
+                &launch,
+            )
+            .await
+            .map_err(|error| {
+                self.bridge.revoke(&launch);
+                self.health.host_for(
+                    caller,
+                    Some(format!("private host startup failed: {error}")),
+                );
+                Refusal::HostUnavailable
+            })?;
+            let runner = crate::pi::runner(
+                self.ledger.clone(),
+                current,
+                self.clock.clone(),
+                &launch,
+                lane_facts(Lane::Pi),
+            );
+            let opened = tokio::time::timeout_at(
+                deadline,
+                runner.attach(
+                    &handle,
+                    native,
+                    thalamus_harness_pi::runner::PiStdio {
+                        stdin: Box::new(stdio.stdin),
+                        stdout: Box::new(stdio.stdout),
+                        exited: Box::pin(async move { format!("{:?}", stdio.exit.await) }),
+                    },
+                ),
+            )
+            .await
+            .unwrap_or(Err(thalamus_harness_pi::runner::RunnerError::NotAdmitted))
+            .map_err(|error| match error {
+                thalamus_harness_pi::runner::RunnerError::NotAdmitted => {
+                    OpenSessionError::NotAdmitted
+                }
+                _ => OpenSessionError::TransportUnavailable,
+            });
+            (host, Runner::Pi(runner), opened, Lane::Pi)
+        } else {
+            let (executable, plugin, providers) = self.config.opencode2.as_ref().map_or(
+                (
+                    &self.config.executable,
+                    &self.config.plugin,
+                    &self.config.providers,
+                ),
+                |c| (&c.executable, &c.plugin, &c.providers),
+            );
+            if executable.as_os_str().is_empty() {
+                self.bridge.revoke(&launch);
+                return Err(Refusal::NoAdapter);
+            }
+            let result = host::start_managed(
+                host::HostConfig {
+                    executable: executable.clone(),
+                    state_dir: self.root.join(&name),
+                    inventory_dir: self.root.join("hosts"),
+                },
+                host::BridgeLaunch {
+                    plugin: plugin.clone(),
+                    url: self.bridge.url.clone(),
+                    token: launch.token.clone(),
+                    providers: {
+                        let mut providers = providers.clone();
+                        if let Some(model) = &effective_model {
+                            providers["model"] = json!(format!("{}/{}", model.provider, model.id));
+                        }
+                        providers
+                    },
+                    magic_context,
+                    native_tools: offered,
+                    disabled_builtins: Vec::new(),
+                    own_compaction: false,
+                },
+            )
+            .await;
+            let mut host = match result {
+                Ok(host) => host,
+                Err(error) => {
+                    self.bridge.revoke(&launch);
+                    self.health.host_for(
+                        caller,
+                        Some(format!("private host startup failed: {error}")),
+                    );
+                    return Err(Refusal::HostUnavailable);
+                }
+            };
+            let lane = match host.lane() {
+                host::HostLane::V1 => Lane::V1,
+                host::HostLane::V2 => Lane::V2,
+            };
+            if lane == Lane::V2
+                && self.config.magic_context.enabled
+                && self.config.opencode2.is_none()
+            {
+                self.bridge.revoke(&launch);
+                let _ = host.shutdown().await;
+                return Err(Refusal::UnsupportedPolicy);
+            }
+            launch.select(lane, self.ledger.clone());
+            let endpoint = runner::ServerEndpoint {
+                base_url: host.endpoint().base_url.clone(),
+                password: host.endpoint().password.clone(),
+            };
+            let project_root = project_root.map(|p| p.to_string_lossy().into_owned());
+            let runner = if lane == Lane::V1 {
+                let options = RunnerOptions {
+                    project_root,
+                    admission: Arc::new(launch.clone()),
+                    // The same selected model configures the host and every V1 prompt.
+                    model: effective_model
+                        .as_ref()
+                        .map(|m| json!({"providerID":m.provider,"modelID":m.id})),
+                    ..RunnerOptions::default()
+                };
+                Runner::V1(
+                    runner::Runner::new(
+                        endpoint,
+                        self.ledger.clone(),
+                        current,
+                        self.clock.clone(),
+                        lane_facts(lane),
+                        options,
+                    )
+                    .map_err(|_| Refusal::HostUnavailable)?,
+                )
+            } else {
+                Runner::V2(
+                    runner_v2::Runner::new(
+                        endpoint,
+                        self.ledger.clone(),
+                        current,
+                        self.clock.clone(),
+                        lane_facts(lane),
+                        runner_v2::RunnerOptions {
+                            admission: Arc::new(launch.clone()),
+                            project_root,
+                            model: effective_model.as_ref().map(|m| runner_v2::ModelRef {
+                                id: m.id.clone(),
+                                provider_id: m.provider.clone(),
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|_| Refusal::HostUnavailable)?,
+                )
+            };
+            let handle = HostHandle {
+                id: HostId(name.clone()),
+                harness: HarnessIdentity::Opencode,
+            };
+            let plan = LaunchPlan {
+                arguments: vec![],
+                permission_rules: vec![],
+            };
+            let opened = match &runner {
+                Runner::V1(runner) => {
+                    tokio::time::timeout_at(deadline, runner.open_session(&handle, &plan)).await
+                }
+                Runner::V2(runner) => {
+                    tokio::time::timeout_at(deadline, runner.open_session(&handle, &plan)).await
+                }
+                Runner::Pi(_) | Runner::Claude(_) => unreachable!(),
+            }
+            .unwrap_or(Err(OpenSessionError::TransportUnavailable));
+            (Host::Opencode(Box::new(host)), runner, opened, lane)
+        };
+        self.health.host_for(caller, None);
+        match opened {
+            Ok(session) => {
+                if let Some(root) = project_root.and_then(std::path::Path::to_str) {
+                    let record = thalamus_harness::agent_data::SessionRecord {
+                        harness: session.host.harness,
+                        native_id: session.native_id.clone(),
+                        project_root: root.to_owned(),
+                        lane: lane.name().into(),
+                    };
+                    let native_path = if lane == Lane::Pi {
+                        self.root.join("pi-sessions").join(&name)
+                    } else {
+                        self.root.join(&name)
+                    };
+                    self.ledger
+                        .lock()
+                        .map_err(|_| Refusal::TransportUnavailable)?
+                        .register_agent_session(&session.id, &record, Some(&native_path))
+                        .map_err(|_| Refusal::TransportUnavailable)?;
+                }
+                // Read the grade once, from the runner's facts for this session, while no
+                // delivery holds the session lock; describe then never waits on host I/O.
+                // Unreadable facts report `weak`, so core keeps its own turn-end heuristics.
+                let turn_end_quality = runner
+                    .host_facts(&session)
+                    .await
+                    .map(|facts| *facts.capabilities.turn_end_quality.value())
+                    .unwrap_or(Quality::Weak);
+                launch
+                    .attach(runner.clone(), session.clone())
+                    .map_err(|_| Refusal::NotAdmitted)?;
+                self.health.bridge_for(caller, None);
+                let endpoint = host.monitor();
+                let log = host.log_path();
+                let credential = launch.clone();
+                let health = self.health.clone();
+                let monitor_caller = caller.to_owned();
+                let monitor = tokio::spawn(async move {
+                    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+                    loop {
+                        ticks.tick().await;
+                        if !endpoint.healthy().await {
+                            credential.revoke();
+                            health.host_for(
+                                &monitor_caller,
+                                Some("private host exited or stopped responding".into()),
+                            );
+                            health.bridge_for(
+                                &monitor_caller,
+                                Some("launch credential revoked".into()),
+                            );
+                            break;
+                        }
+                        if let Some(path) = &log {
+                            if let Ok(bytes) = tokio::fs::read(path).await {
+                                let text = String::from_utf8_lossy(&bytes);
+                                if [
+                                    "THALAMUS_OBSERVE_FAILED",
+                                    "THALAMUS_OBSERVE_OVERFLOW",
+                                    "THALAMUS_OBSERVE_UNROUTABLE",
+                                ]
+                                .iter()
+                                .any(|code| text.contains(code))
+                                {
+                                    health.observation(Some(
+                                        "plugin reported undelivered observations".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
+                *live = Some(Live {
+                    host,
+                    launch,
+                    runner,
+                    session: session.clone(),
+                    monitor,
+                    scope: scope.cloned(),
+                    project_root: project_root.map(std::path::Path::to_path_buf),
+                    model: model.cloned(),
+                    turn_end_quality,
+                    lane,
+                });
+                self.health.session_for(caller, json!({"harness":harness,"lane":lane.name(),"version":lane.version(),"turn_end_quality":turn_end_quality,"magic_context":lane == Lane::V1 && self.config.magic_context.enabled,"magic_context_reason":if lane == Lane::V1 { None } else { Some("magic_context_adapter_unavailable") },"native_tools":offered,"native_tools_reason":if pi { Some(crate::pi::NATIVE_TOOLS_UNAVAILABLE) } else { None }}));
+                Ok(session)
+            }
+            Err(error) => {
+                self.bridge.revoke(&launch);
+                let _ = host.shutdown().await;
+                self.health
+                    .bridge_for(caller, Some("plugin admission not recorded".into()));
+                Err(if error == OpenSessionError::ProjectRootNotApplied {
+                    Refusal::ProjectRootNotApplied
+                } else if error == OpenSessionError::NotAdmitted {
+                    Refusal::NotAdmitted
+                } else {
+                    Refusal::TransportUnavailable
+                })
+            }
+        }
+    }
+    async fn access(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Result<(Runner, SessionHandle), Refusal> {
+        let slot = self.slot(caller).await;
+        let mut live = slot.lock().await;
+        let live = live.as_mut().ok_or(Refusal::NotAdmitted)?;
+        match self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::TransportUnavailable)?
+            .agent_write_allowed(&live.session.id)
+        {
+            Ok(()) => {}
+            Err(thalamus_harness::ledger::LedgerError::Refused(
+                thalamus_harness::ledger::LedgerRefusal::SessionMoving { holder },
+            )) => return Err(Refusal::SessionMoving { holder }),
+            Err(_) => return Err(Refusal::TransportUnavailable),
+        }
+        if live.session.id != *session || !live.launch.admitted(&live.session.native_id) {
+            return Err(Refusal::NotAdmitted);
+        }
+        if !live.host.healthy().await {
+            self.bridge.revoke(&live.launch);
+            self.health
+                .host_for(caller, Some("private host exited".into()));
+            self.health
+                .bridge_for(caller, Some("launch credential revoked".into()));
+            return Err(Refusal::HostUnavailable);
+        }
+        Ok((live.runner.clone(), live.session.clone()))
+    }
+    pub async fn deliver(
+        &self,
+        caller: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.deliver(caller, request).await;
+            }
+        }
+        let (runner, session) = self
+            .access(caller, &request.session)
+            .await
+            .map_err(|error| match error {
+                Refusal::NotAdmitted => DeliverError::NotAdmitted,
+                Refusal::HostUnavailable | Refusal::SessionGone => DeliverError::SessionGone,
+                _ => DeliverError::TransportUnavailable,
+            })?;
+        runner.submit(&session, request).await
+    }
+    pub async fn moving(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Result<Option<Option<String>>, Refusal> {
+        let slot = self.slot(caller).await;
+        let live = slot.lock().await;
+        if live.as_ref().is_none_or(|live| live.session.id != *session) {
+            return Ok(None);
+        }
+        match self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::TransportUnavailable)?
+            .agent_write_allowed(session)
+        {
+            Ok(()) => Ok(None),
+            Err(LedgerError::Refused(LedgerRefusal::SessionMoving { holder })) => Ok(Some(holder)),
+            Err(_) => Err(Refusal::TransportUnavailable),
+        }
+    }
+    pub async fn interrupt(&self, caller: &str, session: &SessionId) -> Result<(), InterruptError> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.interrupt(caller, session).await;
+            }
+        }
+        let (runner, session) =
+            self.access(caller, session)
+                .await
+                .map_err(|error| match error {
+                    Refusal::NotAdmitted => InterruptError::NotAdmitted,
+                    _ => InterruptError::SessionGone,
+                })?;
+        runner.interrupt(&session, "management interrupt").await?;
+        Ok(())
+    }
+    pub async fn close(&self, caller: &str, session: &SessionId) -> Result<(), CloseSessionError> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.close(caller, session).await;
+            }
+        }
+        let slot = self.slot(caller).await;
+        let mut slot = slot.lock().await;
+        if slot.as_ref().is_none_or(|live| live.session.id != *session) {
+            return Err(CloseSessionError::NotAdmitted);
+        }
+        let mut live = slot.take().ok_or(CloseSessionError::NotAdmitted)?;
+        self.health.native_tools_closed(caller);
+        self.health.session_closed(caller);
+        self.bridge.revoke(&live.launch);
+        let closed = live.runner.close_session(&live.session).await;
+        live.host
+            .shutdown()
+            .await
+            .map_err(|_| CloseSessionError::TransportUnavailable)?;
+        closed?;
+        Ok(())
+    }
+    pub async fn admitted_count(&self) -> usize {
+        let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
+        let count = slots
+            .iter()
+            .filter(|slot| {
+                slot.try_lock().ok().is_some_and(|live| {
+                    live.as_ref()
+                        .is_some_and(|live| live.launch.admitted(&live.session.native_id))
+                })
+            })
+            .count();
+        count
+            + if let Some(claude) = &self.claude {
+                claude.sessions().await.len()
+            } else {
+                0
+            }
+    }
+    pub async fn shutdown(&self) {
+        if let Some(claude) = &self.claude {
+            claude.shutdown().await;
+        }
+        let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
+        for slot in slots {
+            if let Some(mut live) = slot.lock().await.take() {
+                self.bridge.revoke(&live.launch);
+                let _ = live.runner.close_session(&live.session).await;
+                let _ = live.host.shutdown().await;
+            }
+        }
+    }
+    pub async fn magic_context_admitted(&self) -> bool {
+        self.config.magic_context.enabled
+            && self
+                .sessions()
+                .await
+                .iter()
+                .any(|s| s.harness == HarnessIdentity::Opencode && s.lane == "v1")
+    }
+    /// Admitted sessions for `harness.describe`. Like `admitted_count`, a slot that is busy
+    /// (for example mid-open) is skipped rather than making describe wait for a host.
+    pub async fn sessions(&self) -> Vec<crate::management::SessionDescription> {
+        let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
+        let mut sessions = Vec::new();
+        if let Some(claude) = &self.claude {
+            sessions.extend(claude.sessions().await);
+        }
+        for slot in slots {
+            let Ok(live) = slot.try_lock() else { continue };
+            let Some(live) = live.as_ref() else { continue };
+            if !live.launch.admitted(&live.session.native_id) {
+                continue;
+            }
+            if self.ledger.lock().ok().is_some_and(|ledger| {
+                matches!(
+                    ledger.agent_write_allowed(&live.session.id),
+                    Err(thalamus_harness::ledger::LedgerError::Refused(
+                        thalamus_harness::ledger::LedgerRefusal::SessionMoving { holder: Some(_) }
+                    ))
+                )
+            }) {
+                continue;
+            }
+            sessions.push(crate::management::SessionDescription {
+                harness: live.session.host.harness,
+                lane: live.lane.name().into(),
+                model: live.model.clone(),
+                native_id: live.session.native_id.clone(),
+                project_root: live
+                    .project_root
+                    .as_ref()
+                    .map(|root| root.to_string_lossy().into_owned()),
+                session: live.session.id.clone(),
+                turn_end_quality: live.turn_end_quality,
+                version: live.lane.version().into(),
+            });
+        }
+        sessions
+    }
+}
+fn facts() -> HostFacts {
+    fn host<T>(value: T) -> Capability<T> {
+        Capability::Host { value }
+    }
+    HostFacts {
+        capabilities: Capabilities {
+            runner: host(true),
+            bridge: host(true),
+            steer: host(Some(LandedVia::Native)),
+            steer_interrupts_tools: host(false),
+            queue: host(Some(QueueMode::Emulated)),
+            start_turn_idle: host(true),
+            interrupt: host(true),
+            transcript_pages: host(false),
+            turn_end_quality: host(Quality::Weak),
+            hooks: host(vec![
+                HookCapability {
+                    name: "experimental.chat.messages.transform".into(),
+                    kind: HookKind::Gate,
+                },
+                HookCapability {
+                    name: "tool.execute.before".into(),
+                    kind: HookKind::Gate,
+                },
+            ]),
+            tools: host(ToolEntry::Native),
+            replaces_builtins: host(BTreeMap::new()),
+            tool_loading: host(ToolLoading {
+                can_defer_definitions: false,
+                module_tools: AlwaysLoaded::Native,
+                mid_session_changes: false,
+            }),
+            system_notice: host(SystemNoticeMode::Emulated),
+            ui_notice: host(false),
+            wire_only: host(vec![WireOnly::HistoryTransform]),
+            emulated_history: host(EmulatedHistory::NoPersistence),
+        },
+        // A selector names a scope but does not describe its kind or authority attributes.
+        // Provider admission uses daemon stamps; do not invent those host facts here.
+        scope: ScopeFacts {
+            scope: ScopeId(String::new()),
+            authority_owner: String::new(),
+            owner_authorized: false,
+            kind: ScopeKind::Worker {
+                parent: ScopeId(String::new()),
+            },
+        },
+    }
+}
+fn lane_facts(lane: Lane) -> HostFacts {
+    let mut facts = facts();
+    let hooks = match lane {
+        Lane::V1 => vec![
+            "experimental.chat.messages.transform",
+            "tool.execute.before",
+        ],
+        Lane::V2 => vec!["session.context", "tool.execute.before"],
+        Lane::Pi => vec!["pi.context", "pi.before_provider_request", "pi.tool_call"],
+    };
+    facts.capabilities.hooks = Capability::Host {
+        value: hooks
+            .into_iter()
+            .map(|name| HookCapability {
+                name: name.into(),
+                kind: HookKind::Gate,
+            })
+            .collect(),
+    };
+    facts
+}
+pub fn describe() -> Value {
+    json!({"harness":"opencode","lane":"v1","version":"1.18.35","capabilities":{
+        "runner":true,"bridge":true,"steer":"native","steer_interrupts_tools":false,
+        "queue":"emulated","start_turn_idle":true,"interrupt":true,"transcript_pages":false,
+        "turn_end_quality":"weak","system_notice":"emulated","ui_notice":false,
+        "hooks":{"gate":["experimental.chat.messages.transform","tool.execute.before"],"observe":["event","chat.message","tool.execute.after"]},
+        "history_transform":false,"magic_context":false,"native_tools":false,
+        "tools":"unverified","replaces_builtins":"unverified","tool_loading":"unverified",
+        "wire_only":["history_transform"],"emulated_history":"not_used"
+    },"limits":{"sessions_per_caller":1,"cross_launch_resume":false,"managed_history":false}})
+}
+pub fn descriptions() -> Vec<Value> {
+    let mut v2 = describe();
+    v2["lane"] = json!("v2");
+    v2["version"] = json!("2.0.26");
+    v2["capabilities"]["turn_end_quality"] = json!("strong");
+    v2["capabilities"]["system_notice"] = json!("native");
+    v2["capabilities"]["hooks"] = json!({"gate":["session.context","tool.execute.before"],"observe":Lane::V2.observe_hooks()});
+    let mut pi = describe();
+    pi["harness"] = json!("pi");
+    pi["lane"] = json!("rpc");
+    pi["version"] = json!("1.1.0");
+    pi["capabilities"]["system_notice"] = json!("native");
+    pi["capabilities"]["transcript_pages"] = json!(true);
+    pi["capabilities"]["native_tools_reason"] = json!(crate::pi::NATIVE_TOOLS_UNAVAILABLE);
+    pi["capabilities"]["hooks"] = json!({"gate":["pi.context","pi.before_provider_request","pi.tool_call"],"observe":Lane::Pi.observe_hooks()});
+    vec![describe(), v2, pi, crate::claude::describe()]
+}
+
+#[cfg(test)]
+#[path = "opencode_tests.rs"]
+mod tests;

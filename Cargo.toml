@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/thalamus-core", "crates/thalamus-module"]
+members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-module", "crates/thalamus-test-procinfo"]
 
-# thalamus — Magic Context for harnesses we do not own. A subc-supervised local
-# context gateway that manages a harness's provider conversations (Claude Code
-# first): it renders MC's complete provider-bound conversation projection, preserves
-# prompt-cache stability, then relays the request. See docs/charter.md.
+# thalamus — A local gateway that applies Magic Context to conversations sent by
+# coding harnesses we do not own, beginning with Claude Code. It preserves prompt-cache
+# anchors and forwards each transformed request to its provider. The project charter is in
+# .cortexkit/internal-docs/designs/charter.md.
 #
 # Two-crate split per the canonical module template (ai-provider-quota):
 #   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
@@ -72,15 +72,16 @@ panic = "unwind"
 # from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
-subc-protocol = "0.29.0"
-subc-transport = "0.10.0"
-subc-client-rs = "0.26.1"
-subc-os = "0.1.5"
-
-# Pin the two Claude Code role contracts together so attachment, status and
-# replacement receipts cannot use incompatible published schemas.
+subc-protocol = "0.31.0"
+subc-transport = "0.12.0"
+subc-client-rs = "0.28.0"
+subc-os = "0.1.15"
+# Pin both Claude Code role contracts to compatible attachment and receipt schemas.
 cortexkit-role-step-transform-provider = "=0.2.0"
 cortexkit-role-compaction-provider = "=0.2.0"
+cortexkit-role-tool-provider = "0.7.2"
+cortexkit-role-agent-data = "0.1"
+cortexkit-role-llm-runner = "0.2.1"
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
 # types shared with magic-context's transform; broca-provider carries the feature-free
@@ -89,18 +90,26 @@ cortexkit-role-compaction-provider = "=0.2.0"
 # spelling. Default features only, so the `live` transport feature remains OFF.
 broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
+cortexkit-anthropic-policy = { git = "https://github.com/cortexkit/broca.git", rev = "9c617aaa95cc982c33273b3808dbc4ed6f6e8feb" }
+cortexkit-claustrum-client = "=0.2.0"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.
-# cortexkit-store 0.2.1 makes the store directory private, including existing roots.
-cortexkit-store = "0.2.2"
+# cortexkit-store makes the store directory and its files owner-only, including existing
+# roots. From cortexkit-store 0.2.4 and cortexkit-lease 0.1.2 that holds on Windows too
+# (an owner-only DACL); earlier releases left Windows files with the parent's access.
+# From 0.3.0 a writer open records the database's owner (module id and storage
+# namespace) inside the file and refuses any other owner, so one database can't be
+# opened by two writers under different namespaces, through a link or otherwise.
+cortexkit-store = "0.3.0"
 cortexkit-store-types = "0.2.2"
-cortexkit-lease = "0.1.1"
+cortexkit-lease = "0.1.2"
 
 # Fleet log format from crates.io. Disabling default features drops the optional
 # cortexkit-store-types dependency and its data-directory helper; the module
 # already resolves its own data directory from the daemon's descriptor.
-cortexkit-log = { version = "0.3.4", default-features = false }
+# 0.3.5 makes log directories and files owner-only on Windows as well as Unix.
+cortexkit-log = { version = "0.3.5", default-features = false }
 # The emission API. cortexkit-log installs the subscriber; call sites use `tracing`
 # directly, so it is a direct dependency here rather than a re-export.
 tracing = "0.1"
@@ -110,6 +119,7 @@ tracing = "0.1"
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rand = "0.8"
+tempfile = "3"
 
 # gzip decompression for the cache-read probe: the proxy captures the response
 # body byte-verbatim (gzipped SSE, since Claude Code advertises gzip), so the
@@ -133,6 +143,7 @@ bytes = "1"
 # rest of the CortexKit workspace.
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "ring", "http1", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
 tokio-stream = "0.1"
 
 # The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo
@@ -146,4 +157,4 @@ tokio-stream = "0.1"
 # declares different subc crate versions from those in Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "887e6f6340edacc496eb305ae960dcf02e6550b4"
+rev = "668dfbde461d30aa63580dd032c91cf3f1b75f5f"

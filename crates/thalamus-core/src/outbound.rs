@@ -1,8 +1,9 @@
 //! Final Anthropic request validation for transformed provider-bound bytes.
 //!
 //! This gate runs after all wire mutations, including the frozen guidance append.
-//! A transformed request that fails here is never sent upstream; the proxy falls
-//! back to Claude Code's original request bytes instead.
+//! A transformed request that fails here is never sent upstream. The proxy refuses
+//! the turn with a retryable 503; it never falls back to Claude Code's original
+//! request bytes, which would send history Magic Context has not managed.
 
 /// Validate the exact final Anthropic request body that would leave the proxy.
 pub fn validate_anthropic_outbound(bytes: &[u8]) -> Result<(), String> {
@@ -395,6 +396,18 @@ mod tests {
                 "refused for the wrong reason: wanted {expected}, got {error}"
             );
         }
+    }
+
+    /// Bytes that don't parse are refused as such, so the decision log names the real
+    /// fault rather than a missing messages array.
+    #[test]
+    fn bytes_that_are_not_json_are_refused_as_not_json() {
+        let error = validate_anthropic_outbound(br#"{"messages":["#)
+            .expect_err("truncated bytes must be refused");
+        assert!(
+            error.starts_with("outbound body is not valid JSON"),
+            "refused for the wrong reason: {error}"
+        );
     }
 
     #[test]

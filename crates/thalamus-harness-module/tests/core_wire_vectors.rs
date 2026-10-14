@@ -1,0 +1,562 @@
+//! Exact wire bytes prefrontal core pins for the harness module. Each constant is also
+//! listed, with its meaning, in `docs/harness-core-wire-vectors.md`; change both together.
+//! The tests prove the module's own code produces or accepts exactly these bytes.
+#![cfg(unix)]
+use async_trait::async_trait;
+use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
+use subc_transport::write_frame;
+use thalamus_harness::{contract::*, ledger::*};
+use thalamus_harness_module::{
+    core_client::{drain_once, management_envelope, CoreClient, CoreError, RECEIPT_OP},
+    health::Health,
+    management::{OpenHarness, OpenModel, OpenParams, Request, SessionDescription, SharedLedger},
+    opencode::{Config, Manager},
+    wire, MODULE_ID,
+};
+#[path = "support/scratch.rs"]
+mod scratch;
+
+/// `harness.open` for OpenCode with a starting model.
+const OPEN_OPENCODE: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","model":{"id":"claude-sonnet-4-5","provider":"anthropic"}}}"#;
+/// `harness.open` for Pi, without a model.
+const OPEN_PI: &[u8] =
+    br#"{"method":"harness.open","params":{"harness":"pi","project_root":"/work/project"}}"#;
+const OPEN_MISSING_ROOT: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode"}}"#;
+const OPEN_RELATIVE_ROOT: &[u8] =
+    br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"work/project"}}"#;
+
+/// Management reply bodies. The module wraps every operation result in `result`, and the
+/// object keys are sorted.
+const REFUSAL_PROJECT_ROOT_MISSING: &[u8] =
+    br#"{"result":{"error":"project_root_missing","ok":false}}"#;
+const REFUSAL_PROJECT_ROOT_RELATIVE: &[u8] =
+    br#"{"result":{"error":"project_root_relative","ok":false}}"#;
+const REFUSAL_NO_ADAPTER: &[u8] = br#"{"result":{"error":"no_adapter","ok":false}}"#;
+const REFUSAL_PROJECT_ROOT_MISMATCH: &[u8] =
+    br#"{"result":{"differs_from":"magic_context","error":"project_root_mismatch","ok":false}}"#;
+
+/// `delivery.receipt` envelopes, exactly as the receipt outbox sends them to core.
+const RECEIPT_WITHDRAWN_BY_INTERRUPT: &[u8] = br#"{"method":"delivery.receipt","params":{"sequence":1,"recipient":{"recipient":"core","effect_id":"effect-withdrawn"},"receipt":{"request":{"delivery_id":"effect-withdrawn","session":"session-vector","class":"queue","origin":"person","text":"hello","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"not_sent","reason":{"reason":"withdrawn_by_interrupt"}},"accepted_at":10,"hold_deadline":60010,"updated_at":12},"resolution":false}}"#;
+const RECEIPT_HOST_EXITED_BEFORE_LANDING: &[u8] = br#"{"method":"delivery.receipt","params":{"sequence":2,"recipient":{"recipient":"core","effect_id":"effect-host-exited"},"receipt":{"request":{"delivery_id":"effect-host-exited","session":"session-vector","class":"steer","origin":"person","text":"hello","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"not_sent","reason":{"reason":"host_exited_before_landing"}},"accepted_at":10,"hold_deadline":60010,"updated_at":13},"resolution":true}}"#;
+const RECEIPT_NOTICE_LANDED_NATIVE: &[u8] = br#"{"method":"delivery.receipt","params":{"sequence":1,"recipient":{"recipient":"core","effect_id":"effect-notice"},"receipt":{"request":{"delivery_id":"effect-notice","session":"session-vector","class":"steer","origin":"system_notice","text":"notice text","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"landed","via":"native","evidence":{"evidence":"host_history","message_id":"msg_host_entry"}},"accepted_at":10,"hold_deadline":60010,"updated_at":12},"resolution":false}}"#;
+
+/// One entry of `harness.describe`'s `sessions` array.
+const SESSION_WEAK: &[u8] = br#"{"harness":"opencode","lane":"v1","model":{"id":"claude-sonnet-4-5","provider":"anthropic"},"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"weak","version":"1.18.35"}"#;
+const SESSION_STRONG: &[u8] = br#"{"harness":"opencode","lane":"v2","model":null,"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"strong","version":"2.0.26"}"#;
+
+fn ledger(label: &str) -> SharedLedger {
+    let path = scratch::scratch(label).join("store.db");
+    let ack = ModuleHelloAckBody {
+        negotiated_ver: 2,
+        subc_ops: vec![],
+        subc_capabilities: vec![],
+        machine_id: None,
+        storage: Some(
+            serde_json::to_value(StorageDescriptor {
+                module_id: MODULE_ID.into(),
+                storage_namespace: MODULE_ID.into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: path.display().to_string(),
+                },
+            })
+            .unwrap(),
+        ),
+    };
+    let (_store, ledger, _root) = wire::open_ledger(&ack).unwrap();
+    ledger
+}
+
+/// Records every body the outbox sends and acknowledges each one.
+#[derive(Default)]
+struct Core {
+    calls: Mutex<Vec<(String, Vec<u8>)>>,
+}
+#[async_trait]
+impl CoreClient for Core {
+    async fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+        self.calls.lock().unwrap().push((op.into(), body));
+        Ok(if op == thalamus_harness_module::core_client::CURRENT_OP {
+            br#"{"current":true}"#.to_vec()
+        } else {
+            br#"{"ok":true}"#.to_vec()
+        })
+    }
+}
+
+/// A management connection to the module's real frame loop. `send` returns the reply body.
+struct Connection {
+    daemon: tokio::io::DuplexStream,
+    replies: tokio::sync::mpsc::Receiver<Frame>,
+    task: tokio::task::JoinHandle<Result<(), thalamus_harness_module::Error>>,
+    corr: u64,
+}
+impl Connection {
+    fn start(ledger: SharedLedger, manager: Option<Arc<Manager>>) -> Self {
+        let (daemon, mut reader) = tokio::io::duplex(64 * 1024);
+        let (tx, replies) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(async move {
+            wire::serve_with_manager(
+                &mut reader,
+                &tx,
+                Some(ledger),
+                Arc::new(Health::default()),
+                manager,
+            )
+            .await
+        });
+        Self {
+            daemon,
+            replies,
+            task,
+            corr: 1,
+        }
+    }
+    async fn frame(&mut self, channel: u16, epoch: u32, body: &[u8]) -> Frame {
+        self.corr += 1;
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            epoch,
+            self.corr,
+            body.to_vec(),
+        )
+        .unwrap();
+        write_frame(&mut self.daemon, &frame).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), self.replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.header.corr, self.corr);
+        reply
+    }
+    /// Bind the management route the daemon would bind for an authenticated caller.
+    async fn bind(&mut self) {
+        let bind = json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":MODULE_ID},"identity":{"project_root":"/work/project","harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":{"id":"scope_vectors"}});
+        let reply = self.frame(0, 0, bind.to_string().as_bytes()).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+    }
+    async fn send(&mut self, body: &[u8]) -> Vec<u8> {
+        let reply = self.frame(3, 7, body).await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        reply.body.to_vec()
+    }
+    async fn stop(self) {
+        drop(self.daemon);
+        assert!(self.task.await.unwrap().is_ok());
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// The fake OpenCode server the module's own lifecycle tests use, with bridge admission.
+fn fake_config(root: &Path) -> Config {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = root.join("opencode");
+    std::fs::write(
+        &executable,
+        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        root.join("options.json"),
+        json!({"bridge":true}).to_string(),
+    )
+    .unwrap();
+    let plugin = root.join("plugin.mjs");
+    std::fs::write(&plugin, "export default async function() { return {} }").unwrap();
+    Config {
+        opencode2: None,
+        pi: None,
+        claude_code: None,
+        executable,
+        plugin,
+        providers: json!({}),
+        magic_context: Default::default(),
+        native_tools: Default::default(),
+    }
+}
+/// Stops the manager's private hosts even when an assertion fails first. A separate runtime
+/// lets shutdown verify each host's identity and wait for it to exit.
+struct Stopping(Arc<Manager>);
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        let manager = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(manager.shutdown());
+        })
+        .join();
+    }
+}
+fn manager(root: &Path, config: Config, ledger: SharedLedger) -> Arc<Manager> {
+    Arc::new(
+        Manager::new(
+            config,
+            root.to_path_buf(),
+            ledger,
+            Arc::new(Core::default()),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    )
+}
+
+fn open_params(bytes: &[u8]) -> OpenParams {
+    match serde_json::from_slice::<Request>(bytes).unwrap() {
+        Request::Open { params } => params,
+        other => panic!("not an open request: {other:?}"),
+    }
+}
+fn reencode_open(params: &OpenParams) -> Vec<u8> {
+    management_envelope("harness.open", &serde_json::to_vec(params).unwrap()).unwrap()
+}
+
+#[test]
+fn open_vectors_decode_to_the_agreed_fields_and_reencode_exactly() {
+    let opencode = open_params(OPEN_OPENCODE);
+    assert_eq!(opencode.harness, OpenHarness::Opencode);
+    assert_eq!(opencode.project_root.as_deref(), Some("/work/project"));
+    assert_eq!(
+        opencode.model,
+        Some(OpenModel {
+            id: "claude-sonnet-4-5".into(),
+            provider: "anthropic".into()
+        })
+    );
+    assert_eq!(opencode.check(), Ok(PathBuf::from("/work/project")));
+    assert_eq!(reencode_open(&opencode), OPEN_OPENCODE);
+
+    let pi = open_params(OPEN_PI);
+    assert_eq!(pi.harness, OpenHarness::Pi);
+    assert_eq!(pi.model, None);
+    assert_eq!(pi.check(), Ok(PathBuf::from("/work/project")));
+    assert_eq!(reencode_open(&pi), OPEN_PI);
+
+    let claude_bytes = br#"{"method":"harness.open","params":{"harness":"claude-code","project_root":"/work/project"}}"#;
+    let claude = open_params(claude_bytes);
+    assert_eq!(claude.harness, OpenHarness::ClaudeCode);
+    assert_eq!(claude.check(), Ok(PathBuf::from("/work/project")));
+    assert_eq!(reencode_open(&claude), claude_bytes);
+
+    // The field set stays closed: an unknown field, an unknown harness or a missing harness
+    // is a decode error, never a silently ignored field.
+    for body in [
+        json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","lane":"v2"}}),
+        json!({"method":"harness.open","params":{"harness":"opencode2","project_root":"/work/project"}}),
+        json!({"method":"harness.open","params":{"harness":"not-a-harness","project_root":"/work/project"}}),
+        json!({"method":"harness.open","params":{"project_root":"/work/project"}}),
+        json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","model":{"id":"m","provider":"p","variant":"x"}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Request>(body.clone()).is_err(),
+            "accepted {body}"
+        );
+    }
+}
+
+/// Each refusal, sent through the module's real frame loop: once with no adapter and once to
+/// a configured OpenCode manager on a bound route. Both paths must give the pinned bytes.
+#[tokio::test]
+async fn open_refusal_vectors_are_the_module_reply_bytes() {
+    let root = Scratch(scratch::scratch("vectors-refusals"));
+    let cases: [(&[u8], &[u8]); 3] = [
+        (OPEN_MISSING_ROOT, REFUSAL_PROJECT_ROOT_MISSING),
+        (OPEN_RELATIVE_ROOT, REFUSAL_PROJECT_ROOT_RELATIVE),
+        (OPEN_PI, REFUSAL_NO_ADAPTER),
+    ];
+    let mut bare = Connection::start(ledger("vectors-bare"), None);
+    for (request, reply) in cases {
+        assert_eq!(
+            bare.send(request).await,
+            reply,
+            "{}",
+            String::from_utf8_lossy(request)
+        );
+    }
+    bare.stop().await;
+
+    // Magic Context configured on another root: the open's root must match it. The root
+    // check runs before any host launch, so the launch paths need not exist.
+    let mut config = fake_config(&root.0);
+    config.magic_context.enabled = true;
+    config.magic_context.project_root = Some("/configured/project".into());
+    let shared = ledger("vectors-live");
+    let live = Stopping(manager(&root.0, config, shared.clone()));
+    let mut connection = Connection::start(shared, Some(live.0.clone()));
+    connection.bind().await;
+    for (request, reply) in cases {
+        assert_eq!(connection.send(request).await, reply);
+    }
+    assert_eq!(
+        connection.send(OPEN_OPENCODE).await,
+        REFUSAL_PROJECT_ROOT_MISMATCH
+    );
+    assert!(
+        !root.0.join("hosts").exists(),
+        "a refused open launched a host"
+    );
+    connection.stop().await;
+}
+
+/// JSON text cannot carry a non-UTF-8 root: the decoder refuses the whole request frame.
+#[tokio::test]
+async fn non_utf8_project_root_is_refused_as_an_invalid_request() {
+    let mut raw =
+        br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/"#
+            .to_vec();
+    raw.push(0xff);
+    raw.extend_from_slice(br#""}}"#);
+    let surrogate =
+        br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/\ud800"}}"#;
+    let mut connection = Connection::start(ledger("vectors-utf8"), None);
+    for body in [raw.as_slice(), surrogate.as_slice()] {
+        assert!(serde_json::from_slice::<Request>(body).is_err());
+        let reply = connection.frame(3, 7, body).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error["code"], "invalid_request", "{error}");
+    }
+    connection.stop().await;
+}
+
+/// Run one delivery through the real ledger and outbox and return each envelope the
+/// outbox sent, wrapped as `SubcCoreClient` wraps it for core.
+async fn receipt_envelopes(
+    label: &str,
+    class: DeliveryClass,
+    origin: DeliveryOrigin,
+    text: &str,
+    states: Vec<ReceiptState>,
+) -> Vec<Vec<u8>> {
+    let ledger = ledger(label);
+    let id = DeliveryId(format!("effect-{label}"));
+    {
+        let mut ledger = ledger.lock().unwrap();
+        ledger
+            .accept(
+                DeliveryRequest {
+                    delivery_id: id.clone(),
+                    session: SessionId("session-vector".into()),
+                    class,
+                    origin,
+                    text: text.into(),
+                    caller: DeliveryCaller::Core,
+                    hold_limit: None,
+                },
+                Timestamp(10),
+            )
+            .unwrap();
+        for (offset, state) in states.into_iter().enumerate() {
+            ledger
+                .transition(&id, state, Timestamp(11 + offset as u64))
+                .unwrap();
+        }
+    }
+    let core = Core::default();
+    drain_once(&ledger, &core, &Health::default())
+        .await
+        .unwrap();
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .pending_callbacks()
+        .unwrap()
+        .is_empty());
+    let calls = core.calls.lock().unwrap();
+    calls
+        .iter()
+        .map(|(op, body)| {
+            assert_eq!(op, RECEIPT_OP);
+            management_envelope(op, body).unwrap()
+        })
+        .collect()
+}
+fn assert_receipt_round_trip(envelope: &[u8]) {
+    let value: Value = serde_json::from_slice(envelope).unwrap();
+    let callback: Callback = serde_json::from_value(value["params"].clone()).unwrap();
+    let body = serde_json::to_vec(&callback).unwrap();
+    assert_eq!(management_envelope(RECEIPT_OP, &body).unwrap(), envelope);
+}
+
+#[tokio::test]
+async fn receipt_vectors_are_the_outbox_bytes_for_each_new_outcome() {
+    let withdrawn = receipt_envelopes(
+        "withdrawn",
+        DeliveryClass::Queue,
+        DeliveryOrigin::Person,
+        "hello",
+        vec![
+            ReceiptState::HandedToHost,
+            ReceiptState::NotSent {
+                reason: NotSentReason::WithdrawnByInterrupt,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(withdrawn, [RECEIPT_WITHDRAWN_BY_INTERRUPT]);
+
+    let host_exited = receipt_envelopes(
+        "host-exited",
+        DeliveryClass::Steer,
+        DeliveryOrigin::Person,
+        "hello",
+        vec![
+            ReceiptState::HandedToHost,
+            ReceiptState::OutcomeUnknown,
+            ReceiptState::NotSent {
+                reason: NotSentReason::HostExitedBeforeLanding,
+            },
+        ],
+    )
+    .await;
+    // Core first receives the unknown outcome, then this correction for the same effect.
+    assert_eq!(host_exited.len(), 2);
+    let unknown: Value = serde_json::from_slice(&host_exited[0]).unwrap();
+    assert_eq!(
+        unknown["params"]["receipt"]["state"]["state"],
+        "outcome_unknown"
+    );
+    assert_eq!(host_exited[1], RECEIPT_HOST_EXITED_BEFORE_LANDING);
+
+    let notice = receipt_envelopes(
+        "notice",
+        DeliveryClass::Steer,
+        DeliveryOrigin::SystemNotice,
+        "notice text",
+        vec![
+            ReceiptState::HandedToHost,
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: MessageId("msg_host_entry".into()),
+                },
+            },
+        ],
+    )
+    .await;
+    assert_eq!(notice, [RECEIPT_NOTICE_LANDED_NATIVE]);
+
+    for envelope in [
+        RECEIPT_WITHDRAWN_BY_INTERRUPT,
+        RECEIPT_HOST_EXITED_BEFORE_LANDING,
+        RECEIPT_NOTICE_LANDED_NATIVE,
+    ] {
+        assert_receipt_round_trip(envelope);
+    }
+}
+
+#[test]
+fn session_description_vectors_round_trip_in_struct_and_sorted_reply_form() {
+    for (bytes, quality) in [
+        (SESSION_WEAK, Quality::Weak),
+        (SESSION_STRONG, Quality::Strong),
+    ] {
+        let entry: SessionDescription = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(entry.turn_end_quality, quality);
+        assert_eq!(serde_json::to_vec(&entry).unwrap(), bytes);
+        // The describe reply embeds entries in a JSON value, which serializes with sorted
+        // keys; round-tripping through a value must still give the vector's exact bytes.
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(serde_json::to_vec(&value).unwrap(), bytes);
+    }
+    let mut extra: Value = serde_json::from_slice(SESSION_WEAK).unwrap();
+    extra["unrecognized_field"] = json!("v1");
+    assert!(serde_json::from_value::<SessionDescription>(extra).is_err());
+}
+
+/// The live describe reply carries an opened session in exactly the pinned entry shape;
+/// only the host-chosen session and native ids differ from the vector.
+#[tokio::test]
+async fn live_describe_reports_each_session_in_the_pinned_shape() {
+    let root = Scratch(scratch::scratch("vectors-describe"));
+    let ledger = ledger("vectors-describe-ledger");
+    let live = Stopping(manager(&root.0, fake_config(&root.0), ledger.clone()));
+    let mut connection = Connection::start(ledger, Some(live.0.clone()));
+    connection.bind().await;
+    let opened: Value = serde_json::from_slice(&connection.send(OPEN_OPENCODE).await).unwrap();
+    assert_eq!(opened["result"]["ok"], true, "{opened}");
+    let session: SessionHandle =
+        serde_json::from_value(opened["result"]["session"].clone()).unwrap();
+    // Reopening for the same caller with a different root is refused, pointing at the
+    // already-open session as the root it differs from.
+    let other_root = json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/elsewhere","model":{"id":"claude-sonnet-4-5","provider":"anthropic"}}});
+    assert_eq!(
+        connection.send(other_root.to_string().as_bytes()).await,
+        br#"{"result":{"differs_from":"open_session","error":"project_root_mismatch","ok":false}}"#
+    );
+    let described: Value =
+        serde_json::from_slice(&connection.send(br#"{"method":"harness.describe"}"#).await)
+            .unwrap();
+    let sessions = described["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{described}");
+    let mut expected: SessionDescription = serde_json::from_slice(SESSION_WEAK).unwrap();
+    expected.session = session.id;
+    expected.native_id = session.native_id;
+    assert_eq!(
+        serde_json::to_vec(&sessions[0]).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    connection.stop().await;
+}
+
+#[tokio::test]
+async fn host_ignoring_project_root_returns_the_pinned_named_refusal() {
+    const REFUSAL: &[u8] = br#"{"result":{"error":"project_root_not_applied","ok":false}}"#;
+    let root = Scratch(scratch::scratch("vector-root-not-applied"));
+    let executable = root.0.join("opencode2");
+    mod executable_fixture {
+        include!("fixtures/executable.rs");
+    }
+    executable_fixture::write_fixture_executable(
+        &executable,
+        include_str!("fixtures/fake_opencode2.py"),
+        || {},
+    );
+    std::fs::write(root.0.join("options.json"), r#"{"omit_root":true}"#).unwrap();
+    let plugin = root.0.join("plugin");
+    scratch::create_private_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("server.mjs"),
+        "export default {id:'thalamus',setup(){}}",
+    )
+    .unwrap();
+    let mut config = fake_config(&root.0);
+    config.executable = executable;
+    config.plugin = plugin;
+    std::fs::write(root.0.join("options.json"), r#"{"omit_root":true}"#).unwrap();
+    let shared = ledger("vector-root-not-applied-ledger");
+    let live = Stopping(manager(&root.0, config, shared.clone()));
+    let mut connection = Connection::start(shared, Some(live.0.clone()));
+    connection.bind().await;
+    assert_eq!(
+        connection.send(OPEN_OPENCODE).await,
+        REFUSAL,
+        "host ignored root without its named refusal"
+    );
+    connection.stop().await;
+}

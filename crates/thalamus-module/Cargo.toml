@@ -14,6 +14,9 @@ default = []
 # Debug-only replay against MC builds that omit the Claude Code bundle.
 # attach_check.rs rejects release builds so this admission exception cannot ship.
 replay-harness = []
+# Separate Tokio runtimes cannot contain a blocking-task stack overflow, which
+# aborts the process. Keep that experiment opt-in rather than a regression gate.
+split-spike = []
 
 [dependencies]
 thalamus-core = { path = "../thalamus-core" }
@@ -31,6 +34,9 @@ tracing = { workspace = true }
 # in thalamus-core, so core keeps its no-subc / no-Broca purity.
 broca-ck = { workspace = true }
 broca-provider = { workspace = true }
+cortexkit-anthropic-policy = { workspace = true }
+cortexkit-claustrum-client = { workspace = true }
+hyper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -38,7 +44,11 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+thalamus-harness-module = { path = "../thalamus-harness-module" }
+rustls = { workspace = true }
+libc = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
+cortexkit-test-support = "0.1.5"
 cortexkit-store = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
@@ -46,3 +56,8 @@ http-body-util = { workspace = true }
 bytes = { workspace = true }
 tokio-stream = { workspace = true }
 flate2 = { workspace = true }
+thalamus-test-procinfo = { path = "../thalamus-test-procinfo" }
+
+[[test]]
+name = "harness_split_spike"
+required-features = ["split-spike"]

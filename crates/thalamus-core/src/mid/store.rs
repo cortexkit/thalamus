@@ -32,10 +32,21 @@ use serde_json::Value;
 use crate::conversation_key::conversation_key;
 use crate::deferred_command::{BoundCommand, CommandBindRequest, DeferredCommandStore};
 use crate::instance_map::InstanceMap;
+use crate::legacy_hook_cut::{self as hook_cut, CutRecord, CutState, IssueCut, LeadingCut};
 use crate::mid::assign::{
-    assign_mids, content_fingerprint, AssignError, AssignedMid, HistoricalPin, MessageFps,
-    MidAssignment, PinnedMid,
+    assign_mids, content_fingerprint, mid_for_ordinal, AssignError, AssignedMid, HistoricalPin,
+    MessageFps, MidAssignment, PinnedMid,
 };
+
+/// One pass's messages as the resolver sees them.
+#[derive(Debug, Clone, Copy)]
+pub struct PassFps<'a> {
+    /// Fingerprints of every wire message, in order, the first message included.
+    pub fps: &'a [MessageFps],
+    /// The exact text of the first message when it is a user message made of one text
+    /// block; this is how a compaction-cut boundary is recognised. `None` otherwise.
+    pub leading_text: Option<&'a str>,
+}
 
 /// The outcome of resolving a request's lineage: the composite conversation key to
 /// use for durable message identity, usage, and the MC bind, the
@@ -55,6 +66,13 @@ pub struct ResolvedLineage {
     /// what it was. A consumer that wants to carry the earlier conversation's history
     /// forward needs both ends, and only this resolution ever holds them together.
     pub prior: Option<PriorLineage>,
+    /// Whether the pass's first message was a compaction-cut boundary and was left out.
+    /// When true, `assigned` covers the messages after it, so the caller must drop its
+    /// own first message to stay aligned with the assignment.
+    pub boundary_stripped: bool,
+    /// The ordinal of the last message the cut in force removed, present on every pass
+    /// that carries that cut's boundary. Every assigned ordinal is greater than it.
+    pub folded_through: Option<u64>,
 }
 
 /// The conversation a switch replaced.
@@ -326,6 +344,10 @@ impl MidStore {
     /// migration. The store's single-writer lease is held by whoever opened it.
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
         let outcome = store.migrate(MID_NAMESPACE, MIGRATIONS)?;
+        // Cut records are read inside the same transaction as the pins, so the store that
+        // resolves MIDs owns their schema too. A separate namespace keeps the MID chain's
+        // version unchanged, which keeps rolling back to an older binary possible.
+        store.migrate(hook_cut::HOOK_CUT_NAMESPACE, hook_cut::MIGRATIONS)?;
         // The MID chain removed the lkg table in migration 4, so schema changes are not
         // always additive. Refuse a recorded version above this binary's chain maximum
         // before exposing an identity writer that may not understand the newer layout.
@@ -408,6 +430,43 @@ impl MidStore {
         command: Option<(&DeferredCommandStore, AtomicCommandBind<'_>)>,
         instance_publish: Option<(&InstanceMap, &str)>,
     ) -> Result<(ResolvedLineage, Option<BoundCommand>), StoreError> {
+        self.resolve_and_assign_fps_cut_aware(
+            session_id,
+            agent_id,
+            PassFps {
+                fps: current,
+                leading_text: None,
+            },
+            now_ms,
+            command,
+            instance_publish,
+        )
+    }
+
+    /// Resolve a pass that may carry a compaction-cut boundary as its first message.
+    ///
+    /// `pass.leading_text` is the exact text of the pass's first message when that message
+    /// is a user message consisting of one text block, and `None` otherwise. When it equals
+    /// the boundary of a cut recorded for the resolved key, the first message is left out
+    /// of the assignment (see [`ResolvedLineage::boundary_stripped`]):
+    ///
+    /// - for the newest cut, still `issued`, the rest of the pass must be the pinned array
+    ///   from the recorded kept index onward followed by new messages. If it is, the pins
+    ///   are re-based onto it: kept messages keep their MIDs, new ones mint, no epoch
+    ///   changes, and the cut becomes `applied`. If it is not, the pass resolves exactly
+    ///   as it would with no cut at all, boundary included, and the record stays `issued`;
+    /// - for the `applied` cut, the boundary is stripped and the rest resolves as usual.
+    ///
+    /// Either way a stripped pass reports `folded_through`.
+    pub fn resolve_and_assign_fps_cut_aware(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        pass: PassFps<'_>,
+        now_ms: i64,
+        command: Option<(&DeferredCommandStore, AtomicCommandBind<'_>)>,
+        instance_publish: Option<(&InstanceMap, &str)>,
+    ) -> Result<(ResolvedLineage, Option<BoundCommand>), StoreError> {
         let lock_wait_started = Instant::now();
         let resolve_guard = self
             .resolve_publish_lock
@@ -420,79 +479,7 @@ impl MidStore {
         let fenced = self.store.with_conn_fenced(|conn| {
             let epoch = load_epoch(conn, session_id)?;
 
-            let resolved = if let Some(agent_id) = agent_id {
-                let key = conversation_key(session_id, Some(agent_id), epoch);
-                let next_ordinal = load_next_ordinal(conn, &key)?;
-                let prior = load_pins(conn, &key, next_ordinal)?;
-                let history = load_history(conn, &key, next_ordinal);
-                let result = assign_mids(&prior, &history, current, next_ordinal)
-                    .map_err(assign_error_to_sqlite)?;
-                persist_pins(conn, &key, &result, now_ms)?;
-                ResolvedLineage {
-                    conversation_key: key,
-                    assigned: result.assigned,
-                    epoch,
-                    switched: false,
-                    prior: None,
-                }
-            } else {
-                let key_current = conversation_key(session_id, None, epoch);
-                let next_ordinal = load_next_ordinal(conn, &key_current)?;
-                let prior = load_pins(conn, &key_current, next_ordinal)?;
-                let history = load_history(conn, &key_current, next_ordinal);
-                let result = assign_mids(&prior, &history, current, next_ordinal)
-                    .map_err(assign_error_to_sqlite)?;
-
-                // A trailing replacement preserves every earlier message and is a side
-                // request or edit, not a new parent lineage. The prior length floor keeps
-                // a one-message total rewrite from being mistaken for this case.
-                let is_trailing_side_request = result.prior_len >= 2
-                    && current.len() >= result.prior_len
-                    && result.match_len == result.prior_len - 1;
-                let is_switch = result.match_len < result.prior_len
-                    && result.match_len < current.len()
-                    && !is_trailing_side_request;
-                if !is_switch {
-                    persist_pins(conn, &key_current, &result, now_ms)?;
-                    ResolvedLineage {
-                        conversation_key: key_current,
-                        assigned: result.assigned,
-                        epoch,
-                        switched: false,
-                        prior: None,
-                    }
-                } else {
-                    let new_epoch = next_lineage_epoch(epoch, now_ms)?;
-                    persist_epoch(conn, session_id, new_epoch, now_ms)?;
-                    let key_new = conversation_key(session_id, None, new_epoch);
-                    // Counting on from where the replaced conversation stopped, rather than
-                    // restarting at zero.
-                    //
-                    // The messages are new to this conversation, so they carry no pins and no
-                    // history. But a consumer may carry the replaced conversation's state
-                    // forward, and then it holds coverage expressed in the earlier numbering
-                    // while these messages claim numbers the earlier conversation already
-                    // used. Continuing the count keeps one number meaning one message for as
-                    // long as the session lasts, so the two can be compared at all.
-                    let fresh = assign_mids(&[], &[], current, next_ordinal)
-                        .map_err(assign_error_to_sqlite)?;
-                    persist_pins(conn, &key_new, &fresh, now_ms)?;
-                    ResolvedLineage {
-                        conversation_key: key_new,
-                        assigned: fresh.assigned,
-                        epoch: new_epoch,
-                        switched: true,
-                        // Captured before `key_current` goes out of scope: the epoch it
-                        // was built from has already been overwritten in this same
-                        // transaction, so this is the last point at which the
-                        // conversation being replaced can still be named.
-                        prior: Some(PriorLineage {
-                            conversation_key: key_current,
-                            epoch,
-                        }),
-                    }
-                }
-            };
+            let resolved = resolve_with_cuts(conn, session_id, agent_id, epoch, pass, now_ms)?;
 
             let bound = if agent_id.is_none() {
                 if let Some((commands, candidate)) = command {
@@ -577,6 +564,73 @@ impl MidStore {
             let epoch = load_epoch(conn, session_id)?;
             Ok(conversation_key(session_id, agent_id, epoch))
         })
+    }
+
+    /// Record a compaction cut for `key`, after checking it against the pins it was
+    /// computed from.
+    ///
+    /// Answers `Ok(Err(reason))` when the cut should be declined: a pass changed the pins
+    /// while the cut was being chosen, or the cut would not fold anything beyond the cut
+    /// already in force. Runs under the resolve lock, so no pass can interleave between
+    /// the check and the write.
+    pub fn issue_cut(
+        &self,
+        key: &str,
+        issue: &IssueCut,
+        now_ms: i64,
+    ) -> Result<Result<CutRecord, String>, StoreError> {
+        let _resolve_guard = self
+            .resolve_publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.store.with_conn_fenced(|conn| {
+            let next_ordinal = load_next_ordinal(conn, key)?;
+            let pins = load_pins(conn, key, next_ordinal)?;
+            if pins
+                .iter()
+                .map(|p| p.ordinal)
+                .ne(issue.expected_ordinals.iter().copied())
+            {
+                return Ok(Err(
+                    "a pass changed the conversation while the cut was being chosen".to_string(),
+                ));
+            }
+            let start = issue.kept_start_index;
+            if start == 0 || start >= pins.len() {
+                return Ok(Err(format!(
+                    "kept tail start {start} is outside the {} pinned messages",
+                    pins.len()
+                )));
+            }
+            let folded_through = pins[start - 1].ordinal;
+            let records = hook_cut::load_records(conn, key)?;
+            if let Some(applied) = records.iter().rev().find(|r| r.state == CutState::Applied) {
+                if folded_through <= applied.folded_through_ordinal {
+                    return Ok(Err(format!(
+                        "no progress beyond folded_through {}",
+                        applied.folded_through_mid()
+                    )));
+                }
+            }
+            let cut_seq = records.last().map_or(1, |r| r.cut_seq + 1);
+            let record = CutRecord {
+                cut_seq,
+                state: CutState::Issued,
+                boundary_text: hook_cut::boundary_text(cut_seq, &mid_for_ordinal(folded_through)),
+                folded_through_ordinal: folded_through,
+                kept_start_index: start,
+                kept_start_ordinal: pins[start].ordinal,
+                row_version: issue.row_version,
+            };
+            hook_cut::insert_issued(conn, key, &record, now_ms)?;
+            Ok(Ok(record))
+        })
+    }
+
+    /// The compaction-cut records of a conversation key, oldest first.
+    pub fn cut_records(&self, key: &str) -> Result<Vec<CutRecord>, StoreError> {
+        self.store
+            .with_conn(|conn| hook_cut::load_records(conn, key))
     }
 
     /// The pinned entries for a conversation key (for tests / observability).
@@ -779,6 +833,233 @@ fn persist_epoch(
     Ok(())
 }
 
+/// Resolve one pass, taking any compaction cut recorded for its key into account.
+fn resolve_with_cuts(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    agent_id: Option<&str>,
+    epoch: u64,
+    pass: PassFps<'_>,
+    now_ms: i64,
+) -> rusqlite::Result<ResolvedLineage> {
+    let current = pass.fps;
+    let key = conversation_key(session_id, agent_id, epoch);
+    let leading = match pass.leading_text {
+        Some(text) if !current.is_empty() => {
+            hook_cut::classify_leading(&hook_cut::load_records(conn, &key)?, Some(text))
+        }
+        _ => LeadingCut::None,
+    };
+    match leading {
+        LeadingCut::None => {
+            resolve_lineage(conn, session_id, agent_id, epoch, current, None, now_ms)
+        }
+        LeadingCut::Applied(record) => {
+            let mut resolved = resolve_lineage(
+                conn,
+                session_id,
+                agent_id,
+                epoch,
+                &current[1..],
+                Some(record.folded_through_ordinal),
+                now_ms,
+            )?;
+            resolved.boundary_stripped = true;
+            // A pass that switched lineage lives under a new key with no cut of its own, so
+            // nothing has been folded through for it.
+            if !resolved.switched {
+                resolved.folded_through = Some(record.folded_through_ordinal);
+                ensure_after_folded_through(&resolved)?;
+            }
+            Ok(resolved)
+        }
+        LeadingCut::ApplyIssued(record) => {
+            match apply_issued_cut(conn, &key, epoch, &record, &current[1..], now_ms)? {
+                Some(resolved) => Ok(resolved),
+                // Not the array the cut described: resolve the pass as it is, boundary
+                // included, and leave the record issued. The first message then does not
+                // continue the pins, which is ordinary classification.
+                None => resolve_lineage(conn, session_id, agent_id, epoch, current, None, now_ms),
+            }
+        }
+    }
+}
+
+/// Re-base the pins onto the array a newly issued cut produced, if `rest` is that array.
+///
+/// `rest` is the pass without its boundary. It must start with the pinned messages from
+/// the recorded kept index onward, compared on the structural fingerprint. That fingerprint
+/// ignores cache markers and whether content arrived as a string or a block list, which is
+/// the one change Claude Code makes to a kept message: the message that was newest before
+/// the cut came back in string form rather than block form. Kept messages keep their
+/// ordinals, anything after them mints, and the epoch does not move.
+fn apply_issued_cut(
+    conn: &rusqlite::Connection,
+    key: &str,
+    epoch: u64,
+    record: &CutRecord,
+    rest: &[MessageFps],
+    now_ms: i64,
+) -> rusqlite::Result<Option<ResolvedLineage>> {
+    let next_ordinal = load_next_ordinal(conn, key)?;
+    let prior = load_pins(conn, key, next_ordinal)?;
+    let start = record.kept_start_index;
+    let Some(kept) = prior.get(start..) else {
+        return Ok(None);
+    };
+    if kept.first().map(|pin| pin.ordinal) != Some(record.kept_start_ordinal)
+        || rest.len() < kept.len()
+        || kept
+            .iter()
+            .zip(rest)
+            .any(|(pin, fps)| pin.content_fp != fps.content_fp)
+    {
+        return Ok(None);
+    }
+    // Historical pins are keyed by array position, and every position moves down by the
+    // number of removed messages. Anything at or before the fold line could never be
+    // sent again, so it is dropped rather than moved.
+    let history: Vec<HistoricalPin> = load_history(conn, key, next_ordinal)
+        .into_iter()
+        .filter(|h| h.index >= start as u64 && h.ordinal > record.folded_through_ordinal)
+        .map(|mut h| {
+            h.index -= start as u64;
+            h
+        })
+        .collect();
+    let result = assign_mids(kept, &history, rest, next_ordinal).map_err(assign_error_to_sqlite)?;
+    persist_pins(conn, key, &result, now_ms)?;
+    hook_cut::mark_applied(conn, key, record.cut_seq, now_ms)?;
+    let resolved = ResolvedLineage {
+        conversation_key: key.to_string(),
+        assigned: result.assigned,
+        epoch,
+        switched: false,
+        prior: None,
+        boundary_stripped: true,
+        folded_through: Some(record.folded_through_ordinal),
+    };
+    ensure_after_folded_through(&resolved)?;
+    Ok(Some(resolved))
+}
+
+/// Refuse a stripped pass that would send Magic Context a message at or before the fold
+/// line. Magic Context checks the same thing and would reject the pass; failing here
+/// names the cause instead. Construction prevents it, so reaching this means damaged state.
+fn ensure_after_folded_through(resolved: &ResolvedLineage) -> rusqlite::Result<()> {
+    let Some(folded) = resolved.folded_through else {
+        return Ok(());
+    };
+    match resolved.assigned.iter().find(|a| a.ordinal <= folded) {
+        None => Ok(()),
+        Some(early) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other(format!(
+                "message {} is at or before folded_through {}",
+                early.mid,
+                mid_for_ordinal(folded)
+            )),
+        ))),
+    }
+}
+
+/// Resolve lineage and assign MIDs for `current` under the session's current epoch.
+///
+/// `history_floor` drops historical pins at or below it, so a pass after a cut can never
+/// recover the identity of a message the cut removed.
+fn resolve_lineage(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    agent_id: Option<&str>,
+    epoch: u64,
+    current: &[MessageFps],
+    history_floor: Option<u64>,
+    now_ms: i64,
+) -> rusqlite::Result<ResolvedLineage> {
+    let load_history_above = |key: &str, next_ordinal: u64| {
+        let mut history = load_history(conn, key, next_ordinal);
+        if let Some(floor) = history_floor {
+            history.retain(|h| h.ordinal > floor);
+        }
+        history
+    };
+    if let Some(agent_id) = agent_id {
+        let key = conversation_key(session_id, Some(agent_id), epoch);
+        let next_ordinal = load_next_ordinal(conn, &key)?;
+        let prior = load_pins(conn, &key, next_ordinal)?;
+        let history = load_history_above(&key, next_ordinal);
+        let result =
+            assign_mids(&prior, &history, current, next_ordinal).map_err(assign_error_to_sqlite)?;
+        persist_pins(conn, &key, &result, now_ms)?;
+        return Ok(ResolvedLineage {
+            conversation_key: key,
+            assigned: result.assigned,
+            epoch,
+            switched: false,
+            prior: None,
+            boundary_stripped: false,
+            folded_through: None,
+        });
+    }
+    let key_current = conversation_key(session_id, None, epoch);
+    let next_ordinal = load_next_ordinal(conn, &key_current)?;
+    let prior = load_pins(conn, &key_current, next_ordinal)?;
+    let history = load_history_above(&key_current, next_ordinal);
+    let result =
+        assign_mids(&prior, &history, current, next_ordinal).map_err(assign_error_to_sqlite)?;
+
+    // A trailing replacement preserves every earlier message and is a side
+    // request or edit, not a new parent lineage. The prior length floor keeps
+    // a one-message total rewrite from being mistaken for this case.
+    let is_trailing_side_request = result.prior_len >= 2
+        && current.len() >= result.prior_len
+        && result.match_len == result.prior_len - 1;
+    let is_switch = result.match_len < result.prior_len
+        && result.match_len < current.len()
+        && !is_trailing_side_request;
+    if !is_switch {
+        persist_pins(conn, &key_current, &result, now_ms)?;
+        return Ok(ResolvedLineage {
+            conversation_key: key_current,
+            assigned: result.assigned,
+            epoch,
+            switched: false,
+            prior: None,
+            boundary_stripped: false,
+            folded_through: None,
+        });
+    }
+    let new_epoch = next_lineage_epoch(epoch, now_ms)?;
+    persist_epoch(conn, session_id, new_epoch, now_ms)?;
+    let key_new = conversation_key(session_id, None, new_epoch);
+    // Counting on from where the replaced conversation stopped, rather than
+    // restarting at zero.
+    //
+    // The messages are new to this conversation, so they carry no pins and no
+    // history. But a consumer may carry the replaced conversation's state
+    // forward, and then it holds coverage expressed in the earlier numbering
+    // while these messages claim numbers the earlier conversation already
+    // used. Continuing the count keeps one number meaning one message for as
+    // long as the session lasts, so the two can be compared at all.
+    let fresh = assign_mids(&[], &[], current, next_ordinal).map_err(assign_error_to_sqlite)?;
+    persist_pins(conn, &key_new, &fresh, now_ms)?;
+    Ok(ResolvedLineage {
+        conversation_key: key_new,
+        assigned: fresh.assigned,
+        epoch: new_epoch,
+        switched: true,
+        // Captured before `key_current` goes out of scope: the epoch it
+        // was built from has already been overwritten in this same
+        // transaction, so this is the last point at which the
+        // conversation being replaced can still be named.
+        prior: Some(PriorLineage {
+            conversation_key: key_current,
+            epoch,
+        }),
+        boundary_stripped: false,
+        folded_through: None,
+    })
+}
+
 fn assign_error_to_sqlite(err: AssignError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
 }
@@ -931,6 +1212,7 @@ mod tests {
         crate::descent_edge::DescentEdgeStore::from_shared(Arc::clone(&shared)).unwrap();
         crate::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&shared)).unwrap();
         crate::hook_cut::CutJournal::from_shared(Arc::clone(&shared)).unwrap();
+        crate::SteerLedger::from_shared(Arc::clone(&shared)).unwrap();
         let chains: Vec<(String, u32)> = shared
             .with_conn(|conn| {
                 let mut statement = conn.prepare(
@@ -951,7 +1233,9 @@ mod tests {
                 ("cc_step_state".to_string(), chains[1].1),
                 ("deferred_commands".to_string(), chains[2].1),
                 ("descent_edges".to_string(), chains[3].1),
+                ("hook_cut".to_string(), 1),
                 ("mid".to_string(), 4),
+                ("steer_ledger".to_string(), 1),
             ],
             "the MID chain must stay at 4 so an older binary can still open the store"
         );

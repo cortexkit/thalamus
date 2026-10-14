@@ -16,6 +16,7 @@ http-body-util = { workspace = true }
 bytes = { workspace = true }
 hyper-rustls = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 
 # Lease-guarded SQLite state for durable message identity and lineage epochs. The
 # module opens it from the daemon-delivered descriptor; core owns the schema logic.
@@ -26,13 +27,12 @@ rusqlite = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 async-trait = { workspace = true }
-
 # gzip decompression for the cache-read probe (the captured SSE response bodies
 # are gzipped, since the proxy forwards CC's gzip-advertising request verbatim).
 flate2 = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

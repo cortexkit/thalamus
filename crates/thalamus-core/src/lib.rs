@@ -37,6 +37,7 @@ pub mod hook_cut;
 pub mod identity;
 pub mod ingress;
 pub mod instance_map;
+pub mod legacy_hook_cut;
 pub mod lineage_cohort;
 pub mod message_array;
 pub mod mid;
@@ -47,11 +48,13 @@ pub mod proxy;
 pub mod reduce_intercept;
 pub mod response_observation;
 pub mod row_version;
+pub mod steer_ledger;
 pub mod thinking_binding;
 pub mod tool_surface;
 pub mod transcript_read;
 pub mod transform;
 pub mod turn_phase;
+pub mod upstream_credential;
 pub mod usage_store;
 
 pub use cache_probe::{
@@ -79,6 +82,10 @@ pub use identity::{
 };
 pub use ingress::{IngressAllocator, RequestStamp, MAX_REQUEST_SEQUENCE};
 pub use instance_map::{InstanceEntry, InstanceMap};
+pub use legacy_hook_cut::{
+    CompactionCutService, CutRecord, CutRequest, CutResponse, CutState, FoldBoundary,
+    FoldBoundarySource, WireAlignments,
+};
 pub use lineage_cohort::{
     BeginTicket, LineageCohort, LineageRequest, LINEAGE_COHORT_IDLE_TTL_MS,
     LINEAGE_COHORT_REAP_TTL_MS,
@@ -86,7 +93,7 @@ pub use lineage_cohort::{
 pub use message_array::{replace_messages_array, MessageArrayError};
 pub use mid::{
     assign_mids, content_fingerprint, AssignedMid, AtomicCommandBind, HistoricalPin, MessageFps,
-    MidLatencyMetricSnapshot, MidLatencySnapshot, MidLatencyStats, MidStore, PinnedMid,
+    MidLatencyMetricSnapshot, MidLatencySnapshot, MidLatencyStats, MidStore, PassFps, PinnedMid,
     MID_LATENCY_SAMPLE_CAP,
 };
 pub use outbound::{
@@ -106,6 +113,10 @@ pub use reduce_intercept::{
 };
 pub use response_observation::ResponseObservationStore;
 pub use row_version::{LineageSendPermit, RowVersionObservation, RowVersionTracker};
+pub use steer_ledger::{
+    AcceptedSend, DeliveredAs, PendingSend, ReuseField, SendDelivery, SendStatus, SteerLedger,
+    SteerLedgerError, SteerRecord, SteerRefusal, SteerState,
+};
 pub use tool_surface::{
     authorized_ctx_reduce_tool, classify_ctx_reduce_tool, ReduceToolSurface, CTX_REDUCE_TOOL_NAME,
 };
@@ -143,6 +154,14 @@ pub fn migration_chains() -> Vec<(&'static str, u32)> {
             highest(mid::cc_step_state::MIGRATIONS),
         ),
         (hook_cut::NAMESPACE, highest(hook_cut::MIGRATIONS)),
+        (
+            legacy_hook_cut::HOOK_CUT_NAMESPACE,
+            highest(legacy_hook_cut::MIGRATIONS),
+        ),
+        (
+            steer_ledger::STEER_NAMESPACE,
+            highest(steer_ledger::MIGRATIONS),
+        ),
     ];
     chains.sort();
     chains
@@ -185,8 +204,18 @@ pub fn atomic_try_update(
 /// make the scratch self-cleaning, which would need each caller to hold a guard.
 pub fn test_scratch_dir(label: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join("thalamus-tests");
-    // Ignored: a caller that needs the directory creates it, and one that writes a
-    // file under it fails on the write with a better message than this could give.
+    // Scratch can contain credentials and process state, so it must not inherit a
+    // group-writable mode from a runner's umask. Callers still create their own leaf.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(&root);
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
     let _ = std::fs::create_dir_all(&root);
     // A counter as well as the clock, because the clock alone was not enough here.
     //

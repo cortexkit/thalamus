@@ -1,0 +1,51 @@
+[package]
+name = "thalamus-harness-module"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Independent supervised harness control and durable callback process"
+
+[[bin]]
+name = "ck-thalamus-harness"
+path = "src/main.rs"
+
+# Named without the ckdev- prefix on purpose: cortexkit_test_support::ckdev_binary
+# returns a ckdev-named input unchanged instead of copying it, and the test daemon then
+# launches it disclaimed straight from target/. With target/ on a removable volume that
+# stalls on a macOS privacy check. Without the prefix, ckdev_binary publishes a
+# ckdev-harness-native-fixture copy on the internal disk.
+[[bin]]
+name = "harness-native-fixture"
+path = "tests/support/native_fixture.rs"
+
+[dependencies]
+thalamus-harness = { path = "../thalamus-harness" }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
+thalamus-harness-pi = { path = "../thalamus-harness-pi" }
+thalamus-harness-claude = { path = "../thalamus-harness-claude" }
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
+subc-client-rs = { workspace = true }
+subc-os = { workspace = true }
+cortexkit-role-tool-provider = { workspace = true }
+cortexkit-role-agent-data = { workspace = true }
+cortexkit-store = { workspace = true }
+cortexkit-store-types = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+cortexkit-role-llm-runner = { workspace = true }
+cortexkit-test-support = "0.1.3"
+libc = "0.2"
+rusqlite = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

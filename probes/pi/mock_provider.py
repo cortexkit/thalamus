@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""A loopback stand-in for an OpenAI-compatible chat-completions provider, shaped for Pi.
+
+Pi's `openai-completions` API streams `/v1/chat/completions` requests. This server records
+every request body it receives, so a probe can count model calls and read exactly what Pi
+sent, and answers from markers in the newest user text:
+
+- `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
+  (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
+- `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
+  extension blocks.
+- `LONG_TOOL`: as `TOOL_TURN`, but the command sleeps for about 42 seconds first.
+- `ENV_TOOL`: as `TOOL_TURN`, but the command prints the bridge token variable, if the
+  tool's shell inherited it.
+- `OVERFLOW`: a 400 whose message reads like a context-length overflow.
+- `FAIL`: a non-retryable 400.
+- otherwise `PROBE_DONE`.
+
+`Mock.hold_next` makes the next request wait for `Mock.release` before answering, which lets a
+probe act while a turn is provably in flight. Nothing here contacts a real model service.
+Run directly to serve on an ephemeral port (printed on stdout); probe.py imports it instead.
+"""
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+# A distinctive duration, so the probe can find exactly this tool's process and nothing else.
+LONG_TOOL_COMMAND = "sleep 41.731; printf PROBE_LONG"
+
+
+def _text_of(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return ""
+
+
+class Mock(BaseHTTPRequestHandler):
+    requests = []
+    lock = threading.Lock()
+    release = threading.Event()
+    arrived = threading.Event()
+    hold_next = False
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        with Mock.lock:
+            body = json.dumps({"requests": len(Mock.requests), "captures": Mock.requests}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with Mock.lock:
+            Mock.requests.append({"path": self.path, "body": body})
+            hold = Mock.hold_next
+            Mock.hold_next = False
+        if hold:
+            Mock.arrived.set()
+            Mock.release.wait(timeout=20)
+            Mock.release.clear()
+        messages = body.get("messages", [])
+        users = [m for m in messages if m.get("role") == "user"]
+        newest_user = _text_of(users[-1]) if users else ""
+        has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
+        if "OVERFLOW" in newest_user and not has_tool_result:
+            return self._error(400, "This model's maximum context length is 32768 tokens. However, your messages "
+                                    "resulted in 99999 tokens. Please reduce the length of the messages.")
+        if "FAIL" in newest_user and not has_tool_result:
+            return self._error(400, "PROBE_FAILURE")
+        delta = {"role": "assistant", "content": "PROBE_DONE"}
+        finish = "stop"
+        if "TOOL_TURN" in newest_user and messages and messages[-1].get("role") == "user":
+            command = "printf PROBE_TOOL"
+            if "GATE_DENY" in newest_user:
+                command = "printf PROBE_GATE"
+            elif "LONG_TOOL" in newest_user:
+                command = LONG_TOOL_COMMAND
+            elif "ENV_TOOL" in newest_user:
+                command = 'printf "TOKEN=%s" "$PROBE_BRIDGE_TOKEN"'
+            delta = {"role": "assistant", "content": None, "tool_calls": [{
+                "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
+                "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]}
+            finish = "tool_calls"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        end = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+               "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+               "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}}
+        payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
+        try:
+            self.wfile.write(payload.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _error(self, status, message):
+        raw = json.dumps({"error": {"message": message, "type": "invalid_request_error"}}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def serve():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    print(server.server_port, flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

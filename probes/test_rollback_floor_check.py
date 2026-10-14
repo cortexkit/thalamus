@@ -67,6 +67,25 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertIn("hook_cut: staged 1, not in store (new chain", out)
         self.assertIn("d5_gateway: store 2, not applied by staged (leftover", out)
 
+    def test_the_steer_ledger_chain_is_new_and_safe_beside_the_applied_chains(self) -> None:
+        # The build that adds the steer ledger leaves every chain the store holds where it
+        # is and adds one of its own, which a rollback binary ignores.
+        store = self.store({"mid": 4, "deferred_commands": 2, "descent_edges": 1, "hook_cut": 1})
+        staged = self.binary(
+            "staged",
+            {
+                "mid": 4,
+                "deferred_commands": 2,
+                "descent_edges": 1,
+                "hook_cut": 1,
+                "steer_ledger": 1,
+            },
+        )
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("steer_ledger: staged 1, not in store (new chain", out)
+        self.assertIn("hook_cut: staged 1 = store 1", out)
+
     def test_raising_a_chain_the_store_holds_is_refused(self) -> None:
         # A new build that raises the `mid` chain from 4 to 5, which the store's rollback
         # binary stops short of: the case that once left production refusing every turn.
@@ -118,6 +137,61 @@ class RollbackFloorCheck(unittest.TestCase):
         self.run_probe("--staged", self.binary("staged", self.PRODUCTION), "--store", path)
         self.assertEqual(os.stat(path).st_mtime_ns, before)
         self.assertFalse(Path(path + "-wal").exists())
+
+    def wal_copy(self) -> str:
+        """A store in WAL journal mode, closed so neither -wal nor -shm remains.
+
+        That is what `sqlite3 store.db ".backup copy.db"` leaves for the live store.
+        """
+        path = self.store(self.PRODUCTION)
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        conn.close()
+        self.assertFalse(Path(path + "-wal").exists())
+        self.assertFalse(Path(path + "-shm").exists())
+        return path
+
+    def test_a_wal_mode_backup_without_shm_is_read(self) -> None:
+        path = self.wal_copy()
+        # Whether a plain read-only open of such a copy fails depends on the SQLite
+        # build: it fails on macOS, where deploys run, and succeeds on the Linux CI
+        # runner. Either way the probe must measure the copy; where the plain open
+        # fails, it must have taken the immutable read.
+        try:
+            probe.read_versions(f"file:{path}?mode=ro")
+            plain_open_fails = False
+        except sqlite3.Error:
+            plain_open_fails = True
+        for name in ("-shm", "-wal"):
+            Path(path + name).unlink(missing_ok=True)
+        code, out = self.run_probe(
+            "--staged", self.binary("staged", self.PRODUCTION), "--store", path
+        )
+        self.assertEqual(code, 0, out)
+        if plain_open_fails:
+            self.assertIn("read as immutable", out)
+
+    def test_versions_still_in_the_wal_are_read(self) -> None:
+        # An immutable read ignores the -wal file, so a copy whose newest version is
+        # only in its WAL must be read through the WAL, never as immutable.
+        path = self.wal_copy()
+        writer = sqlite3.connect(path)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO cortexkit_schema_version VALUES ('mid', 5)")
+        writer.commit()
+        copy_dir = self.root / "copy"
+        copy_dir.mkdir()
+        for suffix in ("", "-wal"):
+            Path(str(copy_dir / "store.db") + suffix).write_bytes(
+                Path(path + suffix).read_bytes()
+            )
+        writer.close()
+        copy = str(copy_dir / "store.db")
+        staged = dict(self.PRODUCTION, mid=5)
+        code, out = self.run_probe("--staged", self.binary("staged", staged), "--store", copy)
+        self.assertEqual(code, 0, out)
+        self.assertIn("mid: staged 5 = store 5", out)
+        self.assertNotIn("read as immutable", out)
 
 
 if __name__ == "__main__":

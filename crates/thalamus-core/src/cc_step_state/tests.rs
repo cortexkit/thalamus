@@ -461,13 +461,22 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
             .iter()
             .copied()
             .filter(|(namespace, _)| {
-                matches!(*namespace, "deferred_commands" | "descent_edges" | "mid")
+                matches!(
+                    *namespace,
+                    "deferred_commands" | "descent_edges" | "hook_cut" | "mid" | "steer_ledger"
+                )
             })
             .collect::<Vec<_>>()
     };
     assert_eq!(
         legacy(&before),
-        vec![("deferred_commands", 2), ("descent_edges", 1), ("mid", 4)]
+        vec![
+            ("deferred_commands", 2),
+            ("descent_edges", 1),
+            ("hook_cut", 1),
+            ("mid", 4),
+            ("steer_ledger", 1)
+        ]
     );
     assert_eq!(
         before,
@@ -476,7 +485,9 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
             ("cc_step_state", 5),
             ("deferred_commands", 2),
             ("descent_edges", 1),
-            ("mid", 4)
+            ("hook_cut", 1),
+            ("mid", 4),
+            ("steer_ledger", 1)
         ]
     );
     StepLedger::from_shared(db.clone()).unwrap();

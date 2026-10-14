@@ -428,6 +428,7 @@ impl thalamus_core::CommandWakeSink for Wake {
 struct Provider {
     port: u16,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    headers: Arc<Mutex<Vec<hyper::HeaderMap>>>,
     statuses: Arc<Mutex<VecDeque<u16>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -436,6 +437,8 @@ async fn provider() -> Provider {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let bodies = Arc::new(Mutex::new(Vec::new()));
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let observed_headers = headers.clone();
     let statuses = Arc::new(Mutex::new(VecDeque::new()));
     let (seen, script) = (Arc::clone(&bodies), Arc::clone(&statuses));
     let task = tokio::spawn(async move {
@@ -444,10 +447,13 @@ async fn provider() -> Provider {
                 return;
             };
             let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
+            let observed_headers = observed_headers.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                     let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
+                    let observed_headers = observed_headers.clone();
                     async move {
+                        observed_headers.lock().unwrap().push(req.headers().clone());
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         seen.lock().unwrap().push(body.to_vec());
                         let status = script.lock().unwrap().pop_front().unwrap_or(200);
@@ -468,12 +474,15 @@ async fn provider() -> Provider {
     Provider {
         port,
         bodies,
+        headers,
         statuses,
         task,
     }
 }
 
 struct Rig {
+    credentials:
+        Arc<std::sync::RwLock<Option<Arc<thalamus_core::upstream_credential::GatewayCredentials>>>>,
     inner: Arc<super::LaneInner>,
     mc: Arc<FakeMc>,
     mids: Arc<MidStore>,
@@ -531,7 +540,9 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     let provider = provider().await;
     let upstream = Upstream::http_loopback(provider.port);
     let decision_log = DecisionLog::to_dir(dir.join("decisions"), "test");
+    let credentials = Arc::new(std::sync::RwLock::new(None));
     let state = ProxyState {
+        credentials: credentials.clone(),
         transform_required: true,
         channel2_ledger: Default::default(),
         upstream: upstream.clone(),
@@ -562,6 +573,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
         let _ = run_listener(listener, state).await;
     });
     Rig {
+        credentials,
         inner,
         mc,
         mids,
@@ -1074,6 +1086,50 @@ async fn a_turn_is_ingested_hooked_and_transformed() {
         status.get("fill").is_none(),
         "no response has been measured yet, so no fill may be reported"
     );
+    assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn registered_credentials_attach_to_the_final_step_view() {
+    use thalamus_core::upstream_credential::DUMMY_API_KEY;
+    let rig = rig().await;
+    let messages = r#"[{"role":"user","content":"hello"}]"#;
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(texts(&rig.forwarded()[0]), vec!["§1§ hello"]);
+    let expected = rig.provider.bodies.lock().unwrap()[0].clone();
+    let gateway = crate::gateway_tests::step_credentials(expected).await;
+    *rig.credentials.write().unwrap() = Some(gateway);
+
+    let body = body(messages);
+    let mut client = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    let head = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\
+         X-Claude-Code-Session-Id: step-session\r\nX-Ck-Instance: launch-token\r\n\
+         X-Api-Key: {DUMMY_API_KEY}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&body).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), client.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    assert_eq!(texts(&rig.forwarded()[1]), vec!["§1§ hello"]);
+    let headers = rig.provider.headers.lock().unwrap();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(
+        headers[1].get("authorization").unwrap(),
+        &format!("Bearer {}", crate::gateway_tests::SECRET)
+    );
+    assert!(!headers[1].contains_key("x-api-key"));
+    assert!(!headers[1].contains_key("x-ck-instance"));
     assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
 }
 

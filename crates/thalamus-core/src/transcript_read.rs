@@ -132,12 +132,34 @@ fn count_reads_in_message(message: &Value) -> u64 {
 
 /// Whether a string names a file in the harness's transcript store.
 fn names_a_transcript(text: &str) -> bool {
-    text.contains(TRANSCRIPT_DIR_MARKER) && text.contains(TRANSCRIPT_SUFFIX)
+    text.replace('\\', "/").contains(TRANSCRIPT_DIR_MARKER) && text.contains(TRANSCRIPT_SUFFIX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_paths_recognize_unix_and_windows_separators() {
+        for path in [
+            "/home/u/.claude/projects/p/session.jsonl",
+            r"C:\Users\u\.claude\projects\p\session.jsonl",
+            r"\\server\share\.claude\projects\p\session.jsonl",
+            r"C:\Users/u\.claude/projects\p/session.jsonl",
+        ] {
+            let body = serde_json::json!({"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Read", "input": {"file_path": path}},
+                {"type": "tool_use", "name": "Bash", "input": {"command": format!("type {path}")}}
+            ]}]});
+            assert_eq!(count_transcript_reads(&body).before_compaction, 2, "{path}");
+        }
+        for path in [
+            r"C:\Users\u\.claude\projects\p\session.txt",
+            r"C:\Users\u\projects\p\session.jsonl",
+        ] {
+            assert!(!names_a_transcript(path), "{path}");
+        }
+    }
     use serde_json::json;
 
     /// The exact path shape the harness names, taken from a captured request.
