@@ -3797,3 +3797,26 @@ features = ["split-spike"]
 ignored = "only"
 expect_red = ["control_child_dies_when_test_panics"]
 expect_message = "survived test panic"
+
+[[control]]
+id = "plugin-unauthorized-waits-for-upload"
+guards = "Unauthenticated local plugin refusals wait for the upload so clients receive the fixed 401 response."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''    if req.uri().path().starts_with("/thalamus/v1/")
+        && !state.plugin_auth.accepts_secret(req.headers())
+    {
+        return plugin_unauthorized_after_body(req.into_body()).await;
+    }'''
+new = '''    if req.uri().path().starts_with("/thalamus/v1/")
+        && !state.plugin_auth.accepts_secret(req.headers())
+    {
+        return plugin_unauthorized(); // NON-VACUITY BREAK
+    }'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_unauthorized_refusals_wait_for_upload_and_never_forward"]
+expect_message = "missing secret refusal was sent before upload completed"
+timeout_s = 600
+build_timeout_s = 1800

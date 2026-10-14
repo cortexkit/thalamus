@@ -647,11 +647,12 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 /// malformed local request body is rejected with a local 4xx response. A panic or
 /// propagated `Err` here would tear down the connection with no visible reason.
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
-    // Reject before reading bodies, consulting the pipeline or writing any capture.
+    // Read refused uploads so the client receives the response, without consulting the
+    // pipeline or writing any capture.
     if req.uri().path().starts_with("/thalamus/v1/")
         && !state.plugin_auth.accepts_secret(req.headers())
     {
-        return plugin_unauthorized();
+        return plugin_unauthorized_after_body(req.into_body()).await;
     }
     if req.method() == hyper::Method::POST && req.uri().path() == COMPACTION_CUT_PATH {
         return compaction_cut(req, &state).await;
@@ -786,6 +787,17 @@ fn plugin_unauthorized() -> Response<ProxyBody> {
     )
 }
 
+async fn plugin_unauthorized_after_body(body: Incoming) -> Response<ProxyBody> {
+    // Read errors must not reveal body-limit or timeout details to an unauthenticated caller.
+    let _ = collect_request_body_with_limits(
+        body,
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await;
+    plugin_unauthorized()
+}
+
 fn steer_bad_request(reason: String) -> Response<ProxyBody> {
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
@@ -824,7 +836,7 @@ async fn steers(
             .map(|(k, v)| (k.as_str(), v.as_str())),
     );
     if token.is_none() {
-        return plugin_unauthorized();
+        return plugin_unauthorized_after_body(req.into_body()).await;
     }
     let body = match collect_request_body_with_limits(
         req.into_body(),
@@ -3738,6 +3750,75 @@ mod tests {
             "right credential"
         );
         assert_eq!(upstream_requests.lock().unwrap().len(), 0);
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_unauthorized_refusals_wait_for_upload_and_never_forward() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let state = test_proxy_state(upstream_port);
+        let (proxy_task, port) = spawn_proxy(state).await;
+        let secret = &test_plugin_credential().1;
+        let cases = [
+            ("missing secret", COMPACTION_CUT_PATH, String::new()),
+            (
+                "wrong secret",
+                COMPACTION_CUT_PATH,
+                "x-thalamus-plugin-secret: wrong\r\n".to_owned(),
+            ),
+            (
+                "missing launch token",
+                STEERS_TAKE_PATH,
+                format!("x-thalamus-plugin-secret: {secret}\r\n"),
+            ),
+        ];
+        let body = format!(
+            r#"{{"session_id":"sess-steer","agent_id":null}}{}"#,
+            " ".repeat(64 * 1024)
+        );
+
+        for (name, path, headers) in cases {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                body.len()
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(&body.as_bytes()[..1]).await.unwrap();
+
+            // A long window, so a gateway that answers early is caught even on a loaded
+            // runner; the correct gateway stays silent until the upload completes.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), client.read_u8())
+                    .await
+                    .is_err(),
+                "{name} refusal was sent before upload completed"
+            );
+
+            client.write_all(&body.as_bytes()[1..]).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+                .await
+                .expect("unauthorized upload did not finish")
+                .expect("unauthorized upload must not reset the connection");
+            assert!(
+                response.starts_with(b"HTTP/1.1 401"),
+                "{name}: {}",
+                String::from_utf8_lossy(&response)
+            );
+            assert!(
+                String::from_utf8_lossy(&response).contains(r#"{"error":"unauthorized"}"#),
+                "{name} changed the fixed unauthorized response"
+            );
+        }
+
+        assert!(
+            upstream_requests.lock().unwrap().is_empty(),
+            "unauthenticated plugin calls reached upstream"
+        );
         proxy_task.abort();
         upstream_task.abort();
     }
