@@ -40,6 +40,9 @@ use std::{
 
 use serde::Serialize;
 
+#[path = "decision_log/timing.rs"]
+pub mod timing;
+
 /// A single decision row. Field names are stable — external forensics reads them.
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionRow {
@@ -68,6 +71,9 @@ pub struct DecisionRow {
     pub reason: Option<String>,
     /// Wall time of the transform+plan call.
     pub wall_ms: u64,
+    /// Monotonic step-lane plan timing; absent for other transform lanes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_timing: Option<timing::StepTiming>,
     /// Consecutive degrades for this `resolved_key` INCLUDING this row (0 on a healthy
     /// outcome). The substrate for a persistent-degrade alarm.
     ///
@@ -380,6 +386,7 @@ mod tests {
             outcome,
             reason: None,
             wall_ms: 3,
+            step_timing: None,
             consecutive_degrades: degrades,
             dropped_rows: 0,
         }

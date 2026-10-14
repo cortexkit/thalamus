@@ -212,13 +212,18 @@ impl LineageActor<'_> {
         })
     }
 
-    /// Drop every publication except `keep`. A publication holds the whole provider
-    /// envelope, so finished ones must not accumulate for the life of the conversation.
+    /// Retire old provider-request recipes and remove shared byte chunks only after
+    /// no remaining request references them.
     pub fn retire_publications_except(&self, keep: &str) -> Result<(), Error> {
         self.tx(|tx, _| {
             tx.conn.execute(
                 "DELETE FROM cc_step_publication WHERE lineage_id = ?1 AND request_id != ?2",
                 rusqlite::params![tx.lineage, keep],
+            )?;
+            tx.conn.execute(
+                "DELETE FROM cc_step_asset WHERE NOT EXISTS
+                (SELECT 1 FROM cc_step_asset_ref r WHERE r.digest = cc_step_asset.digest)",
+                [],
             )?;
             Ok(Ok(()))
         })
@@ -416,7 +421,11 @@ impl LineageActor<'_> {
 
     pub fn prepare_publication(&self, intent: PublicationIntent) -> Result<Publication, Error> {
         self.tx(|tx, _| {
-            if let Some(known) = publication_by_request(tx, &intent.request_id)? {
+            let known = match publication_by_request(tx, &intent.request_id)? {
+                Ok(known) => known,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if let Some(known) = known {
                 if known.intent != intent {
                     return Ok(Err(Refusal::PublicationMismatch));
                 }
@@ -456,12 +465,17 @@ impl LineageActor<'_> {
                 dispatch: DispatchState::Prepared,
             };
             save_publication(tx, &publication, true)?;
-            Ok(Ok(publication))
+            // Reconstruct the stored provider request before authorizing dispatch.
+            // Damaged shared chunks must refuse, not change the bytes after a crash.
+            match publication_by_request(tx, &publication.intent.request_id)? {
+                Ok(Some(rebuilt)) => Ok(Ok(rebuilt)),
+                _ => Ok(Err(Refusal::PublicationMismatch)),
+            }
         })
     }
 
     pub fn publication(&self, request_id: &str) -> Result<Option<Publication>, Error> {
-        self.tx(|tx, _| Ok(Ok(publication_by_request(tx, request_id)?)))
+        self.tx(|tx, _| publication_by_request(tx, request_id))
     }
 
     /// Call only after dispatch reached the provider, not when an intent was made.
@@ -652,27 +666,27 @@ fn publication_metadata(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Optio
     ).optional()
 }
 
-fn publication_by_request(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Option<Publication>> {
-    let row: Option<(String, Vec<u8>)> = tx
-        .conn
-        .query_row(
-            "SELECT p.publication_json, e.envelope FROM cc_step_publication p
-                 JOIN cc_step_envelope e USING (lineage_id, request_id)
-                 WHERE p.lineage_id = ?1 AND p.request_id = ?2",
-            rusqlite::params![tx.lineage, request_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(encoded, envelope)| {
-        let mut publication: Publication = serde_json::from_str(&encoded).map_err(json_error)?;
-        publication.intent.envelope = envelope;
-        Ok(publication)
-    })
-    .transpose()
+fn publication_by_request(
+    tx: &Tx<'_>,
+    request_id: &str,
+) -> rusqlite::Result<Result<Option<Publication>, Refusal>> {
+    let Some(mut publication) = publication_metadata(tx, request_id)? else {
+        return Ok(Ok(None));
+    };
+    let Some(envelope) = recipe::rebuild(tx, request_id)? else {
+        return Ok(Err(Refusal::PublicationMismatch));
+    };
+    if digest_fields(&[&envelope]) != publication.envelope_digest {
+        return Ok(Err(Refusal::PublicationMismatch));
+    }
+    publication.intent.envelope = envelope;
+    Ok(Ok(Some(publication)))
 }
 
-/// The envelope is stored as a blob beside the JSON: it is the whole provider request,
-/// and a JSON byte array would be several times its size.
+#[path = "recipe.rs"]
+mod recipe;
+
+/// Updating dispatch status never rewrites the provider-request recipe or shared chunks.
 fn save_publication(tx: &Tx<'_>, publication: &Publication, insert: bool) -> rusqlite::Result<()> {
     let stripped = Publication {
         intent: PublicationIntent {
@@ -694,13 +708,10 @@ fn save_publication(tx: &Tx<'_>, publication: &Publication, insert: bool) -> rus
              VALUES (?1, ?2, ?3)",
             rusqlite::params![tx.lineage, publication.intent.request_id, encoded],
         )?;
-        tx.conn.execute(
-            "INSERT INTO cc_step_envelope (lineage_id, request_id, envelope) VALUES (?1, ?2, ?3)",
-            rusqlite::params![
-                tx.lineage,
-                publication.intent.request_id,
-                publication.intent.envelope
-            ],
+        recipe::save(
+            tx,
+            &publication.intent.request_id,
+            &publication.intent.envelope,
         )?;
     } else {
         tx.conn.execute(

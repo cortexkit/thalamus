@@ -111,6 +111,7 @@ pub struct StepClient {
     setup: Option<SetupResult>,
     request_sequence: Mutex<u64>,
     bootstrap: Option<compaction::bootstrap::BootstrapReceipt>,
+    first_step_pending: std::sync::atomic::AtomicBool,
 }
 
 fn reject_filled_status(status: &compaction::status::StepStatus) -> Result<(), Failure> {
@@ -145,6 +146,7 @@ impl StepClient {
             setup: None,
             request_sequence: Mutex::new(0),
             bootstrap: None,
+            first_step_pending: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -178,13 +180,19 @@ impl StepClient {
             timeout: remaining,
             ..CallOptions::default()
         };
-        let wire = match tokio::time::timeout(
+        let first_step = method == "compaction.step"
+            && self
+                .first_step_pending
+                .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let wait = thalamus_core::decision_log::timing::wait(method, first_step);
+        let result = tokio::time::timeout(
             remaining,
             self.transport
                 .call(self.target.clone(), self.bind.clone(), body, options),
         )
-        .await
-        {
+        .await;
+        drop(wait);
+        let wire = match result {
             Ok(Ok(wire)) => wire,
             Ok(Err(CallError::Module(error))) => {
                 errors::module_result(&error.code, &error.message)?
@@ -342,6 +350,8 @@ impl StepClient {
             .await?;
         self.lineage = request.lineage_id.clone();
         self.setup = Some(SetupResult { answer, view, wire });
+        self.first_step_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(self.setup.as_ref().unwrap())
     }
 

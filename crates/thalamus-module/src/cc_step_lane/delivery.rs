@@ -1,7 +1,7 @@
 //! Publication write-ahead and Channel-2 delivery for one wire turn.
 //!
 //! The observer travels with the forward plan. Before dispatch it records the exact
-//! final bytes as the lineage's publication intent; once response headers arrive it
+//! final byte digest and reconstruction recipe as the lineage's intent; after headers it
 //! records the dispatch, and only a 2xx status turns a served notice into a receipt
 //! that the next status reports to Magic Context. It owns the lineage actor, so
 //! dropping it after headers is what lets the next turn or the compaction hook proceed.
@@ -99,7 +99,8 @@ impl DispatchObserver for TurnPublication {
                 }
             }
         }
-        // Keep only this publication: each one holds a whole provider envelope.
+        // Retain this request's recovery recipe and collect byte chunks no saved
+        // request needs, so completed requests do not accumulate their own copies.
         if let Err(error) = actor.retire_publications_except(&self.request_id) {
             tracing::warn!(target: "transform", "retiring step publications failed: {error}");
         }

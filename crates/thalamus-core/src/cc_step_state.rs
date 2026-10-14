@@ -105,6 +105,29 @@ pub const MIGRATIONS: &[Migration] = &[
             FROM cc_step_publication_old;
         DROP TABLE cc_step_publication_old;",
     },
+    Migration {
+        version: 5,
+        // Older complete provider-request blobs remain readable. New requests are
+        // reconstructed by joining immutable source ranges and hash-addressed chunks
+        // for shared tools, system text, guidance and replacement-view fragments.
+        statements: "CREATE TABLE cc_step_recipe (
+            lineage_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            recipe_json TEXT NOT NULL,
+            PRIMARY KEY (lineage_id, request_id),
+            FOREIGN KEY (lineage_id, request_id)
+                REFERENCES cc_step_publication (lineage_id, request_id) ON DELETE CASCADE
+        );
+        CREATE TABLE cc_step_asset (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+        CREATE TABLE cc_step_asset_ref (
+            lineage_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            digest TEXT NOT NULL REFERENCES cc_step_asset (digest),
+            PRIMARY KEY (lineage_id, request_id, digest),
+            FOREIGN KEY (lineage_id, request_id)
+                REFERENCES cc_step_recipe (lineage_id, request_id) ON DELETE CASCADE
+        );",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

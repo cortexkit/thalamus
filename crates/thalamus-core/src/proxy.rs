@@ -1038,8 +1038,8 @@ async fn forward(
                     // post-`/clear` lineage each read their OWN fill), so usage is no
                     // longer looked up here.
                     let plan_start = std::time::Instant::now();
-                    let mut plan = pipeline
-                        .plan(
+                    let (mut plan, step_timing) = crate::decision_log::timing::capture(
+                        pipeline.plan(
                             &body_bytes,
                             wire_message_count,
                             body_json
@@ -1057,8 +1057,9 @@ async fn forward(
                             state.instance_map.clone(),
                             Some(state.channel2_ledger.clone()),
                             geometry_for_request(state.context_limit_tokens, &req_headers),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                     let wall_ms = plan_start.elapsed().as_millis() as u64;
                     pipeline.stats().record_wall(wall_ms, plan.outcome_label);
 
@@ -1124,6 +1125,7 @@ async fn forward(
                             outcome: plan.outcome_label,
                             reason: plan.outcome_reason.clone(),
                             wall_ms,
+                            step_timing,
                             consecutive_degrades,
                             dropped_rows: state.decision_log.dropped_rows(),
                         });

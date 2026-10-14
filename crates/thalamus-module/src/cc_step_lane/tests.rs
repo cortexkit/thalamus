@@ -89,6 +89,7 @@ struct FakeMc {
     /// Every role call fails as an outage (`store_unavailable`) while set.
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
+    call_delays_ms: [std::sync::atomic::AtomicU64; 3],
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
@@ -323,6 +324,18 @@ impl StepTransport for FakeMc {
     ) -> Result<Vec<u8>, CallError> {
         let op: Value = serde_json::from_slice(&body).unwrap();
         let params = &op["params"];
+        let delay = match op["method"].as_str().unwrap() {
+            "compaction.setup" => Some(0),
+            "compaction.step" => Some(1),
+            "transform.hook" => Some(2),
+            _ => None,
+        };
+        if let Some(index) = delay {
+            let millis = self.call_delays_ms[index].load(Ordering::SeqCst);
+            if millis > 0 {
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+            }
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(CallError::Module(subc_protocol::ErrorBody {
                 code: "store_unavailable".into(),
@@ -468,6 +481,7 @@ struct Rig {
     provider: Provider,
     proxy: tokio::task::JoinHandle<()>,
     port: u16,
+    decision_log: DecisionLog,
 }
 
 impl Drop for Rig {
@@ -516,6 +530,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     let inner = Arc::clone(&lane.inner);
     let provider = provider().await;
     let upstream = Upstream::http_loopback(provider.port);
+    let decision_log = DecisionLog::to_dir(dir.join("decisions"), "test");
     let state = ProxyState {
         transform_required: true,
         channel2_ledger: Default::default(),
@@ -532,7 +547,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
         compaction_observations: Default::default(),
         transcript_reads_before_compaction: Default::default(),
         transcript_reads_after_compaction: Default::default(),
-        decision_log: DecisionLog::disabled(),
+        decision_log: decision_log.clone(),
         context_1m_seen: Default::default(),
         connection_semaphore: default_connection_semaphore(),
         guidance: empty_guidance_slot(),
@@ -554,6 +569,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
         provider,
         proxy,
         port,
+        decision_log,
     }
 }
 
@@ -567,6 +583,23 @@ fn body(messages: &str) -> Vec<u8> {
 }
 
 impl Rig {
+    async fn decision_rows(&self, count: usize) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows: Vec<Value> = std::fs::read_to_string(self.decision_log.path().unwrap())
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect();
+                if rows.len() >= count {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("decision writer drained")
+    }
     async fn post(&self, path: &str, body: &[u8]) -> String {
         let mut client = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
         let head = format!(
@@ -1458,5 +1491,145 @@ async fn a_side_request_is_served_without_forking_the_lineage() {
         rig.mc.hooks.lock().unwrap().len(),
         4,
         "the swap is never hooked"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
+    let mut paged = bundle();
+    paged["caps"]["ingress_envelope_bytes"] = json!(9000);
+    paged["caps"]["single_message_bytes"] = json!(8000);
+    let fast = rig_with_bundle(paged).await;
+    let slow = rig().await;
+    for (index, millis) in [5, 7, 9].into_iter().enumerate() {
+        fast.mc.call_delays_ms[index].store(millis, Ordering::SeqCst);
+    }
+    for (index, millis) in [250, 80, 100].into_iter().enumerate() {
+        slow.mc.call_delays_ms[index].store(millis, Ordering::SeqCst);
+    }
+    let messages = serde_json::to_string(
+        &(0..5)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": format!("{i} {}", "page payload ".repeat(170)),
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let (a, b) = tokio::join!(
+        fast.turn(&messages),
+        slow.turn(r#"[{"role":"user","content":"slow"}]"#)
+    );
+    assert!(
+        a.starts_with("HTTP/1.1 200"),
+        "{a}; rows={:?}",
+        fast.decision_rows(1).await
+    );
+    assert!(b.starts_with("HTTP/1.1 200"), "{b}");
+    let fast_rows = fast.decision_rows(1).await;
+    let slow_rows = slow.decision_rows(1).await;
+    for (row, delays) in [(&fast_rows[0], [5, 7, 9]), (&slow_rows[0], [250, 80, 100])] {
+        let timing = &row["step_timing"];
+        let number = |name: &str| timing[name].as_u64().expect(name);
+        assert_eq!(number("setup_count"), 1);
+        assert_eq!(timing["first_step_after_setup"], true);
+        for (name, delay) in [
+            ("setup", delays[0]),
+            ("compaction_step", delays[1]),
+            ("transform_hook", delays[2]),
+        ] {
+            assert!(
+                number(&format!("{name}_wait_us"))
+                    >= number(&format!("{name}_count")) * delay * 1000
+            );
+        }
+        let parts = number("setup_wait_us")
+            + number("compaction_step_wait_us")
+            + number("transform_hook_wait_us")
+            + number("other_mc_wait_us");
+        assert_eq!(number("mc_wait_us"), parts);
+        assert!(number("total_us") >= parts);
+        assert_eq!(number("total_us"), parts + number("gateway_local_us"));
+    }
+    let timing = &fast_rows[0]["step_timing"];
+    assert_eq!(timing["transform_hook_count"], 5);
+    assert!(timing["compaction_step_count"].as_u64().unwrap() > 1);
+    assert!(
+        timing["setup_wait_us"].as_u64().unwrap() < 250_000,
+        "the fast request must not include the slow request's setup sleep"
+    );
+    assert_eq!(slow_rows[0]["step_timing"]["transform_hook_count"], 1);
+    assert_eq!(slow_rows[0]["step_timing"]["compaction_step_count"], 1);
+    assert!(fast.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    let second = fast.decision_rows(2).await;
+    assert_eq!(second[1]["step_timing"]["setup_count"], 0);
+    assert_eq!(second[1]["step_timing"]["transform_hook_count"], 0);
+    assert_eq!(second[1]["step_timing"]["first_step_after_setup"], false);
+}
+
+#[tokio::test]
+async fn publication_recipe_recovers_forwarded_bytes_and_corrupt_asset_refuses_503() {
+    let rig = rig().await;
+    let mut request: Value =
+        serde_json::from_slice(&body(r#"[{"role":"user","content":"original"}]"#)).unwrap();
+    request["tools"] = json!([{"name":"large_tool", "description":"a stable tool description ".repeat(2000),
+        "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]);
+    let bytes = serde_json::to_vec(&request).unwrap();
+    assert!(rig
+        .post("/v1/messages", &bytes)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let shared = rig.mids.shared_store();
+    let (lineage, id): (String, String) = shared
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT lineage_id, request_id FROM cc_step_recipe",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let scope = rig.inner.ledger.current_scope("/w/p", &key).unwrap();
+    let held = rig.inner.ledger.hold(scope).await.unwrap();
+    assert_eq!(held.actor().lineage_id(), lineage);
+    let publication = held.actor().publication(&id).unwrap().unwrap();
+    assert_eq!(
+        publication.intent.envelope,
+        rig.provider.bodies.lock().unwrap()[0],
+        "recovery must rebuild the exact provider bytes, including guidance and markers"
+    );
+    shared
+        .with_conn(|conn| {
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM cc_step_envelope", [], |r| r
+                    .get::<_, u64>(0))?,
+                0
+            );
+            conn.execute(
+                "UPDATE cc_step_asset SET bytes = CAST('corrupt asset' AS BLOB)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        held.actor().publication(&id),
+        Err(thalamus_core::mid::cc_step_state::Error::Refused(
+            thalamus_core::mid::cc_step_state::Refusal::PublicationMismatch
+        ))
+    ));
+    drop(held);
+    let response = rig.post("/v1/messages", &bytes).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(
+        rig.forwarded().len(),
+        1,
+        "a corrupt reconstruction must never dispatch"
     );
 }

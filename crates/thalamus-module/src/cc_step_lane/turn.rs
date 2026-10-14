@@ -103,6 +103,7 @@ fn unavailable(reason: impl Into<String>) -> Stop {
 }
 
 pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> TransformResult {
+    thalamus_core::decision_log::timing::activate();
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::OTHER);
     let agent_id = input.agent_id.as_deref();

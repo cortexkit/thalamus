@@ -473,7 +473,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
-            ("cc_step_state", 4),
+            ("cc_step_state", 5),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("mid", 4)
@@ -506,7 +506,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 4);
+    assert_eq!(new_outcome.recorded, 5);
     assert_ne!(NAMESPACE, "mid");
 }
 
@@ -802,6 +802,150 @@ fn unchanged_lane_state_does_not_write() {
                 Ok(())
             })?;
             assert_eq!(changes(), before + 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn publication_recipe_write_volume_is_bounded_and_assets_follow_last_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = descriptor(&dir);
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    let tools = serde_json::to_string(&(0..48).map(|i| serde_json::json!({
+        "name":format!("workspace_tool_{i}"),
+        "description":format!("Tool {i} operates on workspace files. {}", "Arguments are validated before execution. ".repeat(20)),
+        "input_schema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}
+    })).collect::<Vec<_>>()).unwrap();
+    assert!(tools.len() > 40_000);
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut expected = None;
+    // Count payload bytes on actual inserts and updates, not net database growth:
+    // rewriting an existing tools asset must be visible even if its size stays equal.
+    ledger
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TABLE publication_write_probe (bytes INTEGER NOT NULL);
+         CREATE TEMP TRIGGER asset_insert AFTER INSERT ON main.cc_step_asset BEGIN
+             INSERT INTO publication_write_probe VALUES(length(new.bytes)); END;
+         CREATE TEMP TRIGGER asset_update AFTER UPDATE OF bytes ON main.cc_step_asset BEGIN
+             INSERT INTO publication_write_probe VALUES(length(new.bytes)); END;
+         CREATE TEMP TRIGGER recipe_insert AFTER INSERT ON main.cc_step_recipe BEGIN
+             INSERT INTO publication_write_probe VALUES(length(new.recipe_json)); END;
+         CREATE TEMP TRIGGER recipe_update AFTER UPDATE OF recipe_json ON main.cc_step_recipe BEGIN
+             INSERT INTO publication_write_probe VALUES(length(new.recipe_json)); END;
+         CREATE TEMP TRIGGER envelope_insert AFTER INSERT ON main.cc_step_envelope BEGIN
+             INSERT INTO publication_write_probe VALUES(length(new.envelope)); END;",
+            )
+        })
+        .unwrap();
+    ledger.with_actor(&scope(), |actor| {
+        let mut messages = Vec::new();
+        let mut mids = Vec::new();
+        for turn in 0..12 {
+            let source = source(turn, &format!("turn {turn}: {}", "immutable session payload ".repeat(800)));
+            actor.admit(source.clone())?;
+            let fence = fence(&source);
+            actor.begin_step(fence.clone())?;
+            actor.freeze_step(&fence, answer(b"frozen operations"))?;
+            mids.push(source.mid.clone());
+            // Insert a hook's tag into the source text. The unchanged suffix must
+            // reference stored source bytes rather than write another copy.
+            let raw = String::from_utf8(source.ingest.clone()).unwrap().replacen("turn ", "tagged turn ", 1);
+            messages.push(raw);
+            let mut candidate = intent(&source);
+            candidate.request_id = format!("send-{turn}");
+            candidate.source_mids = mids.clone();
+            let guidance = if turn == 0 { "first-turn guidance ".repeat(100) } else { "stable guidance".into() };
+            candidate.envelope = format!(r#"{{"model":"claude-sonnet-5","system":[{{"type":"text","text":"{guidance}"}}],"messages":[{}],"tools":{tools}}}"#, messages.join(",")).into_bytes();
+            before.push(candidate.envelope.len());
+            ledger.store.with_conn(|conn| conn.execute_batch("DELETE FROM publication_write_probe")).unwrap();
+            let publication = actor.prepare_publication(candidate)?;
+            let written: usize = ledger.store.with_conn(|conn| conn.query_row(
+                "SELECT coalesce(sum(bytes),0) FROM publication_write_probe", [], |r| r.get(0))).unwrap();
+            after.push(written);
+            expected = Some(publication);
+        }
+        let latest = expected.as_ref().unwrap();
+        let assets_before_retirement: usize = ledger.store.with_conn(|conn| conn.query_row("SELECT count(*) FROM cc_step_asset", [], |r| r.get(0))).unwrap();
+        actor.retire_publications_except(&latest.intent.request_id)?;
+        ledger.store.with_conn(|conn| {
+            let orphaned: u64 = conn.query_row("SELECT count(*) FROM cc_step_asset WHERE NOT EXISTS
+                (SELECT 1 FROM cc_step_asset_ref r WHERE r.digest = cc_step_asset.digest)", [], |r| r.get(0))?;
+            assert_eq!(orphaned, 0, "retiring recipes must collect their orphaned assets atomically");
+            let referenced: u64 = conn.query_row("SELECT count(*) FROM cc_step_asset_ref", [], |r| r.get(0))?;
+            assert!(referenced > 0, "the last recipe must retain its shared tools assets");
+            let remaining: usize = conn.query_row("SELECT count(*) FROM cc_step_asset", [], |r| r.get(0))?;
+            assert!(remaining < assets_before_retirement, "first-turn-only guidance must be collected");
+            Ok(())
+        }).unwrap();
+        Ok(())
+    }).unwrap();
+    drop(ledger);
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let latest = expected.as_ref().unwrap();
+            assert_eq!(
+                actor.publication(&latest.intent.request_id)?,
+                expected,
+                "a crash before dispatch must retain the exact prepared envelope"
+            );
+            actor.retire_publications_except("none")?;
+            let count: usize = ledger
+                .store
+                .with_conn(|conn| {
+                    conn.query_row("SELECT count(*) FROM cc_step_asset", [], |r| r.get(0))
+                })
+                .unwrap();
+            assert_eq!(count, 0, "the last recipe owns the last asset references");
+            Ok(())
+        })
+        .unwrap();
+    println!("publication bytes per turn: before={before:?}; after_recipe_plus_new_assets={after:?}; tools_bytes={}", tools.len());
+    assert!(before[11] > before[1] * 3);
+    assert!(
+        after[1..].iter().all(|bytes| *bytes < 5000),
+        "warm publication writes must not grow with source payload size: {after:?}"
+    );
+    assert!(
+        after[11] < after[1] + 3000,
+        "only small range metadata may grow with message count"
+    );
+}
+
+#[test]
+fn publication_recipe_digest_mismatch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let source = source(0, "digest subject");
+            actor.admit(source.clone())?;
+            let fence = fence(&source);
+            actor.begin_step(fence.clone())?;
+            actor.freeze_step(&fence, answer(b"frozen"))?;
+            let publication = actor.prepare_publication(intent(&source))?;
+            ledger
+                .store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE cc_step_recipe SET recipe_json = '[{\"Literal\":[123,125]}]'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            refused(
+                actor.publication(&publication.intent.request_id),
+                Refusal::PublicationMismatch,
+            );
+            refused(
+                actor.prepare_publication(publication.intent),
+                Refusal::PublicationMismatch,
+            );
             Ok(())
         })
         .unwrap();
