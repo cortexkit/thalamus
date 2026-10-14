@@ -5,10 +5,39 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
 };
 
 /// Used when `THALAMUS_SUBCONSCIOUS_ROOT` is unset: a sibling checkout of this repo.
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
+
+/// The revision recorded in the workspace metadata for the test daemon.
+///
+/// Other integration tests include this support module without inspecting the revision.
+#[allow(dead_code)]
+pub fn pinned_revision() -> &'static str {
+    static REVISION: OnceLock<String> = OnceLock::new();
+    REVISION
+        .get_or_init(|| {
+            let output = std::process::Command::new(env!("CARGO"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
+                .output()
+                .expect("read the workspace daemon pin from cargo metadata");
+            assert!(
+                output.status.success(),
+                "cargo metadata failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .expect("cargo metadata returned invalid JSON");
+            metadata["metadata"]["subc-test-daemon"]["rev"]
+                .as_str()
+                .expect("workspace metadata omits the test daemon revision")
+                .to_owned()
+        })
+        .as_str()
+}
 
 pub fn subconscious_root() -> PathBuf {
     std::env::var_os("THALAMUS_SUBCONSCIOUS_ROOT")
