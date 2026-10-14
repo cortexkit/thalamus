@@ -185,6 +185,7 @@ impl StepClient {
                 .first_step_pending
                 .swap(false, std::sync::atomic::Ordering::Relaxed);
         let wait = thalamus_core::decision_log::timing::wait(method, first_step);
+        let profile = crate::cc_step_lane::profile::phase(crate::cc_step_lane::profile::MC_WAIT);
         let result = tokio::time::timeout(
             remaining,
             self.transport
@@ -192,6 +193,7 @@ impl StepClient {
         )
         .await;
         drop(wait);
+        drop(profile);
         let wire = match result {
             Ok(Ok(wire)) => wire,
             Ok(Err(CallError::Module(error))) => {

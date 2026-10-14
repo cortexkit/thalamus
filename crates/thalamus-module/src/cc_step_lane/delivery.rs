@@ -32,6 +32,7 @@ fn sha256(bytes: &[u8]) -> String {
 
 impl DispatchObserver for TurnPublication {
     fn before_dispatch(&self, final_body: &[u8]) -> Result<(), String> {
+        let _profile = super::profile::publication(final_body.len());
         #[cfg(test)]
         super::benchmark::sample_wal();
         let actor = self.held.actor();

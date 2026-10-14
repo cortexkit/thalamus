@@ -11,6 +11,7 @@ use crate::ck_map::{self, TtlDecision};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecError(pub String);
@@ -50,6 +51,7 @@ pub enum ContentForm {
 pub struct IngestMessage {
     message: Box<RawValue>,
     digest: String,
+    projection: Arc<OnceLock<Result<broca_ck::CkMessage, CodecError>>>,
     // The lane renders raw bytes and never branches on the form; it is recorded so the
     // codec's conformance tests can prove scalar and block content survive ingest.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -78,6 +80,7 @@ impl IngestMessage {
         Ok(Self {
             message: RawValue::from_string(message)?,
             digest,
+            projection: Arc::new(OnceLock::new()),
             form,
         })
     }
@@ -88,6 +91,26 @@ impl IngestMessage {
 
     pub fn ingest_digest(&self) -> &str {
         &self.digest
+    }
+
+    fn cache_projection(&self) -> Result<broca_ck::CkMessage, CodecError> {
+        self.projection
+            .get_or_init(|| {
+                // Only marker planning consumes this projection. Decode the immutable
+                // message with the same provider codec, then clone before setting any
+                // request-specific synthetic flag or marker policy.
+                let body = serde_json::to_vec(&serde_json::json!({"messages": [&self.message]}))?;
+                let mut messages = broca_provider::families::anthropic_decode::decode(&body)
+                    .map_err(|error| CodecError(error.to_string()))?
+                    .messages;
+                if messages.len() != 1 {
+                    return Err(CodecError(
+                        "cache projection changed message coordinates".into(),
+                    ));
+                }
+                Ok(messages.remove(0))
+            })
+            .clone()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -106,11 +129,21 @@ impl IngestMessage {
 
 /// Only the envelope's `messages` enter ingest; role=system reminders inside it
 /// are conversation messages and must not be mistaken for the system channel.
+#[cfg(test)]
 pub fn ingest_request(body: &[u8]) -> Result<Vec<IngestMessage>, CodecError> {
+    request_messages(body)?
+        .into_iter()
+        .map(IngestMessage::from_raw)
+        .collect()
+}
+
+/// Validate the envelope once and borrow its exact message bytes for ingest and
+/// provenance. Duplicate envelope members are still rejected before cache lookup.
+pub(crate) fn request_messages(body: &[u8]) -> Result<Vec<&RawValue>, CodecError> {
     let body: &RawValue = serde_json::from_slice(body)?;
     let fields = raw::object(body.get())?;
     let messages: Vec<&RawValue> = serde_json::from_str(raw::field(&fields, "messages")?.get())?;
-    messages.into_iter().map(IngestMessage::from_raw).collect()
+    Ok(messages)
 }
 
 /// One step of a path into a message's JSON, used to edit a single text value.
@@ -161,6 +194,20 @@ pub fn render(
     tail: &[IngestMessage],
     cache: CacheRequest<'_>,
 ) -> Result<RenderedMessages, CodecError> {
+    render_using(head, tail, cache, || {
+        head.iter()
+            .chain(tail)
+            .map(IngestMessage::cache_projection)
+            .collect()
+    })
+}
+
+fn render_using(
+    head: &[IngestMessage],
+    tail: &[IngestMessage],
+    cache: CacheRequest<'_>,
+    project: impl FnOnce() -> Result<Vec<broca_ck::CkMessage>, CodecError>,
+) -> Result<RenderedMessages, CodecError> {
     for message in head {
         if raw::has_signed_blocks(message.raw().get())? {
             return Err(CodecError(
@@ -183,10 +230,7 @@ pub fn render(
     // Decode a temporary CK view solely to reuse the existing cache planner.
     // Never encode that view onto the wire: doing so could change thinking block
     // key order, whitespace or unknown members even when their values are unchanged.
-    let body = serde_json::to_vec(&serde_json::json!({"messages": messages}))?;
-    let mut projection = broca_provider::families::anthropic_decode::decode(&body)
-        .map_err(|error| CodecError(error.to_string()))?
-        .messages;
+    let mut projection = project()?;
     if projection.len() != messages.len() {
         return Err(CodecError(
             "cache projection changed message coordinates".into(),

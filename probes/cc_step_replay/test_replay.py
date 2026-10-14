@@ -3,10 +3,26 @@ import unittest
 import tempfile
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
-from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, mid_change_field, decision_rows
+from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, mid_change_field, decision_rows, phase_profiles
 
 
 class WireMeasurements(unittest.TestCase):
+    def test_phase_profiles_export_only_complete_fixed_numeric_fields(self):
+        import json
+        row = dict.fromkeys(('messages', 'bytes', 'ingest', 'ledger', 'status', 'render',
+                             'outbound', 'other', 'fingerprint', 'mid', 'hooks', 'mc_wait'), 7)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            payload = {**row, 'private_numeric_id': 42, 'private_text': 'never export'}
+            (path / 'gateway.log').write_text(
+                'CC_STEP_PROFILE ' + json.dumps(payload) + '\n' +
+                json.dumps({'message': 'CC_STEP_PROFILE ' + json.dumps(payload)}) + '\n' +
+                'CC_STEP_PROFILE {"bytes":1}\n' +
+                'CC_STEP_PUBLICATION {"bytes":8,"elapsed_us":9,"private_numeric_id":42}\n')
+            result = phase_profiles(path)
+            self.assertEqual(result, {'plan': [row, row], 'publication': [{'bytes': 8, 'elapsed_us': 9}]})
+            self.assertNotIn('private', str(result))
+
     def test_signed_block_spelling_and_utf8_are_measured_as_bytes(self):
         raw = b'{"messages":[{"role":"assistant","content":[ {"type":"thinking", "thinking":"caf\\u00e9", "signature":"a"}, {"type":"redacted_thinking", "data":"b"}]}]}'
         blocks = signed_blocks(parse_spans(raw))

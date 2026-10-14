@@ -587,6 +587,46 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
 
 const MAX_TOKENS: u64 = 1000;
 
+#[tokio::test]
+async fn warm_message_caches_forward_exactly_the_same_bytes_as_cold_caches() {
+    let warm = rig().await;
+    let cold = rig().await;
+    let first = r#"{"role":"assistant","content":[{ "type":"thinking", "thinking":"x", "signature":"s\u0041" },{"type":"tool_use","id":"t","name":"read","input":{}}]}"#;
+    let result = r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"result","unknown":1e+2}]}"#;
+    let base = format!(r#"{{"role":"user","content":"start"}},{first},{result}"#);
+    let scenarios = [
+        format!("[{base}]"),
+        format!("[{base}]"),
+        format!(r#"[{base},{{"role":"user","content":"next"}}]"#),
+        format!(
+            r#"[{base},{{"role":"user","content":[{{"type":"text","text":"next","cache_control":{{"type":"ephemeral"}}}}]}}]"#
+        ),
+        format!(
+            r#"[{{"role":"user","content":"start"}},{},{}]"#,
+            first.replace("read", "edited"),
+            result.replace("\"content\":\"result\"", "\"content\":\"changed\"")
+        ),
+    ];
+    for messages in scenarios {
+        *cold.inner.message_cache.lock().unwrap() = Default::default();
+        let response = warm.turn(&messages).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let response = cold.turn(&messages).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(warm.forwarded_raw(), cold.forwarded_raw());
+    }
+    let malformed = format!(
+        "[{}]",
+        first.replace(
+            "\"role\":\"assistant\"",
+            "\"role\":\"assistant\",\"role\":\"assistant\""
+        )
+    );
+    let count = warm.forwarded_raw().len();
+    assert!(warm.turn(&malformed).await.starts_with("HTTP/1.1 503"));
+    assert_eq!(warm.forwarded_raw().len(), count);
+}
+
 fn body(messages: &str) -> Vec<u8> {
     format!(
         r#"{{"model":"claude-sonnet-5","max_tokens":{MAX_TOKENS},"system":[{{"type":"text","text":"Primary working directory: /w/p"}}],"messages":{messages}}}"#

@@ -46,10 +46,13 @@ use crate::step_contract::{Failure, StepClient, StepTransport};
 mod benchmark;
 mod cut;
 mod delivery;
+mod message_cache;
+pub(crate) mod profile;
 mod render;
 mod source;
 #[cfg(test)]
 mod tests;
+mod tool_names;
 mod turn;
 
 /// The harness every Claude Code route and status names.
@@ -178,6 +181,7 @@ pub(crate) struct LaneInner {
     clients: Mutex<HashMap<String, Arc<tokio::sync::Mutex<StepClient>>>>,
     deadline_stats: Arc<DeadlineStats>,
     ttl_stats: Arc<TtlStats>,
+    message_cache: Mutex<message_cache::MessageCache>,
 }
 
 /// The lane as installed in the proxy's transform pipeline.
@@ -220,6 +224,7 @@ impl StepLane {
                 clients: Mutex::new(HashMap::new()),
                 deadline_stats: Arc::new(DeadlineStats::default()),
                 ttl_stats: Arc::new(TtlStats::default()),
+                message_cache: Mutex::new(message_cache::MessageCache::default()),
             }),
         })
     }

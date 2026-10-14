@@ -123,7 +123,9 @@ impl StepTransport for NoChange {
                     {"hook": "pre_user", "ops": ["prepend", "append", "replace"],
                      "budget_ms": 1500, "on_unavailable": "pass"},
                     {"hook": "post_assistant", "ops": ["prepend", "append", "replace"],
-                     "budget_ms": 1500, "on_unavailable": "pass"},
+                      "budget_ms": 1500, "on_unavailable": "pass"},
+                    {"hook": "post_tool", "ops": ["prepend", "append", "replace"],
+                      "budget_ms": 1500, "on_unavailable": "pass"},
                 ],
             }),
             "compaction.setup" => {
@@ -159,14 +161,20 @@ impl thalamus_core::CommandWakeSink for Wake {
 }
 
 fn input(messages: &[Value]) -> TransformInput {
+    let real_shaped = std::env::var_os("CC_STEP_BENCH_REAL_SHAPED").is_some();
+    let mut envelope = json!({
+        "model": "claude-sonnet-5", "max_tokens": 1000,
+        "system": [{"type": "text", "text": "Primary working directory: /w/p"}],
+        "messages": messages,
+    });
+    if real_shaped {
+        envelope["tools"] = json!([{"name":"read","description":"x".repeat(216_000),"input_schema":{"type":"object","properties":{}}}]);
+        envelope["system"][0]["text"] =
+            format!("Primary working directory: /w/p\n{}", "x".repeat(40_000)).into();
+    }
     TransformInput {
         mid_turn: false,
-        body: serde_json::to_vec(&json!({
-            "model": "claude-sonnet-5", "max_tokens": 1000,
-            "system": [{"type": "text", "text": "Primary working directory: /w/p"}],
-            "messages": messages,
-        }))
-        .unwrap(),
+        body: serde_json::to_vec(&envelope).unwrap(),
         wire_message_count: messages.len(),
         session_id: "healthy-benchmark".into(),
         agent_id: None,
@@ -187,6 +195,9 @@ fn input(messages: &[Value]) -> TransformInput {
 }
 
 fn message(index: usize, bytes: usize) -> Value {
+    if std::env::var_os("CC_STEP_BENCH_REAL_SHAPED").is_some() {
+        return real_shaped_message(index, bytes);
+    }
     let mut message = json!({
         "role": if index.is_multiple_of(2) { "user" } else { "assistant" },
         "content": [{"type": "text", "text": format!("Turn {index}: inspected src/lib.rs; tests pass. ")}],
@@ -197,8 +208,38 @@ fn message(index: usize, bytes: usize) -> Value {
     message
 }
 
-async fn turn(lane: &StepLane, input: &TransformInput) {
-    let result = super::turn::apply(&lane.inner, input).await;
+fn real_shaped_message(index: usize, bytes: usize) -> Value {
+    let mut message = if index < 2 {
+        json!({"role":"user","content":[{"type":"text","text":format!("start {index}")}]})
+    } else if index.is_multiple_of(2) {
+        json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"x".repeat(256),"signature":"s".repeat(256)},
+            {"type":"text","text":format!("answer {index}")},
+            {"type":"tool_use","id":format!("tool-{index}"),"name":"read","input":{"path":"src/lib.rs"}}
+        ]})
+    } else {
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":format!("tool-{}", index-1),"content":"output"}]})
+    };
+    let target = if index.is_multiple_of(32) {
+        bytes + 8 * 1024
+    } else {
+        bytes
+    };
+    let padding = target.saturating_sub(serde_json::to_vec(&message).unwrap().len());
+    let text = if index < 2 {
+        &mut message["content"][0]["text"]
+    } else if !index.is_multiple_of(2) {
+        &mut message["content"][0]["content"]
+    } else {
+        &mut message["content"][1]["text"]
+    };
+    *text = format!("{}{}", text.as_str().unwrap(), "x".repeat(padding)).into();
+    message
+}
+
+async fn turn(lane: &StepLane, input: &TransformInput) -> u64 {
+    let (result, timing) =
+        thalamus_core::decision_log::timing::capture(super::turn::apply(&lane.inner, input)).await;
     let TransformOutcome::Rewritten(bytes) = &result.outcome else {
         panic!(
             "benchmark must measure a healthy rewrite, got {:?}",
@@ -212,6 +253,7 @@ async fn turn(lane: &StepLane, input: &TransformInput) {
         .expect("dispatch publication");
     observer.0.before_dispatch(bytes).unwrap();
     observer.0.after_headers(200);
+    timing.unwrap().gateway_local_us
 }
 
 fn percentile(values: &mut [f64], percentile: usize) -> f64 {
@@ -280,6 +322,11 @@ async fn healthy_turn_cost() {
     let turns =
         std::env::var("CC_STEP_BENCH_TURNS").map_or(128, |value| value.parse::<usize>().unwrap());
     assert!(turns >= 100, "p99 requires at least 100 samples");
+    let growth = if std::env::var_os("CC_STEP_BENCH_REAL_SHAPED").is_some() {
+        2
+    } else {
+        1
+    };
     for (label, count, average, exact_body, installed) in [
         ("100", 100, 1600, None, false),
         ("400", 400, 1600, None, false),
@@ -290,6 +337,11 @@ async fn healthy_turn_cost() {
         ("installed-1500", 1500, 1600, None, true),
         ("installed-767KiB", 395, 1980, Some(767 * 1024), true),
     ] {
+        if std::env::var_os("CC_STEP_BENCH_REAL_SHAPED").is_some()
+            && (installed || exact_body.is_some() || count == 100)
+        {
+            continue;
+        }
         let dir = thalamus_core::test_scratch_dir("healthy-step-benchmark");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.db");
@@ -362,10 +414,14 @@ async fn healthy_turn_cost() {
         let mut writes = Vec::new();
         let mut phases: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::new());
         let mut totals = Vec::new();
+        let mut locals = Vec::new();
         let mut body_min = usize::MAX;
         let mut body_max = 0;
         for index in count..count + turns {
-            messages.push(message(index, average));
+            let next = count + (index - count) * growth;
+            for index in next..next + growth {
+                messages.push(message(index, average));
+            }
             let input = input(&messages);
             body_min = body_min.min(input.body.len());
             body_max = body_max.max(input.body.len());
@@ -381,7 +437,7 @@ async fn healthy_turn_cost() {
             });
             start();
             let now = Instant::now();
-            turn(&lane, &input).await;
+            locals.push(turn(&lane, &input).await as f64 / 1000.0);
             totals.push(now.elapsed().as_secs_f64() * 1000.0);
             for (samples, elapsed) in phases.iter_mut().zip(finish()) {
                 samples.push(elapsed.as_secs_f64() * 1000.0);
@@ -392,11 +448,16 @@ async fn healthy_turn_cost() {
             resets += wal.resets;
             wal_peak = wal_peak.max(file_len(&wal_path));
         }
-        println!("BENCH {label}: {turns} appended turns, logical messages {}..{}, wire messages {}..{}, body {body_min}..{body_max} bytes", count + 1, count + turns, wire_seed + 1, wire_seed + turns);
+        println!("BENCH {label}: {turns} appended turns, logical messages {}..{}, wire messages {}..{}, body {body_min}..{body_max} bytes", count + growth, count + turns * growth, wire_seed + growth, wire_seed + turns * growth);
         println!(
             "  total_ms p50={:.3} p99={:.3}",
             percentile(&mut totals, 50),
             percentile(&mut totals, 99)
+        );
+        println!(
+            "  gateway_local_ms p50={:.3} p99={:.3}",
+            percentile(&mut locals, 50),
+            percentile(&mut locals, 99)
         );
         for (label, samples) in LABELS.into_iter().zip(&mut phases) {
             println!(
@@ -416,10 +477,10 @@ async fn healthy_turn_cost() {
         let actor = lane.inner.ledger.actor(&scope).await.unwrap();
         assert_eq!(
             actor.lane().unwrap().cursor,
-            Some((count + turns - 1) as u64)
+            Some((count + turns * growth - 1) as u64)
         );
         let steps = actor.steps().unwrap();
-        assert_eq!(steps.len(), count + turns);
+        assert_eq!(steps.len(), count + turns * growth);
         assert!(
             steps.iter().all(|step| {
                 matches!(

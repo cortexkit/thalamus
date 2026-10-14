@@ -640,6 +640,26 @@ def refusal_fingerprint(reason):
              'reason_bytes': len(reason.encode()), 'reason_sha256': digest(reason.encode())}
 
 
+def phase_profiles(private):
+    labels = {'messages', 'bytes', 'ingest', 'ledger', 'status', 'render',
+              'outbound', 'other', 'fingerprint', 'mid', 'hooks', 'mc_wait'}
+    profiles = {'plan': [], 'publication': []}
+    for path in sorted(private.rglob('*.log')):
+        for line in path.read_text(errors='replace').splitlines():
+            for marker, kind, keys in [('CC_STEP_PROFILE', 'plan', labels),
+                                       ('CC_STEP_PUBLICATION', 'publication', {'bytes', 'elapsed_us'})]:
+                if marker not in line:
+                    continue
+                # Log transports can quote the message as JSON; accept only the
+                # fixed numeric fields, never export surrounding diagnostic text.
+                payload = line.split(marker, 1)[1].replace('\\"', '"')
+                row = {key: int(value) for key, value in re.findall(r'"([a-z_]+)":\s*(\d+)', payload)
+                       if key in keys}
+                if set(row) == keys:
+                    profiles[kind].append(row)
+    return profiles
+
+
 def replay(args):
     os.umask(0o077)
     private = Path(tempfile.mkdtemp(prefix='cc-step-replay-', dir='/tmp'))
@@ -703,6 +723,9 @@ def replay(args):
                                            'AIPROXY_TRANSFORM_TARGET': 'magic-context',
                                            'AIPROXY_CC_STEP_BUNDLE': str(bundle_path)}}}}
         (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
+        if args.profile:
+            config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
+            (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
         log = open(private / 'daemon.log', 'wb')
         daemon = subprocess.Popen([str(private / 'bin/ckdev-subc')], env=env, stdout=log, stderr=log,
                                   start_new_session=True)
@@ -1101,6 +1124,8 @@ def replay(args):
                           'principal', 'subscription', 'unfrozen_insertion'):
                 tokens[token] += text.count(token)
         summary['diagnostic_token_counts'] = dict(tokens)
+        if args.profile:
+            summary['phase_profile'] = phase_profiles(private)
         live = json.loads(subprocess.check_output([str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
         summary['gateway_status'] = {key: live[key] for key in ('transform', 'guidance_smoke', 'ctx_reduce', 'compaction_seen')}
         for field in ('last_raw_only_fence_reason', 'last_unavailable_reason'):
@@ -1190,5 +1215,6 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--replay-feature', action='store_true')
     parser.add_argument('--concurrent', action='store_true', help='Parallel sessions; turns within each session remain sequential')
+    parser.add_argument('--profile', action='store_true', help='Opt-in numeric gateway phase timers')
     parser.add_argument('--bundle', type=Path, help='Actual advertised bundle; omit only for the authorized vector-bundle replay')
     replay(parser.parse_args())

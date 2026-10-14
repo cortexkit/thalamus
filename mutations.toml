@@ -1,6 +1,74 @@
 # Each control injects an independent regression; never apply these edits to production.
 
 [[control]]
+id = "cc-step-ingest-cache-exact-wire-key"
+guards = "Cached ingest validation is reusable only for the exact original message bytes."
+file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"
+old = "self.ingest.entries.get(raw.get().as_bytes())"
+new = "self.ingest.entries.values().next() /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::message_cache::tests::ingest_cache_matches_uncached_and_invalidates_changed_wire"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane::message_cache::tests"
+
+[[control]]
+id = "cc-step-parsed-cache-exact-byte-key"
+guards = "Parsed values and fingerprints cannot survive changed message bytes."
+file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"
+old = "self.parsed.entries.get(bytes)"
+new = "self.parsed.entries.values().next() /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::message_cache::tests::parsed_cache_matches_uncached_and_invalidates_changed_bytes"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane::message_cache::tests"
+
+[[control]]
+id = "cc-step-projection-cache-keeps-scalar-provenance"
+guards = "Cached marker projections must preserve provider render-shape provenance."
+file = "crates/thalamus-module/src/cc_step_codec.rs"
+old = "Ok(messages.remove(0))"
+new = "let mut message = messages.remove(0); message.provider_extras.clear(); /* NON-VACUITY BREAK */ Ok(message)"
+test_file = "crates/thalamus-module/src/cc_step_codec/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_codec::tests::cached_projection_matches_full_array_decode_and_invalidates_changed_input"]
+only = true
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-tool-index-latest-valid-name"
+guards = "A per-snapshot tool-name index has the same newest-valid-name semantics as a reverse scan."
+file = "crates/thalamus-module/src/cc_step_lane/tool_names.rs"
+old = "sources.iter().rev()"
+new = "sources.iter() /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/tool_names.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tool_names::tests::index_matches_reverse_scan_and_changed_history"]
+only = true
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "cc-step-id-includes-content"
 guards = "A message ID cannot be reused for different normalized ingest bytes."
 file = "crates/thalamus-core/src/cc_step_state.rs"

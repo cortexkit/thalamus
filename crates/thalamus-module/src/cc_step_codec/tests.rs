@@ -47,6 +47,58 @@ fn cache(envelope_markers: usize) -> CacheRequest<'static> {
     }
 }
 
+#[test]
+fn cached_projection_matches_full_array_decode_and_invalidates_changed_input() {
+    let head = [text("settled"), text("delta")];
+    let mut tail = ingest_request(GOLDEN.as_bytes()).unwrap();
+    tail.push(native(r#"{"role":"user","content":"newest scalar"}"#));
+    let policy = json!({"type":"ephemeral","ttl":"1h"});
+    for changed in [false, true] {
+        if changed {
+            tail[0] = native(
+                r#"{"role":"user","content":[{"type":"text","text":"edited scalar","unknown":1e+2}]}"#,
+            );
+            tail.push(text("newest"));
+        }
+        for head_len in 0..=2 {
+            for envelope_markers in 0..=4 {
+                let request = || CacheRequest {
+                    envelope_markers,
+                    authored_policy: Some(&policy),
+                    requested_ttl: Some("1h"),
+                    extended_ttl_offered: changed,
+                };
+                let cached = render(&head[..head_len], &tail, request()).unwrap();
+                let full = render_using(&head[..head_len], &tail, request(), || {
+                    let messages: Vec<_> = head[..head_len]
+                        .iter()
+                        .chain(&tail)
+                        .map(IngestMessage::raw)
+                        .collect();
+                    let body = serde_json::to_vec(&json!({"messages":messages}))?;
+                    Ok(broca_provider::families::anthropic_decode::decode(&body)
+                        .map_err(|error| CodecError(error.to_string()))?
+                        .messages)
+                })
+                .unwrap();
+                assert_eq!(cached.anchors, full.anchors);
+                assert_eq!(cached.ttl_decision, full.ttl_decision);
+                assert_eq!(
+                    cached
+                        .messages
+                        .iter()
+                        .map(|raw| raw.get())
+                        .collect::<Vec<_>>(),
+                    full.messages
+                        .iter()
+                        .map(|raw| raw.get())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
 fn raw_messages(body: &str) -> Vec<Box<RawValue>> {
     #[derive(Deserialize)]
     struct Request {

@@ -103,9 +103,19 @@ fn unavailable(reason: impl Into<String>) -> Stop {
 }
 
 pub(super) async fn apply(lane: &LaneInner, input: &TransformInput) -> TransformResult {
+    super::profile::measure(
+        input.wire_message_count,
+        input.body.len(),
+        apply_inner(lane, input),
+    )
+    .await
+}
+
+async fn apply_inner(lane: &LaneInner, input: &TransformInput) -> TransformResult {
     thalamus_core::decision_log::timing::activate();
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::OTHER);
+    let _profile = super::profile::phase(super::profile::OTHER);
     let agent_id = input.agent_id.as_deref();
     let pre_key = lane
         .mids
@@ -197,13 +207,23 @@ async fn prepare<'a>(
 ) -> Result<Prepared<'a>, Stop> {
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::INGEST);
-    let mut ingested = cc_step_codec::ingest_request(&input.body)
+    let _profile = super::profile::phase(super::profile::INGEST);
+    let original = cc_step_codec::request_messages(&input.body)
         .map_err(|error| fence(format!("native decode: {error}")))?;
+    let mut ingested = {
+        let mut cache = lane
+            .message_cache
+            .lock()
+            .map_err(|_| unavailable("message cache poisoned"))?;
+        original
+            .iter()
+            .map(|raw| cache.ingest(raw))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| fence(format!("native decode: {error}")))?
+    };
     if ingested.len() != input.wire_message_count {
         return Err(fence("native message count differs from the wire array"));
     }
-    let original: Vec<&RawValue> =
-        original_messages(&input.body).ok_or_else(|| fence("request messages unreadable"))?;
     let observed: Vec<Vec<u8>> = ingested
         .iter()
         .map(|message| message.raw().get().as_bytes().to_vec())
@@ -224,6 +244,7 @@ async fn prepare<'a>(
     let (installed, known) = {
         #[cfg(test)]
         let _phase = super::benchmark::phase(super::benchmark::LEDGER);
+        let _profile = super::profile::phase(super::profile::LEDGER);
         lane.journal
             .recover(&held.actor(), &observed)
             .map_err(|error| match error.strip_prefix("source ledger: ") {
@@ -268,6 +289,7 @@ async fn prepare<'a>(
             bytes.clone_from(&source.ingest);
         }
     }
+    let _fingerprint = super::profile::phase(super::profile::FINGERPRINT);
     let digests: Vec<String> =
         logical[..wire_start]
             .iter()
@@ -282,20 +304,28 @@ async fn prepare<'a>(
                 },
             ))
             .collect();
+    let mut cache = lane
+        .message_cache
+        .lock()
+        .map_err(|_| unavailable("message cache poisoned"))?;
     let fps = logical
         .iter()
         .zip(digests)
         .map(|(bytes, digest)| {
-            let value: Value = serde_json::from_slice(bytes)
+            let parsed = cache
+                .parse(bytes)
                 .map_err(|error| fence(format!("native message: {error}")))?;
             Ok(MessageFps {
-                content_fp: thalamus_core::content_fingerprint(&value),
+                content_fp: parsed.content_fp.clone(),
                 identity_fp: Some(digest),
             })
         })
         .collect::<Result<Vec<_>, Stop>>()?;
+    drop(cache);
     let now = now_ms() as i64;
     let command = atomic_command_bind(input, now);
+    drop(_fingerprint);
+    let _mid = super::profile::phase(super::profile::MID);
     let (resolved, bound) = lane
         .mids
         .resolve_and_assign_fps_with_command(
@@ -324,17 +354,6 @@ async fn prepare<'a>(
         known,
         native: ingested,
     })
-}
-
-fn original_messages(body: &[u8]) -> Option<Vec<&RawValue>> {
-    #[derive(serde::Deserialize)]
-    struct Envelope<'a> {
-        #[serde(borrow)]
-        messages: Vec<&'a RawValue>,
-    }
-    serde_json::from_slice::<Envelope<'_>>(body)
-        .ok()
-        .map(|envelope| envelope.messages)
 }
 
 /// Record the old and new conversation keys for diagnosis. A recorded replacement
@@ -432,6 +451,7 @@ async fn run(
 ) -> Result<TransformResult, Stop> {
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::LEDGER);
+    let _profile = super::profile::phase(super::profile::LEDGER);
     let mut diverged_under_view = false;
     let mut provider_parent = None;
     // The classifier may have moved this conversation to a new key (a `/clear` or a
@@ -580,6 +600,7 @@ async fn run(
 
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::OTHER);
+    let _profile = super::profile::phase(super::profile::OTHER);
     run_hooks(lane, &held, &client, &sources).await?;
     let notice = match step(lane, input, &held, &mut client, key, &sources).await {
         Ok(notice) => notice,
@@ -917,6 +938,11 @@ fn freeze_unavailable(
 ) -> Result<(), Stop> {
     let actor = held.actor();
     let steps = actor.steps().map_err(ledger_error)?;
+    let mut cache = lane
+        .message_cache
+        .lock()
+        .map_err(|_| unavailable("message cache poisoned"))?;
+    let tool_names = super::tool_names::index(all, &mut cache);
     for source in served {
         let existing = steps
             .iter()
@@ -927,12 +953,14 @@ fn freeze_unavailable(
         let step_fence = match existing {
             Some(step) => step.fence.clone(),
             None => {
-                let message: Value = serde_json::from_slice(&source.ingest)
+                let message = cache
+                    .parse(&source.ingest)
                     .map_err(|error| fence(format!("source message: {error}")))?;
-                let parts: Vec<String> = render::subjects(&message, |id| tool_name_in(all, id))
-                    .into_iter()
-                    .map(|spec| spec.part)
-                    .collect();
+                let parts: Vec<String> =
+                    render::subjects(&message.value, |id| tool_names.get(id).cloned())
+                        .into_iter()
+                        .map(|spec| spec.part)
+                        .collect();
                 if parts.is_empty() {
                     continue;
                 }
@@ -1092,17 +1120,6 @@ async fn client_for(
     Ok(client)
 }
 
-fn tool_name_in(sources: &[SourceMessage], id: &str) -> Option<String> {
-    sources.iter().rev().find_map(|source| {
-        let value: Value = serde_json::from_slice(&source.ingest).ok()?;
-        value["content"].as_array()?.iter().find_map(|block| {
-            (block["type"] == "tool_use" && block["id"] == id)
-                .then(|| block["name"].as_str().map(str::to_string))
-                .flatten()
-        })
-    })
-}
-
 /// Call each declared hook once per newly admitted subject and freeze the whole
 /// message's answer before anything is published. A message whose answer is already
 /// frozen is never asked again: its frozen bytes are what every later render replays.
@@ -1112,6 +1129,7 @@ async fn run_hooks(
     client: &StepClient,
     sources: &[SourceMessage],
 ) -> Result<(), Stop> {
+    let _profile = super::profile::phase(super::profile::HOOKS);
     let actor = held.actor();
     let lane_state = actor.lane().map_err(ledger_error)?;
     let applied = lane_state
@@ -1124,14 +1142,26 @@ async fn run_hooks(
         .iter()
         .map(|step| (step.fence.source_mid.as_str(), step))
         .collect();
+    let tool_names = {
+        let mut cache = lane
+            .message_cache
+            .lock()
+            .map_err(|_| unavailable("message cache poisoned"))?;
+        super::tool_names::index(sources, &mut cache)
+    };
     for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
         let existing = steps.get(source.mid.as_str()).copied();
         if existing.is_some_and(|step| step.answer.is_some()) {
             continue;
         }
-        let message: Value = serde_json::from_slice(&source.ingest)
+        let parsed = lane
+            .message_cache
+            .lock()
+            .map_err(|_| unavailable("message cache poisoned"))?
+            .parse(&source.ingest)
             .map_err(|error| fence(format!("source message: {error}")))?;
-        let specs: Vec<_> = render::subjects(&message, |id| tool_name_in(sources, id))
+        let message = &parsed.value;
+        let specs: Vec<_> = render::subjects(message, |id| tool_names.get(id).cloned())
             .into_iter()
             .filter(|spec| subscription_for(&plan, spec).is_some())
             .collect();
@@ -1279,6 +1309,7 @@ async fn step(
 ) -> Result<Option<PendingNotice>, Stop> {
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::STATUS);
+    let _profile = super::profile::phase(super::profile::STATUS);
     let actor = held.actor();
     let context = lane
         .provider_contexts
@@ -1502,8 +1533,9 @@ fn view_messages(view: &AppliedView) -> Result<Vec<IngestMessage>, String> {
 fn render_source<'a>(
     source: &'a SourceMessage,
     frozen: Option<&FrozenAnswer>,
-    sources: &[SourceMessage],
+    tool_names: &std::collections::HashMap<String, String>,
     current: Option<&'a RawValue>,
+    cache: &mut super::message_cache::MessageCache,
 ) -> Result<std::borrow::Cow<'a, RawValue>, Stop> {
     let raw: &RawValue = match current {
         Some(raw) if super::source::same_source(&source.ingest, raw.get().as_bytes()) => raw,
@@ -1516,9 +1548,10 @@ fn render_source<'a>(
     else {
         return Ok(std::borrow::Cow::Borrowed(raw));
     };
-    let message: Value =
-        serde_json::from_str(raw.get()).map_err(|_| fence("source is not JSON"))?;
-    let specs = render::subjects(&message, |id| tool_name_in(sources, id));
+    let message = cache
+        .parse(raw.get().as_bytes())
+        .map_err(|_| fence("source is not JSON"))?;
+    let specs = render::subjects(&message.value, |id| tool_names.get(id).cloned());
     let mut current = std::borrow::Cow::Borrowed(raw);
     for subject in subjects {
         let spec = specs
@@ -1553,6 +1586,7 @@ fn render_turn(
 ) -> Result<(Vec<u8>, Vec<String>), Stop> {
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::RENDER);
+    let _profile = super::profile::phase(super::profile::RENDER);
     let applied = state
         .applied
         .as_ref()
@@ -1566,6 +1600,11 @@ fn render_turn(
         .collect();
     let mut tail = Vec::new();
     let mut served = Vec::new();
+    let mut cache = lane
+        .message_cache
+        .lock()
+        .map_err(|_| unavailable("message cache poisoned"))?;
+    let tool_names = super::tool_names::index(sources, &mut cache);
     if applied.range_to as usize > carried {
         return Err(fence(
             "the applied view covers messages this request does not carry",
@@ -1587,8 +1626,9 @@ fn render_turn(
         let rendered = render_source(
             source,
             frozen,
-            sources,
+            &tool_names,
             native_message.map(IngestMessage::raw),
+            &mut cache,
         )?;
         let original = native_message.filter(|message| message.raw().get() == rendered.get());
         // This request's native message already passed codec validation. Reuse it
@@ -1596,7 +1636,8 @@ fn render_turn(
         // still goes through normalization and validation.
         tail.push(match original {
             Some(message) => message.clone(),
-            None => IngestMessage::from_raw(&rendered)
+            None => cache
+                .ingest(&rendered)
                 .map_err(|error| fence(format!("rendered source: {error}")))?,
         });
     }
@@ -1644,6 +1685,7 @@ fn render_turn(
     };
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::OUTBOUND);
+    let _profile = super::profile::phase(super::profile::OUTBOUND);
     thalamus_core::validate_anthropic_outbound(&bytes)
         .map_err(|error| fence(format!("outbound gate: {error}")))?;
     Ok((bytes, served))
