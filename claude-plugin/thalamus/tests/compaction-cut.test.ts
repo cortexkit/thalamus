@@ -2,12 +2,14 @@ import { test, expect } from 'claude-code/testing'
 
 const GATEWAY = 'http://127.0.0.1:8378'
 type Fetched = { url: string; init?: { method?: string; headers?: Record<string, string>; body?: string } }
-type Host = { baseUrl?: string; answer?: (body: any) => { status: number; text: string } | { deny: string } }
+const SECRET = 'ab'.repeat(32)
+type Host = { baseUrl?: string; secret?: string | null; answer?: (body: any) => { status: number; text: string } | { deny: string } }
 
 // These hooks answer the same host calls the installed hook uses, without a network.
 function host(on: any, opts: Host): Fetched[] {
   const fetched: Fetched[] = []
-  on('env.get', async (_$: any, e: { name: string }) => ({ value: e.name === 'ANTHROPIC_BASE_URL' ? opts.baseUrl : undefined }))
+  on('env.get', async (_$: any, e: { name: string }) => ({ value: e.name === 'ANTHROPIC_BASE_URL' ? opts.baseUrl : e.name === 'CK_THALAMUS_PLUGIN_SECRET_FILE' ? '/private/plugin-auth.secret' : undefined }))
+  on('fs.read', async () => opts.secret === null ? { deny: 'unreadable' } : { value: opts.secret ?? SECRET })
   on('session.id', async () => ({ value: 'sess-1' }))
   on('http.fetch', async (_$: any, e: Fetched) => {
     fetched.push(e)
@@ -54,6 +56,7 @@ test('exact replacement retains tail engine objects and sends paired protocol', 
   expect(result.messages.map((m: any) => m.handle ?? null)).toEqual([null, 'h5'])
   expect(fetched.length).toBe(1)
   expect(fetched[0]?.url).toBe(`${GATEWAY}/thalamus/v1/compaction-cut`)
+  expect(fetched[0]?.init?.headers?.['x-thalamus-plugin-secret']).toBe(SECRET)
   const sent = JSON.parse(fetched[0]?.init?.body ?? '{}')
   expect(sent.protocol_version).toBe(2)
   expect(sent.session_id).toBe('sess-1')
@@ -113,4 +116,17 @@ test('endpoint_errors_fail_closed_before_core_compaction', async ($, on) => {
     expect(result.skip).toBe('Thalamus compaction hook failed; compaction declined and history kept')
   }
   expect(fetched.length).toBe(count)
+})
+
+test('credential_errors_decline_without_http_or_host_summary', async ($, on) => {
+  const opts: Host = { baseUrl: GATEWAY, answer: answer(replacement()) }
+  const fetched = host(on, opts)
+  core(on)
+  for (const secret of [null, '', 'not a credential']) {
+    opts.secret = secret
+    const result: any = await $.session.compact({ trigger: 'manual', messages: transcript })
+    expect(result.messages).toBe(undefined)
+    expect(result.skip).toBe('Thalamus compaction hook failed; compaction declined and history kept')
+    expect(fetched.length).toBe(0)
+  }
 })

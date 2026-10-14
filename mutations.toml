@@ -3606,3 +3606,147 @@ target = "--lib"
 select = "expected"
 expect_red = ["upstream_credential::shape::tests::unregistered_traffic_never_reaches_native_validator"]
 expect_message = "unregistered traffic reached the native validator"
+
+[[control]]
+id = "plugin-compaction-requires-owner-secret"
+guards = "The local compaction route refuses missing, wrong and duplicate owner credentials before ledger work."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '&& !state.plugin_auth.accepts_secret(req.headers())'
+new = '&& req.uri().path() != "/thalamus/v1/compaction-cut" && !state.plugin_auth.accepts_secret(req.headers()) // NON-VACUITY BREAK: bypass one local route credential gate.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_compaction_requires_owner_secret"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "plugin-take-requires-owner-secret"
+guards = "The local take route refuses missing, wrong and duplicate owner credentials before ledger work."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '&& !state.plugin_auth.accepts_secret(req.headers())'
+new = '&& req.uri().path() != "/thalamus/v1/steers/take" && !state.plugin_auth.accepts_secret(req.headers()) // NON-VACUITY BREAK: bypass one local route credential gate.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_take_requires_owner_secret"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "plugin-report-requires-owner-secret"
+guards = "The local report route refuses missing, wrong and duplicate owner credentials before ledger work."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '&& !state.plugin_auth.accepts_secret(req.headers())'
+new = '&& req.uri().path() != "/thalamus/v1/steers/report" && !state.plugin_auth.accepts_secret(req.headers()) // NON-VACUITY BREAK: bypass one local route credential gate.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_report_requires_owner_secret"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "plugin-unreported-requires-owner-secret"
+guards = "The local unreported route refuses missing, wrong and duplicate owner credentials before ledger work."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '&& !state.plugin_auth.accepts_secret(req.headers())'
+new = '&& req.uri().path() != "/thalamus/v1/steers/unreported" && !state.plugin_auth.accepts_secret(req.headers()) // NON-VACUITY BREAK: bypass one local route credential gate.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_unreported_requires_owner_secret"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "plugin-steers-require-provider-launch"
+guards = "Steer take, report and unreported bind to the session's own provider-observed launch token."
+file = "crates/thalamus-core/src/proxy.rs"
+old = 'if !state.plugin_auth.accepts_launch(session, token.as_deref()) {'
+new = 'if false && !state.plugin_auth.accepts_launch(session, token.as_deref()) { // NON-VACUITY BREAK: ignore the session launch binding.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_steers_require_the_sessions_provider_observed_launch"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "plugin-secret-file-is-owner-only"
+guards = "A freshly published or rotated plugin credential inode is 0600."
+file = "crates/thalamus-core/src/private_fs.rs"
+old = 'std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);'
+new = 'std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644); // NON-VACUITY BREAK: publish a world-readable credential.'
+test_file = "crates/thalamus-core/src/plugin_auth.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["plugin_auth::tests::startup_secret_is_private_and_rotates_without_following_symlinks"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "plugin_"
+
+[[control]]
+id = "plugin-secret-is-never-forwarded"
+guards = "The plugin credential header is stripped from provider-bound requests."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '    crate::plugin_auth::PLUGIN_SECRET_HEADER,'
+new = '    // NON-VACUITY BREAK: forward the plugin credential header.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_credentials_never_enter_provider_or_capture"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"
+
+[[control]]
+id = "plugin-secret-is-never-captured"
+guards = "A plugin credential accidentally attached to provider traffic is redacted from captures."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '            | "x-thalamus-plugin-secret"'
+new = '            // NON-VACUITY BREAK: capture the plugin credential header.'
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::plugin_credentials_never_enter_provider_or_capture"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::plugin_"

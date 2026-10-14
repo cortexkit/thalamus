@@ -558,7 +558,12 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let upstream_client = build_upstream_client(&upstream);
     let upstream_unavailable_reason = upstream_client.unavailable_reason();
     let credential_slot = Arc::new(std::sync::RwLock::new(None));
+    let plugin_auth =
+        thalamus_core::plugin_auth::PluginAuth::create(&config.state_dir).map_err(|e| {
+            record_and_wrap(&failure, format!("publish private plugin credential: {e}"))
+        })?;
     let proxy_state = ProxyState {
+        plugin_auth,
         // A configured transform is a promise this gateway made about every turn it
         // serves. Recorded separately from whether one is currently installed, so a
         // gateway that failed to install the thing it was configured for refuses rather
@@ -1150,7 +1155,7 @@ impl StatusView {
             });
         let management = self.management_callers();
         json!({
-            "upstream_credentials": if self.credentials.read().is_ok_and(|slot| slot.is_some()) { "native_shape_unverified" } else { "disabled_or_unavailable" },
+            "upstream_credentials": if self.credentials.read().is_ok_and(|slot| slot.is_some()) { "verified_native_shape" } else { "disabled_or_unavailable" },
             "management_requests": management.requests,
             "management_callers": management.callers,
             "listen": self.listen,
@@ -4023,6 +4028,10 @@ mod tests {
         let proxy_task = tokio::spawn(run_listener(
             listener,
             ProxyState {
+                plugin_auth: thalamus_core::plugin_auth::PluginAuth::create(
+                    &thalamus_core::test_scratch_dir("module-plugin-auth"),
+                )
+                .unwrap(),
                 credentials: Arc::new(std::sync::RwLock::new(None)),
                 client: build_upstream_client(&upstream),
                 upstream,

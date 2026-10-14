@@ -265,6 +265,7 @@ const STRIP_HEADERS: &[&str] = &[
     "host",
     "content-length",
     INSTANCE_TOKEN_HEADER,
+    crate::plugin_auth::PLUGIN_SECRET_HEADER,
 ];
 
 /// The decision-log label for an agent class.
@@ -432,6 +433,8 @@ pub fn build_upstream_client_with_root_loader(
 /// Shared per-proxy state handed to each connection.
 #[derive(Clone)]
 pub struct ProxyState {
+    /// Owner-only credential and provider-observed session/launch bindings.
+    pub plugin_auth: crate::plugin_auth::PluginAuth,
     pub upstream: Upstream,
     pub client: UpstreamClient,
     pub capture: CaptureSink,
@@ -644,6 +647,12 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 /// malformed local request body is rejected with a local 4xx response. A panic or
 /// propagated `Err` here would tear down the connection with no visible reason.
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
+    // Reject before reading bodies, consulting the pipeline or writing any capture.
+    if req.uri().path().starts_with("/thalamus/v1/")
+        && !state.plugin_auth.accepts_secret(req.headers())
+    {
+        return plugin_unauthorized();
+    }
     if req.method() == hyper::Method::POST && req.uri().path() == COMPACTION_CUT_PATH {
         return compaction_cut(req, &state).await;
     }
@@ -651,6 +660,12 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
         if let Some(endpoint) = SteerEndpoint::for_path(req.uri().path()) {
             return steers(endpoint, req, &state).await;
         }
+    }
+    if req.uri().path().starts_with("/thalamus/v1/") {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not found" }),
+        );
     }
     match forward(req, &state).await {
         Ok(resp) => resp,
@@ -764,6 +779,13 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response<ProxyB
         .expect("static steer response is always valid")
 }
 
+fn plugin_unauthorized() -> Response<ProxyBody> {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        serde_json::json!({ "error": "unauthorized" }),
+    )
+}
+
 fn steer_bad_request(reason: String) -> Response<ProxyBody> {
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
@@ -796,6 +818,14 @@ async fn steers(
     state: &ProxyState,
 ) -> Response<ProxyBody> {
     use crate::steer_ledger::SteerLedgerError;
+    let token = crate::identity::exact_instance_token_from_headers(
+        header_pairs(req.headers())
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if token.is_none() {
+        return plugin_unauthorized();
+    }
     let body = match collect_request_body_with_limits(
         req.into_body(),
         request_body_limit_bytes(),
@@ -824,6 +854,13 @@ async fn steers(
         Ok(call) => call,
         Err(reason) => return steer_bad_request(reason),
     };
+    let session = match &call {
+        SteerCall::Take(request) | SteerCall::Unreported(request) => &request.session_id,
+        SteerCall::Report(request, _) => &request.session_id,
+    };
+    if !state.plugin_auth.accepts_launch(session, token.as_deref()) {
+        return plugin_unauthorized();
+    }
     let ledger = state
         .pipeline
         .read()
@@ -904,9 +941,9 @@ pub const COMPACTION_CUT_PATH: &str = "/thalamus/v1/compaction-cut";
 
 /// Answer the compaction hook with Magic Context's exact replacement, or decline.
 ///
-/// Served here and never forwarded. The listener binds only loopback addresses
-/// ([`parse_listen_addr`]), which is the endpoint's caller authentication; the handler then binds the request to the recorded
-/// conversation itself. Every answer the hook can act on is a 200 with a JSON body. A
+/// Served here and never forwarded. The dispatcher authenticates the owner-only plugin
+/// credential before this handler binds the body to the recorded conversation.
+/// Every answer the hook can act on is a 200 with a JSON body. A
 /// body it cannot read is a 400, which the hook treats like any failure: it skips the
 /// compaction and keeps the host's history.
 async fn compaction_cut(req: Request<Incoming>, state: &ProxyState) -> Response<ProxyBody> {
@@ -1118,6 +1155,13 @@ async fn forward(
             body_json,
         )
     });
+    if let (Some(identity), Some(token)) = (&request_identity, &exact_instance_token) {
+        if matches!(identity.agent, crate::identity::AgentClass::Parent) {
+            state
+                .plugin_auth
+                .observe_parent(&identity.session_id, token, now_ms());
+        }
+    }
     let is_summary_request = messages_body
         .as_ref()
         .is_some_and(crate::compaction::is_compaction_request);
@@ -2043,6 +2087,7 @@ fn is_capture_sensitive_header(name: &str) -> bool {
             | "cookie"
             | "set-cookie"
             | "x-ck-instance"
+            | "x-thalamus-plugin-secret"
     )
 }
 
@@ -3488,6 +3533,13 @@ mod tests {
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
+        let head = head.replace(
+            "Content-Type:",
+            &format!(
+                "x-thalamus-plugin-secret: {}\r\nContent-Type:",
+                test_plugin_credential().1
+            ),
+        );
         client.write_all(head.as_bytes()).await.unwrap();
         client.write_all(body.as_bytes()).await.unwrap();
         let mut response = Vec::new();
@@ -3509,12 +3561,30 @@ mod tests {
     /// POST `body` to one of the gateway's own endpoints and return the status code and
     /// the JSON body, or `Value::Null` when the body is not JSON.
     async fn post_local(port: u16, path: &str, body: &str) -> (u16, serde_json::Value) {
+        post_local_headers(
+            port,
+            path,
+            body,
+            &format!(
+                "x-thalamus-plugin-secret: {}\r\nx-ck-instance: test-launch\r\n",
+                test_plugin_credential().1
+            ),
+        )
+        .await
+    }
+
+    async fn post_local_headers(
+        port: u16,
+        path: &str,
+        body: &str,
+        headers: &str,
+    ) -> (u16, serde_json::Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n",
+             {headers}Connection: close\r\n\r\n",
             body.len()
         );
         client.write_all(head.as_bytes()).await.unwrap();
@@ -3560,6 +3630,219 @@ mod tests {
             )
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn plugin_credentials_never_enter_provider_or_capture() {
+        let (upstream_port, upstream_task, requests) = steer_test_upstream().await;
+        let mut state = test_proxy_state(upstream_port);
+        let capture_dir = temp_capture_dir("plugin-secret-capture");
+        state.capture = CaptureSink::to_dir(&capture_dir);
+        let secret = &test_plugin_credential().1;
+        let (proxy_task, port) = spawn_proxy(state).await;
+        let headers = format!("x-thalamus-plugin-secret: {secret}\r\n");
+        assert_eq!(
+            post_local_headers(port, "/thalamus/v1/unknown", "{}", "")
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            post_local_headers(port, "/thalamus/v1/unknown", "{}", &headers)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            fs::read_dir(&capture_dir).unwrap().count(),
+            0,
+            "local routes are not captured"
+        );
+        assert_eq!(
+            post_local_headers(port, "/v1/messages", "{}", &headers)
+                .await
+                .0,
+            200
+        );
+        assert!(requests.lock().unwrap()[0]
+            .headers()
+            .get(crate::plugin_auth::PLUGIN_SECRET_HEADER)
+            .is_none());
+        let mut files = 0;
+        for entry in fs::read_dir(&capture_dir).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(secret.as_str()));
+            files += 1;
+        }
+        assert!(files > 0, "provider capture was not exercised");
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+
+    async fn plugin_secret_refusal(path: &str) {
+        use crate::steer_ledger::{SendDelivery, SendStatus};
+        use serde_json::json;
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let ledger = steer_test_ledger(path.rsplit('/').next().unwrap());
+        ledger
+            .accept(
+                "auth-session",
+                None,
+                "taken",
+                SendDelivery::Steer,
+                "taken words",
+            )
+            .unwrap();
+        ledger.take("auth-session", None, None).unwrap();
+        ledger
+            .accept(
+                "auth-session",
+                None,
+                "waiting",
+                SendDelivery::Steer,
+                "waiting words",
+            )
+            .unwrap();
+        let mut state = test_proxy_state(upstream_port);
+        let dir = temp_capture_dir("route-auth");
+        state.plugin_auth = crate::plugin_auth::PluginAuth::create(&dir).unwrap();
+        state
+            .plugin_auth
+            .observe_parent("auth-session", "launch-a", 0);
+        let secret = fs::read_to_string(dir.join(crate::plugin_auth::PLUGIN_SECRET_FILE)).unwrap();
+        *state.pipeline.write().unwrap() = Some(Arc::new(
+            TransformPipeline::new(Box::new(crate::transform::IdentityTransform))
+                .with_steer_ledger(ledger.clone()),
+        ));
+        let (proxy_task, port) = spawn_proxy(state).await;
+        let body = if path == COMPACTION_CUT_PATH {
+            json!({ "protocol_version": 2, "session_id": "auth-session", "agent_id": null, "trigger": "auto", "messages": [] })
+        } else {
+            json!({ "session_id": "auth-session", "agent_id": null, "send_id": "taken", "outcome": { "as": "unknown" } })
+        }.to_string();
+        let before =
+            serde_json::to_value(ledger.unreported("auth-session", None).unwrap()).unwrap();
+        for headers in [
+            "x-ck-instance: launch-a\r\n".to_owned(),
+            format!("x-ck-instance: launch-a\r\nx-thalamus-plugin-secret: {}\r\n", "0".repeat(64)),
+            format!("x-ck-instance: launch-a\r\nx-thalamus-plugin-secret: {secret}\r\nx-thalamus-plugin-secret: {secret}\r\n"),
+        ] {
+            assert_eq!(post_local_headers(port, path, &body, &headers).await, (401, json!({"error":"unauthorized"})), "{path}");
+            assert_eq!(ledger.status("auth-session", None, "waiting").unwrap(), Some(SendStatus::Pending));
+            assert_eq!(serde_json::to_value(ledger.unreported("auth-session", None).unwrap()).unwrap(), before);
+        }
+        let headers = format!("x-ck-instance: launch-a\r\nx-thalamus-plugin-secret: {secret}\r\n");
+        assert_eq!(
+            post_local_headers(port, path, &body, &headers).await.0,
+            200,
+            "right credential"
+        );
+        assert_eq!(upstream_requests.lock().unwrap().len(), 0);
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_compaction_requires_owner_secret() {
+        plugin_secret_refusal(COMPACTION_CUT_PATH).await;
+    }
+    #[tokio::test]
+    async fn plugin_take_requires_owner_secret() {
+        plugin_secret_refusal(STEERS_TAKE_PATH).await;
+    }
+    #[tokio::test]
+    async fn plugin_report_requires_owner_secret() {
+        plugin_secret_refusal(STEERS_REPORT_PATH).await;
+    }
+    #[tokio::test]
+    async fn plugin_unreported_requires_owner_secret() {
+        plugin_secret_refusal(STEERS_UNREPORTED_PATH).await;
+    }
+
+    #[tokio::test]
+    async fn plugin_steers_require_the_sessions_provider_observed_launch() {
+        use crate::steer_ledger::{SendDelivery, SendStatus};
+        use serde_json::json;
+        let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
+        let ledger = steer_test_ledger("launch-binding");
+        ledger
+            .accept("session-a", None, "waiting", SendDelivery::Steer, "words")
+            .unwrap();
+        ledger
+            .accept("session-a", None, "taken", SendDelivery::Steer, "old")
+            .unwrap();
+        ledger.take("session-a", None, None).unwrap();
+        ledger.release("session-a", None, "waiting").unwrap();
+        let mut state = test_proxy_state(upstream_port);
+        let dir = temp_capture_dir("launch-auth");
+        state.plugin_auth = crate::plugin_auth::PluginAuth::create(&dir).unwrap();
+        let secret = fs::read_to_string(dir.join(crate::plugin_auth::PLUGIN_SECRET_FILE)).unwrap();
+        *state.pipeline.write().unwrap() = Some(Arc::new(
+            TransformPipeline::new(Box::new(crate::transform::IdentityTransform))
+                .with_steer_ledger(ledger.clone()),
+        ));
+        let (proxy_task, port) = spawn_proxy(state).await;
+        for (session, token) in [("session-a", "launch-a"), ("session-b", "launch-b")] {
+            let headers =
+                format!("x-claude-code-session-id: {session}\r\nx-ck-instance: {token}\r\n");
+            assert_eq!(
+                post_local_headers(
+                    port,
+                    "/v1/messages",
+                    r#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#,
+                    &headers
+                )
+                .await
+                .0,
+                200
+            );
+        }
+        let taken_before =
+            serde_json::to_value(ledger.unreported("session-a", None).unwrap()).unwrap();
+        for path in [STEERS_TAKE_PATH, STEERS_REPORT_PATH, STEERS_UNREPORTED_PATH] {
+            let body =
+                json!({"session_id":"session-a","send_id":"taken","outcome":{"as":"unknown"}})
+                    .to_string();
+            for launch in [
+                "",
+                "x-ck-instance: launch-b\r\n",
+                "x-ck-instance: launch-a\r\nx-ck-instance: launch-a\r\n",
+            ] {
+                let headers = format!("x-thalamus-plugin-secret: {secret}\r\n{launch}");
+                assert_eq!(
+                    post_local_headers(port, path, &body, &headers).await,
+                    (401, json!({"error":"unauthorized"})),
+                    "{path}"
+                );
+                assert_eq!(
+                    ledger.status("session-a", None, "waiting").unwrap(),
+                    Some(SendStatus::Pending)
+                );
+                assert_eq!(
+                    ledger.status("session-a", None, "taken").unwrap(),
+                    Some(SendStatus::Pending)
+                );
+                assert_eq!(
+                    serde_json::to_value(ledger.unreported("session-a", None).unwrap()).unwrap(),
+                    taken_before
+                );
+            }
+        }
+        for path in [STEERS_TAKE_PATH, STEERS_REPORT_PATH, STEERS_UNREPORTED_PATH] {
+            let body =
+                json!({"session_id":"session-a","send_id":"taken","outcome":{"as":"unknown"}})
+                    .to_string();
+            let headers =
+                format!("x-thalamus-plugin-secret: {secret}\r\nx-ck-instance: launch-a\r\n");
+            assert_eq!(
+                post_local_headers(port, path, &body, &headers).await.0,
+                200,
+                "{path}"
+            );
+        }
+        assert_eq!(upstream_requests.lock().unwrap().len(), 2);
+        proxy_task.abort();
+        upstream_task.abort();
     }
 
     /// The plugin's whole conversation with the steer endpoints, through the real
@@ -4150,10 +4433,25 @@ mod tests {
         (record, task, port)
     }
 
+    fn test_plugin_credential() -> &'static (crate::plugin_auth::PluginAuth, String) {
+        static AUTH: std::sync::OnceLock<(crate::plugin_auth::PluginAuth, String)> =
+            std::sync::OnceLock::new();
+        AUTH.get_or_init(|| {
+            let dir = temp_capture_dir("plugin-auth-state");
+            let auth = crate::plugin_auth::PluginAuth::create(&dir).unwrap();
+            let secret =
+                fs::read_to_string(dir.join(crate::plugin_auth::PLUGIN_SECRET_FILE)).unwrap();
+            auth.observe_parent("sess-steer", "test-launch", 0);
+            auth.observe_parent("s", "test-launch", 0);
+            (auth, secret)
+        })
+    }
+
     /// Builds a plain-forwarding state with isolated test sinks and fresh counters.
     fn test_proxy_state(upstream_port: u16) -> ProxyState {
         let upstream = Upstream::http_loopback(upstream_port);
         ProxyState {
+            plugin_auth: test_plugin_credential().0.clone(),
             transform_required: false,
             channel2_ledger: Default::default(),
             upstream: upstream.clone(),

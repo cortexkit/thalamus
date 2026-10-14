@@ -70,6 +70,11 @@ esac
 export CK_INSTANCE_TOKEN="$instance_token"
 export ANTHROPIC_BASE_URL="http://${base_host}"
 
+# The mod reads the gateway's owner-only credential through its filesystem primitive.
+# Redirected gateways must name their state directory (or the exact credential path).
+data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+export CK_THALAMUS_PLUGIN_SECRET_FILE="${CK_THALAMUS_PLUGIN_SECRET_FILE:-${AIPROXY_STATE_DIR:-${data_home}/cortexkit/thalamus/aiproxy-state}/plugin-auth.secret}"
+
 # Native compaction stays enabled, and goes through the Thalamus compaction mod.
 #
 # Disabling it at the source costs more than it saves: the harness keeps its OWN full

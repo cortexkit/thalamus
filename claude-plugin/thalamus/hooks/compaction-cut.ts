@@ -17,6 +17,27 @@ type Message = {
 const PROTOCOL_VERSION = 2
 const CUT_PATH = '/thalamus/v1/compaction-cut'
 
+type CredentialHost = {
+  env: { get(name: string): Promise<string | undefined> }
+  fs: { read(path: string): Promise<string | undefined> }
+}
+
+// Read on every request: a gateway restart rotates the file. Only its path is handed
+// through the launcher environment; the owner-only credential never enters settings.
+async function gatewayHeaders($: CredentialHost): Promise<Record<string, string>> {
+  const path = await $.env.get('CK_THALAMUS_PLUGIN_SECRET_FILE')
+  if (!path) throw new Error('gateway credential path is unavailable')
+  const secret = await $.fs.read(path)
+  if (typeof secret !== 'string' || !/^[a-f0-9]{64}$/.test(secret)) {
+    throw new Error('gateway credential is unavailable')
+  }
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'x-thalamus-plugin-secret': secret,
+  }
+  return headers
+}
+
 // The gateway's address comes from the variable the launcher points Claude Code at it
 // with. The hook sends the whole transcript, so it refuses to send it anywhere but a
 // plain-HTTP loopback listener: an unset or remote base URL means this session is not
@@ -59,7 +80,7 @@ export const register: Register = (on) => {
     const messages = e.messages as readonly Message[]
     const response = await $.http.fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: await gatewayHeaders($),
       body: JSON.stringify({
         protocol_version: PROTOCOL_VERSION,
         session_id: await $.session.id(),

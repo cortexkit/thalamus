@@ -611,7 +611,7 @@ async fn gateway_scenarios(connection: PathBuf, rig: PathBuf) {
     assert!(client.call("instance.renew", renewal).await.is_err());
     client.call("instance.unregister", identity).await.unwrap();
     let status = client.call("proxy.status", json!({})).await.unwrap();
-    assert_eq!(status["upstream_credentials"], "native_shape_unverified");
+    assert_eq!(status["upstream_credentials"], "verified_native_shape");
     std::fs::write(
         rig.join("proxy-status.json"),
         serde_json::to_vec(&status).unwrap(),

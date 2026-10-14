@@ -33,6 +33,7 @@ type Report = { session_id: string; agent_id: string | null; send_id: string; ou
 // of whichever hook is running.
 type Host = {
   env: { get(name: string): Promise<string | undefined> }
+  fs: { read(path: string): Promise<string | undefined> }
   session: {
     id(): Promise<string>
     version(): Promise<{ version: string }>
@@ -70,11 +71,29 @@ export const STEER_DEADLINE_MS = 3_000
 
 class GatewayRefused extends Error {}
 
+// The loader follows `$` only within a module, so credential reads live here as well
+// as in the compaction module. Re-read the file to survive gateway credential rotation.
+async function gatewayHeaders($: Host): Promise<Record<string, string>> {
+  const path = await $.env.get('CK_THALAMUS_PLUGIN_SECRET_FILE')
+  if (!path) throw new Error('gateway credential path is unavailable')
+  const secret = await $.fs.read(path)
+  if (typeof secret !== 'string' || !/^[a-f0-9]{64}$/.test(secret)) {
+    throw new Error('gateway credential is unavailable')
+  }
+  const token = await $.env.get('CK_INSTANCE_TOKEN')
+  if (!token) throw new Error('launch credential is unavailable')
+  return {
+    'content-type': 'application/json',
+    'x-thalamus-plugin-secret': secret,
+    'x-ck-instance': token,
+  }
+}
+
 async function post($: Host, path: string, body: unknown): Promise<unknown> {
   const url = loopbackUrl(await $.env.get('ANTHROPIC_BASE_URL'), path)
   const response = await $.http.fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: await gatewayHeaders($),
     body: JSON.stringify(body),
   })
   if (response.status === 409) {
@@ -118,6 +137,8 @@ type SteerState = {
   queue: Promise<unknown>
   // Whether this Claude Code has `$.session.append`, once its version has been read.
   canAppend: boolean | undefined
+  // A resumed launch may not be bound until its first provider request.
+  needsReconcile: boolean
 }
 
 // The earliest Claude Code release `$.session.append` is known in. The hooks module may
@@ -202,6 +223,7 @@ async function deliverAtStep(
   agentId: string | null,
   abandoned: () => boolean,
 ): Promise<void> {
+  if (state.needsReconcile) await reconcile(state, $, abandoned)
   await flushReports(state, $)
   // Older Claude Code builds (2.1.282, for one) have no `$.session.append`. There a steer
   // is left in the ledger for the turn's end rather than taken and lost to a call that
@@ -241,6 +263,7 @@ async function deliverAtStep(
 // Submit every waiting send of the main conversation as a new turn, in the order the
 // gateway accepted them.
 async function deliverAsTurns(state: SteerState, $: Host, abandoned: () => boolean): Promise<void> {
+  if (state.needsReconcile) await reconcile(state, $, abandoned)
   await flushReports(state, $)
   if (abandoned()) return
   const sessionId = await $.session.id()
@@ -282,6 +305,7 @@ async function reconcile(state: SteerState, $: Host, abandoned: () => boolean): 
       outcome: { as: 'unknown' },
     })
   }
+  state.needsReconcile = false
 }
 
 // The pieces of steer work a hook can ask for. Named rather than passed as functions:
@@ -354,6 +378,7 @@ export const register: Register = (on) => {
     idleTickRunning: false,
     queue: Promise.resolve(),
     canAppend: undefined,
+    needsReconcile: false,
   }
 
   on('tool.call', async ($, e, next) => {
@@ -385,6 +410,7 @@ export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     state.turnRunning = false
+    state.needsReconcile = true
     await bounded(state, $ as unknown as Host, { kind: 'reconcile' })
     // A session that has never had a turn does not poll yet. Claude Code sends that
     // session's first plugin-submitted turn without the working-directory line the

@@ -191,6 +191,10 @@ fn proxy_state(
 ) -> ProxyState {
     let upstream = Upstream::http_loopback(port);
     ProxyState {
+        plugin_auth: thalamus_core::plugin_auth::PluginAuth::create(
+            &thalamus_core::test_scratch_dir("fixture-plugin-auth"),
+        )
+        .unwrap(),
         upstream: upstream.clone(),
         client: build_upstream_client(&upstream),
         capture,

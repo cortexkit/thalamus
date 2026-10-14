@@ -15,6 +15,8 @@ import { register } from '../hooks/steer.ts'
 
 const GATEWAY = 'http://127.0.0.1:8378'
 const SESSION = 'sess-1'
+const SECRET = 'ab'.repeat(32)
+const TOKEN = 'launch-a'
 const IDLE_POLL_MS = 2_000
 const STEER_DEADLINE_MS = 3_000
 
@@ -24,6 +26,8 @@ type Send = { agent_id: string | null; send_id: string; delivery: 'steer' | 'que
 type Gateway = {
   sends: Send[]
   calls: { path: string; body: any }[]
+  headersSeen: Record<string, string>[]
+  authRefused: boolean
   // Reports the ledger applied, in order.
   reports: any[]
   // While true every request fails as a refused connection.
@@ -41,6 +45,8 @@ function newGateway(): Gateway {
   const g: Gateway = {
     sends: [],
     calls: [],
+    headersSeen: [],
+    authRefused: false,
     reports: [],
     down: false,
     reportsDown: false,
@@ -60,10 +66,12 @@ const json = (status: number, body: unknown): Answer => ({
 
 // One request to the in-memory gateway: its answer, `null` for a refused connection, or
 // a promise that never settles for a gateway that stopped answering.
-function serve(g: Gateway, url: string, bodyText: string | undefined): Answer | null | Promise<never> {
+function serve(g: Gateway, url: string, bodyText: string | undefined, headers: Record<string, string> = {}): Answer | null | Promise<never> {
   const path = new URL(url).pathname
   const body = JSON.parse(bodyText ?? 'null')
   g.calls.push({ path, body })
+  g.headersSeen.push(headers)
+  if (g.authRefused || headers['x-thalamus-plugin-secret'] !== SECRET || headers['x-ck-instance'] !== TOKEN) return json(401, { error: 'unauthorized' })
   if (g.hang) return new Promise<never>(() => {})
   if (g.down) return null
   const conversation = (s: Send) => body.session_id === SESSION && s.agent_id === body.agent_id
@@ -95,11 +103,12 @@ function serve(g: Gateway, url: string, bodyText: string | undefined): Answer | 
 // The gateway and the session facts, answered from the test host.
 function gateway(on: any, version = '2.1.287'): Gateway {
   const g = newGateway()
-  mock.env(on, { ANTHROPIC_BASE_URL: GATEWAY })
+  mock.env(on, { ANTHROPIC_BASE_URL: GATEWAY, CK_THALAMUS_PLUGIN_SECRET_FILE: '/private/plugin-auth.secret', CK_INSTANCE_TOKEN: TOKEN })
+  on('fs.read', async () => ({ value: SECRET }))
   on('session.id', async () => ({ value: SESSION }))
   on('session.version', async () => ({ value: { version } }))
-  on('http.fetch', async (_$: any, e: { url: string; init?: { body?: string } }) => {
-    const answer = await serve(g, e.url, e.init?.body)
+  on('http.fetch', async (_$: any, e: { url: string; init?: { body?: string; headers?: Record<string, string> } }) => {
+    const answer = await serve(g, e.url, e.init?.body, e.init?.headers)
     return answer === null ? { deny: 'connection refused' } : { value: answer }
   })
   return g
@@ -153,8 +162,10 @@ function direct() {
     hooks[event] = hook
   }) as any, {})
   let rows = 0
+  const credentials: { secret: string | undefined; token: string | undefined } = { secret: SECRET, token: TOKEN }
   const $ = {
-    env: { get: async (name: string) => (name === 'ANTHROPIC_BASE_URL' ? GATEWAY : undefined) },
+    env: { get: async (name: string) => ({ ANTHROPIC_BASE_URL: GATEWAY, CK_THALAMUS_PLUGIN_SECRET_FILE: '/private/plugin-auth.secret', CK_INSTANCE_TOKEN: credentials.token }[name]) },
+    fs: { read: async () => credentials.secret },
     session: {
       id: async () => SESSION,
       version: async () => ({ version: '2.1.287' }),
@@ -167,8 +178,8 @@ function direct() {
       },
     },
     http: {
-      fetch: async (url: string, init: { body?: string }) => {
-        const answer = await serve(g, url, init.body)
+      fetch: async (url: string, init: { body?: string; headers?: Record<string, string> }) => {
+        const answer = await serve(g, url, init.body, init.headers)
         if (answer === null) throw new Error('connection refused')
         return answer
       },
@@ -196,7 +207,7 @@ function direct() {
     const next = Object.assign(async () => ({ text: '' }), { signal: new AbortController().signal })
     return hooks['turn.complete']($, { answer: '', durationMs: 5, isAborted: false, turnId: 't', reason: 'answer' }, next)
   }
-  return { g, eng, toolCall, turnComplete }
+  return { g, eng, toolCall, turnComplete, credentials }
 }
 
 test('a tool call appends each steer after the tool ran and reports it as a step with the row id', async () => {
@@ -221,6 +232,36 @@ test('a tool call appends each steer after the tool ran and reports it as a step
   ])
   // The queued send belongs to the next turn and is left in the ledger.
   expect(g.sends.find((s) => s.send_id === 'q1')?.state).toBe('accepted')
+  expect(g.headersSeen.every((h) => h['x-thalamus-plugin-secret'] === SECRET && h['x-ck-instance'] === TOKEN)).toBe(true)
+})
+
+test('missing_credentials_never_take_or_deliver_steers', async () => {
+  const { g, eng, toolCall, turnComplete, credentials } = direct()
+  g.accept('s1', 'steer', 'private words')
+  credentials.secret = undefined
+  await toolCall()
+  await turnComplete()
+  credentials.secret = SECRET
+  credentials.token = undefined
+  await toolCall()
+  expect(g.calls.length).toBe(0)
+  expect(eng.appended.length).toBe(0)
+  expect(eng.submitted.length).toBe(0)
+  expect(g.sends[0]?.state).toBe('accepted')
+})
+
+test('resume_retries_reconciliation_after_launch_binding', async ($, on) => {
+  const g = gateway(on)
+  engine(on, [{ role: 'user', text: 'previous turn' }])
+  g.accept('s1', 'steer', 'previously taken')
+  g.sends[0]!.state = 'taken'
+  g.authRefused = true
+  await sessionStart($)
+  expect(g.reports.length).toBe(0)
+  g.authRefused = false
+  await turnComplete($)
+  expect(g.sends[0]?.state).toBe('unknown')
+  expect(g.reports[0]?.outcome).toEqual({ as: 'unknown' })
 })
 
 test("a subagent's tool call appends its own steers into its own conversation", async () => {

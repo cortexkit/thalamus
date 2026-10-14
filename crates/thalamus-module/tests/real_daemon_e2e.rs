@@ -2375,18 +2375,19 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
     );
 }
 
-/// A conversation body with the given messages and a project scope the gateway can read.
+/// POST to a local plugin endpoint with explicitly supplied authentication headers.
 async fn post_gateway_json(
     proxy_addr: &str,
     path: &str,
     body: &serde_json::Value,
+    headers: &str,
 ) -> (u16, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let body = serde_json::to_vec(body).unwrap();
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+         {headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await.unwrap();
@@ -2430,10 +2431,36 @@ async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
     let route = route_open(&mut consumer, &daemon.rig, "steers", 1).await;
     let bound = wait_installed(&mut consumer, route).await;
 
+    let secret = std::fs::read_to_string(
+        daemon
+            .rig
+            .join("state")
+            .join(thalamus_core::plugin_auth::PLUGIN_SECRET_FILE),
+    )
+    .unwrap();
+    let native = drive_cc_request_hdrs(
+        &bound,
+        "steer-e2e",
+        Some("steer-e2e-launch"),
+        None,
+        &cc_request_body(daemon.rig.to_str().unwrap(), "steer-binding"),
+    )
+    .await;
+    assert!(
+        native.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&native)
+    );
+    // Only the native request establishes the launch binding and reaches the provider.
+    assert!(upstream_record.lock().unwrap().take().is_some());
+    let headers =
+        format!("x-thalamus-plugin-secret: {secret}\r\nx-ck-instance: steer-e2e-launch\r\n");
+
     let (status, take) = post_gateway_json(
         &bound,
         "/thalamus/v1/steers/take",
         &serde_json::json!({ "session_id": "steer-e2e", "agent_id": null }),
+        &headers,
     )
     .await;
     assert_eq!(
@@ -2450,6 +2477,7 @@ async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
             "send_id": "never-accepted",
             "outcome": { "as": "turn" }
         }),
+        &headers,
     )
     .await;
     assert_eq!(status, 409, "{report}");

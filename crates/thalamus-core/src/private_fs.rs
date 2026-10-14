@@ -53,6 +53,29 @@ pub fn write_private(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()
     file.write_all(bytes)
 }
 
+/// Publish a fresh owner-only inode atomically, never opening an existing destination.
+/// Authentication credentials must not inherit stale permissions or follow a symlink.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = path.with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut fresh = options.open(&temporary)?;
+        fresh.write_all(bytes)?;
+        fresh.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

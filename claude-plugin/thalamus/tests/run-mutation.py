@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="thalamus-hook-proof-") as directory:
     rows = re.findall(r"^\((pass|fail)\) (.*?) \[", output, flags=re.MULTILINE)
     names = [name for _, name in rows]
     failures = [name for state, name in rows if state == "fail"]
-    if len(rows) != 19 or names.count(expected) != 1 or any(name != expected for name in failures):
+    if len(rows) != 22 or names.count(expected) != 1 or any(name != expected for name in failures):
         print("named hook proof refused: missing execution or unexpected failing sibling", file=sys.stderr)
         raise SystemExit(126)
     if result.returncode == 0 and not failures:

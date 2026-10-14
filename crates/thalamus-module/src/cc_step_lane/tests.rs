@@ -498,6 +498,7 @@ async fn provider() -> Provider {
 }
 
 struct Rig {
+    plugin_secret: String,
     credentials:
         Arc<std::sync::RwLock<Option<Arc<thalamus_core::upstream_credential::GatewayCredentials>>>>,
     inner: Arc<super::LaneInner>,
@@ -558,7 +559,11 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
     let upstream = Upstream::http_loopback(provider.port);
     let decision_log = DecisionLog::to_dir(dir.join("decisions"), "test");
     let credentials = Arc::new(std::sync::RwLock::new(None));
+    let plugin_auth = thalamus_core::plugin_auth::PluginAuth::create(&dir).unwrap();
+    let plugin_secret =
+        std::fs::read_to_string(dir.join(thalamus_core::plugin_auth::PLUGIN_SECRET_FILE)).unwrap();
     let state = ProxyState {
+        plugin_auth,
         credentials: credentials.clone(),
         transform_required: true,
         channel2_ledger: Default::default(),
@@ -590,6 +595,7 @@ async fn rig_with_bundle(selected_bundle: Value) -> Rig {
         let _ = run_listener(listener, state).await;
     });
     Rig {
+        plugin_secret,
         credentials,
         inner,
         mc,
@@ -670,11 +676,20 @@ impl Rig {
         .expect("decision writer drained")
     }
     async fn post(&self, path: &str, body: &[u8]) -> String {
+        let headers = if path.starts_with("/thalamus/v1/") {
+            format!("x-thalamus-plugin-secret: {}\r\n", self.plugin_secret)
+        } else {
+            String::new()
+        };
+        self.post_headers(path, body, &headers).await
+    }
+
+    async fn post_headers(&self, path: &str, body: &[u8], headers: &str) -> String {
         let mut client = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: api.anthropic.com\r\n\
              X-Claude-Code-Session-Id: step-session\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
+             {headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         client.write_all(head.as_bytes()).await.unwrap();
@@ -705,6 +720,18 @@ impl Rig {
             .actor()
             .sources()
             .unwrap()
+    }
+
+    async fn cut_record(&self) -> Value {
+        let key = self
+            .mids
+            .current_conversation_key("step-session", None)
+            .unwrap();
+        let scope = self.inner.ledger.current_scope("/w/p", &key).unwrap();
+        let held = self.inner.ledger.hold(scope).await.unwrap();
+        let journal =
+            thalamus_core::hook_cut::CutJournal::from_shared(self.mids.shared_store()).unwrap();
+        serde_json::to_value(journal.load(&held.actor()).unwrap()).unwrap()
     }
 
     fn forwarded(&self) -> Vec<Value> {
@@ -1454,6 +1481,27 @@ async fn a_compaction_replacement_is_applied_through_the_hook() {
             {"role": "assistant", "text": "d", "tool_use_ids": [], "tool_result_ids": [], "handle": "h3"},
         ],
     });
+    let before = rig.cut_record().await;
+    for headers in [
+        "".to_owned(),
+        format!("x-thalamus-plugin-secret: {}\r\n", "0".repeat(64)),
+    ] {
+        let refused = rig
+            .post_headers(
+                "/thalamus/v1/compaction-cut",
+                &serde_json::to_vec(&cut).unwrap(),
+                &headers,
+            )
+            .await;
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+        assert!(refused.contains(r#"{"error":"unauthorized"}"#), "{refused}");
+        assert_eq!(
+            rig.cut_record().await,
+            before,
+            "a refused cut must not issue a replacement"
+        );
+        assert_eq!(rig.forwarded().len(), 1);
+    }
     let response = rig
         .post(
             "/thalamus/v1/compaction-cut",
@@ -1468,6 +1516,11 @@ async fn a_compaction_replacement_is_applied_through_the_hook() {
         .unwrap()
         .unwrap_or_else(|error| panic!("{error}: {response}"));
     let replacement = &answer["replacement"];
+    assert_ne!(
+        rig.cut_record().await,
+        before,
+        "the authorized cut must issue a replacement"
+    );
     assert_eq!(replacement["index"], 2, "{answer}");
     assert_eq!(replacement["kept_handles"], json!(["h2", "h3"]));
     assert_eq!(
