@@ -298,40 +298,142 @@ def select_sessions(groups, count):
     return selected[:count]
 
 
-def conversation_matches(key, sid, agent):
-    parts = key.split('\u241f')
-    return parts[0] == sid and (len(parts) <= 2 if agent is None else len(parts) == 3 and parts[1] == agent)
-
-
-def conversation_epoch(key):
-    parts = key.split('\u241f')
-    return int(parts[-1]) if len(parts) > 1 else 0
-
-
-def snapshot(data_home):
+def active_lineage(data_home, decisions):
+    """Observe the gateway-selected head, never infer it from session epochs."""
+    result = {'lineage': None, 'current': None, 'sources': []}
+    if not decisions:
+        return {**result, 'status': 'decision_absent'}
+    key = decisions[-1].get('resolved_key')
+    if not key:
+        return {**result, 'status': 'resolved_key_absent'}
     path = data_home / 'cortexkit/thalamus/store.db'
     if not path.exists():
-        return {}
+        return {**result, 'status': 'store_absent'}
     conn = sqlite3.connect('file:%s?mode=ro' % path, uri=True)
     try:
+        # Keep head, lineage and source reads in one SQLite snapshot. Other
+        # sessions may be committing their own heads while this turn is observed.
+        conn.execute('BEGIN')
+        row = conn.execute('SELECT state_json FROM cc_step_head WHERE conversation_key=?', (key,)).fetchone()
+        if row is None:
+            return {**result, 'status': 'head_absent'}
+        head = json.loads(row[0])
         rows = conn.execute('SELECT lineage_id,state_json FROM cc_step_lineage').fetchall()
-        return {key: json.loads(value) for key, value in rows}
+        states = {lid: json.loads(value) for lid, value in rows}
+        candidates = [(lid, value) for lid, value in states.items()
+                      if value['scope']['conversation_key'] == key and value['scope']['epoch'] == head['fork']
+                      and value['scope']['project'] == head['project']]
+        if len(candidates) != 1:
+            return {**result, 'status': 'lineage_absent' if not candidates else 'lineage_ambiguous'}
+        lineage, current = candidates[0]
+        try:
+            context_row = conn.execute('SELECT context_json FROM cc_step_provider_context WHERE lineage_id=?',
+                                       (lineage,)).fetchone()
+            context = json.loads(context_row[0]) if context_row else None
+        except sqlite3.OperationalError:
+            context = None
+        descent = context.get('descends_from') if context else None
+        parent_lineage = descent['lineage_id'] if descent else None
+        if parent_lineage is None and head['fork']:
+            parents = [lid for lid, value in states.items()
+                       if value['scope']['conversation_key'] == key and value['scope']['epoch'] == head['fork'] - 1
+                       and value['scope']['project'] == head['project']]
+            if len(parents) == 1:
+                parent_lineage = parents[0]
+        return {'status': 'selected', 'lineage': lineage, 'current': current,
+                'sources': source_rows(conn, lineage), 'descent': descent,
+                'fork_context_known': context is not None, 'parent_lineage': parent_lineage,
+                'fork_expected': bool(descent or head['fork']),
+                'parent_sources': source_rows(conn, parent_lineage) if parent_lineage in states else None}
     except sqlite3.OperationalError:
-        return {}
+        return {**result, 'status': 'store_tables_unavailable'}
     finally:
         conn.close()
 
 
-def source_identities(data_home, lineage):
-    if lineage is None:
-        return {}
-    conn = sqlite3.connect('file:%s?mode=ro' % (data_home / 'cortexkit/thalamus/store.db'), uri=True)
-    try:
-        rows = conn.execute('SELECT mid,ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal',
-                            (lineage,)).fetchall()
-        return {digest(bytes(ingest)): digest(mid.encode()) for mid, ingest in rows}
-    finally:
-        conn.close()
+def source_rows(conn, lineage):
+    return [{'ordinal': ordinal, 'source_sha256': digest(bytes(ingest)), 'mid_sha256': digest(mid.encode())}
+            for ordinal, mid, ingest in conn.execute(
+                'SELECT ordinal,mid,ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal', (lineage,))]
+
+
+class MidContinuity:
+    """Check append-only source identities and the persisted fork boundary."""
+    def __init__(self):
+        self.history = {}
+        self.forks = {}
+        self.last_by_agent = {}
+
+    def observe(self, observed, agent=None):
+        result = {'comparisons': 0, 'comparisons_by_kind': collections.Counter(),
+                  'mismatches': [], 'fork_resets': [], 'coverage_gaps': []}
+        lineage = observed['lineage']
+        if lineage is None:
+            result['coverage_gaps'].append({'cause': observed['status']})
+            return result
+        sources = {row['ordinal']: row for row in observed['sources']}
+        previous = self.history.get(lineage, {})
+        descent = observed['descent']
+        parent_lineage = observed['parent_lineage']
+        if not parent_lineage and lineage not in self.history:
+            parent_lineage = self.last_by_agent.get(agent)
+        if parent_lineage and observed['fork_context_known']:
+            self.forks.setdefault(lineage, (parent_lineage, descent['through_ordinal'] if descent else None))
+        fork = self.forks.get(lineage)
+        parent_rows = observed['parent_sources']
+        if parent_rows is None and fork and fork[0] in self.history:
+            parent_rows = list(self.history[fork[0]].values())
+        parent = {row['ordinal']: row for row in parent_rows or []}
+        if fork:
+            parent.update(self.history.get(fork[0], {}))
+        parent_mids = {row['mid_sha256'] for row in parent.values()}
+        through = fork[1] if fork else None
+        fork_comparable = fork and parent_rows is not None
+        if (parent_lineage or observed['fork_expected']) and not observed['fork_context_known']:
+            result['coverage_gaps'].append({'cause': 'fork_context_absent'})
+        elif (fork and not fork_comparable) or (observed['fork_expected'] and not fork):
+            result['coverage_gaps'].append({'cause': 'fork_parent_sources_absent'})
+
+        def compare(kind, row, old):
+            result['comparisons'] += 1
+            result['comparisons_by_kind'][kind] += 1
+            cause = None
+            if row['source_sha256'] != old['source_sha256']:
+                cause = kind + '_source_changed'
+            elif row['mid_sha256'] != old['mid_sha256']:
+                cause = kind + '_mid_changed'
+            if cause:
+                result['mismatches'].append({**row, 'cause': cause, 'previous_mid_sha256': old['mid_sha256']})
+
+        for ordinal, row in sources.items():
+            if ordinal in previous:
+                compare('same_lineage', row, previous[ordinal])
+            elif fork_comparable and through is not None and ordinal <= through:
+                if ordinal in parent:
+                    compare('inherited', row, parent[ordinal])
+                else:
+                    result['coverage_gaps'].append({'cause': 'inherited_parent_source_absent', 'ordinal': ordinal})
+            elif fork_comparable:
+                result['comparisons'] += 1
+                result['comparisons_by_kind']['fork_tail'] += 1
+                if row['mid_sha256'] in parent_mids:
+                    result['mismatches'].append({**row, 'cause': 'fork_tail_mid_reused'})
+                elif any(old['source_sha256'] == row['source_sha256'] for old in parent.values()):
+                    result['fork_resets'].append(row)
+        for ordinal, row in previous.items():
+            if ordinal not in sources:
+                result['mismatches'].append({**row, 'cause': 'same_lineage_source_missing'})
+        if fork_comparable and lineage not in self.history and through is not None:
+            for ordinal, row in parent.items():
+                if ordinal <= through and ordinal not in sources:
+                    result['mismatches'].append({**row, 'cause': 'inherited_source_missing'})
+        # Remember the first identity at each ordinal, including repeated ingest
+        # bytes at different ordinals, so a later return to a lineage is checked.
+        baseline = self.history.setdefault(lineage, {})
+        for ordinal, row in sources.items():
+            baseline.setdefault(ordinal, row)
+        self.last_by_agent[agent] = lineage
+        return result
 
 
 def store_sizes(data_home):
@@ -490,12 +592,6 @@ def shrink_reason(transition, changed, effect):
     return effect or 'unexplained'
 
 
-def mid_change_field(transition):
-    # Nothing-retained forks allocate fresh MIDs; retained-prefix forks must
-    # preserve MIDs for the source messages inherited from their parent.
-    return 'source_mid_fork_resets' if transition and not transition['retained_source_prefix'] else 'source_mid_mismatches'
-
-
 def provider_evidence(current):
     template = (current or {}).get('lane', {}).get('status_template')
     if template is None:
@@ -522,17 +618,6 @@ def provider_context(data_home, lineage):
             'provider_context': 'absent'}
     except sqlite3.OperationalError:
         return {'provider_context': 'table_unavailable'}
-    finally:
-        conn.close()
-
-
-def source_prefix(data_home, lineage):
-    if lineage is None:
-        return []
-    conn = sqlite3.connect('file:%s?mode=ro' % (data_home / 'cortexkit/thalamus/store.db'), uri=True)
-    try:
-        return [digest(bytes(row[0])) for row in conn.execute(
-            'SELECT ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal', (lineage,))]
     finally:
         conn.close()
 
@@ -776,6 +861,9 @@ def replay(args):
                        'forwarded_receipts': {'bootstrap': 0, 'channel2': 0},
                         'source_mid_comparisons': 0, 'source_mid_mismatches': [],
                         'source_mid_fork_resets': [],
+                        'source_mid_comparisons_by_kind': collections.Counter(),
+                        'source_mid_mismatches_by_cause': collections.Counter(),
+                        'source_mid_coverage_gaps': [],
                         'view_changes': [],
                        'signed_fidelity': {k: {'forwarded': 0, 'matches': 0, 'mismatches': 0}
                                            for k in ('thinking', 'redacted_thinking')}}
@@ -787,7 +875,7 @@ def replay(args):
             latencies = []
             last_by_agent = {}
             previous_cache = {}
-            previous_sources = {}
+            mid_continuity = MidContinuity()
             previous_managed = {}
             pending_summary = {}
             previous_lane_view = {}
@@ -831,41 +919,16 @@ def replay(args):
                 new_decisions = [row for row in decision_rows(private / 'state')
                                  if row['session_id'] == sid and row['exchange_id'] not in decisions_before]
                 managed = any(row['outcome'] == 'rewritten' for row in new_decisions)
-                state = snapshot(private / 'data')
-                candidates = [(lid, value) for lid, value in state.items()
-                              if conversation_matches(value['scope']['conversation_key'], sid, agent)]
-                key = max((value['scope']['conversation_key'] for _, value in candidates),
-                          key=conversation_epoch, default=sid)
-                # This candidate is provisional: forks after a rewind can have fewer
-                # sources than older forks. The cc_step_head row in store.db selects
-                # the currently active fork rather than source count or row order.
-                lineage = None
-                view = None
-                current = None
-                if candidates:
-                    lineage, current = candidates[-1]
-                    view = current.get('lane', {}).get('applied')
-                db = private / 'data/cortexkit/thalamus/store.db'
-                if db.exists():
-                    conn = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
-                    try:
-                        heads = conn.execute('SELECT state_json FROM cc_step_head WHERE conversation_key=?', (key,)).fetchall()
-                        if heads:
-                            head = json.loads(heads[0][0])
-                            for lid, current in candidates:
-                                if current['scope']['epoch'] == head.get('fork'):
-                                    lineage, view = lid, current.get('lane', {}).get('applied')
-                                    break
-                    except sqlite3.OperationalError:
-                        pass
-                    finally:
-                        conn.close()
+                observed = active_lineage(private / 'data', new_decisions)
+                lineage, current = observed['lineage'], observed['current']
+                view = (current or {}).get('lane', {}).get('applied')
                 lineage_hash = digest(lineage.encode())[:16] if lineage else None
                 view_key = (view or {}).get('view_id'), (view or {}).get('version')
                 turn_report = {'turn': turn, 'input_bytes': len(raw), 'input_sha256': digest(raw),
                                 'status': status_code, 'added_header_ms': round(added, 3),
                                'baseline_header_ms': round(baseline_ms, 3),
-                               'lineage_sha256': lineage_hash, 'view_version': view_key[1],
+                                'lineage_sha256': lineage_hash, 'lineage_selection': observed['status'],
+                                'view_version': view_key[1],
                                  'view_sha256': (view or {}).get('sha256'), 'managed_rewrite': managed,
                                  'applied_range_from': (view or {}).get('range_from'),
                                  'applied_range_to': (view or {}).get('range_to'),
@@ -889,7 +952,7 @@ def replay(args):
                 if observed_view:
                     previous_lane_view[agent] = (lineage, observed_view)
                 transition = None
-                sources_ordered = source_prefix(private / 'data', lineage)
+                sources_ordered = [row['source_sha256'] for row in observed['sources']]
                 if old and old['lineage'] != lineage and lineage is not None:
                     retained = retained_count(old['sources'], sources_ordered)
                     transition = {'turn': turn, 'previous_turn': old['turn'],
@@ -968,8 +1031,9 @@ def replay(args):
                     report['markers_max'] = max(report['markers_max'], count_markers)
                     turn_report['markers'] = count_markers
                     if managed:
-                        previous_managed[agent] = {'turn': turn, 'lineage': lineage, 'sources': sources_ordered,
-                                                   'provider': provider}
+                        if lineage is not None:
+                            previous_managed[agent] = {'turn': turn, 'lineage': lineage, 'sources': sources_ordered,
+                                                       'provider': provider}
                         ordered = cache_ordered_body(rendered)
                         previous = previous_cache.get(agent)
                         if previous:
@@ -1021,16 +1085,17 @@ def replay(args):
                             report['side_candidates'].append({'turn': turn, 'lineage_sha256': lineage_hash})
                     if known_messages is None or len(messages) > len(known_messages):
                         known_messages = messages
-                if managed:
-                    sources = source_identities(private / 'data', lineage)
-                    old_sources = previous_sources.get(agent, {})
-                    for source_hash in sources.keys() & old_sources.keys():
-                        report['source_mid_comparisons'] += 1
-                        if sources[source_hash] != old_sources[source_hash]:
-                            field = mid_change_field(transition)
-                            report[field].append({'turn': turn, 'source_sha256': source_hash,
-                                                  'mid_sha256': sources[source_hash]})
-                    previous_sources[agent] = sources
+                continuity = mid_continuity.observe(observed, agent)
+                report['source_mid_comparisons'] += continuity['comparisons']
+                report['source_mid_comparisons_by_kind'].update(continuity['comparisons_by_kind'])
+                report['source_mid_mismatches_by_cause'].update(row['cause'] for row in continuity['mismatches'])
+                for field, rows in (('source_mid_mismatches', continuity['mismatches']),
+                                    ('source_mid_fork_resets', continuity['fork_resets']),
+                                    ('source_mid_coverage_gaps', continuity['coverage_gaps'])):
+                    report[field].extend({'turn': turn, 'lineage_sha256': lineage_hash, **row} for row in rows)
+                turn_report['source_mid_comparisons_by_kind'] = dict(continuity['comparisons_by_kind'])
+                turn_report['source_mid_mismatches_by_cause'] = dict(collections.Counter(
+                    row['cause'] for row in continuity['mismatches']))
                 report['turns'].append(turn_report)
                 last_by_agent[agent] = (raw, headers)
                 reason = normal_stop_refusal(live, label, status_code, args.replay_feature)

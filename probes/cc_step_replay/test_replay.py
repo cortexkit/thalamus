@@ -1,9 +1,179 @@
 """Synthetic controls for the replay's raw-byte measurements; no corpus is needed."""
 import unittest
 import tempfile
+import json
+import sqlite3
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
-from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, mid_change_field, decision_rows, phase_profiles
+from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, decision_rows, phase_profiles
+from replay import active_lineage, MidContinuity, digest
+
+
+class LineageMeasurements(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.home = Path(self.directory.name)
+        self.db = self.home / 'cortexkit/thalamus/store.db'
+        self.db.parent.mkdir(parents=True)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE cc_step_head (conversation_key TEXT PRIMARY KEY, state_json TEXT NOT NULL)')
+            conn.execute('CREATE TABLE cc_step_lineage (lineage_id TEXT PRIMARY KEY, state_json TEXT NOT NULL)')
+            conn.execute('CREATE TABLE cc_step_source (lineage_id TEXT, ordinal INTEGER, mid TEXT, ingest BLOB)')
+            conn.execute('CREATE TABLE cc_step_provider_context (lineage_id TEXT PRIMARY KEY, context_json TEXT NOT NULL)')
+
+    def add_lineage(self, lineage, key, fork, sources=(), descent=None):
+        state = {'scope': {'project': 'project', 'conversation_key': key, 'epoch': fork},
+                 'lane': {'applied': {'version': fork}}}
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('INSERT INTO cc_step_lineage VALUES (?,?)', (lineage, json.dumps(state)))
+            conn.executemany('INSERT INTO cc_step_source VALUES (?,?,?,?)',
+                             [(lineage, ordinal, mid, ingest) for ordinal, (mid, ingest) in enumerate(sources)])
+            conn.execute('INSERT INTO cc_step_provider_context VALUES (?,?)',
+                         (lineage, json.dumps({'session': lineage, 'descends_from': descent})))
+
+    def set_head(self, key, fork):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('INSERT OR REPLACE INTO cc_step_head VALUES (?,?)',
+                         (key, json.dumps({'project': 'project', 'fork': fork})))
+
+    def observe(self, key):
+        return active_lineage(self.home, [{'resolved_key': key}])
+
+    def test_active_lineage_uses_decision_key_and_head_fork_not_latest_epoch(self):
+        key, stale_key = 'private-session\u241f2', 'private-session\u241f9'
+        self.add_lineage('parent', key, 0, [('parent-mid', b'parent')])
+        self.add_lineage('selected', key, 1, [('selected-mid', b'selected')])
+        self.add_lineage('stale', stale_key, 7,
+                         [('stale-mid-0', b'stale-0'), ('stale-mid-1', b'stale-1'), ('stale-mid-2', b'stale-2')])
+        self.set_head(key, 1)
+        self.set_head(stale_key, 7)
+        state_dir = self.home / 'state'
+        (state_dir / 'decisions').mkdir(parents=True)
+        (state_dir / 'decisions/rows.jsonl').write_text(
+            json.dumps({'exchange_id': 1, 'resolved_key': stale_key}) + '\n' +
+            json.dumps({'exchange_id': 2, 'resolved_key': key}) + '\n')
+        original = self.db.read_bytes()
+        observed = active_lineage(self.home, decision_rows(state_dir)[1:])
+        self.assertEqual(observed['lineage'], 'selected')
+        self.assertEqual(observed['status'], 'selected')
+        self.assertEqual(observed['current']['lane']['applied']['version'], 1)
+        self.assertEqual(len(observed['sources']), 1)
+        self.assertEqual(self.db.read_bytes(), original)
+
+    def test_missing_decision_or_head_never_falls_back_to_a_stored_lineage(self):
+        self.add_lineage('old', 'key', 0)
+        self.assertEqual(active_lineage(self.home, [])['status'], 'decision_absent')
+        self.assertEqual(active_lineage(self.home, [{}])['status'], 'resolved_key_absent')
+        self.assertEqual(self.observe('key')['status'], 'head_absent')
+        self.set_head('key', 1)
+        self.assertEqual(self.observe('key')['status'], 'lineage_absent')
+        self.assertIsNone(self.observe('key')['lineage'])
+
+    def test_fork_keeps_inherited_mid_and_allocates_new_tail_mid(self):
+        self.add_lineage('parent', 'key', 0, [('keep', b'first'), ('old-tail', b'tail')])
+        self.add_lineage('child', 'key', 1, [('keep', b'first'), ('new-tail', b'tail')],
+                         {'lineage_id': 'parent', 'through_ordinal': 0})
+        tracker = MidContinuity()
+        self.set_head('key', 0)
+        tracker.observe(self.observe('key'))
+        self.set_head('key', 1)
+        result = tracker.observe(self.observe('key'))
+        self.assertEqual(result['comparisons_by_kind'], {'inherited': 1, 'fork_tail': 1})
+        self.assertEqual(result['comparisons'], 2)
+        self.assertEqual(result['mismatches'], [])
+        self.assertEqual(result['coverage_gaps'], [])
+        self.assertEqual(result['fork_resets'], [{'ordinal': 1, 'source_sha256': digest(b'tail'),
+                                                 'mid_sha256': digest(b'new-tail')}])
+        repeat = tracker.observe(self.observe('key'))
+        self.assertEqual(repeat['comparisons_by_kind'], {'same_lineage': 2})
+        self.assertEqual(repeat['mismatches'], [])
+
+    def test_same_lineage_mid_change_is_reported_with_cause(self):
+        self.add_lineage('lineage', 'key', 0, [('first', b'repeated'), ('second', b'repeated')])
+        self.set_head('key', 0)
+        tracker = MidContinuity()
+        tracker.observe(self.observe('key'))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cc_step_source SET mid=? WHERE ordinal=0', ('changed',))
+        result = tracker.observe(self.observe('key'))
+        self.assertEqual(result['comparisons'], 2)
+        self.assertEqual(result['mismatches'], [{'ordinal': 0, 'source_sha256': digest(b'repeated'),
+                                               'mid_sha256': digest(b'changed'),
+                                               'previous_mid_sha256': digest(b'first'),
+                                               'cause': 'same_lineage_mid_changed'}])
+        self.assertNotIn('repeated', json.dumps(result))
+
+    def test_fork_mid_mismatches_distinguish_inheritance_from_tail_reuse(self):
+        self.add_lineage('parent', 'key', 0, [('keep', b'first'), ('old-tail', b'old')])
+        self.add_lineage('child', 'key', 1, [('changed', b'first'), ('old-tail', b'new')],
+                         {'lineage_id': 'parent', 'through_ordinal': 0})
+        self.set_head('key', 1)
+        result = MidContinuity().observe(self.observe('key'))
+        self.assertEqual(result['comparisons_by_kind'], {'inherited': 1, 'fork_tail': 1})
+        self.assertEqual([row['cause'] for row in result['mismatches']],
+                         ['inherited_mid_changed', 'fork_tail_mid_reused'])
+        self.assertEqual([row['ordinal'] for row in result['mismatches']], [0, 1])
+        self.assertEqual(result['coverage_gaps'], [])
+
+    def test_nothing_retained_fork_requires_fresh_mids_even_for_same_ingest(self):
+        self.add_lineage('parent', 'key', 0, [('old', b'same')])
+        self.add_lineage('child', 'key', 1, [('new', b'same')])
+        self.set_head('key', 1)
+        result = MidContinuity().observe(self.observe('key'))
+        self.assertEqual(result['comparisons_by_kind'], {'fork_tail': 1})
+        self.assertEqual(len(result['fork_resets']), 1)
+        self.assertEqual(result['mismatches'], [])
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cc_step_source SET mid='old' WHERE lineage_id='child'")
+        result = MidContinuity().observe(self.observe('key'))
+        self.assertEqual([row['cause'] for row in result['mismatches']], ['fork_tail_mid_reused'])
+
+    def test_return_to_lineage_uses_its_history_not_the_previous_lineage(self):
+        self.add_lineage('parent', 'key', 0, [('old', b'same')])
+        self.add_lineage('child', 'key', 1, [('new', b'same')])
+        tracker = MidContinuity()
+        self.set_head('key', 0)
+        tracker.observe(self.observe('key'))
+        self.set_head('key', 1)
+        tracker.observe(self.observe('key'))
+        self.set_head('key', 0)
+        result = tracker.observe(self.observe('key'))
+        self.assertEqual(result['comparisons_by_kind'], {'same_lineage': 1})
+        self.assertEqual(result['mismatches'], [])
+
+    def test_resolved_key_switch_checks_new_mid_against_previous_lineage(self):
+        self.add_lineage('old', 'before', 0, [('old-mid', b'same')])
+        self.add_lineage('new', 'after', 0, [('old-mid', b'same')])
+        self.set_head('before', 0)
+        self.set_head('after', 0)
+        tracker = MidContinuity()
+        tracker.observe(self.observe('before'))
+        result = tracker.observe(self.observe('after'))
+        self.assertEqual(result['comparisons_by_kind'], {'fork_tail': 1})
+        self.assertEqual([row['cause'] for row in result['mismatches']], ['fork_tail_mid_reused'])
+
+    def test_agents_do_not_share_a_continuity_baseline(self):
+        self.add_lineage('main', 'main-key', 0, [('mid', b'same')])
+        self.add_lineage('agent', 'agent-key', 0, [('mid', b'same')])
+        self.set_head('main-key', 0)
+        self.set_head('agent-key', 0)
+        tracker = MidContinuity()
+        tracker.observe(self.observe('main-key'))
+        result = tracker.observe(self.observe('agent-key'), agent='agent-id')
+        self.assertEqual(result['comparisons'], 0)
+        self.assertEqual(result['mismatches'], [])
+
+    def test_missing_fork_context_is_a_coverage_gap_not_a_mid_reset(self):
+        self.add_lineage('parent', 'key', 0, [('keep', b'first')])
+        self.add_lineage('child', 'key', 1, [('changed', b'first')])
+        self.set_head('key', 1)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("DELETE FROM cc_step_provider_context WHERE lineage_id='child'")
+        result = MidContinuity().observe(self.observe('key'))
+        self.assertEqual(result['comparisons'], 0)
+        self.assertEqual(result['coverage_gaps'], [{'cause': 'fork_context_absent'}])
+        self.assertEqual(result['fork_resets'], [])
 
 
 class WireMeasurements(unittest.TestCase):
@@ -289,11 +459,6 @@ class WireMeasurements(unittest.TestCase):
         self.assertEqual(shrink_reason({'cause': 'post_native_summary_history'}, [], None), 'post_native_summary_history')
         self.assertEqual(shrink_reason(None, [], 'initial_head_insertion'), 'initial_head_insertion')
         self.assertEqual(shrink_reason(None, [], None), 'unexplained')
-
-    def test_mid_reset_is_expected_only_for_a_nothing_retained_fork(self):
-        self.assertEqual(mid_change_field(None), 'source_mid_mismatches')
-        self.assertEqual(mid_change_field({'retained_source_prefix': 1}), 'source_mid_mismatches')
-        self.assertEqual(mid_change_field({'retained_source_prefix': 0}), 'source_mid_fork_resets')
 
     def test_lineage_diagnostic_is_allowlisted_exactly_without_source_suffixes(self):
         reason = 'compaction.step: invalid_params: invalid provider lineage_id'
