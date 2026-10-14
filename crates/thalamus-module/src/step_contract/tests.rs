@@ -59,7 +59,9 @@ type ScriptedReply = (&'static str, Result<Value, (&'static str, String)>);
 struct FakeMc {
     replies: Mutex<VecDeque<ScriptedReply>>,
     calls: Mutex<Vec<Value>>,
-    frozen: Mutex<Option<(FrozenView, String)>>,
+    // The view and bytes this fake serves for page reads. Each new reference reply
+    // replaces the fixture; the slot records no provider availability decision.
+    last_frozen_view: Mutex<Option<(FrozenView, String)>>,
     wrong_digest: bool,
     page_fault: Option<&'static str>,
 }
@@ -68,7 +70,7 @@ impl FakeMc {
         Self {
             replies: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
-            frozen: Mutex::new(None),
+            last_frozen_view: Mutex::new(None),
             wrong_digest: false,
             page_fault: None,
         }
@@ -98,7 +100,7 @@ impl StepTransport for FakeMc {
                 .map_or(true, |(method, _)| *method != "compaction.view.read")
         {
             let request = serde_json::from_value(op["params"].clone()).unwrap();
-            let held = self.frozen.lock().unwrap();
+            let held = self.last_frozen_view.lock().unwrap();
             let (view, bytes) = held.as_ref().unwrap();
             let mut selected = bundle();
             selected.caps.view_page_bytes = 17;
@@ -584,7 +586,7 @@ fn reference_reply(fake: &FakeMc) -> Value {
     let RawPayload::Inline { bytes } = &frozen.payload else {
         panic!("inline fixture")
     };
-    *fake.frozen.lock().unwrap() = Some((frozen.clone(), bytes.clone()));
+    *fake.last_frozen_view.lock().unwrap() = Some((frozen.clone(), bytes.clone()));
     reply["compaction"]["raw_view"]["payload"] =
         serde_json::to_value(RawPayload::Reference { view: frozen.view }).unwrap();
     reply
@@ -634,7 +636,7 @@ async fn assert_page_bytes_refused(fault: &'static str) {
     let client = ready(fake.clone()).await;
     reference_reply(&fake);
     let view = fake
-        .frozen
+        .last_frozen_view
         .lock()
         .unwrap()
         .as_ref()
