@@ -386,7 +386,6 @@ class MidContinuity:
         parent = {row['ordinal']: row for row in parent_rows or []}
         if fork:
             parent.update(self.history.get(fork[0], {}))
-        parent_mids = {row['mid_sha256'] for row in parent.values()}
         through = fork[1] if fork else None
         fork_comparable = fork and parent_rows is not None
         if (parent_lineage or observed['fork_expected']) and not observed['fork_context_known']:
@@ -415,11 +414,21 @@ class MidContinuity:
                     result['coverage_gaps'].append({'cause': 'inherited_parent_source_absent', 'ordinal': ordinal})
             elif fork_comparable:
                 result['comparisons'] += 1
-                result['comparisons_by_kind']['fork_tail'] += 1
-                if row['mid_sha256'] in parent_mids:
-                    result['mismatches'].append({**row, 'cause': 'fork_tail_mid_reused'})
-                elif any(old['source_sha256'] == row['source_sha256'] for old in parent.values()):
-                    result['fork_resets'].append(row)
+                parent_mid_rows = [old for old in parent.values() if old['mid_sha256'] == row['mid_sha256']]
+                if parent_mid_rows:
+                    same_bytes = any(old['source_sha256'] == row['source_sha256'] for old in parent_mid_rows)
+                    if same_bytes:
+                        # Session-wide tags point to message bytes by ID, so reuse is safe only when those bytes match.
+                        result['comparisons_by_kind']['fork_tail_reused_same_bytes'] += 1
+                    else:
+                        result['comparisons_by_kind']['fork_tail'] += 1
+                        result['mismatches'].append({**row,
+                                                     'cause': 'fork_tail_mid_reused_different_bytes',
+                                                     'previous_source_sha256': parent_mid_rows[0]['source_sha256']})
+                else:
+                    result['comparisons_by_kind']['fork_tail'] += 1
+                    if any(old['source_sha256'] == row['source_sha256'] for old in parent.values()):
+                        result['fork_resets'].append(row)
         for ordinal, row in previous.items():
             if ordinal not in sources:
                 result['mismatches'].append({**row, 'cause': 'same_lineage_source_missing'})

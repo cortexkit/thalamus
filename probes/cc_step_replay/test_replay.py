@@ -134,7 +134,7 @@ class LineageMeasurements(unittest.TestCase):
                                                'cause': 'same_lineage_mid_changed'}])
         self.assertNotIn('repeated', json.dumps(result))
 
-    def test_fork_mid_mismatches_distinguish_inheritance_from_tail_reuse(self):
+    def test_fork_tail_mid_reuse_with_different_bytes_is_a_mismatch(self):
         self.add_lineage('parent', 'key', 0, [('keep', b'first'), ('old-tail', b'old')])
         self.add_lineage('child', 'key', 1, [('changed', b'first'), ('old-tail', b'new')],
                          {'lineage_id': 'parent', 'through_ordinal': 0})
@@ -142,22 +142,30 @@ class LineageMeasurements(unittest.TestCase):
         result = MidContinuity().observe(self.observe('key'))
         self.assertEqual(result['comparisons_by_kind'], {'inherited': 1, 'fork_tail': 1})
         self.assertEqual([row['cause'] for row in result['mismatches']],
-                         ['inherited_mid_changed', 'fork_tail_mid_reused'])
+                         ['inherited_mid_changed', 'fork_tail_mid_reused_different_bytes'])
         self.assertEqual([row['ordinal'] for row in result['mismatches']], [0, 1])
+        self.assertEqual(result['mismatches'][1]['previous_source_sha256'], digest(b'old'))
         self.assertEqual(result['coverage_gaps'], [])
 
-    def test_nothing_retained_fork_requires_fresh_mids_even_for_same_ingest(self):
+    def test_fork_tail_fresh_mid_with_same_bytes_is_a_fork_reset(self):
         self.add_lineage('parent', 'key', 0, [('old', b'same')])
         self.add_lineage('child', 'key', 1, [('new', b'same')])
         self.set_head('key', 1)
         result = MidContinuity().observe(self.observe('key'))
         self.assertEqual(result['comparisons_by_kind'], {'fork_tail': 1})
-        self.assertEqual(len(result['fork_resets']), 1)
+        self.assertEqual(result['fork_resets'], [{'ordinal': 0, 'source_sha256': digest(b'same'),
+                                                 'mid_sha256': digest(b'new')}])
         self.assertEqual(result['mismatches'], [])
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("UPDATE cc_step_source SET mid='old' WHERE lineage_id='child'")
+
+    def test_fork_tail_reused_mid_with_same_bytes_is_not_a_mismatch(self):
+        self.add_lineage('parent', 'key', 0, [('old', b'same')])
+        self.add_lineage('child', 'key', 1, [('old', b'same')])
+        self.set_head('key', 1)
         result = MidContinuity().observe(self.observe('key'))
-        self.assertEqual([row['cause'] for row in result['mismatches']], ['fork_tail_mid_reused'])
+        self.assertEqual(result['comparisons'], 1)
+        self.assertEqual(result['comparisons_by_kind'], {'fork_tail_reused_same_bytes': 1})
+        self.assertEqual(result['mismatches'], [])
+        self.assertEqual(result['fork_resets'], [])
 
     def test_return_to_lineage_uses_its_history_not_the_previous_lineage(self):
         self.add_lineage('parent', 'key', 0, [('old', b'same')])
@@ -172,7 +180,7 @@ class LineageMeasurements(unittest.TestCase):
         self.assertEqual(result['comparisons_by_kind'], {'same_lineage': 1})
         self.assertEqual(result['mismatches'], [])
 
-    def test_resolved_key_switch_checks_new_mid_against_previous_lineage(self):
+    def test_resolved_key_switch_allows_same_mid_for_same_bytes(self):
         self.add_lineage('old', 'before', 0, [('old-mid', b'same')])
         self.add_lineage('new', 'after', 0, [('old-mid', b'same')])
         self.set_head('before', 0)
@@ -180,8 +188,8 @@ class LineageMeasurements(unittest.TestCase):
         tracker = MidContinuity()
         tracker.observe(self.observe('before'))
         result = tracker.observe(self.observe('after'))
-        self.assertEqual(result['comparisons_by_kind'], {'fork_tail': 1})
-        self.assertEqual([row['cause'] for row in result['mismatches']], ['fork_tail_mid_reused'])
+        self.assertEqual(result['comparisons_by_kind'], {'fork_tail_reused_same_bytes': 1})
+        self.assertEqual(result['mismatches'], [])
 
     def test_agents_do_not_share_a_continuity_baseline(self):
         self.add_lineage('main', 'main-key', 0, [('mid', b'same')])
