@@ -2,11 +2,9 @@
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub's private vulnerability
-reporting for this repository. Open the repository's **Security** tab, choose
-**Report a vulnerability**, and submit a private report:
-
-https://github.com/cortexkit/thalamus/security/advisories/new
+This repository is private, so GitHub's private vulnerability reporting is not
+available for it. Report a vulnerability privately to the maintainer, never in
+an issue, pull request or other shared channel.
 
 Include the affected commit, reproduction steps, expected impact and the
 platform. Remove credentials and conversation content from logs, captures and

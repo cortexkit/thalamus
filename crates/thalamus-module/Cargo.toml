@@ -48,7 +48,7 @@ thalamus-harness-module = { path = "../thalamus-harness-module" }
 rustls = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
-cortexkit-test-support = "0.1.5"
+cortexkit-test-support = "0.1.6"
 cortexkit-store = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
