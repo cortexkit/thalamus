@@ -417,12 +417,20 @@ class WireMeasurements(unittest.TestCase):
         self.assertEqual(refusal_fingerprint(reason + ': private')['reason'], 'provider_diagnostic_redacted')
 
     def test_new_decision_timings_preserve_counts_and_summed_page_waits(self):
-        timing = {'total_us': 200, 'gateway_local_us': 20, 'mc_wait_us': 180,
+        timing = {'total_us': 240, 'gateway_local_us': 20, 'mc_wait_us': 220,
                   'setup_wait_us': 30, 'setup_count': 1, 'compaction_step_wait_us': 90,
-                  'compaction_step_count': 3, 'transform_hook_wait_us': 50, 'transform_hook_count': 1,
+                  'compaction_step_count': 3, 'transform_hook_wait_us': 90, 'transform_hook_count': 4,
+                  'transform_hook_pre_user_wait_us': 10, 'transform_hook_pre_user_count': 1,
+                  'transform_hook_post_assistant_wait_us': 20, 'transform_hook_post_assistant_count': 1,
+                  'transform_hook_post_tool_wait_us': 60, 'transform_hook_post_tool_count': 2,
                   'other_mc_wait_us': 10, 'other_mc_count': 2, 'first_step_after_setup': True}
         self.assertEqual(decision_timing({'step_timing': timing}), timing)
         steady = {**timing, 'compaction_step_wait_us': 40, 'compaction_step_count': 1,
+                  'transform_hook_wait_us': 60, 'transform_hook_count': 3,
+                  'transform_hook_pre_user_wait_us': 0, 'transform_hook_pre_user_count': 0,
+                  'transform_hook_post_assistant_wait_us': 20,
+                  'transform_hook_post_assistant_count': 1,
+                  'transform_hook_post_tool_wait_us': 40, 'transform_hook_post_tool_count': 2,
                   'first_step_after_setup': False, 'setup_count': 0, 'setup_wait_us': 0}
         result = timing_breakdown([{'step_timing': timing}, {'step_timing': steady}, {}])
         steps = result['mc_calls']['compaction.step']
@@ -432,6 +440,25 @@ class WireMeasurements(unittest.TestCase):
         self.assertEqual(result['gateway_local']['count'], 2)
         self.assertEqual(result['missing_timing_rows'], 1)
         self.assertEqual(result['mc_calls']['compaction.setup']['rpc_count'], 1)
+        post_tool = result['mc_calls']['transform.hook.post_tool']
+        self.assertEqual((post_tool['count'], post_tool['rpc_count'], post_tool['p50_us'],
+                          post_tool['p99_us'], post_tool['avg_wait_us_per_call']),
+                         (2, 4, 40, 60, 25))
+        self.assertEqual(post_tool['first_after_setup']['avg_wait_us_per_call'], 30)
+        self.assertEqual(result['mc_calls']['transform.hook.pre_user']['p50_us'], 10)
+        self.assertEqual(result['mc_calls']['transform.hook.post_assistant']['rpc_count'], 2)
+
+    def test_legacy_decision_timings_without_hook_kind_fields_still_parse(self):
+        timing = {'total_us': 20, 'gateway_local_us': 10, 'mc_wait_us': 10,
+                  'setup_wait_us': 0, 'setup_count': 0, 'compaction_step_wait_us': 0,
+                  'compaction_step_count': 0, 'transform_hook_wait_us': 10,
+                  'transform_hook_count': 1, 'other_mc_wait_us': 0, 'other_mc_count': 0,
+                  'first_step_after_setup': False}
+        parsed = decision_timing({'step_timing': timing})
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed['transform_hook_post_tool_wait_us'], 0)
+        self.assertEqual(parsed['transform_hook_post_tool_count'], 0)
+        self.assertEqual(timing_breakdown([{'step_timing': timing}])['missing_timing_rows'], 0)
 
     def test_missing_decision_timing_is_unknown_not_zero(self):
         for row in ({}, {'step_timing': None}, {'step_timing': {'gateway_local_us': 4}}):

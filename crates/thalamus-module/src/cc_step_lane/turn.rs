@@ -1387,7 +1387,17 @@ async fn run_hooks(
             if spec.hook == transform::subscription::Hook::PostTool {
                 call = call.with_subject_part(spec.part.clone());
             }
-            match client.hook(&call, &step_fence, lane.budgets.hook).await {
+            let hook_kind = match spec.hook {
+                transform::subscription::Hook::PreUser => "pre_user",
+                transform::subscription::Hook::PostAssistant => "post_assistant",
+                _ => "post_tool",
+            };
+            match thalamus_core::decision_log::timing::with_hook_kind(
+                hook_kind,
+                client.hook(&call, &step_fence, lane.budgets.hook),
+            )
+            .await
+            {
                 Ok(result) if result.fence != step_fence => {
                     return Err(fence("hook answer correlated with another fence"));
                 }

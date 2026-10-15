@@ -569,6 +569,11 @@ def run_sessions(corpus, worker, concurrent_pass):
 TIMING_FIELDS = ('total_us', 'gateway_local_us', 'mc_wait_us', 'setup_wait_us', 'setup_count',
                  'compaction_step_wait_us', 'compaction_step_count', 'transform_hook_wait_us',
                  'transform_hook_count', 'other_mc_wait_us', 'other_mc_count', 'first_step_after_setup')
+HOOK_TIMING_FIELDS = tuple(
+    field
+    for kind in ('pre_user', 'post_assistant', 'post_tool')
+    for field in (f'transform_hook_{kind}_wait_us', f'transform_hook_{kind}_count')
+)
 
 
 def decision_timing(row):
@@ -581,7 +586,13 @@ def decision_timing(row):
         return None
     if any(type(timing[name]) is not int or timing[name] < 0 for name in TIMING_FIELDS[:-1]):
         return None
-    return {name: timing[name] for name in TIMING_FIELDS}
+    normalized = {name: timing[name] for name in TIMING_FIELDS}
+    for name in HOOK_TIMING_FIELDS:
+        value = timing.get(name, 0)
+        if type(value) is not int or value < 0:
+            return None
+        normalized[name] = value
+    return normalized
 
 
 def distribution(values):
@@ -600,12 +611,34 @@ def timing_breakdown(rows):
             subset = [t for t in active if t['first_step_after_setup'] is first]
             calls[kind][phase] = {**distribution([t[prefix + '_wait_us'] for t in subset]),
                                  'rpc_count': sum(t[prefix + '_count'] for t in subset)}
+    for hook_kind in ('pre_user', 'post_assistant', 'post_tool'):
+        prefix = f'transform_hook_{hook_kind}'
+        active = [t for t in timings if t[prefix + '_count']]
+        calls[f'transform.hook.{hook_kind}'] = {
+            **distribution([t[prefix + '_wait_us'] for t in active]),
+            'rpc_count': sum(t[prefix + '_count'] for t in active),
+            'avg_wait_us_per_call': _average_wait_per_call(active, prefix),
+        }
+        for phase, first in (('first_after_setup', True), ('steady_state', False)):
+            subset = [t for t in active if t['first_step_after_setup'] is first]
+            calls[f'transform.hook.{hook_kind}'][phase] = {
+                **distribution([t[prefix + '_wait_us'] for t in subset]),
+                'rpc_count': sum(t[prefix + '_count'] for t in subset),
+                'avg_wait_us_per_call': _average_wait_per_call(subset, prefix),
+            }
     return {'decision_rows': len(rows), 'missing_timing_rows': len(rows) - len(timings),
             'gateway_local': distribution([t['gateway_local_us'] for t in timings]),
             'mc_wait': distribution([t['mc_wait_us'] for t in timings]), 'mc_calls': calls,
             'sample_scope': 'per_decision_summed_RPC_wait_by_kind_not_individual_page_percentiles',
             'first_scope': 'first_step_attempt_after_successful_setup_includes_refused_steps',
             'gateway_scope': 'plan_elapsed_minus_instrumented_MC_wait'}
+
+
+def _average_wait_per_call(timings, prefix):
+    count = sum(t[prefix + '_count'] for t in timings)
+    if not count:
+        return None
+    return sum(t[prefix + '_wait_us'] for t in timings) / count
 
 
 def view_measurement(view):

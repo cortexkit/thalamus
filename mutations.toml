@@ -6727,3 +6727,20 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_measurements.ReleaseMeasurements.test_latency_targets_use_decision_local_cost_and_report_missing_coverage"]
 timeout_s = 30
+
+[[control]]
+id = "cc-step-timing-hook-kind-waits"
+guards = "Each hook kind's measured transport wait is attributed to its own decision field."
+file = "crates/thalamus-core/src/decision_log/timing.rs"
+old = """row.transform_hook_pre_user_wait_us = hook_waits[0];
+                row.transform_hook_post_assistant_wait_us = hook_waits[1];
+                row.transform_hook_post_tool_wait_us = hook_waits[2];"""
+new = """row.transform_hook_pre_user_wait_us = hook_waits[2]; // NON-VACUITY BREAK
+                row.transform_hook_post_assistant_wait_us = hook_waits[1];
+                row.transform_hook_post_tool_wait_us = hook_waits[0];"""
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::per_hook_kind_waits_are_recorded_separately"]

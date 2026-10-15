@@ -121,6 +121,7 @@ struct FakeMc {
     post_tool_hooks: std::sync::atomic::AtomicBool,
     enforce_pairing: std::sync::atomic::AtomicBool,
     call_delays_ms: [std::sync::atomic::AtomicU64; 3],
+    hook_delays_ms: [std::sync::atomic::AtomicU64; 3],
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
@@ -395,6 +396,20 @@ impl StepTransport for FakeMc {
             let millis = self.call_delays_ms[index].load(Ordering::SeqCst);
             if millis > 0 {
                 tokio::time::sleep(Duration::from_millis(millis)).await;
+            }
+        }
+        if op["method"] == "transform.hook" {
+            let index = match params["hook"].as_str() {
+                Some("pre_user") => Some(0),
+                Some("post_assistant") => Some(1),
+                Some("post_tool") => Some(2),
+                _ => None,
+            };
+            if let Some(index) = index {
+                let millis = self.hook_delays_ms[index].load(Ordering::SeqCst);
+                if millis > 0 {
+                    tokio::time::sleep(Duration::from_millis(millis)).await;
+                }
             }
         }
         if self.down.load(Ordering::SeqCst) {
@@ -3090,6 +3105,59 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
     assert_eq!(second[1]["step_timing"]["setup_count"], 0);
     assert_eq!(second[1]["step_timing"]["transform_hook_count"], 0);
     assert_eq!(second[1]["step_timing"]["first_step_after_setup"], false);
+}
+
+#[tokio::test]
+async fn per_hook_kind_waits_are_recorded_separately() {
+    let rig = rig().await;
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
+    for (index, millis) in [5, 7, 9].into_iter().enumerate() {
+        rig.mc.hook_delays_ms[index].store(millis, Ordering::SeqCst);
+    }
+
+    let user_turn = prime_assistant(&rig, r#"[{"role":"user","content":"new prompt"}]"#).await;
+    let response = rig.turn(&user_turn).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let mut messages: Vec<Box<serde_json::value::RawValue>> =
+        serde_json::from_str(&user_turn).unwrap();
+    let assistant_and_tools: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(
+        r#"[{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"tool_use","id":"call-1","name":"Read","input":{}},{"type":"tool_use","id":"call-2","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"one"},{"type":"tool_result","tool_use_id":"call-2","content":"two"}]}]"#,
+    )
+    .unwrap();
+    messages.extend(assistant_and_tools);
+    let assistant_turn = serde_json::to_string(&messages).unwrap();
+    let response = rig.turn(&assistant_turn).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let rows = rig.decision_rows(3).await;
+    let number = |timing: &Value, name: &str| timing[name].as_u64().expect(name);
+    let user_timing = &rows[1]["step_timing"];
+    let assistant_timing = &rows[2]["step_timing"];
+    for (timing, kind, expected_count, delay_ms) in [
+        (user_timing, "pre_user", 1, 5),
+        (assistant_timing, "post_assistant", 1, 7),
+        (assistant_timing, "post_tool", 2, 9),
+    ] {
+        let prefix = format!("transform_hook_{kind}");
+        let count = number(timing, &format!("{prefix}_count"));
+        let wait = number(timing, &format!("{prefix}_wait_us"));
+        assert_eq!(count, expected_count, "{kind} hook count");
+        assert!(wait >= count * delay_ms * 1_000, "{kind} hook wait: {wait}");
+    }
+    for timing in [user_timing, assistant_timing] {
+        let kind_waits = number(timing, "transform_hook_pre_user_wait_us")
+            + number(timing, "transform_hook_post_assistant_wait_us")
+            + number(timing, "transform_hook_post_tool_wait_us");
+        assert_eq!(number(timing, "transform_hook_wait_us"), kind_waits);
+        assert_eq!(
+            number(timing, "transform_hook_count"),
+            number(timing, "transform_hook_pre_user_count")
+                + number(timing, "transform_hook_post_assistant_count")
+                + number(timing, "transform_hook_post_tool_count")
+        );
+    }
 }
 
 #[tokio::test]
