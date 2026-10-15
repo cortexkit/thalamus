@@ -49,8 +49,10 @@ pub struct ForwardPlan {
     lineage_request: Option<crate::LineageRequest>,
     /// The pressure notice to write into these bytes before they are forwarded.
     pub channel2_directive: Option<crate::Channel2Directive>,
-    /// Durable publication observer, held until response headers arrive.
+    /// Records the provider-bound request and holds its lineage actor until headers.
     dispatch_observer: Option<crate::transform::DispatchHandle>,
+    /// Writes the durable completion row when the response body finishes or is dropped.
+    completion: Option<crate::transform::CompletionHandle>,
 }
 
 impl ForwardPlan {
@@ -90,6 +92,10 @@ impl ForwardPlan {
 
     pub(crate) fn take_dispatch_observer(&mut self) -> Option<crate::transform::DispatchHandle> {
         self.dispatch_observer.take()
+    }
+
+    pub(crate) fn take_completion(&mut self) -> Option<crate::transform::CompletionHandle> {
+        self.completion.take()
     }
 
     /// Downgrade a late-failing rewrite to the current raw request while preserving its
@@ -441,7 +447,7 @@ impl TransformPipeline {
             send_permit,
             lineage_request,
             channel2_directive,
-            dispatch_observer,
+            mut dispatch_observer,
         } = self
             .transform
             .apply(&TransformInput {
@@ -490,9 +496,13 @@ impl TransformPipeline {
             | TransformOutcome::RawOnlyFence(_) => raw.to_vec(),
         };
 
+        let completion = dispatch_observer
+            .as_mut()
+            .and_then(|observer| observer.0.take_completion());
         ForwardPlan {
             channel2_directive,
             dispatch_observer,
+            completion,
             bytes,
             scope_key: conversation_key.unwrap_or_else(|| identity.session_id.clone()),
             resolved_scope_key: resolved_conversation_key,
@@ -535,6 +545,7 @@ mod tests {
         let mut plan = ForwardPlan {
             channel2_directive: None,
             dispatch_observer: None,
+            completion: None,
             bytes: transformed.clone(),
             scope_key: "s1".to_string(),
             resolved_scope_key: Some("s1".to_string()),
@@ -597,6 +608,7 @@ mod tests {
             stats.record_plan(&ForwardPlan {
                 channel2_directive: None,
                 dispatch_observer: None,
+                completion: None,
                 bytes: Vec::new(),
                 scope_key: "s1".to_string(),
                 resolved_scope_key: Some("s1".to_string()),

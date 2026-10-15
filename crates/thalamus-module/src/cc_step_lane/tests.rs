@@ -35,6 +35,9 @@ use tokio::net::{TcpListener, TcpStream};
 use super::{Budgets, CommandIntegration, StepLane, StepLaneConfig};
 use crate::step_contract::StepTransport;
 
+#[path = "completion_tests.rs"]
+mod completion_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),
@@ -502,7 +505,28 @@ struct Provider {
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     headers: Arc<Mutex<Vec<hyper::HeaderMap>>>,
     statuses: Arc<Mutex<VecDeque<u16>>>,
+    eof_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+struct GatedProviderBody {
+    data: Option<Bytes>,
+    eof: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl hyper::body::Body for GatedProviderBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        if let Some(data) = self.data.take() {
+            return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+        }
+        std::future::Future::poll(std::pin::Pin::new(&mut self.eof), cx).map(|_| None)
+    }
 }
 
 async fn provider() -> Provider {
@@ -512,6 +536,8 @@ async fn provider() -> Provider {
     let headers = Arc::new(Mutex::new(Vec::new()));
     let observed_headers = headers.clone();
     let statuses = Arc::new(Mutex::new(VecDeque::new()));
+    let eof_gate = Arc::new(Mutex::new(None));
+    let response_gate = Arc::clone(&eof_gate);
     let (seen, script) = (Arc::clone(&bodies), Arc::clone(&statuses));
     let task = tokio::spawn(async move {
         loop {
@@ -520,19 +546,30 @@ async fn provider() -> Provider {
             };
             let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
             let observed_headers = observed_headers.clone();
+            let response_gate = Arc::clone(&response_gate);
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                     let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
                     let observed_headers = observed_headers.clone();
+                    let response_gate = Arc::clone(&response_gate);
                     async move {
                         observed_headers.lock().unwrap().push(req.headers().clone());
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         seen.lock().unwrap().push(body.to_vec());
                         let status = script.lock().unwrap().pop_front().unwrap_or(200);
+                        let eof = response_gate.lock().unwrap().take();
+                        let response_body = match eof {
+                            Some(eof) => GatedProviderBody {
+                                data: Some(Bytes::from_static(b"ok")),
+                                eof,
+                            }
+                            .boxed(),
+                            None => Full::new(Bytes::from_static(b"ok")).boxed(),
+                        };
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(status)
-                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .body(response_body)
                                 .unwrap(),
                         )
                     }
@@ -548,6 +585,7 @@ async fn provider() -> Provider {
         bodies,
         headers,
         statuses,
+        eof_gate,
         task,
     }
 }

@@ -1586,6 +1586,7 @@ async fn forward(
     let dispatch_observer = forward_plan
         .as_mut()
         .and_then(ForwardPlan::take_dispatch_observer);
+    let mut completion = forward_plan.as_mut().and_then(ForwardPlan::take_completion);
     let delivery_observed = dispatch_observer.is_some();
     if let Some(observer) = dispatch_observer.as_ref() {
         if let Err(reason) = observer.0.before_dispatch(&forward_bytes) {
@@ -1747,6 +1748,12 @@ async fn forward(
             )));
         }
     };
+    if let Some(completion) = completion.as_mut() {
+        completion.0.after_headers(
+            upstream_resp.status().as_u16(),
+            &header_pairs(upstream_resp.headers()),
+        );
+    }
     if let Some(dispatch) = credential_dispatch.as_mut() {
         dispatch.observe(upstream_resp.status().as_u16(), upstream_resp.headers());
     }
@@ -1783,6 +1790,12 @@ async fn forward(
                     )))
                 }
             };
+            if let Some(completion) = completion.as_mut() {
+                completion.0.after_headers(
+                    upstream_resp.status().as_u16(),
+                    &header_pairs(upstream_resp.headers()),
+                );
+            }
             if let Some(dispatch) = credential_dispatch.as_mut() {
                 dispatch.observe(upstream_resp.status().as_u16(), upstream_resp.headers());
             }
@@ -1854,6 +1867,7 @@ async fn forward(
                     usage: None,
                     reduce: None,
                     lineage: None,
+                    completion: None,
                 },
             );
             let _ = tokio::time::timeout(timeout, async {
@@ -1975,6 +1989,7 @@ async fn forward(
             usage: usage_record,
             reduce: reduce_record,
             lineage: lineage_request,
+            completion,
         },
     );
     let mut tee = tee;
@@ -2334,6 +2349,7 @@ pub struct TeeBody<B = Incoming> {
     reduce_record: Option<ReduceRecord>,
     /// Exactly-once terminal ownership for requests that resolved a lineage.
     lineage_request: Option<LineageRequest>,
+    completion: Option<crate::transform::CompletionHandle>,
     credential_request: Option<crate::upstream_credential::RegisteredRequest>,
     credential_dispatch: Option<Box<dyn crate::upstream_credential::CredentialDispatch>>,
 }
@@ -2348,6 +2364,7 @@ struct ResponseRecords {
     usage: Option<UsageRecord>,
     reduce: Option<ReduceRecord>,
     lineage: Option<LineageRequest>,
+    completion: Option<crate::transform::CompletionHandle>,
 }
 
 /// What is needed at end-of-stream to record a turn's usage against its conversation.
@@ -2390,6 +2407,7 @@ impl<B> TeeBody<B> {
             delivered_since_yield: 0,
             reduce_record: records.reduce,
             lineage_request: records.lineage,
+            completion: records.completion,
             credential_request: None,
             credential_dispatch: None,
         }
@@ -2403,6 +2421,9 @@ impl<B> TeeBody<B> {
     fn record_delivery(&mut self, data: &[u8]) {
         self.body_len = self.body_len.saturating_add(data.len());
         append_capped(&mut self.accumulated, data, TEE_ACCUMULATE_CAP);
+        if let Some(completion) = self.completion.as_mut() {
+            completion.0.record_delivery(data);
+        }
     }
 
     fn content_encoding_from(headers: &[(String, String)]) -> Option<&str> {
@@ -2528,6 +2549,9 @@ impl<B> TeeBody<B> {
         // cancellation, response-build failure, or body drop before this point.
         if let Some(request) = self.lineage_request.as_mut() {
             request.finish(clean, i64::try_from(terminal_ms).unwrap_or(i64::MAX));
+        }
+        if let Some(completion) = self.completion.as_mut() {
+            completion.0.finish(clean);
         }
     }
 }
@@ -2947,6 +2971,81 @@ mod tests {
         append_capped(&mut buf, b"XXXX", 8);
         assert_eq!(buf.len(), 8);
         assert_eq!(buf, b"hellowor");
+    }
+
+    #[derive(Default)]
+    struct CompletionTrace {
+        delivered: std::sync::atomic::AtomicUsize,
+        terminals: std::sync::Mutex<Vec<bool>>,
+    }
+
+    struct TestCompletion(Arc<CompletionTrace>);
+
+    impl crate::transform::CompletionObserver for TestCompletion {
+        fn after_headers(&mut self, _status: u16, _headers: &[(String, String)]) {}
+
+        fn record_delivery(&mut self, data: &[u8]) {
+            self.0.delivered.fetch_add(data.len(), Ordering::Relaxed);
+        }
+
+        fn finish(&mut self, clean_eof: bool) {
+            self.0.terminals.lock().unwrap().push(clean_eof);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_tee_observes_bytes_past_capture_cap_and_finishes_once() {
+        use http_body_util::Full;
+        let trace = Arc::new(CompletionTrace::default());
+        let length = TEE_ACCUMULATE_CAP + 100;
+        let tee = TeeBody::new(
+            Full::new(Bytes::from(vec![b'x'; length])),
+            CaptureSink::disabled(),
+            None,
+            200,
+            vec![],
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                lineage: None,
+                completion: Some(crate::transform::CompletionHandle(Box::new(
+                    TestCompletion(Arc::clone(&trace)),
+                ))),
+            },
+        );
+        assert_eq!(tee.collect().await.unwrap().to_bytes().len(), length);
+        assert_eq!(trace.delivered.load(Ordering::Relaxed), length);
+        assert_eq!(*trace.terminals.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn completion_tee_drop_and_non_200_finish_unclean() {
+        use http_body_util::Full;
+        for status in [200, 500] {
+            let trace = Arc::new(CompletionTrace::default());
+            let mut tee = TeeBody::new(
+                Full::new(Bytes::from_static(b"partial")),
+                CaptureSink::disabled(),
+                None,
+                status,
+                vec![],
+                ResponseRecords {
+                    usage: None,
+                    reduce: None,
+                    lineage: None,
+                    completion: Some(crate::transform::CompletionHandle(Box::new(
+                        TestCompletion(Arc::clone(&trace)),
+                    ))),
+                },
+            );
+            if status == 200 {
+                assert!(tee.frame().await.unwrap().is_ok());
+                drop(tee);
+            } else {
+                tee.collect().await.unwrap();
+            }
+            assert_eq!(*trace.terminals.lock().unwrap(), vec![false]);
+        }
     }
 
     #[test]
@@ -6279,6 +6378,7 @@ data: {"type":"message_stop"}
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
                 lineage: None,
+                completion: None,
             },
         );
         tee.collect().await.unwrap();
@@ -6334,6 +6434,7 @@ data: {"type":"message_stop"}
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
                 lineage: None,
+                completion: None,
             },
         );
         tee.collect().await.unwrap();
@@ -6370,6 +6471,7 @@ data: {"type":"message_stop"}
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
                 lineage: None,
+                completion: None,
             },
         );
         assert!(tee.collect().await.is_err());
@@ -6403,6 +6505,7 @@ data: {"type":"message_stop"}
                         crate::tool_surface::CTX_REDUCE_TOOL_NAME.into(),
                     )),
                     lineage: None,
+                    completion: None,
                 },
             )
             .collect()
@@ -6442,6 +6545,7 @@ data: {"type":"message_stop"}
                     crate::tool_surface::CTX_REDUCE_TOOL_NAME.to_string(),
                 )),
                 lineage: None,
+                completion: None,
             },
         );
         tee.collect().await.unwrap();
@@ -6471,6 +6575,7 @@ data: {"type":"message_stop"}
                 usage: None,
                 reduce: None,
                 lineage: Some(clean_request),
+                completion: None,
             },
         )
         .collect()
@@ -6497,6 +6602,7 @@ data: {"type":"message_stop"}
                 usage: None,
                 reduce: None,
                 lineage: Some(error_request),
+                completion: None,
             },
         )
         .collect()
@@ -6529,6 +6635,7 @@ data: {"type":"message_stop"}
                 usage: None,
                 reduce: None,
                 lineage: Some(lineage_request),
+                completion: None,
             },
         );
         let _ = tee.frame().await.unwrap().unwrap();
@@ -6694,6 +6801,7 @@ data: {"type":"message_stop"}
                 }),
                 reduce: None,
                 lineage: None,
+                completion: None,
             },
         );
         assert_eq!(tee.collect().await.unwrap().to_bytes(), response);
@@ -6741,6 +6849,7 @@ data: {"type":"message_stop"}
                 }),
                 reduce: None,
                 lineage: Some(lineage_request),
+                completion: None,
             },
         );
 
@@ -6784,6 +6893,7 @@ data: {"type":"message_stop"}
                 usage: None,
                 reduce: None,
                 lineage: None,
+                completion: None,
             },
         );
         let sibling_progressed = Arc::new(AtomicBool::new(false));

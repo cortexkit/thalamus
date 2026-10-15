@@ -4839,3 +4839,358 @@ package = "thalamus-core"
 target = "--lib"
 select = "expected"
 expect_red = ["mid::cc_step_state::tests::completion_pruned_higher_sequence_side_request_survives_restart"]
+
+[[control]]
+id = "cc-completion-main-row-before-freeze"
+guards = "A completion row exists before any main-path step freeze."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "let sources = admit(&held, known, &logical, &wire_raw)?;"
+new = '''let sources = admit(&held, known, &logical, &wire_raw)?;
+    freeze_unavailable(lane, &held, &sources, &sources, &thalamus_core::mid::cc_step_state::ViewGeneration { compaction_id: "identity".into(), version: 0 }, "NON-VACUITY BREAK")?;'''
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean"]
+
+[[control]]
+id = "cc-completion-last-view-carried-bound"
+guards = "A side request records the ordinal of its last matched source, not the uncarried tail."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "None => completion::open(lane, &held, &sources[..carried]).map_err(ledger_error)?,"
+new = "None => completion::open(lane, &held, sources).map_err(ledger_error)?, // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_side_request_uses_last_matched_source_ordinal"]
+
+[[control]]
+id = "cc-completion-insert-failure-refuses-main"
+guards = "A failed completion insert refuses a main request before hooks and provider dispatch."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "held.actor().open_completion(&request, boot_id(), ordinal)?;"
+new = "let _ = held.actor().open_completion(&request, boot_id(), ordinal); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_insert_failure_refuses_main_before_hooks_or_send"]
+
+[[control]]
+id = "cc-completion-insert-failure-refuses-side"
+guards = "A failed completion insert refuses the early-return side path before dispatch."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "held.actor().open_completion(&request, boot_id(), ordinal)?;"
+new = "let _ = held.actor().open_completion(&request, boot_id(), ordinal); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_insert_failure_refuses_side_before_send"]
+
+[[control]]
+id = "cc-completion-last-view-reuses-opened-row"
+guards = "A last-view fallback reuses its admitted request's row rather than opening a second send."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "Some(completion) => completion,"
+new = "Some(completion) => { drop(completion); completion::open(lane, &held, &sources[..carried]).map_err(ledger_error)? }, // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_last_view_fallback_reuses_one_row"]
+
+[[control]]
+id = "cc-completion-no-view-passthrough-keeps-sink"
+guards = "A measured no-view passthrough retains its completion writer."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "return Ok(completion::attach(result, completion));"
+new = "return Ok(result); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_no_view_fallback_still_finishes"]
+
+[[control]]
+id = "cc-completion-does-not-require-cohort-stamp"
+guards = "Completion ownership is not gated on an optional cohort request handle."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "pub(super) fn attach(mut result: TransformResult, sink: Sink) -> TransformResult {"
+new = '''pub(super) fn attach(mut result: TransformResult, sink: Sink) -> TransformResult {
+    if result.lineage_request.is_none() { drop(sink); return result; } // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_finishes_and_drop_records_header_boundary"]
+
+[[control]]
+id = "cc-completion-registers-live-writer"
+guards = "An opened completion writer is live before it leaves the held actor."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = '''.unwrap_or_else(|error| error.into_inner())
+        .insert(request.clone());'''
+new = '''.unwrap_or_else(|error| error.into_inner())
+        .contains(&request); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_finishes_and_drop_records_header_boundary"]
+
+[[control]]
+id = "cc-completion-terminal-writes-through-ledger"
+guards = "Finishing the sink durably terminalizes its row and advances the clean bound."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "ledger.finish_completion(&scope, &request, outcome)"
+new = "Ok(true) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean"]
+
+[[control]]
+id = "cc-completion-terminal-at-most-once"
+guards = "An explicit terminal followed by another finish or drop attempts only one transaction."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "if self.finished {"
+new = "if false && self.finished { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::turn::completion::tests::completion_sink_stays_live_until_terminal_transaction_returns"]
+
+[[control]]
+id = "cc-completion-remembers-header-arrival"
+guards = "A body cancellation after headers is not classified as failed before headers."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "self.saw_headers = true;"
+new = "self.saw_headers = false; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_finishes_and_drop_records_header_boundary"]
+
+[[control]]
+id = "cc-completion-pre-header-drop-records-flag"
+guards = "An unfinished sink dropped before headers durably records failed_before_headers."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "failed_before_headers: !self.saw_headers,"
+new = "failed_before_headers: false, // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_finishes_and_drop_records_header_boundary"]
+
+[[control]]
+id = "cc-completion-sink-requires-status-200"
+guards = "A non-200 response cannot become clean even at clean EOF."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "if clean_eof && self.status == Some(200) {"
+new = "if clean_eof { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_non_200_sink_never_advances_watermark"]
+
+[[control]]
+id = "cc-completion-drop-is-terminal-fallback"
+guards = "Dropping an unfinished completion writer records unclean instead of leaving an opened row."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "self.finish(false);"
+new = "let _ = false; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_finishes_and_drop_records_header_boundary"]
+
+[[control]]
+id = "cc-completion-failed-terminal-leaves-live-set"
+guards = "A failed terminal writer is no longer live and can be reconciled without restart."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = ".remove(&self.request);"
+new = ".contains(&self.request); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_terminal_failure_releases_live_membership_for_reconciliation"]
+
+[[control]]
+id = "cc-completion-live-until-terminal-returns"
+guards = "Reconciliation cannot claim a completion while its terminal transaction is in progress."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "let result = write(outcome);"
+new = '''live().lock().unwrap_or_else(|error| error.into_inner()).remove(&self.request); // NON-VACUITY BREAK
+        let result = write(outcome);'''
+test_file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::turn::completion::tests::completion_sink_stays_live_until_terminal_transaction_returns"]
+
+[[control]]
+id = "cc-completion-prefix-wrapper-forwards-sink"
+guards = "The outgoing-cache observer does not hide the completion writer from planning."
+file = "crates/thalamus-module/src/cc_step_lane/prefix.rs"
+old = '''self.inner
+            .as_mut()
+            .and_then(|inner| inner.0.take_completion())'''
+new = "None // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean"]
+
+[[control]]
+id = "cc-completion-plan-detaches-response-writer"
+guards = "The forward plan transfers completion independently of the dispatch actor."
+file = "crates/thalamus-core/src/pipeline.rs"
+old = '''let completion = dispatch_observer
+            .as_mut()
+            .and_then(|observer| observer.0.take_completion());'''
+new = "let completion = None; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean"]
+
+[[control]]
+id = "cc-completion-response-records-own-writer"
+guards = "ResponseRecords retains the plan's writer for body completion."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''lineage: lineage_request,
+            completion,'''
+new = '''lineage: lineage_request,
+            completion: None, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean"]
+
+[[control]]
+id = "cc-completion-proxy-remembers-refusal-headers"
+guards = "A provider refusal counts as having reached headers even when no response tee is returned."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''if let Some(completion) = completion.as_mut() {
+        completion.0.after_headers(
+            upstream_resp.status().as_u16(),
+            &header_pairs(upstream_resp.headers()),
+        );
+    }'''
+new = "let _ = &completion; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_provider_rejection_is_unclean_but_not_before_headers"]
+
+[[control]]
+id = "cc-completion-delivery-observer-is-not-side-copy"
+guards = "The completion observer sees all delivered bytes beyond the bounded capture side copy."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "completion.0.record_delivery(data);"
+new = "let _ = data; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_tee_observes_bytes_past_capture_cap_and_finishes_once"]
+
+[[control]]
+id = "cc-completion-flush-finishes-clean-writer"
+guards = "Clean EOF explicitly finishes the completion writer beside the lineage cohort request."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "completion.0.finish(clean);"
+new = "completion.0.finish(false); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_tee_observes_bytes_past_capture_cap_and_finishes_once"]
+
+[[control]]
+id = "cc-completion-flush-body-drop-is-unclean"
+guards = "A body drop or a non-200 response finishes the writer unclean."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "completion.0.finish(clean);"
+new = "completion.0.finish(true); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_tee_drop_and_non_200_finish_unclean"]
+
+[[control]]
+id = "cc-completion-headers-are-memory-only"
+guards = "Header arrival must not terminalize the row or update durable state."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "self.status = Some(status);"
+new = '''self.status = Some(status);
+        self.finish(false); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_finishes_and_drop_records_header_boundary"]
+
+[[control]]
+id = "cc-completion-terminal-uses-blocking-pool"
+guards = "Response EOF reaches the client while a busy store connection still prevents the terminal write from committing."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "runtime.spawn_blocking(task);"
+new = "task(); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_response_eof_does_not_wait_for_busy_store"]
+
+[[control]]
+id = "cc-completion-plain-thread-terminal-fallback"
+guards = "Dropping a sink without a Tokio runtime writes its terminal outcome inline rather than abandoning the row and live membership."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "task();"
+new = "drop(task); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_plain_thread_drop_writes_inline_without_runtime"]

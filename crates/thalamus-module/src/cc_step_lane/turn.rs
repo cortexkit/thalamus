@@ -25,6 +25,8 @@ use super::{
 use crate::cc_step_codec::{self, IngestMessage};
 use crate::step_contract::{adapters, Failure, StepClient};
 
+#[path = "completion.rs"]
+pub(super) mod completion;
 #[path = "prefix.rs"]
 pub(super) mod prefix;
 
@@ -516,6 +518,7 @@ async fn run(
             false,
             "side request",
             Some((first_ordinal, &native)),
+            None,
         );
     }
     if matched < known.len() && !truncated {
@@ -532,6 +535,8 @@ async fn run(
         known.clear();
     }
     let sources = admit(&held, known, &logical, &wire_raw)?;
+    let completion =
+        completion::open(lane, &held, &sources[..logical.len()]).map_err(ledger_error)?;
     let lineage = held.actor().lineage_id();
     lane.provider_contexts
         .get_or_insert(
@@ -606,6 +611,7 @@ async fn run(
                 diverged_under_view,
                 outcome,
                 Some((first_ordinal, &native)),
+                Some(completion),
             );
         }
         Err(stop) => return Err(stop),
@@ -640,6 +646,7 @@ async fn run(
                 diverged_under_view,
                 outcome,
                 Some((first_ordinal, &native)),
+                Some(completion),
             );
         }
         Err(stop) => return Err(stop),
@@ -683,27 +690,30 @@ async fn run(
             .map(|directive| directive.directive_id.clone()),
         held,
     };
-    Ok(TransformResult {
-        outcome: TransformOutcome::Rewritten(bytes),
-        conversation_key: Some(key.to_string()),
-        resolved_conversation_key: Some(key.to_string()),
-        // Active only when the request advertises the authorized ctx_reduce tool. On an
-        // Active surface the proxy sends the full guidance variant and watches the
-        // response for ctx_reduce calls; otherwise it sends the no-reduce variant and
-        // watches nothing.
-        surface_state: if input.tool_present {
-            TransformSurfaceState::Active
-        } else {
-            TransformSurfaceState::Inactive
+    Ok(completion::attach(
+        TransformResult {
+            outcome: TransformOutcome::Rewritten(bytes),
+            conversation_key: Some(key.to_string()),
+            resolved_conversation_key: Some(key.to_string()),
+            // Active only when the request advertises the authorized ctx_reduce tool. On an
+            // Active surface the proxy sends the full guidance variant and watches the
+            // response for ctx_reduce calls; otherwise it sends the no-reduce variant and
+            // watches nothing.
+            surface_state: if input.tool_present {
+                TransformSurfaceState::Active
+            } else {
+                TransformSurfaceState::Inactive
+            },
+            row_version: None,
+            send_permit: None,
+            lineage_request: None,
+            channel2_directive,
+            dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
+                publication,
+            ))),
         },
-        row_version: None,
-        send_permit: None,
-        lineage_request: None,
-        channel2_directive,
-        dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
-            publication,
-        ))),
-    })
+        completion,
+    ))
 }
 
 fn retained_provider_context(
@@ -807,6 +817,7 @@ fn last_view_or_refuse(
     diverged_under_view: bool,
     outcome: TransformOutcome,
     native: Option<(u64, &[IngestMessage])>,
+    completion: Option<completion::Sink>,
 ) -> Result<TransformResult, Stop> {
     let reason = outcome
         .reason()
@@ -827,6 +838,7 @@ fn last_view_or_refuse(
         true,
         &reason,
         native,
+        completion,
     )
 }
 
@@ -848,7 +860,14 @@ fn serve_last_view(
     freeze: bool,
     why: &str,
     native: Option<(u64, &[IngestMessage])>,
+    completion: Option<completion::Sink>,
 ) -> Result<TransformResult, Stop> {
+    // Fallbacks reuse the row opened after storing source messages. A side request
+    // replaces the last message without admitting it, so it must open its row here.
+    let completion = match completion {
+        Some(completion) => completion,
+        None => completion::open(lane, &held, &sources[..carried]).map_err(ledger_error)?,
+    };
     let state = held.actor().lane().map_err(ledger_error)?;
     let Some(applied) = state.applied.clone() else {
         if !fits_window(lane, input, key) {
@@ -869,7 +888,7 @@ fn serve_last_view(
             Some(key.to_string()),
         );
         result.surface_state = TransformSurfaceState::Inactive;
-        return Ok(result);
+        return Ok(completion::attach(result, completion));
     };
     if applied.range_to as usize > carried {
         return Err(unavailable(format!(
@@ -913,23 +932,26 @@ fn serve_last_view(
             .map(|directive| directive.directive_id.clone()),
         held,
     };
-    Ok(TransformResult {
-        outcome: TransformOutcome::Rewritten(bytes),
-        conversation_key: Some(key.to_string()),
-        resolved_conversation_key: Some(key.to_string()),
-        surface_state: if input.tool_present {
-            TransformSurfaceState::Active
-        } else {
-            TransformSurfaceState::Inactive
+    Ok(completion::attach(
+        TransformResult {
+            outcome: TransformOutcome::Rewritten(bytes),
+            conversation_key: Some(key.to_string()),
+            resolved_conversation_key: Some(key.to_string()),
+            surface_state: if input.tool_present {
+                TransformSurfaceState::Active
+            } else {
+                TransformSurfaceState::Inactive
+            },
+            row_version: None,
+            send_permit: None,
+            lineage_request: None,
+            channel2_directive,
+            dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
+                publication,
+            ))),
         },
-        row_version: None,
-        send_permit: None,
-        lineage_request: None,
-        channel2_directive,
-        dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
-            publication,
-        ))),
-    })
+        completion,
+    ))
 }
 
 /// Proof that an unchanged request fits: the conversation's last provider-measured

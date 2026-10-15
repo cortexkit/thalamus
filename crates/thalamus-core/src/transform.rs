@@ -71,6 +71,41 @@ pub trait DispatchObserver: Send + Sync {
     /// Called once with the upstream status after response headers arrive. Only a 2xx
     /// status means the provider accepted the request.
     fn after_headers(&self, status: u16);
+    /// Detach the completion-row writer while this observer still holds the lineage
+    /// actor through the send. Even a refused credential retry can then remember
+    /// that headers arrived, without releasing the actor before its retry ends.
+    fn take_completion(&mut self) -> Option<CompletionHandle> {
+        None
+    }
+    /// Drop this observer, releasing its lineage actor, and return its remaining
+    /// completion-row writer for use after headers.
+    fn into_completion(mut self: Box<Self>) -> Option<CompletionHandle> {
+        self.take_completion()
+    }
+}
+
+/// Request-lifetime completion, independent of the optional usage/cohort stamp.
+/// Implementations must finish dirty on drop if the response never reaches EOF.
+pub trait CompletionObserver: Send + Sync {
+    /// Remember headers in memory; write the durable outcome only at body completion
+    /// or when an unfinished writer is dropped.
+    fn after_headers(&mut self, status: u16, headers: &[(String, String)]);
+    /// Observe every delivered byte, even after the bounded diagnostic response copy
+    /// has stopped retaining bytes.
+    fn record_delivery(&mut self, _data: &[u8]) {}
+    /// Decide the outcome exactly once without blocking response delivery on storage.
+    /// False includes transport errors and body cancellation; durable writes may finish
+    /// later on the blocking pool while the request remains live for reconciliation.
+    fn finish(&mut self, clean_eof: bool);
+}
+
+/// Owned completion writer carried from the transform into the streaming response.
+pub struct CompletionHandle(pub Box<dyn CompletionObserver>);
+
+impl std::fmt::Debug for CompletionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionHandle").finish()
+    }
 }
 
 /// Owner of a [`DispatchObserver`], so result types can stay `Debug`.

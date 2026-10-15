@@ -83,6 +83,12 @@ impl DispatchObserver for CacheDispatch {
             inner.0.after_headers(status);
         }
     }
+
+    fn take_completion(&mut self) -> Option<thalamus_core::transform::CompletionHandle> {
+        self.inner
+            .as_mut()
+            .and_then(|inner| inner.0.take_completion())
+    }
 }
 
 fn marker_ttl_ms(body: &Value) -> Option<u64> {
