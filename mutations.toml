@@ -4061,3 +4061,183 @@ select = "expected"
 expect_red = ["mid::cc_step_state::tests::format2_freeze_rejects_non_utf8_served_bytes"]
 timeout_s = 30
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-refuses-append"
+guards = "Append is a lane refusal even when the hook contract allows it and unavailable calls refuse the turn."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = "Operation::Append { .. } => return Err(ApplicatorRefusal::Append),"
+new = "Operation::Append { .. } => return Ok(Some((0, 1))), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_append"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-refuses-replace"
+guards = "Replace freezes the entire message unavailable rather than changing its carrier."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = "Operation::Replace { .. } => return Err(ApplicatorRefusal::Replace),"
+new = "Operation::Replace { .. } => return Ok(Some((0, 1))), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_replace"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-one-op-per-subject"
+guards = "A second operation refuses the subject even when it addresses a different text block."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = "if ops.len() > 1 {"
+new = "if ops.len() > 2 { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_second_op_on_one_subject"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-first-tool-result-text-only"
+guards = "Only the first text child of a tool result may receive a tag; refusal rolls back all subjects in the message."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = "if spec.hook == Hook::PostTool && op.block() != 0 {"
+new = "if false && spec.hook == Hook::PostTool && op.block() != 0 { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_later_tool_result_text_and_rolls_back_whole_message"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-no-edit-before-signature"
+guards = "Text before a later thinking or redacted-thinking block must remain byte-identical."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = '''if message["role"] == "assistant"'''
+new = '''if false && message["role"] == "assistant" // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_text_before_later_signature"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-canonical-tag-only"
+guards = "Prepend must contain exactly a canonical decimal u64 admission tag and one trailing space."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = "let Some(number) = tag_number(text) else {"
+new = "let Some(number) = Some(1).or_else(|| tag_number(text)) else { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_noncanonical_tag"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-refusal-freezes-raw-served-record"
+guards = "An applicator refusal durably freezes the untouched source as the served message for burn reconciliation."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "Some(source.ingest.clone())"
+new = "None // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_refuses_append"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-applicator-freezes-authored-tag"
+guards = "The applicator freezes the exact tag authored by the hook over the original ingest before forwarding."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "cc_step_codec::splice_admission_tag(&served, index, number)"
+new = "cc_step_codec::splice_admission_tag(&served, index, number.saturating_add(1)) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::applicator_freezes_vector_splices_before_forwarding"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-render-requires-served-digest"
+guards = "Served bytes must verify against their source-bound digest before provider rendering."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) {"
+new = "if false && served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-render-requires-served-json"
+guards = "A served record with invalid JSON fences even if its stored digest matches."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "let raw = RawValue::from_string(served.bytes.clone())"
+new = '''let raw = RawValue::from_string(served.bytes.clone()).or_else(|_| RawValue::from_string(r#"{"role":"user","content":"bypass"}"#.into())) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-render-requires-source-role"
+guards = "Served bytes must retain the original message role, independently of a matching digest."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''if !value.is_object() || value["role"] != original.value["role"] {'''
+new = '''if false && (!value.is_object() || value["role"] != original.value["role"]) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-render-never-reapplies-format2-ops"
+guards = "Missing served bytes in a format-2 Applied record with operations fence instead of applying operations during replay."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if !ops.is_empty() {\n                    return Err(fence(\"served message missing for applied operations\"));"
+new = "if false && !ops.is_empty() { // NON-VACUITY BREAK\n                    return Err(fence(\"served message missing for applied operations\"));"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
+timeout_s = 30
+build_timeout_s = 1800

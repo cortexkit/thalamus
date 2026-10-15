@@ -91,6 +91,8 @@ struct FakeMc {
     /// Every role call fails as an outage (`store_unavailable`) while set.
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
+    hook_ops: Mutex<HashMap<String, Value>>,
+    refuse_unavailable: std::sync::atomic::AtomicBool,
     post_tool_hooks: std::sync::atomic::AtomicBool,
     enforce_pairing: std::sync::atomic::AtomicBool,
     call_delays_ms: [std::sync::atomic::AtomicU64; 3],
@@ -389,6 +391,15 @@ impl StepTransport for FakeMc {
                             "budget_ms": 1500, "on_unavailable": "pass"
                         }));
                 }
+                if self.refuse_unavailable.load(Ordering::SeqCst) {
+                    for subscription in declaration["subscriptions"].as_array_mut().unwrap() {
+                        // The contract mandates pass for post_assistant even when
+                        // every other hook refuses unavailable calls.
+                        if subscription["hook"] != "post_assistant" {
+                            subscription["on_unavailable"] = json!("refuse");
+                        }
+                    }
+                }
                 declaration
             }
             "compaction.setup" => {
@@ -458,7 +469,13 @@ impl StepTransport for FakeMc {
                     }));
                 }
                 let tag = self.hook_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                if self.empty_hooks.load(Ordering::SeqCst)
+                let key = params["subject_part"]
+                    .as_str()
+                    .unwrap_or_else(|| params["hook"].as_str().unwrap());
+                let scripted = self.hook_ops.lock().unwrap().get(key).cloned();
+                if let Some(ops) = scripted {
+                    json!({"answer": "ops", "ops": ops})
+                } else if self.empty_hooks.load(Ordering::SeqCst)
                     || params["blocks"].as_array().is_some_and(Vec::is_empty)
                 {
                     json!({"answer": "ops", "ops": []})
@@ -779,6 +796,14 @@ impl Rig {
     }
 
     async fn hook_outcomes(&self) -> Vec<thalamus_core::mid::cc_step_state::MessageOutcome> {
+        self.hook_records()
+            .await
+            .into_iter()
+            .filter_map(|step| step.answer.map(|answer| answer.outcome))
+            .collect()
+    }
+
+    async fn hook_records(&self) -> Vec<thalamus_core::mid::cc_step_state::StepRecord> {
         let key = self
             .mids
             .current_conversation_key("step-session", None)
@@ -792,9 +817,6 @@ impl Rig {
             .actor()
             .steps()
             .unwrap()
-            .into_iter()
-            .filter_map(|step| step.answer.map(|answer| answer.outcome))
-            .collect()
     }
 
     fn forwarded(&self) -> Vec<Value> {
@@ -836,6 +858,295 @@ fn texts(body: &Value) -> Vec<String> {
 }
 
 const ASSISTANT_TOOL_TURN: &str = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"text","text":"reading"},{"type":"tool_use","id":"call-1","name":"Read","input":{"file_path":"source.rs"}},{"type":"text","text":"now"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"source bytes"}]}]"#;
+
+fn admission_messages(message: &str) -> (String, usize) {
+    let value: Value = serde_json::from_str(message).unwrap();
+    let calls: Vec<Value> = value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| json!({"type": "tool_use", "id": block["tool_use_id"], "name": "Read", "input": {}}))
+        .collect();
+    if calls.is_empty() {
+        (format!("[{message}]"), 0)
+    } else {
+        let assistant = json!({"role": "assistant", "content": calls});
+        (format!("[{assistant},{message}]"), 1)
+    }
+}
+
+async fn assert_applicator_refusal(
+    message: &str,
+    part: &str,
+    ops: Value,
+    reason: super::render::ApplicatorRefusal,
+    parts: &[&str],
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = rig().await;
+        rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+        rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+        rig.mc.refuse_unavailable.store(true, Ordering::SeqCst);
+        rig.mc.hook_ops.lock().unwrap().insert(part.into(), ops);
+        if part == "t2" {
+            // A valid first subject must roll back with the refused second subject.
+            rig.mc.hook_ops.lock().unwrap().insert(
+                "t1".into(),
+                json!([{"op":"prepend","block":0,"text":"§1§ "}]),
+            );
+        }
+        let (messages, index) = admission_messages(message);
+        let response = rig.turn(&messages).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let sources = rig.sources().await;
+        let records = rig.hook_records().await;
+        let record = records
+            .iter()
+            .find(|record| record.fence.source_mid == sources[index].mid)
+            .unwrap();
+        assert_eq!(record.format, 2);
+        assert_eq!(record.fence.parts, parts);
+        assert_eq!(
+            record.answer.as_ref().unwrap().outcome,
+            thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable {
+                reason: reason.reason().into()
+            }
+        );
+        assert_eq!(
+            record.served.as_ref().unwrap().bytes.as_bytes(),
+            sources[index].ingest
+        );
+        assert_eq!(sources[index].ingest, message.as_bytes());
+        let forwarded =
+            crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+        assert_eq!(forwarded[index].raw().get(), message);
+        let hooks = rig.mc.hooks.lock().unwrap().len();
+        assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            rig.mc.hooks.lock().unwrap().len(),
+            hooks,
+            "refused messages are never re-hooked"
+        );
+        assert_eq!(rig.hook_records().await, records);
+    })
+    .await
+    .expect("applicator refusal turn completed");
+}
+
+#[tokio::test]
+async fn applicator_refuses_append() {
+    assert_applicator_refusal(
+        r#"{"role":"user","content":"raw\u0041"}"#,
+        "pre_user",
+        json!([{"op":"append","block":0,"text":"§1§ "}]),
+        super::render::ApplicatorRefusal::Append,
+        &["user"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn applicator_refuses_replace() {
+    assert_applicator_refusal(
+        r#"{"role":"user","content":"raw\u0041"}"#,
+        "pre_user",
+        json!([{"op":"replace","block":0,"value":"§1§ "}]),
+        super::render::ApplicatorRefusal::Replace,
+        &["user"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn applicator_refuses_second_op_on_one_subject() {
+    assert_applicator_refusal(
+        r#"{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#,
+        "pre_user",
+        json!([{"op":"prepend","block":0,"text":"§1§ "},{"op":"prepend","block":1,"text":"§2§ "}]),
+        super::render::ApplicatorRefusal::SecondOp,
+        &["user"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn applicator_refuses_later_tool_result_text_and_rolls_back_whole_message() {
+    assert_applicator_refusal(r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"one"},{"type":"tool_result","tool_use_id":"t2","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},{"type":"text","text":"first"},{"type":"text","text":"later"}]}]}"#, "t2",
+        json!([{"op":"prepend","block":1,"text":"§2§ "}]), super::render::ApplicatorRefusal::LaterToolResultText, &["t1", "t2"]).await;
+}
+
+#[tokio::test]
+async fn applicator_refuses_text_before_later_signature() {
+    for signed in [
+        r#"{"type":"thinking","thinking":"private","signature":"signed\u0041"}"#,
+        r#"{"type":"redacted_thinking","data":"opaque"}"#,
+    ] {
+        let message = format!(
+            r#"{{"role":"assistant","content":[{{"type":"text","text":"before"}},{signed},{{"type":"text","text":"after"}}]}}"#
+        );
+        assert_applicator_refusal(
+            &message,
+            "post_assistant",
+            json!([{"op":"prepend","block":0,"text":"§1§ "}]),
+            super::render::ApplicatorRefusal::BeforeSignature,
+            &["assistant"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn applicator_refuses_noncanonical_tag() {
+    for text in [
+        "prefix ",
+        "§01§ ",
+        "§+1§ ",
+        "§-1§ ",
+        "§18446744073709551616§ ",
+        "§1§",
+        "§1§  ",
+        "§1§\n",
+    ] {
+        assert_applicator_refusal(
+            r#"{"role":"user","content":"raw\u0041"}"#,
+            "pre_user",
+            json!([{"op":"prepend","block":0,"text":text}]),
+            super::render::ApplicatorRefusal::InvalidTag,
+            &["user"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn out_of_range_hook_index_is_contract_failure_not_applicator_refusal() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for refuse in [false, true] {
+            for message in [r#"{"role":"user","content":"text"}"#, r#"{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"}]}"#, r#"{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}"#, r#"{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"path":"private"}}]}"#] {
+                let rig = rig().await;
+                rig.mc.refuse_unavailable.store(refuse, Ordering::SeqCst);
+                let hook = if message.contains("assistant") { "post_assistant" } else { "pre_user" };
+                let refuses_call = refuse && hook != "post_assistant";
+                rig.mc.hook_ops.lock().unwrap().insert(hook.into(), json!([{"op":"prepend","block":99,"text":"§1§ "}]));
+                let messages = if message.contains("tool_use") {
+                    format!(r#"[{message},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"result"}}]}}]"#)
+                } else {
+                    format!("[{message}]")
+                };
+                let response = rig.turn(&messages).await;
+                assert!(response.starts_with(if refuses_call { "HTTP/1.1 503" } else { "HTTP/1.1 200" }), "{message}, refuse={refuse}: {response}; {:?}", rig.decision_rows(1).await);
+                if refuses_call {
+                    assert!(rig.forwarded_raw().is_empty());
+                    assert!(rig.hook_records().await.iter().all(|record| record.answer.is_none()));
+                } else {
+                    let records = rig.hook_records().await;
+                    let record = &records[0];
+                    let thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable { reason } = &record.answer.as_ref().unwrap().outcome else { panic!("contract failure must freeze unavailable") };
+                    assert!(reason.contains("disallowed_hook_answer"), "{reason}");
+                    assert!(!reason.starts_with("applicator_refused:"));
+                    assert!(record.served.is_none());
+                    let forwarded = crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+                    assert_eq!(forwarded[0].raw().get(), message);
+                }
+            }
+        }
+    }).await.expect("contract failure turns completed");
+}
+
+#[tokio::test]
+async fn applicator_freezes_vector_splices_before_forwarding() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let vectors: Vec<Value> = serde_json::from_str(include_str!("../cc_step_codec/vectors/admission-tags.json")).unwrap();
+        for vector in vectors {
+            let message = vector["raw_message"].as_str().unwrap();
+            let value: Value = serde_json::from_str(message).unwrap();
+            let specs = super::render::subjects(&value, |_| Some("Read".into()));
+            let native = vector["part_index"].as_u64().unwrap() as usize;
+            let (spec, block) = specs.iter().find_map(|spec| spec.paths.iter().enumerate().find_map(|(block, path)| {
+                let index = match path.get(1) { Some(super::render::Step::Index(index)) => *index, _ => 0 };
+                (index == native).then_some((spec, block))
+            })).unwrap();
+            let rig = rig().await;
+            rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+            rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+            let key = if spec.tool.is_some() { spec.part.as_str() } else if spec.part == "user" { "pre_user" } else { "post_assistant" };
+            rig.mc.hook_ops.lock().unwrap().insert(key.into(), json!([{"op":"prepend","block":block,"text":format!("§{}§ ", vector["number"].as_u64().unwrap())}]));
+            let (messages, index) = admission_messages(message);
+            let response = rig.turn(&messages).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{}: {response}", vector["name"]);
+            let sources = rig.sources().await;
+            let records = rig.hook_records().await;
+            let record = records.iter().find(|record| record.fence.source_mid == sources[index].mid).unwrap();
+            assert_eq!(record.format, 2);
+            assert!(matches!(record.answer.as_ref().unwrap().outcome, thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)));
+            let served = record.served.as_ref().unwrap();
+            assert_eq!(served.bytes, vector["expected"].as_str().unwrap(), "{}", vector["name"]);
+            assert_eq!(served.digest, thalamus_core::mid::cc_step_state::ServedMessage::digest_for(&sources[index].mid, served.bytes.as_bytes()));
+            assert_eq!(sources[index].ingest, message.as_bytes());
+            let forwarded = crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+            assert_eq!(forwarded[index].raw().get(), served.bytes, "{}", vector["name"]);
+        }
+    }).await.expect("vector applicator turns completed");
+}
+
+#[tokio::test]
+async fn format2_served_replay_fences_corrupt_records() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for corruption in ["missing", "digest", "role", "json"] {
+            let rig = rig().await;
+            let messages = r#"[{"role":"user","content":"original"}]"#;
+            assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+            let mut record = rig.hook_records().await.remove(0);
+            match corruption {
+                "missing" => record.served = None,
+                "digest" => record.served.as_mut().unwrap().digest = "wrong".into(),
+                "role" | "json" => {
+                    let bytes = if corruption == "role" {
+                        r#"{"role":"assistant","content":"wrong role"}"#
+                    } else {
+                        "invalid JSON"
+                    };
+                    record.served = Some(thalamus_core::mid::cc_step_state::ServedMessage::new(
+                        &record.fence.source_mid,
+                        bytes.into(),
+                    ));
+                }
+                _ => unreachable!(),
+            }
+            rig.mids
+                .shared_store()
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE cc_step_record SET record_json = ?1 WHERE source_mid = ?2",
+                        [
+                            serde_json::to_string(&record).unwrap(),
+                            record.fence.source_mid.clone(),
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let response = rig.turn(messages).await;
+            assert!(
+                response.starts_with("HTTP/1.1 503"),
+                "{corruption}: {response}"
+            );
+            assert_eq!(
+                rig.forwarded_raw().len(),
+                1,
+                "{corruption}: corrupt replay never forwards"
+            );
+            assert_eq!(
+                rig.mc.hooks.lock().unwrap().len(),
+                1,
+                "no repair by re-hooking"
+            );
+        }
+    })
+    .await
+    .expect("corrupt replay turns completed");
+}
 
 #[tokio::test]
 async fn post_assistant_pairs_tool_results_and_replays_edits() {
@@ -1159,7 +1470,7 @@ async fn cache_marker_form_flip(role: &str) {
 }
 
 #[tokio::test]
-async fn a_form_flip_replays_frozen_hooks_on_the_current_wire_form() {
+async fn a_form_flip_replays_committed_served_wrapper() {
     let rig = rig().await;
     let first = r#"[{"role":"user","content":[{"type":"text","text":"same","cache_control":{"type":"ephemeral"}}]}]"#;
     let scalar = r#"[{"role":"user","content":"same"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]"#;
@@ -1167,7 +1478,10 @@ async fn a_form_flip_replays_frozen_hooks_on_the_current_wire_form() {
     assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
     let original = rig.sources().await[0].clone();
     assert!(rig.turn(scalar).await.starts_with("HTTP/1.1 200"));
-    assert_eq!(rig.forwarded()[1]["messages"][0]["content"], "§1§ same");
+    assert_eq!(
+        rig.forwarded()[1]["messages"][0]["content"][0]["text"],
+        "§1§ same"
+    );
     rig.mc.down.store(true, Ordering::SeqCst);
     assert!(rig.turn(blocks).await.starts_with("HTTP/1.1 200"));
     assert_eq!(

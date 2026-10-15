@@ -12,7 +12,7 @@ use thalamus_core::{
     hook_cut::InstalledView,
     mid::cc_step_state::{
         AppliedView, FrozenAnswer, HeldActor, LaneState, MessageOutcome, NotAppliedView,
-        PendingNotice, SourceMessage, StepFence, SubjectOutcome,
+        PendingNotice, ServedMessage, SourceMessage, StepFence, StepRecord, SubjectOutcome,
     },
     AtomicCommandBind, BoundCommand, MessageFps, TransformInput, TransformOutcome, TransformResult,
     TransformSurfaceState,
@@ -1239,6 +1239,8 @@ async fn run_hooks(
         let mut outcomes = Vec::new();
         let mut wires: Vec<Box<RawValue>> = Vec::new();
         let mut unavailable_reason = None;
+        let mut applicator_refused = false;
+        let mut edits = Vec::new();
         for spec in &specs {
             let declared = subscription_for(&plan, spec).expect("filtered above");
             let subject = match spec.hook {
@@ -1288,6 +1290,15 @@ async fn run_hooks(
                         transform::answer::HookAnswer::Ops { ops } => ops.clone(),
                         _ => Vec::new(),
                     };
+                    match render::admission_op(message, spec, &ops) {
+                        Ok(Some(edit)) => edits.push(edit),
+                        Ok(None) => {}
+                        Err(reason) => {
+                            unavailable_reason = Some(reason.reason().to_string());
+                            applicator_refused = true;
+                            break;
+                        }
+                    }
                     outcomes.push(SubjectOutcome {
                         part: spec.part.clone(),
                         operations: serde_json::to_vec(&ops)
@@ -1330,8 +1341,23 @@ async fn run_hooks(
                 outcome: MessageOutcome::Applied(outcomes),
             },
         };
+        let served = if applicator_refused {
+            // Keep every subject with untouched served bytes so a later request
+            // can report all of them as unserved. Discard any partial edits.
+            Some(source.ingest.clone())
+        } else if matches!(answer.outcome, MessageOutcome::Applied(_)) && !edits.is_empty() {
+            let mut served =
+                RawValue::from_string(raw).map_err(|_| fence("source message is not JSON"))?;
+            for (index, number) in edits {
+                served = cc_step_codec::splice_admission_tag(&served, index, number)
+                    .map_err(|error| fence(format!("admission splice: {error}")))?;
+            }
+            Some(served.get().as_bytes().to_vec())
+        } else {
+            None
+        };
         actor
-            .freeze_step(&step_fence, answer)
+            .freeze_step_with_served(&step_fence, answer, served)
             .map_err(ledger_error)?;
     }
     Ok(())
@@ -1605,15 +1631,47 @@ fn view_messages(view: &AppliedView) -> Result<Vec<IngestMessage>, String> {
         .collect()
 }
 
-/// Replay frozen hook operations on this turn's equivalent native wire form when
-/// available, otherwise on the immutable ledger source. Never update source identity.
+/// Replay committed served bytes, or apply legacy operations to the current wrapper
+/// when it represents the same source message. Neither path changes the original MID.
 fn render_source<'a>(
     source: &'a SourceMessage,
-    frozen: Option<&FrozenAnswer>,
+    record: Option<&StepRecord>,
     tool_names: &std::collections::HashMap<String, String>,
     current: Option<&'a RawValue>,
     cache: &mut super::message_cache::MessageCache,
 ) -> Result<std::borrow::Cow<'a, RawValue>, Stop> {
+    if let Some(record) = record.filter(|record| record.format == 2) {
+        if let Some(served) = &record.served {
+            if served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) {
+                return Err(fence("served message digest mismatch"));
+            }
+            let raw = RawValue::from_string(served.bytes.clone())
+                .map_err(|_| fence("served message is not JSON"))?;
+            let value: Value =
+                serde_json::from_str(raw.get()).map_err(|_| fence("served message is not JSON"))?;
+            let original = cache
+                .parse(&source.ingest)
+                .map_err(|_| fence("source is not JSON"))?;
+            if !value.is_object() || value["role"] != original.value["role"] {
+                return Err(fence("served message role mismatch"));
+            }
+            return Ok(std::borrow::Cow::Owned(raw));
+        }
+        if let Some(FrozenAnswer {
+            outcome: MessageOutcome::Applied(subjects),
+            ..
+        }) = &record.answer
+        {
+            for subject in subjects {
+                let ops: Vec<transform::answer::Operation> =
+                    serde_json::from_slice(&subject.operations)
+                        .map_err(|_| fence("invalid frozen operations"))?;
+                if !ops.is_empty() {
+                    return Err(fence("served message missing for applied operations"));
+                }
+            }
+        }
+    }
     let raw: &RawValue = match current {
         Some(raw) if super::source::same_source(&source.ingest, raw.get().as_bytes()) => raw,
         _ => serde_json::from_slice(&source.ingest).map_err(|_| fence("source is not JSON"))?,
@@ -1621,7 +1679,7 @@ fn render_source<'a>(
     let Some(FrozenAnswer {
         outcome: MessageOutcome::Applied(subjects),
         ..
-    }) = frozen
+    }) = record.and_then(|record| record.answer.as_ref())
     else {
         return Ok(std::borrow::Cow::Borrowed(raw));
     };
@@ -1688,10 +1746,8 @@ fn render_turn(
         ));
     }
     for source in &sources[applied.range_to as usize..carried] {
-        let frozen = steps
-            .get(source.mid.as_str())
-            .and_then(|step| step.answer.as_ref());
-        if frozen.is_some() {
+        let frozen = steps.get(source.mid.as_str()).copied();
+        if frozen.is_some_and(|step| step.answer.is_some()) {
             served.push(source.mid.clone());
         }
         let native_message = native.and_then(|(first, messages)| {

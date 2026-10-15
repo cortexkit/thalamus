@@ -1,5 +1,5 @@
-//! Hook subjects inside a native message, and applying frozen hook operations to the
-//! message's raw bytes for the provider render.
+//! Hook subjects inside a native message, admission-tag validation, and legacy
+//! operation replay.
 //!
 //! An operation only ever changes the text of one addressed block; every other byte of
 //! the message, including signed thinking and tool calls, is left exactly as admitted.
@@ -142,7 +142,84 @@ fn tool_subject(
     })
 }
 
-/// Apply one subject's operations in order and splice only the changed texts back.
+/// Reasons to reject a hook answer that passed the general hook contract but
+/// cannot be applied as one admission tag without disturbing signed bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApplicatorRefusal {
+    Append,
+    Replace,
+    SecondOp,
+    LaterToolResultText,
+    BeforeSignature,
+    InvalidTag,
+}
+
+impl ApplicatorRefusal {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Append => "applicator_refused:append",
+            Self::Replace => "applicator_refused:replace",
+            Self::SecondOp => "applicator_refused:second_op",
+            Self::LaterToolResultText => "applicator_refused:later_tool_result_text",
+            Self::BeforeSignature => "applicator_refused:before_signature",
+            Self::InvalidTag => "applicator_refused:invalid_tag",
+        }
+    }
+}
+
+/// Resolve a contract text-list index to the native carrier used by the byte splice.
+/// Thinking, signatures and tool inputs are never in that list. An out-of-range
+/// index is a contract-invalid answer rejected by StepClient before this applicator.
+pub(super) fn admission_op(
+    message: &Value,
+    spec: &SubjectSpec,
+    ops: &[Operation],
+) -> Result<Option<(usize, u64)>, ApplicatorRefusal> {
+    if ops.len() > 1 {
+        return Err(ApplicatorRefusal::SecondOp);
+    }
+    let Some(op) = ops.first() else {
+        return Ok(None);
+    };
+    let text = match op {
+        Operation::Prepend { text, .. } => text,
+        Operation::Append { .. } => return Err(ApplicatorRefusal::Append),
+        Operation::Replace { .. } => return Err(ApplicatorRefusal::Replace),
+    };
+    if spec.hook == Hook::PostTool && op.block() != 0 {
+        return Err(ApplicatorRefusal::LaterToolResultText);
+    }
+    let path = &spec.paths[op.block() as usize];
+    let native_index = match path.get(1) {
+        Some(Step::Index(index)) => *index,
+        _ => 0,
+    };
+    if message["role"] == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().skip(native_index + 1).any(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+        })
+    {
+        return Err(ApplicatorRefusal::BeforeSignature);
+    }
+    let Some(number) = tag_number(text) else {
+        return Err(ApplicatorRefusal::InvalidTag);
+    };
+    Ok(Some((native_index, number)))
+}
+
+fn tag_number(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix('§')?.strip_suffix("§ ")?;
+    let number: u64 = digits.parse().ok()?;
+    (text == format!("§{number}§ ")).then_some(number)
+}
+
+/// Replay operations for legacy format-1 records. Format-2 records instead splice
+/// once before saving their served message bytes and replay those saved bytes.
 pub(super) fn apply_ops(
     message: &RawValue,
     spec: &SubjectSpec,
