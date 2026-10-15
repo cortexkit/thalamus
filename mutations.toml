@@ -5011,7 +5011,7 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["cc_step_lane::tests::completion_tests::completion_non_200_sink_never_advances_watermark"]
+expect_red = ["cc_step_lane::tests::completion_tests::completion_sink_status_guard_rejects_non_200_clean_finish"]
 
 [[control]]
 id = "cc-completion-drop-is-terminal-fallback"

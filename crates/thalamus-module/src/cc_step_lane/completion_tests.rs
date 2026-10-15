@@ -376,6 +376,32 @@ async fn completion_non_200_sink_never_advances_watermark() {
 }
 
 #[tokio::test]
+async fn completion_sink_status_guard_rejects_non_200_clean_finish() {
+    let rig = rig().await;
+    let mut result = super::super::turn::apply(&rig.inner, &input()).await;
+    let mut sink = result
+        .dispatch_observer
+        .take()
+        .unwrap()
+        .0
+        .into_completion()
+        .unwrap();
+    sink.0.after_headers(500, &[]);
+    // Supply a successful completion directly to the sink, without the proxy's classifier.
+    sink.0.finish_with(Ok(()));
+    assert_eq!(completed(&rig).await[0].state, CompletionState::Unclean);
+    assert_eq!(
+        held(&rig)
+            .await
+            .actor()
+            .service()
+            .unwrap()
+            .served_through_ordinal,
+        None
+    );
+}
+
+#[tokio::test]
 async fn completion_plain_thread_drop_writes_inline_without_runtime() {
     let rig = rig().await;
     let mut result = super::super::turn::apply(&rig.inner, &input()).await;
