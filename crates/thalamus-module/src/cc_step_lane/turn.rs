@@ -25,6 +25,9 @@ use super::{
 use crate::cc_step_codec::{self, IngestMessage};
 use crate::step_contract::{adapters, Failure, StepClient};
 
+#[path = "prefix.rs"]
+pub(super) mod prefix;
+
 /// Request ids must never repeat within a lineage; the clock alone is not enough when
 /// two pages are built in the same millisecond.
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
@@ -172,12 +175,22 @@ async fn apply_inner(lane: &LaneInner, input: &TransformInput) -> TransformResul
         installed,
         known,
         native,
+        lineage_request.as_ref(),
     )
     .await
     {
         Ok(result) => result,
         Err(Stop(outcome, _)) => refusal(outcome, Some(key.clone()), Some(key.clone())),
     };
+    if let Some(request) = lineage_request.as_ref() {
+        if let Ok(scope) = lane.ledger.current_scope(&project, &key) {
+            result.dispatch_observer = Some(prefix::observe(
+                result.dispatch_observer.take(),
+                request.outgoing_recorder(),
+                scope.lineage_id(),
+            ));
+        }
+    }
     result.lineage_request = lineage_request;
     publish_ready(lane, bound.as_ref());
     result
@@ -448,6 +461,7 @@ async fn run(
     installed: Option<InstalledView>,
     mut known: Vec<SourceMessage>,
     native: Vec<IngestMessage>,
+    lineage_request: Option<&thalamus_core::LineageRequest>,
 ) -> Result<TransformResult, Stop> {
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::LEDGER);
@@ -602,7 +616,17 @@ async fn run(
     let _phase = super::benchmark::phase(super::benchmark::OTHER);
     let _profile = super::profile::phase(super::profile::OTHER);
     run_hooks(lane, &held, &client, &sources).await?;
-    let notice = match step(lane, input, &held, &mut client, key, &sources).await {
+    let notice = match step(
+        lane,
+        input,
+        &held,
+        &mut client,
+        key,
+        &sources,
+        lineage_request,
+    )
+    .await
+    {
         Ok(notice) => notice,
         Err(Stop(outcome, LastView::Admissible)) => {
             drop(client);
@@ -1337,6 +1361,7 @@ async fn step(
     client: &mut StepClient,
     key: &str,
     sources: &[SourceMessage],
+    lineage_request: Option<&thalamus_core::LineageRequest>,
 ) -> Result<Option<PendingNotice>, Stop> {
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::STATUS);
@@ -1384,6 +1409,12 @@ async fn step(
         )?;
         status.descends_from = provider_descent(&context);
         status.mid_turn = Some(input.mid_turn);
+        status.prefix_rebuilding = prefix::rebuilding(
+            lineage_request,
+            &actor.lineage_id(),
+            &status.model,
+            status.now as i64,
+        );
         status = status.with_last_applied(applied.compaction_id.clone(), applied.version);
         if let Some(not_applied) = state.not_applied.as_ref() {
             status = status.with_not_applied(compaction::status::NotAppliedRef::new(
@@ -1415,6 +1446,8 @@ async fn step(
         template.more = false;
         template.channel2_delivered_id = None;
         template.channel2_receipt = None;
+        // Clear prefix_rebuilding: a later hook is not the request whose cache was lost.
+        template.prefix_rebuilding = None;
         let template = serde_json::to_string(&template)
             .map_err(|error| fence(format!("encode status template: {error}")))?;
         let page = client.status_page(status)?;

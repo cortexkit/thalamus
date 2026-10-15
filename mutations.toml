@@ -3820,3 +3820,34 @@ expect_red = ["proxy::tests::plugin_unauthorized_refusals_wait_for_upload_and_ne
 expect_message = "missing secret refusal was sent before upload completed"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-prefix-rebuilding-never-assumes-expiry"
+guards = "Unknown or first-turn cache state must not invite Magic Context to rewrite a possibly warm prefix."
+file = "crates/thalamus-module/src/cc_step_lane/prefix.rs"
+old = 'let request = request?;'
+new = '''if std::hint::black_box(true) { return Some(PrefixRebuild { reason: "expired_cache".into() }); } // NON-VACUITY BREAK
+    let request = request?;'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::prefix_rebuilding_omits_first_turn_and_unknown_cache_facts"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-prefix-rebuilding-honors-sent-marker-ttl"
+guards = "A six-minute gap cannot expire a prefix whose outgoing cache marker lived one hour."
+file = "crates/thalamus-module/src/cc_step_lane/prefix.rs"
+old = 'let ttl = previous.ttl_ms?;'
+new = 'let ttl = 5 * 60 * 1000; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::prefix_rebuilding_uses_the_ttl_on_the_sent_marker"]
+timeout_s = 600
+build_timeout_s = 1800

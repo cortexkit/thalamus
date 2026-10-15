@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 
 /// Idle lineages are forgotten after 2 hours.
 ///
-/// The last clean completion recorded here is what Magic Context reads to decide
-/// that a session's provider cache has expired, and the fold it runs then costs
-/// nothing because the cache is already cold. The gateway's cache markers live an
-/// hour, so the record has to outlast the longest cache TTL: forgetting it sooner
-/// would make every long idle gap look like a first request and skip that fold.
+/// The last clean completion recorded here lets the gateway tell Magic Context
+/// that a session's provider cache has expired, so a fold then costs nothing because
+/// the cache is already cold. Cache markers can live an hour, so the record has to
+/// outlast the longest cache TTL: forgetting it sooner would make every long idle
+/// gap look like a first request and skip that fold.
 pub const LINEAGE_COHORT_IDLE_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 
 /// An abandoned active entry is reaped after 30 minutes so a leaked request cannot
@@ -25,10 +25,47 @@ pub const LINEAGE_COHORT_REAP_TTL_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Debug, Default)]
 struct Cohort {
-    active: BTreeMap<u64, i64>,
+    active: BTreeMap<u64, ActiveRequest>,
     last_finished_at_ms: Option<i64>,
     last_finished_clean: bool,
+    last_outgoing: Option<OutgoingCache>,
     last_touch_ms: i64,
+}
+
+#[derive(Debug)]
+struct ActiveRequest {
+    began_at_ms: i64,
+    outgoing: OutgoingCacheRecorder,
+}
+
+/// Cache facts read from the request sent to the provider: a requested TTL can be
+/// rejected or inherited, so a planned policy is not evidence of the cache lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingCache {
+    pub lineage_id: String,
+    pub model: String,
+    /// Longest marker lifetime; absent if no marker or an unknown policy was sent.
+    pub ttl_ms: Option<u64>,
+}
+
+/// Records outgoing cache details without owning the request's completion state.
+#[derive(Debug, Clone, Default)]
+pub struct OutgoingCacheRecorder(Arc<Mutex<Option<OutgoingCache>>>);
+
+impl OutgoingCacheRecorder {
+    pub fn record(&self, outgoing: OutgoingCache) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outgoing);
+    }
+
+    fn snapshot(&self) -> Option<OutgoingCache> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// The causal facts frozen before a request is inserted into its lineage cohort.
@@ -51,6 +88,15 @@ impl LineageCohort {
 
     /// Freeze whether the lineage was idle, then register this ingress sequence.
     pub fn begin(&self, key: &str, sequence: u64, now_ms: i64) -> BeginTicket {
+        self.begin_inner(key, sequence, now_ms).0
+    }
+
+    fn begin_inner(
+        &self,
+        key: &str,
+        sequence: u64,
+        now_ms: i64,
+    ) -> (BeginTicket, Option<OutgoingCache>, OutgoingCacheRecorder) {
         let mut cohorts = self
             .inner
             .lock()
@@ -62,12 +108,26 @@ impl LineageCohort {
         } else {
             None
         };
-        cohort.active.insert(sequence, now_ms);
+        let previous_outgoing = idle_at_begin
+            .then(|| cohort.last_outgoing.clone())
+            .flatten();
+        let outgoing = OutgoingCacheRecorder::default();
+        cohort.active.insert(
+            sequence,
+            ActiveRequest {
+                began_at_ms: now_ms,
+                outgoing: outgoing.clone(),
+            },
+        );
         cohort.last_touch_ms = now_ms;
-        BeginTicket {
-            idle_at_begin,
-            prev_clean_completed_at_ms,
-        }
+        (
+            BeginTicket {
+                idle_at_begin,
+                prev_clean_completed_at_ms,
+            },
+            previous_outgoing,
+            outgoing,
+        )
     }
 
     /// Remove one active request and record its terminal outcome.
@@ -82,22 +142,25 @@ impl LineageCohort {
         let Some(cohort) = cohorts.get_mut(key) else {
             return;
         };
-        if cohort.active.remove(&sequence).is_none() {
+        let Some(active) = cohort.active.remove(&sequence) else {
             return;
-        }
+        };
         cohort.last_finished_at_ms = Some(now_ms);
         cohort.last_finished_clean = clean;
+        cohort.last_outgoing = active.outgoing.snapshot();
         cohort.last_touch_ms = now_ms;
     }
 
     /// Begin a request with an RAII terminal guard.
     pub fn track(&self, key: &str, sequence: u64, now_ms: i64) -> LineageRequest {
-        let ticket = self.begin(key, sequence, now_ms);
+        let (ticket, previous_outgoing, outgoing) = self.begin_inner(key, sequence, now_ms);
         LineageRequest {
             cohort: self.clone(),
             key: key.to_string(),
             sequence,
             ticket,
+            previous_outgoing,
+            outgoing,
             finished: false,
         }
     }
@@ -112,8 +175,8 @@ impl LineageCohort {
         let mut reaped_entries = 0;
         for cohort in cohorts.values_mut() {
             let before = cohort.active.len();
-            cohort.active.retain(|_, begin_ms| {
-                now_ms.saturating_sub(*begin_ms) < LINEAGE_COHORT_REAP_TTL_MS
+            cohort.active.retain(|_, active| {
+                now_ms.saturating_sub(active.began_at_ms) < LINEAGE_COHORT_REAP_TTL_MS
             });
             let reaped = before - cohort.active.len();
             if reaped > 0 {
@@ -121,6 +184,7 @@ impl LineageCohort {
                 // rather than risk claiming a still-live stream had completed.
                 cohort.last_finished_at_ms = Some(now_ms);
                 cohort.last_finished_clean = false;
+                cohort.last_outgoing = None;
                 cohort.last_touch_ms = now_ms;
             }
             reaped_entries += reaped;
@@ -152,12 +216,22 @@ pub struct LineageRequest {
     key: String,
     sequence: u64,
     ticket: BeginTicket,
+    previous_outgoing: Option<OutgoingCache>,
+    outgoing: OutgoingCacheRecorder,
     finished: bool,
 }
 
 impl LineageRequest {
     pub fn ticket(&self) -> BeginTicket {
         self.ticket
+    }
+
+    pub fn previous_outgoing(&self) -> Option<&OutgoingCache> {
+        self.previous_outgoing.as_ref()
+    }
+
+    pub fn outgoing_recorder(&self) -> OutgoingCacheRecorder {
+        self.outgoing.clone()
     }
 
     pub fn sequence(&self) -> u64 {
