@@ -6794,7 +6794,7 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-replay-latency-excludes-replay-harness"
-guards = "An optimized receipt still cannot admit latency from a gateway carrying replay-harness."
+guards = "A release build receipt is refused for latency when the gateway was built with the test-only replay-harness feature, whose extra code makes its timings unrepresentative."
 file = "probes/cc_step_replay/measurements.py"
 old = "if 'replay-harness' in receipt.get('features', []):"
 new = "if False and 'replay-harness' in receipt.get('features', []): # NON-VACUITY BREAK"
@@ -6807,7 +6807,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-replay-tagging-requires-no-latency"
-guards = "The tagging CLI cannot report latency from its required test-only gateway."
+guards = "--expect-tagging is refused without --no-latency, because tagging runs need the debug replay-harness gateway, whose timings must never be reported."
 file = "probes/cc_step_replay/replay.py"
 old = "if parsed.expect_tagging and not parsed.no_latency:"
 new = "if False and parsed.expect_tagging and not parsed.no_latency: # NON-VACUITY BREAK"
@@ -6820,7 +6820,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-replay-functional-report-omits-latency"
-guards = "A functional-only report cannot publish latency, phase, or component-cost results."
+guards = "A --no-latency report records latency as not measured and omits latency, phase and component-cost results, since it came from a debug test gateway."
 file = "probes/cc_step_replay/replay.py"
 old = "summary = omit_latency_results(summary)"
 new = "summary = summary # NON-VACUITY BREAK"

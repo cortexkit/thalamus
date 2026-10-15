@@ -170,8 +170,9 @@ impl StepClient {
 
     #[cfg(feature = "replay-harness")]
     pub async fn replay_session_status(&self) -> Result<(String, Vec<u8>), CallError> {
-        // The provider session can be inherited across a source-history fork. Use
-        // the frozen client identity, never the native Claude Code session ID.
+        // Magic Context keys the conversation on the provider session this client was
+        // bound with (`self.session`), which a fork may inherit from its parent lineage.
+        // Never send the native Claude Code session id.
         let body = serde_json::to_vec(&serde_json::json!({
             "method": "session.status", "v": 1, "session_id": self.session,
         }))

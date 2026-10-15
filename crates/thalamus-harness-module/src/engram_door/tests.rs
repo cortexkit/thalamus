@@ -89,7 +89,8 @@ impl Client for FakeClient {
                         .ok_or_else(|| refused("invalid_request"))?,
                 )
                 .map_err(|_| refused("invalid_request"))?;
-                // Keep the fake's fixed Engram limit independent of the adapter constant.
+                // Hard-code Engram's 1 MiB limit here rather than using PAYLOAD_CAP, so a wrong
+                // adapter cap is refused by this fake instead of silently agreeing with it.
                 if bytes.len() > 1_048_576 {
                     return Err(refused("record_too_large"));
                 }

@@ -71,7 +71,7 @@ def read_mc_session_status(control, connection, project, lineage_id):
 
 
 def read_admission_tags(lineage_ids, status_reader, cc_pending=None, provider_sessions=None):
-    """Read cached lineage clients; expose only hashed provider identities and sanitized status fields."""
+    """Read Magic Context's session.status for each lineage through the gateway's cached client; report provider sessions only as hashes, and keep only the admission_tags and cc_pending fields after validating them."""
     statuses = {}
     pending = cc_pending if cc_pending is not None else {}
     for lineage_id in lineage_ids:
@@ -136,7 +136,7 @@ def admission_tag_reason_counts(statuses):
 
 
 def eligible_hook_coverage(turns):
-    """Use positive pre-user/post-assistant RPC counts as hook-eligibility evidence; missing timing stays unknown."""
+    """Return True when any decision made a pre_user or post_assistant hook call (the hooks that can tag), False when complete timing shows none, and None when timing is missing."""
     saw_timing = False
     complete = True
     for turn in turns:
@@ -160,7 +160,7 @@ def eligible_hook_coverage(turns):
 
 
 def tagging_turns(session):
-    """Match hook/tag evidence to the lineage whose cached provider status was read."""
+    """Return only the turns served on the lineage whose Magic Context status was read, so another lineage's hooks and tags cannot satisfy the check; with no recorded lineage, return every turn."""
     turns = session.get('turns', [])
     lineage = session.get('active_lineage_sha256')
     return [turn for turn in turns if turn.get('lineage_sha256') == lineage[:16]] if lineage else turns
