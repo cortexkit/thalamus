@@ -4525,3 +4525,317 @@ expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_comm
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-completion-schema-terminal-states"
+guards = "Completion rows have only opened, clean and unclean states; response headers do not add a durable state."
+file = "crates/thalamus-core/src/cc_step_state.rs"
+old = "CHECK (state IN ('opened', 'clean', 'unclean'))"
+new = "CHECK (state IN ('opened', 'clean', 'unclean', 'dispatched')) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_schema_rejects_nonterminal_dispatch_state"]
+
+[[control]]
+id = "cc-completion-insert-error-rolls-back-counter"
+guards = "A failed completion insert rolls back its reserved dispatch sequence."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '''rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through],
+            )?;'''
+new = '''rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through],
+            ).ok(); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_insert_reserves_sequence_atomically_and_refuses_duplicates"]
+
+[[control]]
+id = "cc-completion-counter-increments-on-insert"
+guards = "Each inserted send reserves the next per-lineage dispatch sequence in the insertion transaction."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "rusqlite::params![tx.lineage, service.next_dispatch_seq + 1]"
+new = "rusqlite::params![tx.lineage, service.next_dispatch_seq] /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_insert_reserves_sequence_atomically_and_refuses_duplicates"]
+
+[[control]]
+id = "cc-completion-counter-outlives-retention"
+guards = "Dispatch sequences come from the never-pruned service row, not the remaining completion rows."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "let service = load_service(tx)?;"
+new = '''let mut service = load_service(tx)?;
+            service.next_dispatch_seq = tx.conn.query_row("SELECT coalesce(max(dispatch_seq), 0) + 1 FROM cc_step_completion WHERE lineage_id = ?1", [&tx.lineage], |r| r.get(0))?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_pruned_higher_sequence_side_request_survives_restart"]
+
+[[control]]
+id = "cc-completion-counter-refuses-exhaustion"
+guards = "A dispatch sequence cannot wrap or exceed SQLite's signed integer range."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if service.next_dispatch_seq >= i64::MAX as u64 {"
+new = "if false { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_sequence_exhaustion_does_not_insert_or_wrap"]
+
+[[control]]
+id = "cc-completion-reads-never-record-headers"
+guards = "An opened row stays unchanged until a terminal outcome or reconciliation."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "self.tx(|tx, _| Ok(Ok(load_completions(tx)?)))"
+new = '''self.tx(|tx, _| {
+            tx.conn.execute("UPDATE cc_step_completion SET failed_before_headers = 1 WHERE lineage_id = ?1", [&tx.lineage])?; // NON-VACUITY BREAK
+            Ok(Ok(load_completions(tx)?))
+        })'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_opened_reads_do_not_write_header_or_lane_state"]
+
+[[control]]
+id = "cc-completion-terminal-opened-cas"
+guards = "A terminal writer cannot overwrite an already terminal row."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "AND state = 'opened' AND reconciled = 0"
+new = "AND reconciled = 0 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_terminal_compare_and_set_loser_moves_no_watermark"]
+
+[[control]]
+id = "cc-completion-terminal-reconciled-cas"
+guards = "A terminal writer cannot reclaim a reconciled row."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "AND state = 'opened' AND reconciled = 0"
+new = "AND state = 'opened' /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_terminal_compare_and_set_loser_moves_no_watermark"]
+
+[[control]]
+id = "cc-completion-zero-row-terminal-moves-nothing"
+guards = "A zero-row terminal compare-and-set never updates the service watermark."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '''let Some(carried_through) = carried_through else {
+        return Ok(false);
+    };'''
+new = '''let carried_through = carried_through.unwrap_or_else(|| completion_by_request(tx, request_id).unwrap().map_or(0, |row| row.carried_through)); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_terminal_compare_and_set_loser_moves_no_watermark"]
+
+[[control]]
+id = "cc-completion-terminal-header-failure-flag"
+guards = "The terminal outcome durably records whether the send failed before headers."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '=> ("unclean", failed_before_headers)'
+new = '=> ("unclean", false /* NON-VACUITY BREAK */)'
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_opened_reads_do_not_write_header_or_lane_state"]
+
+[[control]]
+id = "cc-completion-only-clean-advances-service"
+guards = "An unclean terminal outcome cannot advance the service watermark."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if outcome == CompletionOutcome::Clean {"
+new = "if true { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_late_clean_finish_keeps_maximum_watermark"]
+
+[[control]]
+id = "cc-completion-watermark-is-maximum-clean-bound"
+guards = "Late clean finishes and truncated resends never move the watermark backwards."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "max(coalesce(served_through_ordinal, ?2), ?2) WHERE lineage_id = ?1"
+new = "?2 WHERE lineage_id = ?1 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_late_clean_finish_keeps_maximum_watermark"]
+
+[[control]]
+id = "cc-completion-outcome-and-watermark-atomic"
+guards = "Failure to write the watermark rolls back the clean terminal outcome."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '''rusqlite::params![tx.lineage, carried_through],
+        )?;'''
+new = '''rusqlite::params![tx.lineage, carried_through],
+        ).unwrap_or(1); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_terminal_storage_failure_rolls_back_outcome_and_watermark"]
+
+[[control]]
+id = "cc-completion-reconcile-terminal-cas"
+guards = "Reconciliation cannot turn a concurrently committed clean row unclean."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "AND reconciled = 0 AND state IN ('opened', 'unclean')"
+new = "AND reconciled = 0 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_clean_terminal_transaction_wins_reconciliation_race"]
+
+[[control]]
+id = "cc-completion-reconcile-once"
+guards = "An abandoned row is returned for message reconciliation only once."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "AND reconciled = 0 AND state IN ('opened', 'unclean')"
+new = "AND state IN ('opened', 'unclean') /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_reconcile_skips_live_sinks_but_not_prior_boots"]
+
+[[control]]
+id = "cc-completion-reconcile-skips-live-sinks"
+guards = "Reconciliation leaves a current-boot live sink untouched until its terminal transaction returns."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "&& live_request_ids.contains(&completion.request_id)"
+new = "&& false && live_request_ids.contains(&completion.request_id) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_reconcile_skips_live_sinks_but_not_prior_boots"]
+
+[[control]]
+id = "cc-completion-reconcile-prior-boot-is-not-live"
+guards = "An unfinished row from an earlier boot cannot be protected by a current process's live request id."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if completion.boot_id == boot_id"
+new = "if true /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_reconcile_skips_live_sinks_but_not_prior_boots"]
+
+[[control]]
+id = "cc-completion-retention-preserves-freshness-boundary"
+guards = "Retention deletes only bounds strictly below next_ordinal minus one."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "AND carried_through < ?2"
+new = "AND carried_through <= ?2 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_retention_keeps_boundary_and_live_rows"]
+
+[[control]]
+id = "cc-completion-retention-keeps-unreconciled-opened"
+guards = "Retention cannot discard an opened live send merely because it has an old carried bound."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "(state = 'clean' OR reconciled = 1) AND carried_through"
+new = "(1 = 1) AND carried_through /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_retention_keeps_boundary_and_live_rows"]
+
+[[control]]
+id = "cc-completion-retention-includes-clean-and-reconciled"
+guards = "Retention collects old clean rows as well as reconciled unclean rows."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "(state = 'clean' OR reconciled = 1) AND carried_through"
+new = "(state = 'clean' AND reconciled = 1) AND carried_through /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_retention_keeps_boundary_and_live_rows"]
+
+[[control]]
+id = "cc-completion-key-is-lineage-and-request"
+guards = "Identical request ids in independent lineages do not collide."
+file = "crates/thalamus-core/src/cc_step_state.rs"
+old = '''PRIMARY KEY (lineage_id, request_id),
+            UNIQUE (lineage_id, dispatch_seq)'''
+new = '''PRIMARY KEY (request_id), /* NON-VACUITY BREAK */
+            UNIQUE (lineage_id, dispatch_seq)'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_insert_reserves_sequence_atomically_and_refuses_duplicates"]
+
+[[control]]
+id = "cc-completion-duplicate-send-is-refused"
+guards = "A duplicate request id does not reopen a send or allocate another sink."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "return Ok(Err(Refusal::CompletionExists));"
+new = "return Ok(Ok(completion_by_request(tx, request_id)?.unwrap())); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_insert_reserves_sequence_atomically_and_refuses_duplicates"]
+
+[[control]]
+id = "cc-completion-service-row-is-never-pruned"
+guards = "Retention leaves the service counter and watermark intact even when it deletes completion rows."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '''rusqlite::params![tx.lineage, last_ordinal],
+                )?;'''
+new = '''rusqlite::params![tx.lineage, last_ordinal],
+                )?;
+                tx.conn.execute("DELETE FROM cc_step_service WHERE lineage_id = ?1", [&tx.lineage])?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::completion_pruned_higher_sequence_side_request_survives_restart"]

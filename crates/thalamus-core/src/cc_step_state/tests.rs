@@ -842,7 +842,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
-            ("cc_step_state", 5),
+            ("cc_step_state", 6),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("hook_cut", 1),
@@ -877,7 +877,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 5);
+    assert_eq!(new_outcome.recorded, 6);
     assert_ne!(NAMESPACE, "mid");
 }
 
@@ -1317,6 +1317,438 @@ fn publication_recipe_digest_mismatch_is_refused() {
                 actor.prepare_publication(publication.intent),
                 Refusal::PublicationMismatch,
             );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_insert_reserves_sequence_atomically_and_refuses_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            assert_eq!(actor.service()?, ServiceState::default());
+            ledger
+                .store
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER fail_completion BEFORE INSERT ON cc_step_completion
+             BEGIN SELECT RAISE(ABORT, 'insert failed'); END;",
+                    )
+                })
+                .unwrap();
+            assert!(matches!(
+                actor.open_completion("failed", "boot-a", 4),
+                Err(Error::Store(_))
+            ));
+            ledger
+                .store
+                .with_conn(|conn| {
+                    let rows: u64 =
+                        conn.query_row("SELECT count(*) FROM cc_step_service", [], |r| r.get(0))?;
+                    assert_eq!(
+                        rows, 0,
+                        "a failed insert must roll back the counter's creation"
+                    );
+                    conn.execute_batch("DROP TRIGGER fail_completion")
+                })
+                .unwrap();
+            let opened = actor.open_completion("main", "boot-a", 4)?;
+            assert_eq!(
+                opened,
+                Completion {
+                    request_id: "main".into(),
+                    dispatch_seq: 1,
+                    boot_id: "boot-a".into(),
+                    carried_through: 4,
+                    state: CompletionState::Opened,
+                    failed_before_headers: false,
+                    reconciled: false,
+                }
+            );
+            assert_eq!(actor.completions()?, vec![opened.clone()]);
+            refused(
+                actor.open_completion("main", "boot-b", 8),
+                Refusal::CompletionExists,
+            );
+            assert_eq!(actor.completions()?, vec![opened]);
+            assert_eq!(actor.open_completion("side", "boot-a", 3)?.dispatch_seq, 2);
+            assert_eq!(actor.service()?.next_dispatch_seq, 3);
+            Ok(())
+        })
+        .unwrap();
+    let mut other = scope();
+    other.epoch += 1;
+    ledger
+        .with_actor(&other, |actor| {
+            assert_eq!(actor.open_completion("main", "boot-a", 0)?.dispatch_seq, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_schema_rejects_nonterminal_dispatch_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            actor.open_completion("main", "boot", 0)?;
+            assert!(ledger
+                .store
+                .with_conn(
+                    |conn| conn.execute("UPDATE cc_step_completion SET state = 'dispatched'", [],)
+                )
+                .is_err());
+            assert_eq!(actor.completions()?[0].state, CompletionState::Opened);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_sequence_exhaustion_does_not_insert_or_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            ledger
+                .store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO cc_step_service VALUES (?1, NULL, ?2)",
+                        rusqlite::params![actor.lineage_id(), i64::MAX],
+                    )
+                })
+                .unwrap();
+            refused(
+                actor.open_completion("main", "boot", 0),
+                Refusal::ExhaustedDispatchSequence,
+            );
+            assert!(actor.completions()?.is_empty());
+            assert_eq!(actor.service()?.next_dispatch_seq, i64::MAX as u64);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_opened_reads_do_not_write_header_or_lane_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let lane = actor.lane()?;
+            let opened = actor.open_completion("main", "boot", 3)?;
+            let changes = ledger
+                .store
+                .with_conn(|conn| Ok(conn.total_changes()))
+                .unwrap();
+            assert_eq!(actor.completions()?, vec![opened]);
+            assert_eq!(actor.service()?.served_through_ordinal, None);
+            assert_eq!(actor.lane()?, lane);
+            assert_eq!(
+                ledger
+                    .store
+                    .with_conn(|conn| Ok(conn.total_changes()))
+                    .unwrap(),
+                changes
+            );
+            assert!(ledger.finish_completion(
+                &scope(),
+                "main",
+                CompletionOutcome::Unclean {
+                    failed_before_headers: true
+                }
+            )?);
+            let row = &actor.completions()?[0];
+            assert_eq!(row.state, CompletionState::Unclean);
+            assert!(row.failed_before_headers);
+            assert_eq!(actor.service()?.served_through_ordinal, None);
+            assert_eq!(actor.lane()?, lane);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_terminal_compare_and_set_loser_moves_no_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            actor.open_completion("unclean", "boot", 7)?;
+            assert!(ledger.finish_completion(
+                &scope(),
+                "unclean",
+                CompletionOutcome::Unclean {
+                    failed_before_headers: true
+                }
+            )?);
+            assert!(!ledger.finish_completion(&scope(), "unclean", CompletionOutcome::Clean)?);
+            assert!(!ledger.finish_completion(&scope(), "missing", CompletionOutcome::Clean)?);
+            assert_eq!(actor.service()?.served_through_ordinal, None);
+            assert!(actor.completions()?[0].failed_before_headers);
+            actor.open_completion("abandoned", "boot", 9)?;
+            let reconciled = actor.reconcile_completions("new-boot", &HashSet::new())?;
+            assert_eq!(reconciled.len(), 2);
+            assert!(!ledger.finish_completion(&scope(), "abandoned", CompletionOutcome::Clean)?);
+            // Exercise the reconciled guard independently of the state guard:
+            // even an inconsistent opened-and-reconciled row must not finish.
+            ledger
+                .store
+                .with_conn(|conn| {
+                    conn.execute(
+            "UPDATE cc_step_completion SET state = 'opened' WHERE request_id = 'abandoned'", [],
+        )
+                })
+                .unwrap();
+            assert!(!ledger.finish_completion(&scope(), "abandoned", CompletionOutcome::Clean)?);
+            assert_eq!(actor.service()?.served_through_ordinal, None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_late_clean_finish_keeps_maximum_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            actor.open_completion("earlier", "boot", 3)?;
+            actor.open_completion("later", "boot", 7)?;
+            assert_eq!(actor.service()?.served_through_ordinal, None);
+            assert!(ledger.finish_completion(&scope(), "later", CompletionOutcome::Clean)?);
+            assert_eq!(actor.service()?.served_through_ordinal, Some(7));
+            assert!(ledger.finish_completion(&scope(), "earlier", CompletionOutcome::Clean)?);
+            assert_eq!(actor.service()?.served_through_ordinal, Some(7));
+            actor.open_completion("failed", "boot", 10)?;
+            assert!(ledger.finish_completion(
+                &scope(),
+                "failed",
+                CompletionOutcome::Unclean {
+                    failed_before_headers: false
+                }
+            )?);
+            assert_eq!(actor.service()?.served_through_ordinal, Some(7));
+            assert_eq!(actor.completions()?[0].state, CompletionState::Clean);
+            assert!(!actor.completions()?[2].failed_before_headers);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_terminal_storage_failure_rolls_back_outcome_and_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger.with_actor(&scope(), |actor| {
+        actor.open_completion("main", "boot", 5)?;
+        ledger.store.with_conn(|conn| conn.execute_batch(
+            "CREATE TRIGGER fail_watermark BEFORE UPDATE OF served_through_ordinal ON cc_step_service
+             BEGIN SELECT RAISE(ABORT, 'watermark failed'); END;",
+        )).unwrap();
+        assert!(matches!(ledger.finish_completion(&scope(), "main", CompletionOutcome::Clean), Err(Error::Store(_))));
+        assert_eq!(actor.completions()?[0].state, CompletionState::Opened);
+        assert_eq!(actor.service()?.served_through_ordinal, None);
+        ledger.store.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_watermark")).unwrap();
+        let reconciled = actor.reconcile_completions("boot", &HashSet::new())?;
+        assert_eq!(reconciled.len(), 1, "failed terminal writes reconcile without a restart");
+        assert_eq!(reconciled[0].state, CompletionState::Unclean);
+        assert!(!reconciled[0].failed_before_headers, "an unknown header outcome cannot authorize freshness");
+        assert!(!ledger.finish_completion(&scope(), "main", CompletionOutcome::Clean)?);
+        assert_eq!(actor.service()?.served_through_ordinal, None);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn completion_reconcile_skips_live_sinks_but_not_prior_boots() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            actor.open_completion("live", "boot", 3)?;
+            actor.open_completion("old", "prior-boot", 3)?;
+            actor.open_completion("failed", "boot", 3)?;
+            ledger.finish_completion(
+                &scope(),
+                "failed",
+                CompletionOutcome::Unclean {
+                    failed_before_headers: true,
+                },
+            )?;
+            let live = HashSet::from(["live".into(), "old".into(), "failed".into()]);
+            let rows = actor.reconcile_completions("boot", &live)?;
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r.request_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["old"]
+            );
+            assert_eq!(actor.completions()?[0].state, CompletionState::Opened);
+            assert!(!actor.completions()?[2].reconciled);
+            let rows = actor.reconcile_completions("boot", &HashSet::new())?;
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r.request_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["live", "failed"]
+            );
+            assert!(rows[1].failed_before_headers);
+            assert!(actor
+                .reconcile_completions("boot", &HashSet::new())?
+                .is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_retention_keeps_boundary_and_live_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            for (id, bound) in [
+                ("clean-old", 0),
+                ("clean-boundary", 2),
+                ("dead-old", 0),
+                ("dead-boundary", 2),
+                ("live-old", 0),
+            ] {
+                actor.open_completion(id, "boot", bound)?;
+            }
+            ledger.finish_completion(&scope(), "clean-old", CompletionOutcome::Clean)?;
+            ledger.finish_completion(&scope(), "clean-boundary", CompletionOutcome::Clean)?;
+            let live = HashSet::from(["live-old".into()]);
+            actor.reconcile_completions("boot", &live)?;
+            assert_eq!(
+                actor.completions()?.len(),
+                5,
+                "no admission means no retention boundary yet"
+            );
+            for ordinal in 0..3 {
+                actor.admit(source(ordinal, "source"))?;
+            }
+            assert!(actor.reconcile_completions("boot", &live)?.is_empty());
+            let ids: Vec<_> = actor
+                .completions()?
+                .into_iter()
+                .map(|r| r.request_id)
+                .collect();
+            assert_eq!(ids, ["clean-boundary", "dead-boundary", "live-old"]);
+            assert_eq!(
+                actor.service()?,
+                ServiceState {
+                    served_through_ordinal: Some(2),
+                    next_dispatch_seq: 6
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_pruned_higher_sequence_side_request_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = descriptor(&dir);
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    let pruned_seq = ledger
+        .with_actor(&scope(), |actor| {
+            for ordinal in 0..3 {
+                actor.admit(source(ordinal, "source"))?;
+            }
+            actor.open_completion("main", "boot-a", 2)?;
+            let side = actor.open_completion("side", "boot-a", 1)?;
+            ledger.finish_completion(&scope(), "side", CompletionOutcome::Clean)?;
+            actor.reconcile_completions("boot-a", &HashSet::from(["main".into()]))?;
+            let rows = actor.completions()?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].request_id, "main");
+            Ok(side.dispatch_seq)
+        })
+        .unwrap();
+    drop(ledger);
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let next = actor.open_completion("next", "boot-b", 2)?;
+            assert!(
+                next.dispatch_seq > pruned_seq,
+                "retention must not reset the durable counter"
+            );
+            assert_eq!(actor.service()?.served_through_ordinal, Some(1));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn completion_clean_terminal_transaction_wins_reconciliation_race() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(StepLedger::open(&descriptor(&dir)).unwrap());
+    ledger
+        .with_actor(&scope(), |actor| {
+            actor.open_completion("main", "boot", 2)?;
+            Ok(())
+        })
+        .unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer_ledger = Arc::clone(&ledger);
+    let writer = std::thread::spawn(move || {
+        writer_ledger
+            .store
+            .with_conn_fenced(|conn| {
+                let changed = store::terminal_completion(
+                    &store::Tx {
+                        conn,
+                        lineage: scope().lineage_id(),
+                    },
+                    "main",
+                    CompletionOutcome::Clean,
+                )?;
+                assert!(changed);
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (reconciling_tx, reconciling_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let reconcile_ledger = Arc::clone(&ledger);
+    let reconciler = std::thread::spawn(move || {
+        reconciling_tx.send(()).unwrap();
+        let rows = reconcile_ledger
+            .with_actor(&scope(), |actor| {
+                actor.reconcile_completions("new-boot", &HashSet::new())
+            })
+            .unwrap();
+        done_tx.send(rows).unwrap();
+    });
+    reconciling_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    release_tx.send(()).unwrap();
+    assert!(done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .is_empty());
+    writer.join().unwrap();
+    reconciler.join().unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            assert_eq!(actor.completions()?[0].state, CompletionState::Clean);
+            assert!(!actor.completions()?[0].reconciled);
+            assert_eq!(actor.service()?.served_through_ordinal, Some(2));
             Ok(())
         })
         .unwrap();

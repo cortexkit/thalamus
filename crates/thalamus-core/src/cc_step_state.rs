@@ -12,7 +12,7 @@
 //! fence so recovery can fetch Magic Context's committed answer instead of allocating
 //! tags again. Magic Context (MC) is the external step-transform provider.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_store::{Migration, SqliteStore, StoreError};
@@ -126,6 +126,28 @@ pub const MIGRATIONS: &[Migration] = &[
             PRIMARY KEY (lineage_id, request_id, digest),
             FOREIGN KEY (lineage_id, request_id)
                 REFERENCES cc_step_recipe (lineage_id, request_id) ON DELETE CASCADE
+        );",
+    },
+    Migration {
+        version: 6,
+        // The counter outlives completion retention, so a restart cannot reuse a
+        // dispatch sequence that belonged to a pruned side request.
+        statements: "CREATE TABLE cc_step_service (
+            lineage_id TEXT PRIMARY KEY,
+            served_through_ordinal INTEGER,
+            next_dispatch_seq INTEGER NOT NULL
+        );
+        CREATE TABLE cc_step_completion (
+            lineage_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            dispatch_seq INTEGER NOT NULL,
+            boot_id TEXT NOT NULL,
+            carried_through INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('opened', 'clean', 'unclean')),
+            failed_before_headers INTEGER NOT NULL CHECK (failed_before_headers IN (0, 1)),
+            reconciled INTEGER NOT NULL CHECK (reconciled IN (0, 1)),
+            PRIMARY KEY (lineage_id, request_id),
+            UNIQUE (lineage_id, dispatch_seq)
         );",
     },
 ];
@@ -294,6 +316,50 @@ pub struct Publication {
     pub dispatch: DispatchState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionState {
+    Opened,
+    Clean,
+    Unclean,
+}
+
+/// A provider send, independent of request observation stamps and publications.
+/// Response headers alone cannot prove that the full response was delivered
+/// successfully; only a terminal outcome can supply that evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub request_id: String,
+    pub dispatch_seq: u64,
+    pub boot_id: String,
+    pub carried_through: u64,
+    pub state: CompletionState,
+    pub failed_before_headers: bool,
+    pub reconciled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionOutcome {
+    Clean,
+    Unclean { failed_before_headers: bool },
+}
+
+/// This row is never pruned, even when no completion rows remain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceState {
+    pub served_through_ordinal: Option<u64>,
+    pub next_dispatch_seq: u64,
+}
+
+impl Default for ServiceState {
+    fn default() -> Self {
+        Self {
+            served_through_ordinal: None,
+            next_dispatch_seq: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     IdentityMismatch,
@@ -309,6 +375,8 @@ pub enum Refusal {
     InvalidImport,
     ScopeMismatch,
     ExhaustedOrdinal,
+    CompletionExists,
+    ExhaustedDispatchSequence,
 }
 
 #[derive(Debug)]

@@ -138,6 +138,28 @@ impl StepLedger {
             })?
             .map_err(Error::Refused)
     }
+
+    /// Finish without acquiring the lineage permit because another request may
+    /// already be preparing while this request's body finishes. Returns false if
+    /// the row is no longer opened or was reconciled; in that case the served
+    /// ordinal watermark is unchanged, even for a clean outcome.
+    pub fn finish_completion(
+        &self,
+        scope: &Scope,
+        request_id: &str,
+        outcome: CompletionOutcome,
+    ) -> Result<bool, Error> {
+        Ok(self.store.with_conn_fenced(|conn| {
+            terminal_completion(
+                &Tx {
+                    conn,
+                    lineage: scope.lineage_id(),
+                },
+                request_id,
+                outcome,
+            )
+        })?)
+    }
 }
 
 impl LineageActor<'_> {
@@ -231,6 +253,89 @@ impl LineageActor<'_> {
 
     pub fn next_ordinal(&self) -> Result<u64, Error> {
         self.tx(|_, state| Ok(Ok(state.next_ordinal)))
+    }
+
+    /// Reserve the sequence and insert the opened row before any hook freeze or
+    /// provider send. Duplicate request ids are refused, not reopened.
+    pub fn open_completion(
+        &self,
+        request_id: &str,
+        boot_id: &str,
+        carried_through: u64,
+    ) -> Result<Completion, Error> {
+        self.tx(|tx, _| {
+            if completion_by_request(tx, request_id)?.is_some() {
+                return Ok(Err(Refusal::CompletionExists));
+            }
+            let service = load_service(tx)?;
+            // SQLite stores signed integers; leave room for the durable successor.
+            if service.next_dispatch_seq >= i64::MAX as u64 {
+                return Ok(Err(Refusal::ExhaustedDispatchSequence));
+            }
+            tx.conn.execute(
+                "INSERT INTO cc_step_service (lineage_id, next_dispatch_seq) VALUES (?1, ?2)
+                 ON CONFLICT(lineage_id) DO UPDATE SET next_dispatch_seq = excluded.next_dispatch_seq",
+                rusqlite::params![tx.lineage, service.next_dispatch_seq + 1],
+            )?;
+            tx.conn.execute(
+                "INSERT INTO cc_step_completion
+                 (lineage_id, request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'opened', 0, 0)",
+                rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through],
+            )?;
+            Ok(Ok(Completion {
+                request_id: request_id.to_string(),
+                dispatch_seq: service.next_dispatch_seq,
+                boot_id: boot_id.to_string(),
+                carried_through,
+                state: CompletionState::Opened,
+                failed_before_headers: false,
+                reconciled: false,
+            }))
+        })
+    }
+
+    pub fn service(&self) -> Result<ServiceState, Error> {
+        self.tx(|tx, _| Ok(Ok(load_service(tx)?)))
+    }
+
+    pub fn completions(&self) -> Result<Vec<Completion>, Error> {
+        self.tx(|tx, _| Ok(Ok(load_completions(tx)?)))
+    }
+
+    /// Reconcile abandoned sends before admitting new source messages. The caller
+    /// keeps each response writer in the live set until its terminal transaction
+    /// returns, including a failed write. Boot identity prevents an old process's
+    /// unfinished row from appearing live.
+    /// Returned rows can be used to reconcile the messages those sends carried.
+    pub fn reconcile_completions(
+        &self,
+        boot_id: &str,
+        live_request_ids: &HashSet<String>,
+    ) -> Result<Vec<Completion>, Error> {
+        self.tx(|tx, state| {
+            let mut reconciled = Vec::new();
+            for mut completion in load_completions(tx)? {
+                if completion.boot_id == boot_id
+                    && live_request_ids.contains(&completion.request_id)
+                {
+                    continue;
+                }
+                if reconcile_completion(tx, &completion.request_id)? {
+                    completion.state = CompletionState::Unclean;
+                    completion.reconciled = true;
+                    reconciled.push(completion);
+                }
+            }
+            if let Some(last_ordinal) = state.next_ordinal.checked_sub(1) {
+                tx.conn.execute(
+                    "DELETE FROM cc_step_completion WHERE lineage_id = ?1
+                     AND (state = 'clean' OR reconciled = 1) AND carried_through < ?2",
+                    rusqlite::params![tx.lineage, last_ordinal],
+                )?;
+            }
+            Ok(Ok(reconciled))
+        })
     }
 
     pub fn sources(&self) -> Result<Vec<SourceMessage>, Error> {
@@ -560,9 +665,95 @@ impl LineageActor<'_> {
 }
 
 /// One fenced transaction scoped to one lineage.
-struct Tx<'c> {
-    conn: &'c rusqlite::Transaction<'c>,
-    lineage: String,
+pub(super) struct Tx<'c> {
+    pub(super) conn: &'c rusqlite::Transaction<'c>,
+    pub(super) lineage: String,
+}
+
+fn load_service(tx: &Tx<'_>) -> rusqlite::Result<ServiceState> {
+    Ok(tx.conn.query_row(
+        "SELECT served_through_ordinal, next_dispatch_seq FROM cc_step_service WHERE lineage_id = ?1",
+        [&tx.lineage],
+        |row| Ok(ServiceState { served_through_ordinal: row.get(0)?, next_dispatch_seq: row.get(1)? }),
+    ).optional()?.unwrap_or_default())
+}
+
+fn row_completion(row: &rusqlite::Row<'_>) -> rusqlite::Result<Completion> {
+    let state: String = row.get(4)?;
+    Ok(Completion {
+        request_id: row.get(0)?,
+        dispatch_seq: row.get(1)?,
+        boot_id: row.get(2)?,
+        carried_through: row.get(3)?,
+        state: match state.as_str() {
+            "opened" => CompletionState::Opened,
+            "clean" => CompletionState::Clean,
+            "unclean" => CompletionState::Unclean,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        failed_before_headers: row.get(5)?,
+        reconciled: row.get(6)?,
+    })
+}
+
+fn completion_by_request(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<Option<Completion>> {
+    tx.conn.query_row(
+        "SELECT request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled
+         FROM cc_step_completion WHERE lineage_id = ?1 AND request_id = ?2",
+        rusqlite::params![tx.lineage, request_id], row_completion,
+    ).optional()
+}
+
+fn load_completions(tx: &Tx<'_>) -> rusqlite::Result<Vec<Completion>> {
+    tx.conn.prepare(
+        "SELECT request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled
+         FROM cc_step_completion WHERE lineage_id = ?1 ORDER BY dispatch_seq",
+    )?.query_map([&tx.lineage], row_completion)?.collect()
+}
+
+pub(super) fn terminal_completion(
+    tx: &Tx<'_>,
+    request_id: &str,
+    outcome: CompletionOutcome,
+) -> rusqlite::Result<bool> {
+    let (state, failed_before_headers) = match outcome {
+        CompletionOutcome::Clean => ("clean", false),
+        CompletionOutcome::Unclean {
+            failed_before_headers,
+        } => ("unclean", failed_before_headers),
+    };
+    let carried_through: Option<u64> = tx
+        .conn
+        .query_row(
+            "UPDATE cc_step_completion SET state = ?3, failed_before_headers = ?4
+         WHERE lineage_id = ?1 AND request_id = ?2 AND state = 'opened' AND reconciled = 0
+         RETURNING carried_through",
+            rusqlite::params![tx.lineage, request_id, state, failed_before_headers],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(carried_through) = carried_through else {
+        return Ok(false);
+    };
+    if outcome == CompletionOutcome::Clean {
+        let changed = tx.conn.execute(
+            "UPDATE cc_step_service SET served_through_ordinal =
+             max(coalesce(served_through_ordinal, ?2), ?2) WHERE lineage_id = ?1",
+            rusqlite::params![tx.lineage, carried_through],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+    }
+    Ok(true)
+}
+
+fn reconcile_completion(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<bool> {
+    Ok(tx.conn.execute(
+        "UPDATE cc_step_completion SET state = 'unclean', reconciled = 1
+         WHERE lineage_id = ?1 AND request_id = ?2 AND reconciled = 0 AND state IN ('opened', 'unclean')",
+        rusqlite::params![tx.lineage, request_id],
+    )? == 1)
 }
 
 fn load_state(tx: &Tx<'_>, scope: &Scope) -> rusqlite::Result<LineageState> {
