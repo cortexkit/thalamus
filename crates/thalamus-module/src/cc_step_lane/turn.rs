@@ -28,6 +28,8 @@ use crate::step_contract::{adapters, Failure, StepClient};
 
 #[path = "completion.rs"]
 pub(super) mod completion;
+#[path = "freshness.rs"]
+pub(super) mod freshness;
 #[path = "prefix.rs"]
 pub(super) mod prefix;
 
@@ -49,7 +51,7 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// Why a turn stopped. The caller attaches whatever conversation key it had resolved
 /// by then, so refusals are still attributed to the right conversation in diagnostics.
-struct Stop(TransformOutcome, LastView);
+pub(super) struct Stop(TransformOutcome, LastView);
 
 /// Whether a stop may still be served from the last view (Magic Context's rule for a
 /// step it did not answer in time or at all).
@@ -625,7 +627,14 @@ async fn run(
     #[cfg(test)]
     let _phase = super::benchmark::phase(super::benchmark::OTHER);
     let _profile = super::profile::phase(super::profile::OTHER);
-    run_hooks(lane, &held, &client, &sources).await?;
+    run_hooks(
+        lane,
+        &held,
+        &client,
+        &sources[..carried],
+        &sources.newly_admitted,
+    )
+    .await?;
     let notice = match step(
         lane,
         input,
@@ -1041,13 +1050,27 @@ fn freeze_unavailable(
     Ok(())
 }
 
+struct Admissions {
+    sources: Vec<SourceMessage>,
+    newly_admitted: std::collections::HashSet<String>,
+}
+
+impl std::ops::Deref for Admissions {
+    type Target = [SourceMessage];
+
+    fn deref(&self) -> &Self::Target {
+        &self.sources
+    }
+}
+
 fn admit(
     held: &HeldActor,
     mut sources: Vec<SourceMessage>,
     logical: &[Vec<u8>],
     wire_raw: &[(usize, &RawValue)],
-) -> Result<Vec<SourceMessage>, Stop> {
+) -> Result<Admissions, Stop> {
     let actor = held.actor();
+    let mut newly_admitted = std::collections::HashSet::new();
     let known = sources.len();
     let next = actor.next_ordinal().map_err(ledger_error)?;
     if next != known as u64 {
@@ -1066,9 +1089,15 @@ fn admit(
                 provenance,
             ))
             .map_err(ledger_error)?;
+        if admission.newly_admitted {
+            newly_admitted.insert(admission.source.mid.clone());
+        }
         sources.push(admission.source);
     }
-    Ok(sources)
+    Ok(Admissions {
+        sources,
+        newly_admitted,
+    })
 }
 
 // Setup, hooks and step inherit only source messages kept byte-for-byte when the
@@ -1193,6 +1222,7 @@ async fn run_hooks(
     held: &HeldActor,
     client: &StepClient,
     sources: &[SourceMessage],
+    newly_admitted: &std::collections::HashSet<String>,
 ) -> Result<(), Stop> {
     let _profile = super::profile::phase(super::profile::HOOKS);
     let actor = held.actor();
@@ -1228,6 +1258,7 @@ async fn run_hooks(
             .map_err(|_| unavailable("message cache poisoned"))?;
         super::tool_names::index(sources, &mut cache)
     };
+    let fresh_assistant = freshness::candidate(lane, sources, newly_admitted)?;
     // Source order puts post_assistant before its tool results' post_tool hooks
     // (§3 of the step-transform-provider contract). pre_tool acts on what will
     // execute, before execution (§3, §6); this gateway only sees completed calls
@@ -1245,10 +1276,33 @@ async fn run_hooks(
             .parse(&source.ingest)
             .map_err(|error| fence(format!("source message: {error}")))?;
         let message = &parsed.value;
-        let specs: Vec<_> = render::subjects(message, |id| tool_names.get(id).cloned())
-            .into_iter()
-            .filter(|spec| subscription_for(&plan, spec).is_some())
-            .collect();
+        let subjects = render::subjects(message, |id| tool_names.get(id).cloned());
+        let specs: Vec<_> = if let Some(step) = existing {
+            // The saved fence lists the subjects already offered to the provider.
+            // Reuse that list after restart: rechecking admission or completion now
+            // could drop a subject and make the pending answer impossible to freeze.
+            step.fence
+                .parts
+                .iter()
+                .map(|part| {
+                    subjects
+                        .iter()
+                        .find(|spec| &spec.part == part)
+                        .cloned()
+                        .ok_or_else(|| fence("frozen hook part is missing from source"))
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            let offer_assistant = fresh_assistant == Some(source.mid.as_str())
+                && freshness::produced_clean(&actor, source.ordinal)?;
+            subjects
+                .into_iter()
+                .filter(|spec| subscription_for(&plan, spec).is_some())
+                .filter(|spec| {
+                    spec.hook != transform::subscription::Hook::PostAssistant || offer_assistant
+                })
+                .collect()
+        };
         if specs.is_empty() {
             continue;
         }

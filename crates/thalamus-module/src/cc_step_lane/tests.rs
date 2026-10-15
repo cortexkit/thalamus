@@ -44,6 +44,9 @@ mod watermark_tests;
 #[path = "burns_tests.rs"]
 mod burns_tests;
 
+#[path = "freshness_tests.rs"]
+mod freshness_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),
@@ -968,8 +971,28 @@ fn texts(body: &Value) -> Vec<String> {
 
 const ASSISTANT_TOOL_TURN: &str = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"text","text":"reading"},{"type":"tool_use","id":"call-1","name":"Read","input":{"file_path":"source.rs"}},{"type":"text","text":"now"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"source bytes"}]}]"#;
 
-fn admission_messages(message: &str) -> (String, usize) {
+// A media-only prompt produces no hook subject, but its clean completion proves
+// that the next single assistant reply can be offered without a bootstrap exception.
+async fn prime_assistant(rig: &Rig, messages: &str) -> String {
+    const PROMPT: &str = r#"[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]"#;
+    assert!(rig.turn(PROMPT).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        freshness_tests::terminal(rig).await.state,
+        thalamus_core::mid::cc_step_state::CompletionState::Clean
+    );
+    rig.provider.bodies.lock().unwrap().clear();
+    format!(
+        "{},{}",
+        PROMPT.trim_end_matches(']'),
+        messages.trim_start_matches('[')
+    )
+}
+
+async fn admission_messages(rig: &Rig, message: &str) -> (String, usize) {
     let value: Value = serde_json::from_str(message).unwrap();
+    if value["role"] == "assistant" {
+        return (prime_assistant(rig, &format!("[{message}]")).await, 1);
+    }
     let calls: Vec<Value> = value["content"]
         .as_array()
         .into_iter()
@@ -1005,7 +1028,7 @@ async fn assert_applicator_refusal(
                 json!([{"op":"prepend","block":0,"text":"§1§ "}]),
             );
         }
-        let (messages, index) = admission_messages(message);
+        let (messages, index) = admission_messages(&rig, message).await;
         let response = rig.turn(&messages).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let sources = rig.sources().await;
@@ -1166,6 +1189,9 @@ async fn out_of_range_hook_index_is_contract_failure_not_applicator_refusal() {
                 } else {
                     format!("[{message}]")
                 };
+                let (messages, index) = if hook == "post_assistant" {
+                    (prime_assistant(&rig, &messages).await, 1)
+                } else { (messages, 0) };
                 let response = rig.turn(&messages).await;
                 assert!(response.starts_with(if refuses_call { "HTTP/1.1 503" } else { "HTTP/1.1 200" }), "{message}, refuse={refuse}: {response}; {:?}", rig.decision_rows(1).await);
                 if refuses_call {
@@ -1179,7 +1205,7 @@ async fn out_of_range_hook_index_is_contract_failure_not_applicator_refusal() {
                     assert!(!reason.starts_with("applicator_refused:"));
                     assert!(record.served.is_none());
                     let forwarded = crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
-                    assert_eq!(forwarded[0].raw().get(), message);
+                    assert_eq!(forwarded[index].raw().get(), message);
                 }
             }
         }
@@ -1204,7 +1230,7 @@ async fn applicator_freezes_vector_splices_before_forwarding() {
             rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
             let key = if spec.tool.is_some() { spec.part.as_str() } else if spec.part == "user" { "pre_user" } else { "post_assistant" };
             rig.mc.hook_ops.lock().unwrap().insert(key.into(), json!([{"op":"prepend","block":block,"text":format!("§{}§ ", vector["number"].as_u64().unwrap())}]));
-            let (messages, index) = admission_messages(message);
+            let (messages, index) = admission_messages(&rig, message).await;
             let response = rig.turn(&messages).await;
             assert!(response.starts_with("HTTP/1.1 200"), "{}: {response}", vector["name"]);
             let sources = rig.sources().await;
@@ -1425,10 +1451,8 @@ async fn post_assistant_pairs_tool_results_and_replays_edits() {
     let rig = rig().await;
     rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
     rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
-    assert!(rig
-        .turn(ASSISTANT_TOOL_TURN)
-        .await
-        .starts_with("HTTP/1.1 200"));
+    let messages = prime_assistant(&rig, ASSISTANT_TOOL_TURN).await;
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
     let outcomes = rig.hook_outcomes().await;
     assert!(
         outcomes.iter().all(|outcome| matches!(
@@ -1446,19 +1470,16 @@ async fn post_assistant_pairs_tool_results_and_replays_edits() {
     assert_eq!(hooks[1]["blocks"], json!(["source bytes"]));
     assert_eq!(hooks[0]["lineage_id"], hooks[1]["lineage_id"]);
     let forwarded = rig.forwarded();
-    let content = &forwarded[0]["messages"][0]["content"];
+    let content = &forwarded[0]["messages"][1]["content"];
     assert_eq!(content[1]["text"], "§1§ reading");
     assert_eq!(content[3]["text"], "now");
     assert_eq!(content[0], hooks[0]["message"]["content"][0]);
     assert_eq!(content[2], hooks[0]["message"]["content"][2]);
     assert_eq!(
-        forwarded[0]["messages"][1]["content"][0]["content"],
+        forwarded[0]["messages"][2]["content"][0]["content"],
         "§2§ source bytes"
     );
-    assert!(rig
-        .turn(ASSISTANT_TOOL_TURN)
-        .await
-        .starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
     assert_eq!(rig.mc.hooks.lock().unwrap().as_slice(), hooks.as_slice());
     assert_eq!(rig.forwarded_raw()[0], rig.forwarded_raw()[1]);
 }
@@ -1469,7 +1490,19 @@ async fn post_assistant_order_is_per_message() {
     rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
     rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
     let messages = r#"[{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"tool_use","id":"call-1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"one"}]},{"role":"assistant","content":[{"type":"text","text":"second"},{"type":"tool_use","id":"call-2","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":"two"}]}]"#;
-    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    let messages = prime_assistant(&rig, messages).await;
+    let value: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(&messages).unwrap();
+    let first = format!(
+        "[{}]",
+        value[..3]
+            .iter()
+            .map(|raw| raw.get())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(rig.turn(&first).await.starts_with("HTTP/1.1 200"));
+    freshness_tests::terminal(&rig).await;
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
     let hooks = rig.mc.hooks.lock().unwrap().clone();
     let order: Vec<_> = hooks
         .iter()
@@ -1478,10 +1511,10 @@ async fn post_assistant_order_is_per_message() {
     assert_eq!(
         order,
         vec![
-            (json!("post_assistant"), json!(0)),
-            (json!("post_tool"), json!(1)),
-            (json!("post_assistant"), json!(2)),
-            (json!("post_tool"), json!(3)),
+            (json!("post_assistant"), json!(1)),
+            (json!("post_tool"), json!(2)),
+            (json!("post_assistant"), json!(3)),
+            (json!("post_tool"), json!(4)),
         ]
     );
     assert_eq!(hooks[1]["tool_call_id"], "call-1");
@@ -1500,7 +1533,8 @@ async fn post_assistant_empty_subject_still_pairs_tool_results() {
     rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
     rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
     let messages = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"tool_use","id":"call-1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"source bytes"}]}]"#;
-    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    let messages = prime_assistant(&rig, messages).await;
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
     let hooks = rig.mc.hooks.lock().unwrap().clone();
     assert_eq!(hooks.len(), 2);
     assert_eq!(hooks[0]["hook"], "post_assistant");
@@ -1512,10 +1546,10 @@ async fn post_assistant_empty_subject_still_pairs_tool_results() {
         outcome,
         thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
     )));
-    let original: Value = serde_json::from_str(messages).unwrap();
-    assert_eq!(rig.forwarded()[0]["messages"][0], original[0]);
+    let original: Value = serde_json::from_str(&messages).unwrap();
+    assert_eq!(rig.forwarded()[0]["messages"][1], original[1]);
     assert_eq!(
-        rig.forwarded()[0]["messages"][1]["content"][0]["content"],
+        rig.forwarded()[0]["messages"][2]["content"][0]["content"],
         "§2§ source bytes"
     );
 }
@@ -1525,10 +1559,8 @@ async fn post_assistant_frozen_outcomes_survive_restart() {
     let mut rig = rig().await;
     rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
     rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
-    assert!(rig
-        .turn(ASSISTANT_TOOL_TURN)
-        .await
-        .starts_with("HTTP/1.1 200"));
+    let messages = prime_assistant(&rig, ASSISTANT_TOOL_TURN).await;
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
     let hooks = rig.mc.hooks.lock().unwrap().clone();
     assert_eq!(hooks.len(), 2);
     let bytes = rig.forwarded_raw()[0].clone();
@@ -1543,10 +1575,7 @@ async fn post_assistant_frozen_outcomes_survive_restart() {
     // Reopen SQLite and build a new lane and proxy, without retaining any client,
     // actor, or message cache from the old gateway.
     let restarted = rig_in_dir(dir, bundle(), mc).await;
-    assert!(restarted
-        .turn(ASSISTANT_TOOL_TURN)
-        .await
-        .starts_with("HTTP/1.1 200"));
+    assert!(restarted.turn(&messages).await.starts_with("HTTP/1.1 200"));
     assert_eq!(restarted.mc.setups.load(Ordering::SeqCst), 2);
     assert_eq!(
         restarted.mc.hooks.lock().unwrap().as_slice(),
@@ -2099,13 +2128,10 @@ async fn retained_prefix_fork_hooks_declare_the_steps_descent() {
         .iter()
         .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
         .collect();
-    assert_eq!(fork_hooks.len(), 4);
-    assert_eq!(fork_hooks[0]["hook"], "post_assistant");
-    assert_eq!(fork_hooks[0]["blocks"], json!([]));
-    assert_eq!(fork_hooks[1]["hook"], "post_tool");
-    assert_eq!(fork_hooks[1]["tool_call_id"], "inherited-call");
-    assert_eq!(fork_hooks[2]["hook"], "post_assistant");
-    assert_eq!(fork_hooks[3]["hook"], "pre_user");
+    assert_eq!(fork_hooks.len(), 2);
+    assert_eq!(fork_hooks[0]["hook"], "post_tool");
+    assert_eq!(fork_hooks[0]["tool_call_id"], "inherited-call");
+    assert_eq!(fork_hooks[1]["hook"], "pre_user");
     for hook in fork_hooks {
         assert_eq!(hook["descends_from"], expected, "{}", hook["hook"]);
         assert_eq!(hook["session"], statuses[1]["session"]);
@@ -2140,7 +2166,7 @@ async fn no_retained_prefix_fork_hooks_omit_descent() {
         .iter()
         .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
         .collect();
-    assert_eq!(fresh_hooks.len(), 3);
+    assert_eq!(fresh_hooks.len(), 2);
     for hook in fresh_hooks {
         assert!(hook.get("descends_from").is_none());
         assert_eq!(hook["session"], statuses[1]["session"]);
@@ -2625,7 +2651,7 @@ async fn a_compaction_replacement_is_applied_through_the_hook() {
     let forwarded = rig.forwarded();
     assert_eq!(
         texts(&forwarded[1]),
-        vec!["summary", "§3§ c", "§4§ d", "§5§ e"],
+        vec!["summary", "§2§ c", "§3§ d", "§4§ e"],
         "the provider must see the frozen view, then the surviving tail"
     );
     let raw = &rig.forwarded_raw()[1];
@@ -2700,7 +2726,7 @@ async fn a_truncated_request_keeps_its_lineage_and_a_continued_edit_forks() {
     assert!(rig.turn(edited).await.starts_with("HTTP/1.1 200"));
 
     let forwarded = rig.forwarded();
-    assert_eq!(texts(&forwarded[1]), vec!["§1§ a", "§2§ b"]);
+    assert_eq!(texts(&forwarded[1]), vec!["§1§ a", "b"]);
     let statuses = rig.mc.statuses.lock().unwrap().clone();
     assert_eq!(
         statuses[0]["lineage_id"], statuses[1]["lineage_id"],
@@ -2712,7 +2738,7 @@ async fn a_truncated_request_keeps_its_lineage_and_a_continued_edit_forks() {
     );
     assert!(
         texts(&forwarded[2]).iter().any(|text| text.ends_with(" x"))
-            && texts(&forwarded[2]).iter().any(|text| text.ends_with(" y")),
+            && texts(&forwarded[2]).iter().any(|text| text == "y"),
         "{:?}",
         texts(&forwarded[2])
     );
@@ -2778,7 +2804,7 @@ async fn endpoint_range_mismatch_records_structural_and_serves_prior_view() {
         "never serve the refused or unmanaged head"
     );
     assert!(sent[8].contains("m8-first") && sent[8].contains("m8-last"));
-    assert_eq!(sent[10], "§11§ m10");
+    assert_eq!(sent[10], "§6§ m10");
 
     let rows = rig.decision_rows(2).await;
     assert_eq!(
@@ -2885,7 +2911,7 @@ async fn a_change_inside_the_covered_range_refuses_while_mc_is_down() {
     rig.mc.push(StepScript::Fold);
     let history = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#;
     assert!(rig.turn(history).await.starts_with("HTTP/1.1 200"));
-    assert_eq!(texts(&rig.forwarded()[0]), vec!["folded", "§2§ b"]);
+    assert_eq!(texts(&rig.forwarded()[0]), vec!["folded", "b"]);
     rig.mc.down.store(true, Ordering::SeqCst);
     let edited = r#"[{"role":"user","content":"a, edited"},{"role":"assistant","content":"b"}]"#;
     let response = rig.turn(edited).await;
@@ -2960,26 +2986,25 @@ async fn a_side_request_is_served_without_forking_the_lineage() {
     let side = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"side question"}]"#;
     let next = r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"},{"role":"assistant","content":"d"}]"#;
     assert!(rig.turn(main).await.starts_with("HTTP/1.1 200"));
+    freshness_tests::terminal(&rig).await;
     assert!(rig.turn(side).await.starts_with("HTTP/1.1 200"));
+    freshness_tests::terminal(&rig).await;
     assert!(rig.turn(next).await.starts_with("HTTP/1.1 200"));
 
     let forwarded = rig.forwarded();
     assert_eq!(
         texts(&forwarded[1]),
-        vec!["§1§ a", "§2§ b", "side question"],
+        vec!["§1§ a", "b", "side question"],
         "the side request is served against the main lineage, its swap untouched"
     );
-    assert_eq!(
-        texts(&forwarded[2]),
-        vec!["§1§ a", "§2§ b", "§3§ c", "§4§ d"]
-    );
+    assert_eq!(texts(&forwarded[2]), vec!["§1§ a", "b", "§2§ c", "§3§ d"]);
     let statuses = rig.mc.statuses.lock().unwrap().clone();
     assert_eq!(statuses.len(), 2, "a side request makes no compaction step");
     assert_eq!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
     assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1, "no re-bootstrap");
     assert_eq!(
         rig.mc.hooks.lock().unwrap().len(),
-        4,
+        3,
         "the swap is never hooked"
     );
 }
@@ -3044,7 +3069,7 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
         assert_eq!(number("total_us"), parts + number("gateway_local_us"));
     }
     let timing = &fast_rows[0]["step_timing"];
-    assert_eq!(timing["transform_hook_count"], 5);
+    assert_eq!(timing["transform_hook_count"], 3);
     assert!(timing["compaction_step_count"].as_u64().unwrap() > 1);
     assert!(
         timing["setup_wait_us"].as_u64().unwrap() < 250_000,

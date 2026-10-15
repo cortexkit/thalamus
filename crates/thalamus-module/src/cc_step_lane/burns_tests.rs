@@ -599,7 +599,7 @@ async fn burns_compaction_view_reports_covered_unserved_messages_without_bytes()
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
     settled(&rig).await;
     let messages = format!("{},{{\"role\":\"assistant\",\"content\":\"done\"}},{{\"role\":\"user\",\"content\":\"next\"}}]", TOOL_TURN.trim_end_matches(']'));
-    let (client, release) = super::watermark_tests::gated_turn(&rig, &messages).await;
+    let (client, release) = super::watermark_tests::gated_turn(&rig, TOOL_TURN).await;
     let opened = hold_lane(&rig)
         .await
         .actor()

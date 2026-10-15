@@ -5788,3 +5788,243 @@ select = "expected"
 expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
 timeout_s = 30
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-new-admission"
+guards = "An old MID is never newly offered as an assistant reply."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "if newly_admitted.contains(&source.mid) {"
+new = "if !newly_admitted.contains(&source.mid) || newly_admitted.contains(&source.mid) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_mid_must_be_newly_admitted"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-newest-assistant"
+guards = "Only the newest assistant message can be offered."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "[mid] if Some(*mid) == newest => Some(*mid),"
+new = "[mid] if Some(*mid) == newest || newest.is_some() => Some(*mid), /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_mid_must_be_newest_assistant"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-single-assistant"
+guards = "Batch admission of multiple assistants offers none of them."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "[mid] if Some(*mid) == newest => Some(*mid),"
+new = "[.., mid] if Some(*mid) == newest => Some(*mid), /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_batch_assistants_are_not_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-unclean-producer"
+guards = "An unclean producing request supplies no freshness evidence."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
+new = "row.state != CompletionState::Opened && !live.contains(&row.request_id) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_unclean_producer_is_not_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-inflight-producer"
+guards = "An opened producing row with a live sink cannot authorize an assistant hook."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
+new = "row.state != CompletionState::Unclean /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_inflight_producer_is_not_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-no-inflight-fallback"
+guards = "The newest unresolved attempt blocks fallback to an older clean completion at that bound."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = ".max_by_key(|row| row.dispatch_seq);"
+new = ".filter(|row| row.state == CompletionState::Clean).max_by_key(|row| row.dispatch_seq); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_inflight_newer_attempt_blocks_older_clean"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-live-terminal"
+guards = "A durable clean row is not evidence until its completion writer leaves the live set."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
+new = "row.state == CompletionState::Clean /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_live_terminal_row_is_not_evidence"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-live-preheader"
+guards = "A live writer cannot expose an older clean row, even after committing a pre-header failure."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = ".filter(|row| !row.failed_before_headers || live.contains(&row.request_id))"
+new = ".filter(|row| !row.failed_before_headers) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_live_preheader_row_blocks_fallback"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-earlier-boot"
+guards = "An unfinished request from another boot is not a clean producer."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
+new = "row.state != CompletionState::Opened && !live.contains(&row.request_id) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_earlier_boot_unfinished_is_not_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-bootstrap"
+guards = "Bootstrap without any matching completion is not fresh."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "Ok(latest\n        .is_some_and"
+new = "Ok(latest.is_none() || latest /* NON-VACUITY BREAK */\n        .is_some_and"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_bootstrap_without_matching_row_is_not_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-child-bootstrap"
+guards = "A child lineage with no producing completion does not get a bootstrap exception."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = "Ok(latest\n        .is_some_and"
+new = "Ok(latest.is_none() || latest /* NON-VACUITY BREAK */\n        .is_some_and"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_child_bootstrap_does_not_inherit_evidence"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-exact-producing-bound"
+guards = "A clean side request through an earlier ordinal cannot stand in for the actual producer."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = ".filter(|row| row.carried_through == bound)"
+new = ".filter(|row| row.carried_through <= bound) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_clean_side_request_cannot_stand_in_for_unclean_producer"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-latest-nonpreheader"
+guards = "A pre-header failure cannot erase an intervening unclean completion at the same bound."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = ".max_by_key(|row| row.dispatch_seq);"
+new = ".min_by_key(|row| row.dispatch_seq); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_preheader_failure_does_not_hide_unclean_attempt"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-skip-preheader-failure"
+guards = "A completed pre-header failure cannot hide the preceding clean producer."
+file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
+old = ".filter(|row| !row.failed_before_headers || live.contains(&row.request_id))"
+new = ".filter(|row| !row.failed_before_headers || row.failed_before_headers || live.contains(&row.request_id)) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_clean_before_preheader_failure_is_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-without-stamp"
+guards = "Freshness evidence and admission do not require optional request timing metadata."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "&sources.newly_admitted,"
+new = "&if input.request_stamp.is_some() { sources.newly_admitted.clone() } else { Default::default() }, /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_without_request_stamp_is_offered"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freshness-resume-fence"
+guards = "An interrupted hook resumes its offered parts rather than reevaluating current freshness."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "let specs: Vec<_> = if let Some(step) = existing {"
+new = "let specs: Vec<_> = if let Some(step) = existing.filter(|_| false) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::freshness_tests::freshness_restart_resumes_exact_fence_parts_and_freezes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

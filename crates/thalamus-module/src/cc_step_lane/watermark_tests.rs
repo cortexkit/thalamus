@@ -135,7 +135,7 @@ async fn watermark_hook_pass_is_stable_and_step_refreshes_after_completion() {
     assert!(next.await.starts_with("HTTP/1.1 200"));
     assert_eq!(latest_terminal(&rig).await.state, CompletionState::Clean);
     let calls = rig.mc.hooks.lock().unwrap();
-    assert_eq!(calls.len() - hooks, 2);
+    assert_eq!(calls.len() - hooks, 1);
     for call in &calls[hooks..] {
         assert!(call.get("served_through_ordinal").is_none(), "{call}");
     }
