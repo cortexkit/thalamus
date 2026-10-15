@@ -60,9 +60,9 @@ def _safe_cc_pending(value):
     return {'count': value['count'], 'reasons': dict(sorted(reasons.items()))}
 
 
-def read_mc_session_status(control, connection, project, conversation_id):
+def read_mc_session_status(control, connection, project, lineage_id):
     output = subprocess.check_output(
-        [str(control), 'session-status', str(connection), str(project), conversation_id],
+        [str(control), 'session-status', str(connection), str(project), lineage_id],
         timeout=90)
     try:
         return json.loads(output)
@@ -70,14 +70,14 @@ def read_mc_session_status(control, connection, project, conversation_id):
         return {'error': 'invalid_status_json'}
 
 
-def read_admission_tags(conversation_ids, status_reader, cc_pending=None):
-    """Read each session's MC status once; return hashed tags and collect its `cc_pending` separately."""
+def read_admission_tags(lineage_ids, status_reader, cc_pending=None, provider_sessions=None):
+    """Read cached lineage clients; expose only hashed provider identities and sanitized status fields."""
     statuses = {}
     pending = cc_pending if cc_pending is not None else {}
-    for conversation_id in conversation_ids:
-        conversation_hash = digest(conversation_id.encode())[:16]
+    for lineage_id in lineage_ids:
+        conversation_hash = digest(lineage_id.encode())[:16]
         try:
-            status = status_reader(conversation_id)
+            status = status_reader(lineage_id)
         except Exception as error:
             error_name = _status_error_name(error)
             statuses[conversation_hash] = {'error': error_name}
@@ -87,6 +87,21 @@ def read_admission_tags(conversation_ids, status_reader, cc_pending=None):
             statuses[conversation_hash] = {'error': 'invalid_status_reply'}
             pending[conversation_hash] = {'error': 'invalid_status_reply'}
             continue
+        if any(key in status for key in ('error', 'code')) or status.get('ok') is False:
+            error_name = _status_error_name(status)
+            if error_name == 'unknown_method':
+                error_name = 'gateway_without_replay_harness'
+            statuses[conversation_hash] = {'error': error_name}
+            pending[conversation_hash] = {'error': error_name}
+            continue
+        provider_session = status.get('provider_session')
+        if not isinstance(provider_session, str) or not isinstance(status.get('mc'), dict):
+            statuses[conversation_hash] = {'error': 'invalid_status_reply'}
+            pending[conversation_hash] = {'error': 'invalid_status_reply'}
+            continue
+        if provider_sessions is not None:
+            provider_sessions[conversation_hash] = digest(provider_session.encode())
+        status = status['mc']
         if any(key in status for key in ('error', 'code')) or status.get('ok') is False:
             error_name = _status_error_name(status)
             statuses[conversation_hash] = {'error': error_name}
@@ -144,6 +159,13 @@ def eligible_hook_coverage(turns):
     return None
 
 
+def tagging_turns(session):
+    """Match hook/tag evidence to the lineage whose cached provider status was read."""
+    turns = session.get('turns', [])
+    lineage = session.get('active_lineage_sha256')
+    return [turn for turn in turns if turn.get('lineage_sha256') == lineage[:16]] if lineage else turns
+
+
 def expect_tagging_failures(admission_tags, sessions, total_tagged_parts, expect=True):
     if not expect:
         return []
@@ -161,17 +183,17 @@ def expect_tagging_failures(admission_tags, sessions, total_tagged_parts, expect
                             % (conversation_hash, enabled, reason))
 
     if total_tagged_parts == 0:
-        unknown = sum(eligible_hook_coverage(session.get('turns', [])) is None for session in sessions)
+        unknown = sum(eligible_hook_coverage(tagging_turns(session)) is None for session in sessions)
         note = ('; eligibility could not be determined for %d conversation(s), so the zero-tag check was used'
                 % unknown) if unknown else ''
         failures.append('served_replay.tagged_parts is 0%s' % note)
 
     for session in sessions:
-        conversation_hash = session.get('session_sha256', '')[:16]
+        conversation_hash = (session.get('active_lineage_sha256') or session.get('session_sha256', ''))[:16]
         status = admission_tags.get(conversation_hash)
         if not isinstance(status, dict) or status.get('enabled') is not True or status.get('reason') != 'enabled':
             continue
-        turns = session.get('turns', [])
+        turns = tagging_turns(session)
         if sum(len(turn.get('tagged_parts', [])) for turn in turns) == 0 and eligible_hook_coverage(turns) is True:
             failures.append('conversation %s: no tagged parts despite pre_user/post_assistant hook coverage'
                             % conversation_hash)
@@ -953,7 +975,7 @@ def start_private_daemon(private, args, upstream, processes):
         config['modules']['thalamus']['env']['AIPROXY_UPSTREAM_HTTP'] = upstream
     if getattr(args, 'context_limit_tokens', None) is not None:
         config['modules']['thalamus']['env']['AIPROXY_CONTEXT_LIMIT_TOKENS'] = str(args.context_limit_tokens)
-    if getattr(args, 'profile', False):
+    if getattr(args, 'profile', False) and not getattr(args, 'no_latency', False):
         config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
     (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
     log = open(private / 'daemon.log', 'wb')
@@ -1071,10 +1093,38 @@ def phase_profiles(private):
     return profiles
 
 
+def omit_latency_results(summary):
+    """Keep functional replay evidence without publishing timings from a test build."""
+    omitted = {'latency_p50_ms', 'latency_p99_ms', 'latency_breakdown', 'mid_latency',
+               'gateway_local_targets', 'phase_profile', 'component_costs', 'step_timing',
+               'added_header_ms', 'baseline_header_ms', 'gateway_header_ms', 'plan_wall_ms',
+               'loopback_timing_ms', 'elapsed_ms', 'wall_ms'}
+
+    def strip(value):
+        if isinstance(value, dict):
+            return {key: strip(item) for key, item in value.items() if key not in omitted}
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        return value
+
+    summary = strip(summary)
+    summary['latency'] = 'not_measured'
+    summary['latency_reason'] = '--no-latency selects functional replay, not performance measurement'
+    return summary
+
+
+def write_report(summary, output, no_latency):
+    if no_latency:
+        summary = omit_latency_results(summary)
+    output.write_text(json.dumps(summary, indent=2) + '\n')
+    return summary
+
+
 def replay(args):
-    if args.build_receipt is None:
+    if not args.no_latency and args.build_receipt is None:
         raise ValueError('--build-receipt is required for latency reports')
-    build = require_release_build(args.gateway, args.build_receipt)
+    build = ({'mode': 'functional', 'executable_sha256': digest(args.gateway.read_bytes())}
+             if args.no_latency else require_release_build(args.gateway, args.build_receipt))
     os.umask(0o077)
     private = Path(tempfile.mkdtemp(prefix='cc-step-replay-'))
     processes = []
@@ -1149,6 +1199,7 @@ def replay(args):
                                            for k in ('thinking', 'redacted_thinking')}}
             corpus_hash = hashlib.sha256()
             previous_prefix = previous_view = previous_main = previous_lineage = None
+            status_lineage = None
             before_sizes = store_sizes(private / 'data')
             turn_sizes = before_sizes
             before_tables = store_tables(private / 'data')
@@ -1203,6 +1254,8 @@ def replay(args):
                 managed = any(row['outcome'] == 'rewritten' for row in new_decisions)
                 observed = active_lineage(private / 'data', new_decisions)
                 lineage, current = observed['lineage'], observed['current']
+                if not agent:
+                    status_lineage = lineage
                 view = (current or {}).get('lane', {}).get('applied')
                 lineage_hash = digest(lineage.encode())[:16] if lineage else None
                 view_key = (view or {}).get('view_id'), (view or {}).get('version')
@@ -1434,23 +1487,38 @@ def replay(args):
             report['stopped_at_refusal'], report['stopped_at_attach'] = stopped_at_refusal, stopped_at_attach
             report['pending_summary_transitions'] = len(pending_summary)
             report['agent_lineages'] = {k: sorted(set(v), key=str) for k, v in report['agent_lineages'].items()}
+            report['active_lineage_sha256'] = digest(status_lineage.encode()) if status_lineage else None
+            pending, provider_sessions = {}, {}
+            if status_lineage:
+                report['admission_tags'] = read_admission_tags(
+                    [status_lineage],
+                    lambda lineage_id: read_mc_session_status(args.control, connection, private / 'project', lineage_id),
+                    pending, provider_sessions)
+            else:
+                key = report['session_sha256'][:16]
+                report['admission_tags'] = {key: {'error': 'lineage_unknown'}}
+                pending[key] = {'error': 'lineage_unknown'}
+            report['cc_pending'] = pending
+            report['provider_sessions'] = provider_sessions
             print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
             return report
 
         summary['sessions'] = run_sessions(corpus, run_session, args.concurrent)
-        session_ids_by_hash = {digest(sid.encode()): sid for sid, _ in corpus}
-        replayed_ids = [session_ids_by_hash[session['session_sha256']] for session in summary['sessions']]
-        cc_pending = {}
-        summary['admission_tags'] = read_admission_tags(
-            replayed_ids,
-            lambda sid: read_mc_session_status(args.control, connection, private / 'project', sid),
-            cc_pending)
+        summary['admission_tags'] = {key: value for session in summary['sessions']
+                                     for key, value in session['admission_tags'].items()}
         summary['admission_tag_counts_by_reason'] = admission_tag_reason_counts(summary['admission_tags'])
-        summary['cc_pending'] = cc_pending
+        summary['cc_pending'] = {key: value for session in summary['sessions']
+                                 for key, value in session['cc_pending'].items()}
+        summary['admission_tagging_conversations'] = [
+            {'native_session_sha256': session['session_sha256'],
+             'lineage_sha256': session['active_lineage_sha256'],
+             'provider_session_sha256': next(iter(session['provider_sessions'].values()), None)}
+            for session in summary['sessions']]
         summary['admission_tagging_hook_coverage'] = {}
         for session in summary['sessions']:
-            coverage = eligible_hook_coverage(session['turns'])
-            summary['admission_tagging_hook_coverage'][session['session_sha256'][:16]] = (
+            coverage = eligible_hook_coverage(tagging_turns(session))
+            key = (session['active_lineage_sha256'] or session['session_sha256'])[:16]
+            summary['admission_tagging_hook_coverage'][key] = (
                 'observed' if coverage is True else 'not_observed' if coverage is False else 'unknown')
         stopped_at_refusal = any(s['stopped_at_refusal'] for s in summary['sessions'])
         stopped_at_attach = any(s['stopped_at_attach'] for s in summary['sessions'])
@@ -1495,7 +1563,7 @@ def replay(args):
                           'principal', 'subscription', 'unfrozen_insertion'):
                 tokens[token] += text.count(token)
         summary['diagnostic_token_counts'] = dict(tokens)
-        if args.profile:
+        if args.profile and not args.no_latency:
             summary['phase_profile'] = phase_profiles(private)
         live = json.loads(subprocess.check_output([str(args.control), 'status', str(connection), str(private / 'project')], timeout=150))
         summary['gateway_status'] = {key: live[key] for key in ('transform', 'guidance_smoke', 'ctx_reduce', 'compaction_seen')}
@@ -1557,14 +1625,15 @@ def replay(args):
             'coverage': 'committed_MIDs_compared_across_turns_and_exact_transport_free_wire_matches'}
         summary['gateway_local_targets'] = latency_targets(turns, percentile)
         summary['host_load_average_end'] = os.getloadavg()
-        costs = subprocess.run([str(args.control), 'costs'], stdout=subprocess.PIPE,
-                               check=True, timeout=30)
-        summary['component_costs'] = json.loads(costs.stdout)
-        args.output.write_text(json.dumps(summary, indent=2) + '\n')
-        assert_stable_served(turns)
+        if not args.no_latency:
+            costs = subprocess.run([str(args.control), 'costs'], stdout=subprocess.PIPE,
+                                   check=True, timeout=30)
+            summary['component_costs'] = json.loads(costs.stdout)
         failures = expect_tagging_failures(
             summary['admission_tags'], summary['sessions'], summary['served_replay']['tagged_parts'],
             args.expect_tagging)
+        summary = write_report(summary, args.output, args.no_latency)
+        assert_stable_served(turns)
         if failures:
             raise ValueError('expected admission tagging was not observed: ' + '; '.join(failures))
         print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
@@ -1580,8 +1649,16 @@ def replay(args):
         print('private corpus, forwarded bodies, stores and logs deleted', flush=True)
 
 
+class ReplayArgumentParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if parsed.expect_tagging and not parsed.no_latency:
+            self.error('--expect-tagging requires --no-latency; replay-harness is test-only')
+        return parsed
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ReplayArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--captures', type=Path, default=Path.home() / '.local/share/cortexkit/thalamus/aiproxy-dump')
     parser.add_argument('--daemon', type=Path, required=True)
@@ -1592,6 +1669,8 @@ def build_parser():
     parser.add_argument('--gateway', type=Path, required=True)
     parser.add_argument('--control', type=Path, required=True)
     parser.add_argument('--build-receipt', type=Path, help='Executable-bound Cargo release receipt from build_receipt.py')
+    parser.add_argument('--no-latency', action='store_true',
+                        help='Functional replay only; omit latency, phase and component-cost results')
     parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--output', type=Path, help='Write the replay report here')

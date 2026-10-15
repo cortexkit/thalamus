@@ -168,6 +168,26 @@ impl StepClient {
             .ok_or_else(|| Failure::local("undeclared_lane"))
     }
 
+    #[cfg(feature = "replay-harness")]
+    pub async fn replay_session_status(&self) -> Result<(String, Vec<u8>), CallError> {
+        // The provider session can be inherited across a source-history fork. Use
+        // the frozen client identity, never the native Claude Code session ID.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "method": "session.status", "v": 1, "session_id": self.session,
+        }))
+        .expect("session status request is serializable");
+        let reply = self
+            .transport
+            .call(
+                self.target.clone(),
+                self.bind.clone(),
+                body,
+                CallOptions::default(),
+            )
+            .await?;
+        Ok((self.session.clone(), reply))
+    }
+
     async fn rpc<T: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,

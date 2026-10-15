@@ -4,11 +4,13 @@ import tempfile
 import json
 import sqlite3
 import stat
+import contextlib
+import io
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
 from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, decision_rows, phase_profiles
 from replay import active_lineage, MidContinuity, digest
-from replay import build_parser, write_discovered_bundle, read_admission_tags, admission_tag_reason_counts, expect_tagging_failures
+from replay import build_parser, write_discovered_bundle, read_admission_tags, admission_tag_reason_counts, expect_tagging_failures, write_report
 
 
 class BundleDiscovery(unittest.TestCase):
@@ -50,6 +52,8 @@ class AdmissionTagging(unittest.TestCase):
 
         def reader(session_id):
             calls.append(session_id)
+            if not any(key in payload for key in ('code', 'error')):
+                return {'provider_session': 'provider-session', 'mc': payload}
             return payload
 
         cc_pending = {}
@@ -143,9 +147,100 @@ class AdmissionTagging(unittest.TestCase):
         args = build_parser().parse_args([
             '--daemon', 'daemon', '--mc', 'mc', '--mc-store', 'store.db',
             '--gateway', 'gateway', '--control', 'control', '--output', 'report.json',
-            '--expect-tagging'])
+            '--expect-tagging', '--no-latency'])
 
         self.assertTrue(args.expect_tagging)
+        self.assertTrue(args.no_latency)
+        self.assertFalse(args.replay_feature)
+        self.assertIsNone(args.build_receipt)
+
+    def test_expect_tagging_requires_no_latency(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            build_parser().parse_args([
+                '--daemon', 'daemon', '--mc', 'mc', '--mc-store', 'store.db',
+                '--gateway', 'gateway', '--control', 'control', '--output', 'report.json',
+                '--expect-tagging'])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn('--expect-tagging requires --no-latency', stderr.getvalue())
+
+    def test_unknown_management_op_names_gateway_without_replay_harness(self):
+        statuses, cc_pending, _ = self.read_status({'error': {'code': 'unknown_method'}})
+        error = {'error': 'gateway_without_replay_harness'}
+        self.assertEqual(statuses, {self.conversation_hash: error})
+        self.assertEqual(cc_pending, {self.conversation_hash: error})
+        self.assertTrue(any('gateway_without_replay_harness' in failure
+                            for failure in expect_tagging_failures(statuses, [], 1)))
+
+    def test_status_uses_lineage_and_records_hashed_provider_session(self):
+        lineage_id = 'ledger-lineage'
+        lineage_hash = digest(lineage_id.encode())
+        provider_session = 'inherited-provider-session'
+        calls, pending, provider_sessions = [], {}, {}
+
+        def reader(lineage):
+            calls.append(lineage)
+            return {'provider_session': provider_session,
+                    'mc': {'admission_tags': {'enabled': True, 'reason': 'enabled'}, 'cc_pending': None}}
+
+        statuses = read_admission_tags([lineage_id], reader, pending, provider_sessions)
+        self.assertEqual(calls, [lineage_id])
+        self.assertEqual(statuses, {lineage_hash[:16]: {'enabled': True, 'reason': 'enabled'}})
+        self.assertEqual(provider_sessions, {lineage_hash[:16]: digest(provider_session.encode())})
+        self.assertEqual(pending, {lineage_hash[:16]: None})
+        session = self.session(step_timing=[{
+            'transform_hook_pre_user_count': 1, 'transform_hook_post_assistant_count': 0}])
+        session['active_lineage_sha256'] = lineage_hash
+        session['turns'][0]['lineage_sha256'] = lineage_hash[:16]
+        self.assertTrue(any(lineage_hash[:16] in failure and 'no tagged parts' in failure
+                            for failure in expect_tagging_failures(statuses, [session], 1)))
+
+    def test_old_lineage_tags_cannot_satisfy_current_lineage_hook_coverage(self):
+        lineage_hash = digest(b'current-lineage')
+        session = self.session(step_timing=[{
+            'transform_hook_pre_user_count': 1, 'transform_hook_post_assistant_count': 0}])
+        session['active_lineage_sha256'] = lineage_hash
+        session['turns'][0]['lineage_sha256'] = lineage_hash[:16]
+        session['turns'].insert(0, {'lineage_sha256': digest(b'old-lineage')[:16],
+                                    'tagged_parts': ['old-part']})
+        statuses = {lineage_hash[:16]: {'enabled': True, 'reason': 'enabled'}}
+        failures = expect_tagging_failures(statuses, [session], 1)
+        self.assertTrue(any(lineage_hash[:16] in failure and 'no tagged parts' in failure
+                            for failure in failures), failures)
+
+    def test_unknown_lineage_is_recorded_by_name_and_fails(self):
+        statuses, cc_pending, _ = self.read_status({'code': 'lineage_unknown'})
+        self.assertEqual(statuses, {self.conversation_hash: {'error': 'lineage_unknown'}})
+        self.assertEqual(cc_pending, {self.conversation_hash: {'error': 'lineage_unknown'}})
+        self.assertTrue(any('lineage_unknown' in failure
+                            for failure in expect_tagging_failures(statuses, [], 1)))
+
+
+class FunctionalReports(unittest.TestCase):
+    def test_no_latency_report_omits_timings_and_keeps_functional_evidence(self):
+        summary = {
+            'sessions': [{'turns': [{'tagged_parts': ['part'], 'step_timing': [{'total_us': 8}],
+                                    'plan_wall_ms': [1], 'added_header_ms': 2, 'baseline_header_ms': 3,
+                                    'gateway_header_ms': 5, 'loopback_timing_ms': {'client': 6}}],
+                          'hook_cuts': [{'replacement': True, 'elapsed_ms': 1}],
+                          'latency_p50_ms': 2, 'latency_p99_ms': 3, 'latency_breakdown': {}}],
+            'overall': {'served': 1, 'latency_p50_ms': 2, 'latency_p99_ms': 3},
+            'decision_rows': [{'outcome': 'rewritten', 'wall_ms': 1, 'step_timing': {}}],
+            'admission_tagging_hook_coverage': {'conversation': 'observed'},
+            'latency_breakdown': {}, 'mid_latency': {}, 'gateway_local_targets': {},
+            'phase_profile': {}, 'component_costs': {},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'report.json'
+            write_report(summary, output, no_latency=True)
+            report = json.loads(output.read_text())
+        self.assertEqual(report, {
+            'sessions': [{'turns': [{'tagged_parts': ['part']}], 'hook_cuts': [{'replacement': True}]}],
+            'overall': {'served': 1}, 'decision_rows': [{'outcome': 'rewritten'}],
+            'admission_tagging_hook_coverage': {'conversation': 'observed'},
+            'latency': 'not_measured',
+            'latency_reason': '--no-latency selects functional replay, not performance measurement',
+        })
 
 
 class LineageMeasurements(unittest.TestCase):

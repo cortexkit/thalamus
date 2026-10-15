@@ -124,6 +124,14 @@ class ReleaseMeasurements(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'optimized build'):
             require_release_build(self.gateway, self.receipt)
 
+    def test_replay_harness_receipt_cannot_admit_latency(self):
+        artifact = {**self.artifact, 'features': ['replay-harness']}
+        receipt = build_receipt(self.gateway, [artifact])
+        self.assertEqual(receipt['features'], ['replay-harness'])
+        self.receipt.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, 'without replay-harness'):
+            require_release_build(self.gateway, self.receipt)
+
     def test_unrelated_cargo_artifact_is_not_a_build_receipt(self):
         with self.assertRaisesRegex(ValueError, 'no ck-thalamus artifact'):
             build_receipt(self.gateway, [{**self.artifact, 'executable': '/another/binary'}])

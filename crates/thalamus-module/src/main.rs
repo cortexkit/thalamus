@@ -649,6 +649,8 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         deadline_stats: Mutex::new(None),
         ttl_stats: Mutex::new(None),
         step_stats: Mutex::new(None),
+        #[cfg(feature = "replay-harness")]
+        replay_lane: Mutex::new(None),
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
@@ -896,6 +898,8 @@ struct StatusView {
     deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
     ttl_stats: Mutex<Option<Arc<crate::cc_step_lane::TtlStats>>>,
     step_stats: Mutex<Option<Arc<crate::cc_step_lane::StepStats>>>,
+    #[cfg(feature = "replay-harness")]
+    replay_lane: Mutex<Option<StepLane>>,
     /// The instance-token → conversation-key map (shared with the serve loop), read
     /// by the `session.resolve` management op. `None` when no transform is configured.
     instance_map: Option<InstanceMap>,
@@ -1419,6 +1423,8 @@ where
                 response_observations: response_observations.clone(),
                 compaction_observations: compaction_observations.clone(),
             },
+            #[cfg(feature = "replay-harness")]
+            &status.replay_lane,
         )
         .await
         {
@@ -1633,6 +1639,7 @@ async fn install_pipeline(
     usage_store: UsageStore,
     reduce_stats: Arc<ReduceStats>,
     command_state: PipelineCommandState,
+    #[cfg(feature = "replay-harness")] replay_lane: &Mutex<Option<StepLane>>,
 ) -> Result<
     (
         TransformPipeline,
@@ -1806,6 +1813,10 @@ async fn install_pipeline(
     let deadline_stats = transform.deadline_stats();
     let ttl_stats = transform.ttl_stats();
     let step_stats = transform.step_stats();
+    #[cfg(feature = "replay-harness")]
+    {
+        *replay_lane.lock().unwrap() = Some(transform.clone());
+    }
     let mut pipeline = TransformPipeline::new(Box::new(transform));
     if let Some(ledger) = steer_ledger {
         pipeline = pipeline.with_steer_ledger(ledger);
@@ -2473,6 +2484,64 @@ async fn handle_status_request_with_principal(
     };
 
     let result = match request.method.as_str() {
+        #[cfg(feature = "replay-harness")]
+        "replay.mc_session_status" => {
+            let lineage_id = match request.params.get("lineage_id").and_then(|v| v.as_str()) {
+                Some(id) if !id.is_empty() => id,
+                _ => {
+                    return send_route_error(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        "invalid_request",
+                        "replay.mc_session_status requires a string 'lineage_id' param",
+                    )
+                    .await;
+                }
+            };
+            let lane = status.replay_lane.lock().unwrap().clone();
+            let reply = match lane {
+                Some(lane) => lane.replay_mc_session_status(lineage_id).await,
+                None => Err(ManagementError {
+                    code: "lineage_unknown",
+                    message: "step lane is not installed".into(),
+                }),
+            };
+            let (provider_session, mc) = match reply {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return send_route_error(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        error.code,
+                        &error.message,
+                    )
+                    .await
+                }
+            };
+            // Preserve MC's JSON bytes inside the envelope, including whitespace.
+            let mut body = b"{\"provider_session\":".to_vec();
+            body.extend(serde_json::to_vec(&provider_session).map_err(ModuleError::Json)?);
+            body.extend_from_slice(b",\"mc\":");
+            body.extend(mc);
+            body.push(b'}');
+            let response = Frame::build_with_version(
+                ver,
+                FrameType::Response,
+                Flags::new(false, Priority::Interactive, false),
+                channel,
+                epoch,
+                corr,
+                body,
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            return send(writer, response).await;
+        }
         method if upstream_credential::gateway::OPS.contains(&method) => {
             let gateway = status.credentials.read().ok().and_then(|slot| slot.clone());
             match upstream_credential::gateway::manage(
@@ -2934,6 +3003,8 @@ mod tests {
             deadline_stats: Mutex::new(None),
             ttl_stats: Mutex::new(None),
             step_stats: Mutex::new(None),
+            #[cfg(feature = "replay-harness")]
+            replay_lane: Mutex::new(None),
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),
@@ -2985,6 +3056,23 @@ mod tests {
         .unwrap();
         assert!(handle_frame(frame, &writer, status).await.unwrap());
         replies.recv().await.unwrap()
+    }
+
+    #[cfg(not(feature = "replay-harness"))]
+    #[tokio::test]
+    async fn replay_mc_session_status_is_unknown_without_replay_feature() {
+        let status = Arc::new(status_with_storage(None));
+        let reply = management_frame(
+            &status,
+            3,
+            json!({
+                "method": "replay.mc_session_status", "params": {"lineage_id": "unknown"}
+            }),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "unknown_method");
     }
 
     #[tokio::test]

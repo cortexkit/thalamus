@@ -25,10 +25,12 @@ python3 probes/cc_step_replay/build_receipt.py \
 cargo build --release --locked --manifest-path probes/cc_step_replay/Cargo.toml
 ```
 
-The receipt is local build provenance, not a cryptographic signature by a trusted
-builder. Regenerate it after rebuilding the gateway. Cargo artifact profiles must
-have optimization enabled and debug assertions disabled; replay refuses a missing,
-debug, or stale receipt before starting the daemon or reporting latency.
+The receipt records Cargo features and is local build provenance, not a
+cryptographic signature by a trusted builder. Regenerate it after rebuilding the
+gateway. Cargo artifact profiles must have optimization enabled and debug assertions
+disabled; the latency path refuses a missing, debug, stale, or `replay-harness`
+receipt before starting the daemon. **Latency numbers must come from a gateway
+built without `replay-harness`.**
 
 ## Run the real eight-session corpus
 
@@ -54,15 +56,36 @@ at exit, including on failure; the output contains only numeric observations,
 fixed labels and hashes of message/part identities, never original/served text.
 Do not replace `aggregate.json` with synthetic benchmark results.
 
-Add `--expect-tagging` when the supplied MC build is expected to have admission
-tagging enabled. The harness reads `session.status` once per replayed session after
-its final turn. With this flag, the report is written first, then the run fails if
+For an admission-tagging check, build a separate **debug** gateway with
+`cargo build --locked -p thalamus-module --bin ck-thalamus --features replay-harness`,
+then use `--gateway "$PWD/target/debug/ck-thalamus" --expect-tagging --no-latency`
+in the replay command above, omitting `--build-receipt`. `--expect-tagging` requires
+`--no-latency`; this functional-only mode needs no receipt and omits latency,
+phase-profile, and component-cost results, recording `latency: "not_measured"` and
+the reason instead. Harness attachment/refusal classification remains strict: do not add
+`--replay-feature` merely to check tagging. The `replay-harness` feature is test-only
+and cannot be built with debug assertions disabled.
+
+The control helper calls the gateway's feature-only `replay.mc_session_status`
+management op with `{"lineage_id":"..."}` immediately after each session's final
+turn. It reuses only that lineage's cached, attested Claude Code client; it never
+creates a binding. The gateway sends exactly `session.status` version 1 for the
+client's provider session, which can be inherited across a retained-prefix fork
+and is not the native Claude Code session ID. Its envelope contains
+`provider_session` and the unchanged MC reply bytes in `mc`. The report links
+hashed native session, lineage, and provider-session IDs in
+`admission_tagging_conversations`; `admission_tags` and `cc_pending` are keyed by
+hashed lineage. An unknown lineage is recorded as `lineage_unknown`. An unknown
+management method is recorded as `gateway_without_replay_harness`, indicating a
+gateway built without the feature. Both errors fail under `--expect-tagging`.
+
+With `--expect-tagging`, the report is written first, then the run fails if
 any conversation is absent or reports a disabled/non-`enabled` reason, if no tagged
 parts were observed overall, or if an enabled conversation has no tagged parts
 despite pre-user or post-assistant hook coverage. When timing data cannot establish
 that hook coverage, the `admission_tagging_hook_coverage` entry is `unknown` and the
 global zero-tag check remains the fallback. Without the flag, `admission_tags` and
-`cc_pending` are informational; the report records hashed conversation IDs and an
+`cc_pending` are informational; the report records hashed identities and an
 aggregate `admission_tag_counts_by_reason`. Older MC builds that omit
 `admission_tags` are recorded as `absent`, and status errors are recorded by name
 rather than treated as disabled.

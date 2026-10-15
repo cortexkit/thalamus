@@ -99,6 +99,8 @@ enum StepScript {
 
 #[derive(Default)]
 struct FakeMc {
+    #[cfg(feature = "replay-harness")]
+    route_calls: Mutex<Vec<(Value, Value, Value)>>,
     selected_bundle: Option<Value>,
     setup_descends_from: Mutex<Option<bool>>,
     script: Mutex<VecDeque<StepScript>>,
@@ -385,6 +387,17 @@ impl StepTransport for FakeMc {
         _options: CallOptions,
     ) -> Result<Vec<u8>, CallError> {
         let op: Value = serde_json::from_slice(&body).unwrap();
+        #[cfg(feature = "replay-harness")]
+        {
+            self.route_calls.lock().unwrap().push((
+                op.clone(),
+                serde_json::to_value(&_target).unwrap(),
+                serde_json::to_value(&_bind).unwrap(),
+            ));
+            if op["method"] == "session.status" {
+                return Ok(b" { \"admission_tags\" : {\"enabled\":true,\"reason\":\"enabled\"}, \"cc_pending\":null }\n".to_vec());
+            }
+        }
         let params = &op["params"];
         let delay = match op["method"].as_str().unwrap() {
             "compaction.setup" => Some(0),
@@ -572,6 +585,10 @@ impl StepTransport for FakeMc {
         Ok(serde_json::to_vec(&answer).unwrap())
     }
 }
+
+#[cfg(feature = "replay-harness")]
+#[path = "replay_status_tests.rs"]
+mod replay_status_tests;
 
 struct Wake;
 impl thalamus_core::CommandWakeSink for Wake {

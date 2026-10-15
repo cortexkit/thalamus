@@ -284,6 +284,7 @@ impl std::ops::Index<&String> for VerifiedServedCache {
 }
 
 /// The lane as installed in the proxy's transform pipeline.
+#[cfg_attr(feature = "replay-harness", derive(Clone))]
 pub struct StepLane {
     inner: Arc<LaneInner>,
 }
@@ -299,6 +300,29 @@ pub struct StepLaneConfig {
 }
 
 impl StepLane {
+    #[cfg(feature = "replay-harness")]
+    pub async fn replay_mc_session_status(
+        &self,
+        lineage_id: &str,
+    ) -> Result<(String, Vec<u8>), crate::ManagementError> {
+        let client = self
+            .inner
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(lineage_id)
+            .cloned()
+            .ok_or_else(|| crate::ManagementError {
+                code: "lineage_unknown",
+                message: "lineage has no cached step client".into(),
+            })?;
+        let reply = client.lock().await.replay_session_status().await;
+        reply.map_err(|error| crate::ManagementError {
+            code: "mc_unavailable",
+            message: error.to_string(),
+        })
+    }
+
     /// Open the step ledger and cut journal on the MID store's leased handle, so all
     /// conversation state lives in one database under one writer lease.
     pub fn new(config: StepLaneConfig) -> Result<Self, String> {

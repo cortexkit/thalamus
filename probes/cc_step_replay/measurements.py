@@ -19,17 +19,21 @@ def build_receipt(gateway, messages):
     profile = artifacts[-1]['profile']
     if profile.get('debug_assertions') is not False or profile.get('opt_level') not in ('2', '3', 's', 'z'):
         raise ValueError('latency requires an optimized build without debug assertions')
-    return {'format': 1, 'executable_sha256': sha256(gateway.read_bytes()), 'profile': profile}
+    return {'format': 1, 'executable_sha256': sha256(gateway.read_bytes()), 'profile': profile,
+            'features': artifacts[-1].get('features', [])}
 
 
 def require_release_build(gateway, receipt_path):
     receipt = json.loads(receipt_path.read_bytes())
+    if 'replay-harness' in receipt.get('features', []):
+        raise ValueError('latency requires a gateway built without replay-harness')
     profile = receipt.get('profile', {})
     if profile.get('debug_assertions') is not False or profile.get('opt_level') not in ('2', '3', 's', 'z'):
         raise ValueError('latency requires an optimized build without debug assertions')
     if receipt.get('format') != 1 or receipt.get('executable_sha256') != sha256(gateway.read_bytes()):
         raise ValueError('build receipt does not match gateway executable bytes')
-    return {'mode': 'release', 'profile': profile, 'executable_sha256': receipt['executable_sha256']}
+    return {'mode': 'release', 'profile': profile, 'features': receipt.get('features', []),
+            'executable_sha256': receipt['executable_sha256']}
 
 
 class ServedReplay:

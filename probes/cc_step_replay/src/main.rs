@@ -10,7 +10,7 @@ use std::{
     io::{BufRead, Read},
     path::Path,
 };
-use subc_protocol::{BindIdentity, FrameType, RouteTarget};
+use subc_protocol::{BindIdentity, RouteTarget};
 
 #[tokio::main]
 async fn main() {
@@ -45,53 +45,15 @@ async fn main() {
     }
     let mut stream = common::connect_consumer(Path::new(&args[2])).await;
     if args[1] == "session-status" {
-        let session_id = &args[4];
-        common::wait_for_catalog(
-            &mut stream,
-            "magic-context",
-            std::time::Duration::from_secs(60),
-        )
-        .await;
-        let target = RouteTarget::ManagementSurface {
-            module_id: "magic-context".into(),
-        };
-        let identity = BindIdentity::new(
-            Path::new(&args[3]),
-            "claude-code".to_string(),
-            session_id.clone(),
-        );
-        let opened = common::control_rpc(
-            &mut stream,
-            20,
-            json!({"op":"route.open", "target":target, "identity":identity}),
-        )
-        .await;
-        if opened.header.ty != FrameType::Response {
-            println!("{}", String::from_utf8_lossy(&opened.body));
-            return;
-        }
-        let body: Value = match serde_json::from_slice(&opened.body) {
-            Ok(body) => body,
-            Err(_) => {
-                println!("{}", String::from_utf8_lossy(&opened.body));
-                return;
-            }
-        };
-        let (Some(channel), Some(epoch)) =
-            (body["route_channel"].as_u64(), body["route_epoch"].as_u64())
-        else {
-            println!("{body}");
-            return;
-        };
-        let route = common::Route {
-            channel: channel as u16,
-            epoch: epoch as u32,
-        };
+        let lineage_id = &args[4];
+        common::wait_for_catalog(&mut stream, "thalamus", std::time::Duration::from_secs(60)).await;
+        let route =
+            common::route_open(&mut stream, Path::new(&args[3]), "replay-control", 20).await;
         let reply = common::raw_route_frame(
             &mut stream,
             route,
             21,
-            json!({"method":"session.status", "v":1, "session_id":session_id}),
+            json!({"method":"replay.mc_session_status", "params":{"lineage_id":lineage_id}}),
         )
         .await;
         println!("{}", String::from_utf8_lossy(&reply.body));
