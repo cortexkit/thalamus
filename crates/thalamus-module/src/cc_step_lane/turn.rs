@@ -1485,30 +1485,34 @@ async fn step(
                 channel2_directive,
                 ..
             } => {
-                let view = result
-                    .view
-                    .as_ref()
-                    .ok_or_else(|| fence("compaction message without a verified view"))?;
-                let candidate = AppliedView {
-                    compaction_id: compaction.compaction_id.clone(),
-                    version: view.view.version,
-                    view_id: view.view.view_id.clone(),
-                    byte_length: view.view.byte_length,
-                    sha256: view.view.sha256.clone(),
-                    range_from: view.range.from,
-                    range_to: view.range.to,
-                    bytes: view.bytes.clone(),
+                let candidate = if let Some(failure) = result.structural.as_ref() {
+                    Err(failure.clone())
+                } else {
+                    let view = result
+                        .view
+                        .as_ref()
+                        .ok_or_else(|| fence("compaction message without a verified view"))?;
+                    let candidate = AppliedView {
+                        compaction_id: compaction.compaction_id.clone(),
+                        version: view.view.version,
+                        view_id: view.view.view_id.clone(),
+                        byte_length: view.view.byte_length,
+                        sha256: view.view.sha256.clone(),
+                        range_from: view.range.from,
+                        range_to: view.range.to,
+                        bytes: view.bytes.clone(),
+                    };
+                    view_is_servable(&candidate, sources)
+                        .map(|()| candidate)
+                        .map_err(|reason| Failure::local(&reason))
                 };
-                (channel2_directive.clone(), Some(candidate))
+                (channel2_directive.clone(), Some((compaction, candidate)))
             }
             compaction::answer::StepAnswer::Wait { .. } => (None, None),
             compaction::answer::StepAnswer::Refuse { .. } => {
                 return Err(fence("compaction.step refusal passed the role client"))
             }
         };
-        let structural = candidate
-            .as_ref()
-            .map(|view| view_is_servable(view, sources));
         actor
             .update_lane(|state| {
                 state.cursor = result.cursor.or(state.cursor);
@@ -1533,15 +1537,15 @@ async fn step(
                         });
                     }
                 }
-                match (candidate.clone(), structural.clone()) {
-                    (Some(view), Some(Ok(()))) => {
-                        state.applied = Some(view);
+                match candidate.as_ref() {
+                    Some((_, Ok(view))) => {
+                        state.applied = Some(view.clone());
                         state.not_applied = None;
                     }
-                    (Some(view), Some(Err(_))) => {
+                    Some((compaction, Err(_))) => {
                         state.not_applied = Some(NotAppliedView {
-                            compaction_id: view.compaction_id,
-                            version: view.version,
+                            compaction_id: compaction.compaction_id.clone(),
+                            version: compaction.version,
                             reason: compaction::status::STRUCTURAL.to_string(),
                         });
                     }
@@ -1550,8 +1554,19 @@ async fn step(
                 Ok(())
             })
             .map_err(ledger_error)?;
-        if let Some(Err(reason)) = structural {
-            tracing::warn!(target: "transform", "step view not applied: {reason}");
+        if let Some((_, Err(failure))) = candidate {
+            let (reason, detail) = match &failure {
+                Failure::Refused { code, message, .. }
+                | Failure::Unavailable { code, message }
+                | Failure::Terminal { code, message } => (code, message),
+            };
+            tracing::warn!(target: "transform", "step view not applied: {reason}: {detail}");
+            // last_view_or_refuse must reject changes inside the previously covered
+            // history before serving the prior applied view plus the raw tail.
+            return Err(Stop(
+                failure_outcome("compaction.step", failure),
+                LastView::Admissible,
+            ));
         }
         if !page.more {
             break;

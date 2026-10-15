@@ -95,6 +95,7 @@ struct FakeMc {
     last_frozen_view: Mutex<Option<(FrozenView, String)>>,
     wrong_digest: bool,
     page_fault: Option<&'static str>,
+    transport_failure: bool,
 }
 impl FakeMc {
     fn new() -> Self {
@@ -104,6 +105,7 @@ impl FakeMc {
             last_frozen_view: Mutex::new(None),
             wrong_digest: false,
             page_fault: None,
+            transport_failure: false,
         }
     }
     fn push(&self, method: &'static str, reply: Value) {
@@ -122,6 +124,11 @@ impl StepTransport for FakeMc {
         assert!(body.len() < transform::claude_code::MAX_ENVELOPE_BYTES);
         let op: Value = serde_json::from_slice(&body).unwrap();
         self.calls.lock().unwrap().push(op.clone());
+        if self.transport_failure && op["method"] == "compaction.step" {
+            return Err(CallError::NotSent(Box::new(std::io::Error::other(
+                "step transport unavailable",
+            ))));
+        }
         if op["method"] == "compaction.view.read"
             && self
                 .replies
@@ -499,7 +506,7 @@ async fn empty_identity_is_verified_and_a_later_frozen_fold_verifies() {
 }
 
 #[tokio::test]
-async fn nonempty_unfrozen_insertion_is_refused() {
+async fn nonempty_unfrozen_insertion_is_structural() {
     let fake = Arc::new(FakeMc::new());
     let mut client = ready(fake.clone()).await;
     let s = replacement_status();
@@ -513,24 +520,38 @@ async fn nonempty_unfrozen_insertion_is_refused() {
         .validate_claude_code(&lane, PRINCIPAL, "consumer")
         .unwrap();
     fake.push("compaction.step", serde_json::to_value(answer).unwrap());
-    assert!(
-        matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await,
-        Err(Failure::Refused { code, .. }) if code == "unfrozen_insertion")
+    let result = client
+        .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.structural,
+        Some(Failure::local("unfrozen_insertion"))
     );
+    assert!(result.view.is_none());
     let initial = CompactionMessage::new(
         "setup-insertion",
         1,
         Range::new(0, 0),
         vec![serde_json::json!({"role":"user","content":"unfrozen"})],
     );
-    assert!(
-        matches!(client.verify_view(&initial, None, "setup", "l1", &sources(&s), Instant::now() + Duration::from_secs(2)).await,
-        Err(Failure::Refused { code, .. }) if code == "unfrozen_insertion")
-    );
+    assert!(matches!(
+        client
+            .verify_view(
+                &initial,
+                None,
+                "setup",
+                "l1",
+                &sources(&s),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+        Err(views::ViewFailure::Structural(Failure::Refused { code, .. })) if code == "unfrozen_insertion"
+    ));
 }
 
 #[tokio::test]
-async fn empty_raw_view_and_covered_answers_without_raw_view_are_refused() {
+async fn raw_view_shape_failures_separate_protocol_from_structure() {
     let fake = Arc::new(FakeMc::new());
     let mut client = ready(fake.clone()).await;
     let s = replacement_status();
@@ -569,19 +590,40 @@ async fn empty_raw_view_and_covered_answers_without_raw_view_are_refused() {
             }
         }
         fake.push("compaction.step", serde_json::to_value(answer).unwrap());
-        assert!(
-            matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await,
-            Err(Failure::Refused { code, .. }) if code == "raw_view"),
-            "case {case}"
-        );
+        let result = client
+            .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+            .await;
+        if case != 0 {
+            let result = result.unwrap();
+            assert_eq!(
+                result.structural,
+                Some(Failure::local("raw_view")),
+                "case {case}"
+            );
+            assert!(result.view.is_none());
+        } else {
+            assert!(
+                matches!(result, Err(Failure::Refused { code, .. }) if code == "raw_view"),
+                "case {case}"
+            );
+        }
     }
     let mut initial: CompactionMessage =
         serde_json::from_value(vector("compaction")["replacement"]["compaction"].clone()).unwrap();
     initial.range = Range::new(0, 0);
-    assert!(
-        matches!(client.verify_view(&initial, None, "setup", "l1", &sources(&s), Instant::now() + Duration::from_secs(2)).await,
-        Err(Failure::Refused { code, .. }) if code == "raw_view")
-    );
+    assert!(matches!(
+        client
+            .verify_view(
+                &initial,
+                None,
+                "setup",
+                "l1",
+                &sources(&s),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+        Err(views::ViewFailure::Structural(Failure::Refused { code, .. })) if code == "raw_view"
+    ));
 }
 
 #[tokio::test]
@@ -648,8 +690,8 @@ async fn assert_endpoint_reason(expected: &str) {
             Instant::now() + Duration::from_secs(2),
         )
         .await;
-    let Err(Failure::Refused { code, message, .. }) = result else {
-        panic!("expected endpoint refusal {expected}");
+    let Err(views::ViewFailure::Structural(Failure::Refused { code, message, .. })) = result else {
+        panic!("expected structural endpoint failure {expected}");
     };
     assert_eq!(code, expected);
     assert!(!message.contains("private"));
@@ -811,13 +853,12 @@ fn protected_tool_results_over_limit_near_miss_is_retryable_refusal() {
     }
 }
 #[tokio::test]
-async fn stale_request_version_generation_and_endpoint_are_refused() {
+async fn stale_request_version_and_generation_are_refused() {
     let fake = Arc::new(FakeMc::new());
     let mut client = ready(fake.clone()).await;
     for (field, value, expected) in [
         ("request", "old", "superseded_request"),
         ("generation", "wrong", "raw_view"),
-        ("endpoint", "unknown-mid", "endpoint_unknown_mid"),
     ] {
         let s = replacement_status();
         let mut reply = vector("compaction")["replacement"].clone();
@@ -847,6 +888,82 @@ async fn stale_request_version_generation_and_endpoint_are_refused() {
     assert!(
         matches!(client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await, Err(Failure::Refused { code, .. }) if code == "stale_version")
     );
+}
+
+#[tokio::test]
+async fn endpoint_range_mismatch_is_an_answered_structural_view() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let mut s = replacement_status();
+    let template = s.messages[0].clone();
+    s.messages = (0..11)
+        .map(|ordinal| {
+            let mut message = template.clone();
+            message.ordinal = ordinal;
+            message.mid = format!("m{ordinal}");
+            if ordinal == 8 {
+                message.message["content"] = serde_json::json!([
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": "last"},
+                ]);
+                message.raw_message = Some(serde_json::to_string(&message.message).unwrap());
+            }
+            message
+        })
+        .collect();
+    s.newest = Some(compaction::status::MessageRef {
+        ordinal: 10,
+        mid: "m10".into(),
+    });
+    let mut reply = vector("compaction")["replacement"].clone();
+    reply["compaction"]["range"]["to"] = 11.into();
+    reply["compaction"]["raw_view"]["endpoint"] =
+        serde_json::json!({"message_id": "m8", "part_index": 1});
+    reply["coverage"] = serde_json::json!({
+        "end_mid": "m8", "ordinal": 8,
+        "endpoint": {"message_id": "m8", "part_index": 1},
+    });
+    fake.push("compaction.step", reply);
+    let (result, timing) = thalamus_core::decision_log::timing::capture(async {
+        thalamus_core::decision_log::timing::activate();
+        client
+            .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+            .await
+    })
+    .await;
+    let result = result.unwrap();
+    assert_eq!(
+        timing.unwrap().mc_step_answer.as_deref(),
+        Some("compaction_message")
+    );
+    let Some(Failure::Refused { code, message, .. }) = result.structural else {
+        panic!("expected structural range mismatch");
+    };
+    assert_eq!(code, "endpoint_range_to");
+    let detail: Value = serde_json::from_str(&message).unwrap();
+    assert_eq!(detail["source_ordinal"], 8);
+    assert_eq!(detail["range_to"], 11);
+    assert_eq!(detail["part_index"], 1);
+    assert_eq!(detail["part_count"], 2);
+    assert!(result.view.is_none());
+    assert_eq!(
+        result.cursor,
+        s.messages.last().map(|message| message.ordinal)
+    );
+}
+
+#[tokio::test]
+async fn transport_failure_still_refuses_the_step() {
+    let fake = Arc::new(FakeMc {
+        transport_failure: true,
+        ..FakeMc::new()
+    });
+    let mut client = ready(fake).await;
+    let s = status();
+    assert!(matches!(
+        client.step(&s, &fence(&s), &sources(&s), Duration::from_secs(2)).await,
+        Err(Failure::Unavailable { code, .. }) if code == "transport"
+    ));
 }
 
 fn publication() -> thalamus_core::mid::cc_step_state::Publication {

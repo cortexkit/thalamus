@@ -616,7 +616,7 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-step-nonempty-unfrozen-insertion-refused"
-guards = "A non-empty insertion without a frozen raw view is refused as unfrozen_insertion."
+guards = "A non-empty insertion without a frozen raw view is rejected structurally, never published."
 file = "crates/thalamus-module/src/step_contract/views.rs"
 old = 'if !compaction.replacement.is_empty() {'
 new = 'if false /* NON-VACUITY BREAK */ && !compaction.replacement.is_empty() {'
@@ -625,7 +625,7 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["step_contract::tests::nonempty_unfrozen_insertion_is_refused"]
+expect_red = ["step_contract::tests::nonempty_unfrozen_insertion_is_structural"]
 timeout_s = 300
 build_timeout_s = 1800
 
@@ -3850,4 +3850,43 @@ target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["cc_step_lane::tests::prefix_rebuilding_uses_the_ttl_on_the_sent_marker"]
 timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-structural-answer-keeps-prior-view"
+guards = "A structurally inconsistent endpoint answers the step and serves the admissible prior view instead of re-raising a refusal."
+file = "crates/thalamus-module/src/step_contract.rs"
+old = '''                        structural = Some(failure);
+                        None'''
+new = '''                        return Err(failure); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::endpoint_range_mismatch_records_structural_and_serves_prior_view"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-structural-answer-records-not-applied"
+guards = "The next status identifies the exact structurally refused compaction so the provider can distinguish refusal from an answer still in flight."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''                        state.not_applied = Some(NotAppliedView {
+                            compaction_id: compaction.compaction_id.clone(),
+                            version: compaction.version,
+                            reason: compaction::status::STRUCTURAL.to_string(),
+                        });'''
+new = '''                        let _refused_view = NotAppliedView { // NON-VACUITY BREAK: drop the refusal record.
+                            compaction_id: compaction.compaction_id.clone(),
+                            version: compaction.version,
+                            reason: compaction::status::STRUCTURAL.to_string(),
+                        };'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::endpoint_range_mismatch_records_structural_and_serves_prior_view"]
+timeout_s = 300
 build_timeout_s = 1800

@@ -102,6 +102,8 @@ pub struct StepResult {
     pub wire: Vec<u8>,
     pub answer: compaction::answer::StepAnswer,
     pub view: Option<VerifiedView>,
+    /// The decoded replacement failed structural verification; `view` is absent.
+    pub structural: Option<Failure>,
     pub cursor: Option<u64>,
 }
 
@@ -360,7 +362,8 @@ impl StepClient {
                 sources,
                 deadline,
             )
-            .await?;
+            .await
+            .map_err(views::ViewFailure::into_failure)?;
         self.lineage = request.lineage_id.clone();
         self.setup = Some(SetupResult { answer, view, wire });
         self.first_step_pending
@@ -574,6 +577,7 @@ impl StepClient {
         answer
             .validate_claude_code(&lane, transform::claude_code::PRINCIPAL, "consumer")
             .map_err(|e| Failure::local(e.field))?;
+        let mut structural = None;
         let (view, completion) = match &answer {
             compaction::answer::StepAnswer::Refuse {
                 code,
@@ -610,20 +614,25 @@ impl StepClient {
                 if status.more {
                     return Err(Failure::local("incomplete_ingress"));
                 }
-                (
-                    Some(
-                        self.verify_view(
-                            compaction,
-                            coverage.as_ref(),
-                            &status.request_id,
-                            &status.lineage_id,
-                            sources,
-                            deadline,
-                        )
-                        .await?,
-                    ),
-                    bootstrap_complete.as_deref(),
-                )
+                let view = match self
+                    .verify_view(
+                        compaction,
+                        coverage.as_ref(),
+                        &status.request_id,
+                        &status.lineage_id,
+                        sources,
+                        deadline,
+                    )
+                    .await
+                {
+                    Ok(view) => Some(view),
+                    Err(views::ViewFailure::Structural(failure)) => {
+                        structural = Some(failure);
+                        None
+                    }
+                    Err(views::ViewFailure::Refused(failure)) => return Err(failure),
+                };
+                (view, bootstrap_complete.as_deref())
             }
         };
         if let Some(receipt) = completion {
@@ -641,6 +650,7 @@ impl StepClient {
             wire,
             answer,
             view,
+            structural,
             cursor: status
                 .messages
                 .last()

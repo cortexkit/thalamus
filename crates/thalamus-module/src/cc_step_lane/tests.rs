@@ -69,6 +69,7 @@ enum StepScript {
     Stale,
     /// Fold ordinal 0 into a synthetic head, covering `[0, 1)`.
     Fold,
+    EndpointRangeMismatch,
     HeadWithSource(String),
     Identity,
     UnfrozenInsertion,
@@ -219,11 +220,20 @@ impl FakeMc {
                     detail: None,
                 }))
             }
-            StepScript::Stale | StepScript::Fold | StepScript::HeadWithSource(_) => {
+            StepScript::Stale
+            | StepScript::Fold
+            | StepScript::EndpointRangeMismatch
+            | StepScript::HeadWithSource(_) => {
                 let stale = matches!(script, StepScript::Stale);
+                let mismatch = matches!(script, StepScript::EndpointRangeMismatch);
+                let ordinal = if mismatch { 8 } else { 0 };
                 let lineage = params["lineage_id"].clone();
-                let mid = self.mid(0);
+                let mid = self.mid(ordinal);
                 let (bytes, part_index) = match &script {
+                    StepScript::EndpointRangeMismatch => (
+                        r#"[{"role":"user","content":"refused head"}]"#.to_string(),
+                        1,
+                    ),
                     StepScript::HeadWithSource(source) => (
                         format!(r#"[{{"role":"user","content":"managed head"}},{source}]"#),
                         1,
@@ -241,9 +251,9 @@ impl FakeMc {
                 answer.as_object_mut().unwrap().remove("channel2_directive");
                 answer["request_id"] = request_id;
                 let compaction = &mut answer["compaction"];
-                compaction["compaction_id"] = "fold".into();
+                compaction["compaction_id"] = if mismatch { "bad-endpoint" } else { "fold" }.into();
                 compaction["version"] = version.into();
-                compaction["range"] = json!({"from": 0, "to": 1});
+                compaction["range"] = json!({"from": 0, "to": if mismatch { 11 } else { 1 }});
                 compaction["replacement"] = serde_json::from_str(&bytes).unwrap();
                 let raw = compaction["raw_view"].as_object_mut().unwrap();
                 raw.remove("cut_replacement_ref");
@@ -259,7 +269,7 @@ impl FakeMc {
                 );
                 raw.insert("payload".into(), json!({"kind": "inline", "bytes": bytes}));
                 answer["coverage"] = json!({
-                    "end_mid": mid, "ordinal": 0,
+                    "end_mid": mid, "ordinal": ordinal,
                     "endpoint": {"message_id": mid, "part_index": part_index},
                 });
                 answer
@@ -1420,11 +1430,11 @@ async fn unfrozen_insertion_never_reaches_the_provider() {
     let rig = rig().await;
     rig.mc.push(StepScript::UnfrozenInsertion);
     let response = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
-    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-    assert!(response.contains("raw_only_fence"), "{response}");
-    assert!(
-        rig.forwarded().is_empty(),
-        "unfrozen insertion was served upstream"
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        texts(&rig.forwarded()[0]),
+        vec!["§1§ hello"],
+        "the managed setup identity is served, never the unfrozen insertion"
     );
 }
 
@@ -1848,6 +1858,88 @@ async fn decision_row_keeps_compaction_answer_rejected_by_view_verification() {
         Some(0),
         "a rejected stale view must not advance past the previous step's cursor"
     );
+}
+
+fn endpoint_mismatch_history() -> Value {
+    let mut messages: Vec<Value> = (0..11)
+        .map(|ordinal| {
+            json!({
+                "role": if ordinal % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("m{ordinal}"),
+            })
+        })
+        .collect();
+    messages[8]["content"] = json!([
+        {"type": "text", "text": "m8-first"},
+        {"type": "text", "text": "m8-last"},
+    ]);
+    json!(messages)
+}
+
+#[tokio::test]
+async fn endpoint_range_mismatch_records_structural_and_serves_prior_view() {
+    let rig = rig().await;
+    let history = endpoint_mismatch_history();
+    rig.mc.push(StepScript::Fold);
+    let prior = serde_json::to_string(&history.as_array().unwrap()[..2]).unwrap();
+    assert!(rig.turn(&prior).await.starts_with("HTTP/1.1 200"));
+    rig.mc.push(StepScript::EndpointRangeMismatch);
+    let response = rig.turn(&history.to_string()).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let sent = texts(&rig.forwarded()[1]);
+    assert_eq!(sent.len(), 11, "the prior head retains the entire raw tail");
+    assert_eq!(
+        sent[0], "folded",
+        "never serve the refused or unmanaged head"
+    );
+    assert!(sent[8].contains("m8-first") && sent[8].contains("m8-last"));
+    assert_eq!(sent[10], "§11§ m10");
+
+    let rows = rig.decision_rows(2).await;
+    assert_eq!(
+        rows[1]["step_timing"]["mc_step_answer"],
+        "compaction_message"
+    );
+
+    assert!(rig
+        .turn(&history.to_string())
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(statuses[2]["last_applied"], statuses[1]["last_applied"]);
+    assert_eq!(
+        statuses[2]["last_not_applied"],
+        json!({"compaction_id": "bad-endpoint", "version": 3, "reason": "structural"})
+    );
+    assert_eq!(statuses[2]["after_ordinal"], 10);
+    assert_eq!(statuses[2]["messages"], json!([]), "the step was answered");
+}
+
+#[tokio::test]
+async fn structural_failure_refuses_when_history_under_prior_view_changed() {
+    let rig = rig().await;
+    let mut history = endpoint_mismatch_history();
+    rig.mc.push(StepScript::Fold);
+    assert!(rig
+        .turn(&history.to_string())
+        .await
+        .starts_with("HTTP/1.1 200"));
+    history[0]["content"] = "edited covered history".into();
+    rig.mc.push(StepScript::EndpointRangeMismatch);
+    let response = rig.turn(&history.to_string()).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(rig.forwarded().len(), 1, "never dispatch unmanaged history");
+    // Refusing dispatch must not leave the provider thinking its answer is in flight.
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let scope = rig.inner.ledger.current_scope("/w/p", &key).unwrap();
+    let held = rig.inner.ledger.hold(scope).await.unwrap();
+    let not_applied = held.actor().lane().unwrap().not_applied.unwrap();
+    assert_eq!(not_applied.compaction_id, "bad-endpoint");
+    assert_eq!(not_applied.version, 2);
+    assert_eq!(not_applied.reason, "structural");
 }
 
 /// Magic Context did not answer a step usably (an outage, or a stale view the role

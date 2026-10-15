@@ -11,6 +11,29 @@ use cortexkit_role_compaction_provider::{
 use std::time::Instant;
 use thalamus_core::mid::cc_step_state::SourceMessage;
 
+pub(super) enum ViewFailure {
+    // The replacement was decoded but contradicts the bundle or admitted sources.
+    Structural(Failure),
+    // No trustworthy replacement was obtained; the step must retain its refusal.
+    Refused(Failure),
+}
+
+impl ViewFailure {
+    pub(super) fn into_failure(self) -> Failure {
+        match self {
+            Self::Structural(failure) | Self::Refused(failure) => failure,
+        }
+    }
+}
+
+impl From<Failure> for ViewFailure {
+    fn from(failure: Failure) -> Self {
+        // Setup and failed retrieval do not provide a verified replacement. Keep
+        // those refusals even if a read error shares a code such as digest_mismatch.
+        Self::Refused(failure)
+    }
+}
+
 impl StepClient {
     pub(super) async fn verify_view(
         &self,
@@ -20,11 +43,11 @@ impl StepClient {
         lineage: &str,
         sources: &[SourceMessage],
         deadline: Instant,
-    ) -> Result<VerifiedView, Failure> {
+    ) -> Result<VerifiedView, ViewFailure> {
         let bundle = &self.plan()?.bundle;
         let Some(frozen) = compaction.raw_view.as_ref() else {
             if !compaction.range.is_empty() || coverage.is_some() {
-                return Err(Failure::local("raw_view"));
+                return Err(ViewFailure::Structural(Failure::local("raw_view")));
             }
             if !compaction.replacement.is_empty() {
                 tracing::warn!(
@@ -32,7 +55,9 @@ impl StepClient {
                     request_id,
                     "refused unfrozen_insertion: non-empty replacement without raw_view"
                 );
-                return Err(Failure::local("unfrozen_insertion"));
+                return Err(ViewFailure::Structural(Failure::local(
+                    "unfrozen_insertion",
+                )));
             }
             // An empty insertion changes no source bytes. Freeze only local head
             // metadata, not a role FrozenView: an identity has no native endpoint.
@@ -50,18 +75,18 @@ impl StepClient {
             });
         };
         if compaction.range.is_empty() {
-            return Err(Failure::local("raw_view"));
+            return Err(ViewFailure::Structural(Failure::local("raw_view")));
         }
         frozen
             .validate()
-            .map_err(|_| Failure::local("invalid_view"))?;
+            .map_err(|_| ViewFailure::Structural(Failure::local("invalid_view")))?;
         if frozen.view.version != compaction.version
             || frozen.profile != bundle.profile
             || frozen.profile_generation != bundle.profile_generation
             || frozen.provider_generation != bundle.provider_generation
             || frozen.lineage_id != lineage
         {
-            return Err(Failure::local("view_fence"));
+            return Err(ViewFailure::Structural(Failure::local("view_fence")));
         }
         if !compaction.range.is_empty() {
             // Record only part counts, ordinals, range bounds and the message role,
@@ -96,7 +121,7 @@ impl StepClient {
                 if let Failure::Refused { message, .. } = &mut failure {
                     *message = details.to_string();
                 }
-                failure
+                ViewFailure::Structural(failure)
             };
             let coverage = coverage.ok_or_else(|| endpoint_failure("endpoint_no_coverage"))?;
             let source = sources
@@ -134,27 +159,31 @@ impl StepClient {
             RawPayload::Reference { view } if bundle.raw_view_read => {
                 self.read_view(view, deadline).await?
             }
-            RawPayload::Reference { .. } => return Err(Failure::local("raw_view_read")),
+            RawPayload::Reference { .. } => {
+                return Err(ViewFailure::Refused(Failure::local("raw_view_read")))
+            }
         };
         frozen
             .view
             .check_bytes(bytes.as_bytes())
-            .map_err(|_| Failure::local("digest_mismatch"))?;
-        let messages: Vec<Box<serde_json::value::RawValue>> =
-            serde_json::from_str(&bytes).map_err(|_| Failure::local("invalid_view"))?;
+            .map_err(|_| ViewFailure::Structural(Failure::local("digest_mismatch")))?;
+        let messages: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(&bytes)
+            .map_err(|_| ViewFailure::Structural(Failure::local("invalid_view")))?;
         let decoded: Vec<serde_json::Value> = messages
             .iter()
             .map(|raw| serde_json::from_str(raw.get()))
             .collect::<Result<_, _>>()
-            .map_err(|_| Failure::local("invalid_view"))?;
+            .map_err(|_| ViewFailure::Structural(Failure::local("invalid_view")))?;
         if decoded != compaction.replacement {
-            return Err(Failure::local("replacement_mismatch"));
+            return Err(ViewFailure::Structural(Failure::local(
+                "replacement_mismatch",
+            )));
         }
         for raw in messages {
             let message = crate::cc_step_codec::IngestMessage::from_raw(&raw)
-                .map_err(|_| Failure::local("invalid_view"))?;
+                .map_err(|_| ViewFailure::Structural(Failure::local("invalid_view")))?;
             if message.raw().get() != raw.get() {
-                return Err(Failure::local("invalid_view"));
+                return Err(ViewFailure::Structural(Failure::local("invalid_view")));
             }
         }
         Ok(VerifiedView {
