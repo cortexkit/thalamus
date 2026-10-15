@@ -4,6 +4,46 @@ use thalamus_core::{
     TransformInput, TransformOutcome,
 };
 
+#[tokio::test]
+async fn completion_legacy_plain_ok_is_unclean_without_advancing_watermark() {
+    const LEGACY_PLAIN_OK: u16 = u16::MIN;
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    let rows = completed(&rig).await;
+    assert_eq!(rows[0].state, CompletionState::Clean);
+    let watermark = held(&rig)
+        .await
+        .actor()
+        .service()
+        .unwrap()
+        .served_through_ordinal;
+    assert_eq!(watermark, Some(0));
+    rig.provider
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back(LEGACY_PLAIN_OK);
+    let response = rig.turn(HELLO_NEXT).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(!headers.to_ascii_lowercase().contains("content-type:"));
+    assert!(body == "ok" || body == "2\r\nok\r\n0\r\n\r\n", "{body:?}");
+    let rows = completed(&rig).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].state, CompletionState::Unclean);
+    assert!(!rows[1].failed_before_headers);
+    assert_eq!(rows[1].carried_through, 2);
+    assert_eq!(
+        held(&rig)
+            .await
+            .actor()
+            .service()
+            .unwrap()
+            .served_through_ordinal,
+        watermark
+    );
+}
+
 async fn held(rig: &Rig) -> HeldActor {
     let key = rig
         .mids

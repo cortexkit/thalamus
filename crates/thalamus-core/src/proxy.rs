@@ -1586,7 +1586,15 @@ async fn forward(
     let dispatch_observer = forward_plan
         .as_mut()
         .and_then(ForwardPlan::take_dispatch_observer);
-    let mut completion = forward_plan.as_mut().and_then(ForwardPlan::take_completion);
+    let mut completion = forward_plan.as_mut().and_then(|plan| {
+        let key = plan
+            .resolved_scope_key
+            .as_ref()
+            .unwrap_or(&plan.scope_key)
+            .clone();
+        plan.take_completion()
+            .map(|inner| DetectedCompletion::wrap(inner, key))
+    });
     let delivery_observed = dispatch_observer.is_some();
     if let Some(observer) = dispatch_observer.as_ref() {
         if let Err(reason) = observer.0.before_dispatch(&forward_bytes) {
@@ -2312,6 +2320,319 @@ const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
 const DELIVERY_FRAME_SLICE_BYTES: usize = 4 * 1024;
 /// Delivered bytes allowed before forcing a cooperative scheduler turn.
 const DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
+
+/// Stable diagnostic categories; response content and decoder error text never enter logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionUncleanReason {
+    FailedBeforeHeaders,
+    TransportError,
+    HttpStatus,
+    UnsupportedEncoding,
+    DecodeFailure,
+    UnsupportedMediaType,
+    EmptyBody,
+    ErrorEvent,
+    MissingMessageStop,
+    InvalidJsonMessage,
+}
+
+impl CompletionUncleanReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FailedBeforeHeaders => "failed_before_headers",
+            Self::TransportError => "transport_error",
+            Self::HttpStatus => "http_status",
+            Self::UnsupportedEncoding => "unsupported_encoding",
+            Self::DecodeFailure => "decode_failure",
+            Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::EmptyBody => "empty_body",
+            Self::ErrorEvent => "error_event",
+            Self::MissingMessageStop => "missing_message_stop",
+            Self::InvalidJsonMessage => "invalid_json_message",
+        }
+    }
+}
+
+/// Own the semantic decision beside the durable writer, including pre-header drops.
+/// Keeping this independent of capture lets a large stream complete without retaining it.
+struct DetectedCompletion {
+    inner: crate::transform::CompletionHandle,
+    lineage_key: String,
+    detector: Option<ResponseDetector>,
+    finished: bool,
+}
+
+impl DetectedCompletion {
+    fn wrap(
+        inner: crate::transform::CompletionHandle,
+        lineage_key: String,
+    ) -> crate::transform::CompletionHandle {
+        crate::transform::CompletionHandle(Box::new(Self {
+            inner,
+            lineage_key,
+            detector: None,
+            finished: false,
+        }))
+    }
+
+    fn complete(&mut self, clean_eof: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let result = match self.detector.as_mut() {
+            Some(detector) => detector.finish(clean_eof),
+            None => Err(CompletionUncleanReason::FailedBeforeHeaders),
+        };
+        if let Err(reason) = result {
+            tracing::warn!(target: "thalamus.proxy", lineage_key = %self.lineage_key,
+                reason = reason.as_str(), "unclean provider completion");
+        }
+        self.inner.0.finish(result.is_ok());
+    }
+}
+
+impl crate::transform::CompletionObserver for DetectedCompletion {
+    fn after_headers(&mut self, status: u16, headers: &[(String, String)]) {
+        // Credential refresh can replace an initial 401 before any body is delivered.
+        self.detector = Some(ResponseDetector::new(status, headers));
+        self.inner.0.after_headers(status, headers);
+    }
+
+    fn record_delivery(&mut self, data: &[u8]) {
+        if let Some(detector) = self.detector.as_mut() {
+            detector.feed(data);
+        }
+        self.inner.0.record_delivery(data);
+    }
+
+    fn finish(&mut self, clean_eof: bool) {
+        self.complete(clean_eof);
+    }
+}
+
+impl Drop for DetectedCompletion {
+    fn drop(&mut self) {
+        self.complete(false);
+    }
+}
+
+struct ResponseDetector {
+    status: u16,
+    decoder: ResponseDecoder,
+    decode_failed: bool,
+}
+
+enum ResponseDecoder {
+    Identity(DecodedResponse),
+    Gzip(Box<flate2::write::GzDecoder<DecodedResponse>>),
+    Unsupported,
+}
+
+impl ResponseDetector {
+    fn new(status: u16, headers: &[(String, String)]) -> Self {
+        let values = |name: &str| {
+            headers
+                .iter()
+                .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        let media = values("content-type");
+        let payload = match media.as_slice() {
+            [value] => match value.split(';').next().unwrap_or("").trim() {
+                value if value.eq_ignore_ascii_case("text/event-stream") => {
+                    ResponsePayload::Sse(SseCompletion::default())
+                }
+                value if value.eq_ignore_ascii_case("application/json") => {
+                    ResponsePayload::Json(Vec::new())
+                }
+                _ => ResponsePayload::Unknown,
+            },
+            _ => ResponsePayload::Unknown,
+        };
+        let decoded = DecodedResponse { payload, length: 0 };
+        let encoding = values("content-encoding");
+        let decoder = match encoding.as_slice() {
+            [] => ResponseDecoder::Identity(decoded),
+            [value] if value.trim().eq_ignore_ascii_case("identity") => {
+                ResponseDecoder::Identity(decoded)
+            }
+            [value] if value.trim().eq_ignore_ascii_case("gzip") => {
+                ResponseDecoder::Gzip(Box::new(flate2::write::GzDecoder::new(decoded)))
+            }
+            _ => ResponseDecoder::Unsupported,
+        };
+        Self {
+            status,
+            decoder,
+            decode_failed: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if self.decode_failed {
+            return;
+        }
+        let result = match &mut self.decoder {
+            ResponseDecoder::Identity(decoded) => decoded.write_all(bytes),
+            ResponseDecoder::Gzip(decoder) => decoder.write_all(bytes),
+            ResponseDecoder::Unsupported => return,
+        };
+        self.decode_failed = result.is_err();
+    }
+
+    fn finish(&mut self, clean_eof: bool) -> Result<(), CompletionUncleanReason> {
+        if self.status != 200 {
+            return Err(CompletionUncleanReason::HttpStatus);
+        }
+        if !clean_eof {
+            return Err(CompletionUncleanReason::TransportError);
+        }
+        let decoded = match &mut self.decoder {
+            ResponseDecoder::Unsupported => {
+                return Err(CompletionUncleanReason::UnsupportedEncoding)
+            }
+            ResponseDecoder::Identity(decoded) => decoded,
+            ResponseDecoder::Gzip(decoder) => {
+                // EOF alone is not enough: finishing validates the gzip trailer too.
+                self.decode_failed |= decoder.try_finish().is_err();
+                decoder.get_mut()
+            }
+        };
+        if self.decode_failed {
+            return Err(CompletionUncleanReason::DecodeFailure);
+        }
+        if matches!(decoded.payload, ResponsePayload::Unknown) {
+            return Err(CompletionUncleanReason::UnsupportedMediaType);
+        }
+        if decoded.length == 0 {
+            return Err(CompletionUncleanReason::EmptyBody);
+        }
+        match &decoded.payload {
+            ResponsePayload::Sse(scanner) => scanner.finish(),
+            ResponsePayload::Json(bytes) => {
+                let message = serde_json::from_slice::<serde_json::Value>(bytes);
+                if message.as_ref().is_ok_and(|value| {
+                    value.is_object()
+                        && value.get("type").and_then(|v| v.as_str()) == Some("message")
+                }) {
+                    Ok(())
+                } else {
+                    Err(CompletionUncleanReason::InvalidJsonMessage)
+                }
+            }
+            ResponsePayload::Unknown => unreachable!(),
+        }
+    }
+}
+
+struct DecodedResponse {
+    payload: ResponsePayload,
+    length: usize,
+}
+
+enum ResponsePayload {
+    Sse(SseCompletion),
+    // Non-streamed replies need their JSON document validated, not an SSE terminator.
+    Json(Vec<u8>),
+    Unknown,
+}
+
+impl std::io::Write for DecodedResponse {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.length = self.length.saturating_add(bytes.len());
+        match &mut self.payload {
+            ResponsePayload::Sse(scanner) => scanner.feed(bytes),
+            ResponsePayload::Json(body) => body.extend_from_slice(bytes),
+            ResponsePayload::Unknown => {}
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SseEventName {
+    MessageStop,
+    Error,
+    #[default]
+    Other,
+}
+
+#[derive(Default)]
+struct SseCompletion {
+    // Only event names and field prefixes matter; data lines can be arbitrarily large.
+    line: [u8; 32],
+    line_len: usize,
+    after_cr: bool,
+    event: Option<SseEventName>,
+    has_data: bool,
+    last_event: Option<SseEventName>,
+    saw_error: bool,
+}
+
+impl SseCompletion {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte == b'\n' && self.after_cr {
+                self.after_cr = false;
+                continue;
+            }
+            self.after_cr = byte == b'\r';
+            if byte == b'\r' || byte == b'\n' {
+                self.end_line();
+            } else {
+                if self.line_len < self.line.len() {
+                    self.line[self.line_len] = byte;
+                }
+                self.line_len = self.line_len.saturating_add(1);
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        if self.line_len == 0 {
+            if self.event.is_some() || self.has_data {
+                let event = self.event.take().unwrap_or_default();
+                self.last_event = Some(event);
+                self.saw_error |= event == SseEventName::Error;
+            }
+            self.has_data = false;
+        } else {
+            let line = &self.line[..self.line_len.min(self.line.len())];
+            if let Some(value) = line.strip_prefix(b"event:") {
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                self.event = Some(if self.line_len > self.line.len() {
+                    SseEventName::Other
+                } else {
+                    match value {
+                        b"message_stop" => SseEventName::MessageStop,
+                        b"error" => SseEventName::Error,
+                        _ => SseEventName::Other,
+                    }
+                });
+            } else if line == b"data" || line.starts_with(b"data:") {
+                self.has_data = true;
+            }
+        }
+        self.line_len = 0;
+    }
+
+    fn finish(&self) -> Result<(), CompletionUncleanReason> {
+        if self.saw_error {
+            Err(CompletionUncleanReason::ErrorEvent)
+        } else if self.last_event != Some(SseEventName::MessageStop) {
+            Err(CompletionUncleanReason::MissingMessageStop)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// A response body that passes upstream frames through to the client while
 /// accumulating a bounded verbatim copy, flushing the response capture on
@@ -3045,6 +3366,594 @@ mod tests {
                 tee.collect().await.unwrap();
             }
             assert_eq!(*trace.terminals.lock().unwrap(), vec![false]);
+        }
+    }
+
+    struct CompletionRowWriter {
+        ledger: Arc<crate::mid::cc_step_state::StepLedger>,
+        scope: crate::mid::cc_step_state::Scope,
+        trace: Arc<CompletionTrace>,
+        saw_headers: bool,
+    }
+
+    impl crate::transform::CompletionObserver for CompletionRowWriter {
+        fn after_headers(&mut self, _status: u16, _headers: &[(String, String)]) {
+            self.saw_headers = true;
+        }
+
+        fn record_delivery(&mut self, data: &[u8]) {
+            self.trace
+                .delivered
+                .fetch_add(data.len(), Ordering::Relaxed);
+        }
+
+        fn finish(&mut self, succeeded: bool) {
+            use crate::mid::cc_step_state::CompletionOutcome;
+            self.trace.terminals.lock().unwrap().push(succeeded);
+            assert!(self
+                .ledger
+                .finish_completion(
+                    &self.scope,
+                    "response",
+                    if succeeded {
+                        CompletionOutcome::Clean
+                    } else {
+                        CompletionOutcome::Unclean {
+                            failed_before_headers: !self.saw_headers,
+                        }
+                    },
+                )
+                .unwrap());
+        }
+    }
+
+    struct CompletionFixture {
+        _dir: tempfile::TempDir,
+        ledger: Arc<crate::mid::cc_step_state::StepLedger>,
+        scope: crate::mid::cc_step_state::Scope,
+        trace: Arc<CompletionTrace>,
+    }
+
+    impl CompletionFixture {
+        async fn new() -> Self {
+            use crate::mid::cc_step_state::{CompletionOutcome, StepLedger};
+            use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Arc::new(
+                StepLedger::open(&StorageDescriptor {
+                    module_id: "thalamus".into(),
+                    storage_namespace: "thalamus".into(),
+                    isolation: Isolation::Module,
+                    backend: StorageBackend::Sqlite {
+                        path: dir.path().join("store.db").to_string_lossy().into_owned(),
+                    },
+                })
+                .unwrap(),
+            );
+            let scope = ledger.current_scope("/response", "lineage").unwrap();
+            let held = ledger.hold(scope.clone()).await.unwrap();
+            held.actor().open_completion("earlier", "boot", 2).unwrap();
+            ledger
+                .finish_completion(&scope, "earlier", CompletionOutcome::Clean)
+                .unwrap();
+            held.actor().open_completion("response", "boot", 5).unwrap();
+            drop(held);
+            Self {
+                _dir: dir,
+                ledger,
+                scope,
+                trace: Arc::new(CompletionTrace::default()),
+            }
+        }
+
+        fn writer(&self) -> crate::transform::CompletionHandle {
+            crate::transform::CompletionHandle(Box::new(CompletionRowWriter {
+                ledger: Arc::clone(&self.ledger),
+                scope: self.scope.clone(),
+                trace: Arc::clone(&self.trace),
+                saw_headers: false,
+            }))
+        }
+
+        fn observed(&self) -> crate::transform::CompletionHandle {
+            DetectedCompletion::wrap(self.writer(), self.scope.conversation_key.clone())
+        }
+
+        async fn assert_terminal(&self, succeeded: bool, before_headers: bool) {
+            use crate::mid::cc_step_state::CompletionState;
+            let held = self.ledger.hold(self.scope.clone()).await.unwrap();
+            let rows = held.actor().completions().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row.request_id == "response")
+                .unwrap();
+            assert_eq!(
+                row.state,
+                if succeeded {
+                    CompletionState::Clean
+                } else {
+                    CompletionState::Unclean
+                }
+            );
+            assert_eq!(row.failed_before_headers, before_headers);
+            assert_eq!(
+                held.actor().service().unwrap().served_through_ordinal,
+                Some(if succeeded { 5 } else { 2 })
+            );
+            assert_eq!(*self.trace.terminals.lock().unwrap(), vec![succeeded]);
+        }
+    }
+
+    const COMPLETION_STOP: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[derive(Clone, Default)]
+    struct CompletionLogs(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+    impl tracing::Subscriber for CompletionLogs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "thalamus.proxy" {
+                return;
+            }
+            struct Fields(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().into(), value.into());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name().into(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(Default::default());
+            event.record(&mut fields);
+            if fields.0.get("message").map(String::as_str) == Some("unclean provider completion") {
+                assert_eq!(*event.metadata().level(), tracing::Level::WARN);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+    }
+
+    impl CompletionLogs {
+        fn assert_reason(&self, key: &str, reason: Option<CompletionUncleanReason>) {
+            let logs = self.0.lock().unwrap();
+            if let Some(reason) = reason {
+                assert_eq!(logs.len(), 1, "one warning per request");
+                assert_eq!(logs[0]["lineage_key"], key);
+                assert_eq!(logs[0]["reason"], reason.as_str());
+                assert_eq!(logs[0].len(), 3, "no response content in diagnostic fields");
+            } else {
+                assert!(logs.is_empty());
+            }
+        }
+    }
+
+    async fn check_completion_body(
+        status: u16,
+        headers: Vec<(String, String)>,
+        chunks: Vec<Vec<u8>>,
+        expected: Result<(), CompletionUncleanReason>,
+    ) {
+        let fixture = CompletionFixture::new().await;
+        let mut observer = fixture.observed();
+        observer.0.after_headers(status, &headers);
+        let mut detector = ResponseDetector::new(status, &headers);
+        for chunk in &chunks {
+            detector.feed(chunk);
+        }
+        assert_eq!(detector.finish(true), expected);
+        let length: usize = chunks.iter().map(Vec::len).sum();
+        let stream = tokio_stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<_, Infallible>(Frame::data(Bytes::from(chunk)))),
+        );
+        let mut tee = TeeBody::new(
+            http_body_util::StreamBody::new(stream),
+            CaptureSink::disabled(),
+            None,
+            status,
+            headers,
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                lineage: None,
+                completion: Some(observer),
+            },
+        );
+        use tracing::instrument::WithSubscriber;
+        let logs = CompletionLogs::default();
+        async {
+            let mut delivered = 0;
+            while let Some(frame) = tee.frame().await {
+                delivered += frame.unwrap().into_data().unwrap().len();
+            }
+            assert_eq!(delivered, length);
+            assert_eq!(tee.accumulated.len(), length.min(TEE_ACCUMULATE_CAP));
+            drop(tee);
+        }
+        .with_subscriber(logs.clone())
+        .await;
+        logs.assert_reason(&fixture.scope.conversation_key, expected.err());
+        assert_eq!(fixture.trace.delivered.load(Ordering::Relaxed), length);
+        fixture.assert_terminal(expected.is_ok(), false).await;
+    }
+
+    #[tokio::test]
+    async fn completion_detector_midstream_error_is_unclean() {
+        let mut bytes = b"event: error\ndata: {}\n\n".to_vec();
+        bytes.extend_from_slice(COMPLETION_STOP);
+        check_completion_body(
+            200,
+            hdr(&[("content-type", "text/event-stream")]),
+            vec![bytes],
+            Err(CompletionUncleanReason::ErrorEvent),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn completion_detector_requires_complete_message_stop() {
+        for bytes in [
+            b"event: message_start\ndata: {}\n\n".as_slice(),
+            b"event: message_stop\ndata: {}\n",
+            b"data: message_stop\n\n",
+            b"event: message_stop_suffix_that_is_not_a_stop\ndata: {}\n\n",
+        ] {
+            check_completion_body(
+                200,
+                hdr(&[("content-type", "text/event-stream")]),
+                vec![bytes.to_vec()],
+                Err(CompletionUncleanReason::MissingMessageStop),
+            )
+            .await;
+        }
+        let mut bytes = COMPLETION_STOP.to_vec();
+        bytes.extend_from_slice(b"data: another event\n\n");
+        check_completion_body(
+            200,
+            hdr(&[("content-type", "text/event-stream")]),
+            vec![bytes],
+            Err(CompletionUncleanReason::MissingMessageStop),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn completion_detector_disconnect_and_body_error_are_unclean() {
+        use tracing::instrument::WithSubscriber;
+        for disconnect in [true, false] {
+            let fixture = CompletionFixture::new().await;
+            let headers = hdr(&[("content-type", "text/event-stream")]);
+            let mut observer = fixture.observed();
+            observer.0.after_headers(200, &headers);
+            let mut detector = ResponseDetector::new(200, &headers);
+            detector.feed(COMPLETION_STOP);
+            assert_eq!(
+                detector.finish(false),
+                Err(CompletionUncleanReason::TransportError)
+            );
+            let stream = tokio_stream::iter(vec![
+                Ok(Frame::data(Bytes::from_static(COMPLETION_STOP))),
+                Err("body stream failed"),
+            ]);
+            let mut tee = TeeBody::new(
+                http_body_util::StreamBody::new(stream),
+                CaptureSink::disabled(),
+                None,
+                200,
+                headers,
+                ResponseRecords {
+                    usage: None,
+                    reduce: None,
+                    lineage: None,
+                    completion: Some(observer),
+                },
+            );
+            let logs = CompletionLogs::default();
+            async {
+                assert!(tee.frame().await.unwrap().is_ok());
+                if !disconnect {
+                    assert!(tee.frame().await.unwrap().is_err());
+                }
+                drop(tee);
+            }
+            .with_subscriber(logs.clone())
+            .await;
+            logs.assert_reason(
+                &fixture.scope.conversation_key,
+                Some(CompletionUncleanReason::TransportError),
+            );
+            fixture.assert_terminal(false, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_send_failure_is_unclean_before_headers() {
+        let fixture = CompletionFixture::new().await;
+        let logs = CompletionLogs::default();
+        tracing::subscriber::with_default(logs.clone(), || drop(fixture.observed()));
+        logs.assert_reason(
+            &fixture.scope.conversation_key,
+            Some(CompletionUncleanReason::FailedBeforeHeaders),
+        );
+        fixture.assert_terminal(false, true).await;
+    }
+
+    #[test]
+    fn completion_detector_reason_labels_are_stable() {
+        use CompletionUncleanReason::*;
+        for (reason, label) in [
+            (FailedBeforeHeaders, "failed_before_headers"),
+            (TransportError, "transport_error"),
+            (HttpStatus, "http_status"),
+            (UnsupportedEncoding, "unsupported_encoding"),
+            (DecodeFailure, "decode_failure"),
+            (UnsupportedMediaType, "unsupported_media_type"),
+            (EmptyBody, "empty_body"),
+            (ErrorEvent, "error_event"),
+            (MissingMessageStop, "missing_message_stop"),
+            (InvalidJsonMessage, "invalid_json_message"),
+        ] {
+            assert_eq!(reason.as_str(), label);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_forwarding_owns_semantic_writer() {
+        use crate::transform::{
+            CompletionHandle, DispatchHandle, DispatchObserver, Transform, TransformInput,
+            TransformOutcome, TransformResult, TransformSurfaceState,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Dispatch(Option<CompletionHandle>);
+        impl DispatchObserver for Dispatch {
+            fn before_dispatch(&self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn after_headers(&self, _: u16) {}
+            fn take_completion(&mut self) -> Option<CompletionHandle> {
+                self.0.take()
+            }
+        }
+        struct CompletionTransform(Mutex<Option<CompletionHandle>>, String);
+        #[async_trait::async_trait]
+        impl Transform for CompletionTransform {
+            async fn apply(&self, input: &TransformInput) -> TransformResult {
+                TransformResult {
+                    outcome: TransformOutcome::Rewritten(input.body.clone()),
+                    conversation_key: Some(self.1.clone()),
+                    resolved_conversation_key: Some(self.1.clone()),
+                    surface_state: TransformSurfaceState::Inactive,
+                    row_version: None,
+                    send_permit: None,
+                    lineage_request: None,
+                    channel2_directive: None,
+                    dispatch_observer: Some(DispatchHandle(Box::new(Dispatch(
+                        self.0.lock().unwrap().take(),
+                    )))),
+                }
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for response in [Some(COMPLETION_STOP), Some(b"event: error\ndata: {}\n\n".as_slice()), None] {
+                let fixture = CompletionFixture::new().await;
+                let (upstream_port, upstream_task) = if let Some(body) = response {
+                    let (port, task, _) = mock_upstream(false, move |_| async move {
+                        Ok(Response::builder().status(200).header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from_static(body))).unwrap())
+                    }).await;
+                    (port, Some(task))
+                } else {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                    (listener.local_addr().unwrap().port(), None)
+                };
+                let state = test_proxy_state(upstream_port);
+                *state.pipeline.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(
+                    CompletionTransform(Mutex::new(Some(fixture.writer())), fixture.scope.conversation_key.clone())
+                ))));
+                let (proxy_task, port) = spawn_proxy(state).await;
+                let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let body = r#"{"model":"claude-sonnet-5","system":[{"type":"text","text":"Primary working directory: /response"}],"messages":[{"role":"user","content":"hello"}]}"#;
+                client.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Claude-Code-Session-Id: lineage\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert!(reply.starts_with(if response.is_some() { b"HTTP/1.1 200" } else { b"HTTP/1.1 502" }));
+                fixture.assert_terminal(response == Some(COMPLETION_STOP), response.is_none()).await;
+                proxy_task.abort();
+                if let Some(task) = upstream_task { task.abort(); }
+            }
+        }).await.expect("proxy completion finished");
+    }
+
+    #[tokio::test]
+    async fn completion_detector_only_status_200_is_clean() {
+        for status in [201, 204, 500] {
+            check_completion_body(
+                status,
+                hdr(&[("content-type", "text/event-stream")]),
+                vec![COMPLETION_STOP.to_vec()],
+                Err(CompletionUncleanReason::HttpStatus),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_unsupported_encoding_is_unclean() {
+        for encoding in ["br", "gzip, identity", ""] {
+            check_completion_body(
+                200,
+                hdr(&[
+                    ("content-type", "text/event-stream"),
+                    ("content-encoding", encoding),
+                ]),
+                vec![COMPLETION_STOP.to_vec()],
+                Err(CompletionUncleanReason::UnsupportedEncoding),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_empty_body_is_unclean() {
+        for media in ["text/event-stream", "application/json"] {
+            check_completion_body(
+                200,
+                hdr(&[("content-type", media)]),
+                vec![],
+                Err(CompletionUncleanReason::EmptyBody),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_unknown_media_is_unclean() {
+        for headers in [
+            vec![],
+            hdr(&[("content-type", "text/plain")]),
+            hdr(&[
+                ("content-type", "application/json"),
+                ("content-type", "text/event-stream"),
+            ]),
+        ] {
+            check_completion_body(
+                200,
+                headers,
+                vec![COMPLETION_STOP.to_vec()],
+                Err(CompletionUncleanReason::UnsupportedMediaType),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_split_stop_and_line_endings_are_clean() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let body = format!("event: message_stop{ending}data: {{}}{ending}{ending}");
+            for split in 1..body.len() {
+                check_completion_body(
+                    200,
+                    hdr(&[
+                        ("Content-Type", "Text/Event-Stream; charset=utf-8"),
+                        ("Content-Encoding", "Identity"),
+                    ]),
+                    vec![
+                        body.as_bytes()[..split].to_vec(),
+                        body.as_bytes()[split..].to_vec(),
+                    ],
+                    Ok(()),
+                )
+                .await;
+            }
+        }
+    }
+
+    fn completion_gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn completion_detector_gzip_is_incremental_and_validates_trailer() {
+        let body = completion_gzip(COMPLETION_STOP);
+        let headers = hdr(&[
+            ("content-type", "text/event-stream"),
+            ("content-encoding", "gzip"),
+        ]);
+        check_completion_body(
+            200,
+            headers.clone(),
+            body.iter().map(|b| vec![*b]).collect(),
+            Ok(()),
+        )
+        .await;
+        for cut in [1, 4, 8] {
+            check_completion_body(
+                200,
+                headers.clone(),
+                vec![body[..body.len() - cut].to_vec()],
+                Err(CompletionUncleanReason::DecodeFailure),
+            )
+            .await;
+        }
+        let mut corrupted = body;
+        let len = corrupted.len();
+        corrupted[len - 8] ^= 1;
+        check_completion_body(
+            200,
+            headers,
+            vec![corrupted],
+            Err(CompletionUncleanReason::DecodeFailure),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn completion_detector_stream_past_side_copy_cap_is_clean() {
+        let mut bytes = b"event: content_block_delta\ndata: ".to_vec();
+        bytes.resize(TEE_ACCUMULATE_CAP + 100, b'x');
+        bytes.extend_from_slice(b"\n\n");
+        bytes.extend_from_slice(COMPLETION_STOP);
+        for gzip in [false, true] {
+            let mut headers = hdr(&[("content-type", "text/event-stream")]);
+            let body = if gzip {
+                headers.push(("content-encoding".into(), "gzip".into()));
+                completion_gzip(&bytes)
+            } else {
+                bytes.clone()
+            };
+            check_completion_body(200, headers, vec![body], Ok(())).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_detector_json_requires_a_message_object() {
+        for body in [
+            br#"{"type":"message","content":[]}"#.as_slice(),
+            br#" {"content":[{"type":"text","text":"event: error"}],"type":"message"} "#,
+        ] {
+            for gzip in [false, true] {
+                let mut headers = hdr(&[("content-type", "application/json; charset=utf-8")]);
+                let body = if gzip {
+                    headers.push(("content-encoding".into(), "gzip".into()));
+                    completion_gzip(body)
+                } else {
+                    body.to_vec()
+                };
+                check_completion_body(200, headers, vec![body], Ok(())).await;
+            }
+        }
+        for body in [
+            br#"{"type":"error"}"#.as_slice(),
+            b"[]",
+            br#""message""#,
+            br#"{"content":[]}"#,
+            br#"{"type":"message""#,
+            br#"{"type":"message"} junk"#,
+        ] {
+            check_completion_body(
+                200,
+                hdr(&[("content-type", "application/json")]),
+                vec![body.to_vec()],
+                Err(CompletionUncleanReason::InvalidJsonMessage),
+            )
+            .await;
         }
     }
 

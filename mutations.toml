@@ -5194,3 +5194,244 @@ package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["cc_step_lane::tests::completion_tests::completion_plain_thread_drop_writes_inline_without_runtime"]
+
+[[control]]
+id = "cc-response-detector-forward-writer"
+guards = "The proxy wraps the durable completion writer before sending, including requests that fail before headers."
+file = "crates/thalamus-core/src/proxy.rs"
+old = ".map(|inner| DetectedCompletion::wrap(inner, key))"
+new = ".map(|inner| { let _ = key; inner }) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_forwarding_owns_semantic_writer"]
+
+[[control]]
+id = "cc-response-detector-finish-once"
+guards = "The semantic writer logs and terminalizes only once when the completed tee is later dropped."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''if self.finished {
+            return;
+        }
+        self.finished = true;'''
+new = '''if false && self.finished { return; } // NON-VACUITY BREAK
+        self.finished = true;'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_midstream_error_is_unclean"]
+
+[[control]]
+id = "cc-response-detector-legacy-plain-provider-reply"
+guards = "The module's old 200 plain-ok provider fixture no longer supplies clean completion evidence or advances the watermark."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "return Err(CompletionUncleanReason::UnsupportedMediaType);"
+new = "return Ok(()); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::completion_tests::completion_legacy_plain_ok_is_unclean_without_advancing_watermark"]
+
+[[control]]
+id = "cc-response-detector-pre-header-drop"
+guards = "Dropping the writer before response headers records unclean and preserves the watermark."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "None => Err(CompletionUncleanReason::FailedBeforeHeaders),"
+new = "None => Ok(()), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_send_failure_is_unclean_before_headers"]
+
+[[control]]
+id = "cc-response-detector-transport-terminal"
+guards = "Even a delivered message_stop cannot make a client disconnect or upstream body error clean."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if !clean_eof {"
+new = "if false && !clean_eof { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_disconnect_and_body_error_are_unclean"]
+
+[[control]]
+id = "cc-response-detector-status-200"
+guards = "Only HTTP 200, not an arbitrary successful status, can provide a clean message completion."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if self.status != 200 {"
+new = "if self.status == 0 { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_only_status_200_is_clean"]
+
+[[control]]
+id = "cc-response-detector-encoding-allowlist"
+guards = "Unsupported encodings cannot be accepted as completed identity responses."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "return Err(CompletionUncleanReason::UnsupportedEncoding)"
+new = "return Ok(()) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_unsupported_encoding_is_unclean"]
+
+[[control]]
+id = "cc-response-detector-gzip-trailer"
+guards = "A gzip stream that delivered message_stop but lost its trailer is still unclean."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "self.decode_failed |= decoder.try_finish().is_err();"
+new = "self.decode_failed |= false; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_gzip_is_incremental_and_validates_trailer"]
+
+[[control]]
+id = "cc-response-detector-decode-failure"
+guards = "Corrupt gzip data cannot authorize the service watermark."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if self.decode_failed {\n            return Err(CompletionUncleanReason::DecodeFailure);"
+new = "if false && self.decode_failed { // NON-VACUITY BREAK\n            return Err(CompletionUncleanReason::DecodeFailure);"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_gzip_is_incremental_and_validates_trailer"]
+
+[[control]]
+id = "cc-response-detector-media-type"
+guards = "Missing, unknown or ambiguous content types cannot count as clean completions."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "return Err(CompletionUncleanReason::UnsupportedMediaType);"
+new = "return Ok(()); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_unknown_media_is_unclean"]
+
+[[control]]
+id = "cc-response-detector-empty-body"
+guards = "An empty 200 body is diagnosed as empty rather than accepted as a message."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "return Err(CompletionUncleanReason::EmptyBody);"
+new = "return Ok(()); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_empty_body_is_unclean"]
+
+[[control]]
+id = "cc-response-detector-error-event-sticky"
+guards = "A mid-stream error event remains unclean even when a later event is message_stop."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "self.saw_error |= event == SseEventName::Error;"
+new = "self.saw_error |= false; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_midstream_error_is_unclean"]
+
+[[control]]
+id = "cc-response-detector-last-complete-stop"
+guards = "EOF before message_stop, or after another complete event, leaves the completion unclean."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "} else if self.last_event != Some(SseEventName::MessageStop) {"
+new = "} else if self.last_event.is_none() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_requires_complete_message_stop"]
+
+[[control]]
+id = "cc-response-detector-event-boundary"
+guards = "An event name without the terminating empty line cannot complete a message."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "self.line_len = 0;\n    }\n\n    fn finish(&self)"
+new = "self.last_event = self.event.or(self.last_event); // NON-VACUITY BREAK\n        self.line_len = 0;\n    }\n\n    fn finish(&self)"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_requires_complete_message_stop"]
+
+[[control]]
+id = "cc-response-detector-split-event"
+guards = "The SSE line scanner carries partial field names across frames."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "for &byte in bytes {"
+new = "self.line_len = 0; // NON-VACUITY BREAK\n        for &byte in bytes {"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_split_stop_and_line_endings_are_clean"]
+
+[[control]]
+id = "cc-response-detector-all-delivered-bytes"
+guards = "The streaming detector receives delivered bytes independently of the capped side copy."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "detector.feed(data);"
+new = "let _ = (detector, data); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_stream_past_side_copy_cap_is_clean"]
+
+[[control]]
+id = "cc-response-detector-json-message-object"
+guards = "Non-streamed JSON must parse as a message object, not an error, scalar, array or malformed document."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''if message.as_ref().is_ok_and(|value| {
+                    value.is_object()
+                        && value.get("type").and_then(|v| v.as_str()) == Some("message")
+                }) {'''
+new = '''if { let _ = message; true } { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_json_requires_a_message_object"]
+
+[[control]]
+id = "cc-response-detector-reason-diagnostics"
+guards = "Every unclean completion emits a single fixed-category warning with its exact lineage key."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "reason = reason.as_str(), \"unclean provider completion\");"
+new = "reason = { let _ = reason; \"unknown\" }, \"unclean provider completion\"); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::completion_detector_midstream_error_is_unclean"]

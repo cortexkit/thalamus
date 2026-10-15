@@ -557,21 +557,38 @@ async fn provider() -> Provider {
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         seen.lock().unwrap().push(body.to_vec());
                         let status = script.lock().unwrap().pop_front().unwrap_or(200);
+                        // Script the pre-detector 200 + b"ok" reply with no content type.
+                        const LEGACY_PLAIN_OK: u16 = 0;
+                        let legacy_plain_ok = status == LEGACY_PLAIN_OK;
+                        let response = if legacy_plain_ok {
+                            b"ok".as_slice()
+                        } else {
+                            concat!(
+                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+                                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n",
+                                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                            ).as_bytes()
+                        };
                         let eof = response_gate.lock().unwrap().take();
                         let response_body = match eof {
                             Some(eof) => GatedProviderBody {
-                                data: Some(Bytes::from_static(b"ok")),
+                                data: Some(Bytes::from_static(response)),
                                 eof,
                             }
                             .boxed(),
-                            None => Full::new(Bytes::from_static(b"ok")).boxed(),
+                            None => Full::new(Bytes::from_static(response)).boxed(),
                         };
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .status(status)
-                                .body(response_body)
-                                .unwrap(),
-                        )
+                        let response =
+                            Response::builder().status(if legacy_plain_ok { 200 } else { status });
+                        let response = if legacy_plain_ok {
+                            response
+                        } else {
+                            response.header("content-type", "text/event-stream")
+                        };
+                        Ok::<_, Infallible>(response.body(response_body).unwrap())
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -1662,6 +1679,24 @@ async fn pre_format_rig(nonempty: bool) -> Rig {
         .turn(&format!(r#"[{{"role":"user","content":"legacy {name}"}}]"#))
         .await
         .starts_with("HTTP/1.1 200"));
+    // Same-process reopen waits for the writer; real process exit releases the store lease and prior-boot unfinished rows reconcile.
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let scope = rig.inner.ledger.current_scope("/w/p", &key).unwrap();
+    let rows = rig
+        .inner
+        .ledger
+        .hold(scope)
+        .await
+        .unwrap()
+        .actor()
+        .completions()
+        .unwrap();
+    for row in rows {
+        super::turn::completion::wait_for_terminal(&row.request_id).await;
+    }
     let record = rig.hook_records().await.remove(0);
     let fixture = json!({
         "fence": record.fence,
