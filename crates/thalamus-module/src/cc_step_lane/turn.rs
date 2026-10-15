@@ -1631,6 +1631,39 @@ fn view_messages(view: &AppliedView) -> Result<Vec<IngestMessage>, String> {
         .collect()
 }
 
+fn verify_served(
+    source: &SourceMessage,
+    served: &ServedMessage,
+    cache: &mut super::message_cache::MessageCache,
+) -> Result<super::VerifiedServed, Stop> {
+    Ok(super::VerifiedServed {
+        bytes: Arc::from(verify_served_raw(source, served, cache)?),
+        digest: served.digest.clone(),
+        last_used: 0,
+    })
+}
+
+fn verify_served_raw(
+    source: &SourceMessage,
+    served: &ServedMessage,
+    cache: &mut super::message_cache::MessageCache,
+) -> Result<Box<RawValue>, Stop> {
+    if served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) {
+        return Err(fence("served message digest mismatch"));
+    }
+    let raw = RawValue::from_string(served.bytes.clone())
+        .map_err(|_| fence("served message is not JSON"))?;
+    let value: Value =
+        serde_json::from_str(raw.get()).map_err(|_| fence("served message is not JSON"))?;
+    let original = cache
+        .parse(&source.ingest)
+        .map_err(|_| fence("source is not JSON"))?;
+    if !value.is_object() || value["role"] != original.value["role"] {
+        return Err(fence("served message role mismatch"));
+    }
+    Ok(raw)
+}
+
 /// Replay committed served bytes, or apply legacy operations to the current wrapper
 /// when it represents the same source message. Neither path changes the original MID.
 fn render_source<'a>(
@@ -1639,23 +1672,23 @@ fn render_source<'a>(
     tool_names: &std::collections::HashMap<String, String>,
     current: Option<&'a RawValue>,
     cache: &mut super::message_cache::MessageCache,
+    verified: &'a mut super::VerifiedServedCache,
 ) -> Result<std::borrow::Cow<'a, RawValue>, Stop> {
     if let Some(record) = record.filter(|record| record.format == 2) {
         if let Some(served) = &record.served {
-            if served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) {
-                return Err(fence("served message digest mismatch"));
+            if served.bytes.len() > verified.max_bytes {
+                return verify_served_raw(source, served, cache).map(std::borrow::Cow::Owned);
             }
-            let raw = RawValue::from_string(served.bytes.clone())
-                .map_err(|_| fence("served message is not JSON"))?;
-            let value: Value =
-                serde_json::from_str(raw.get()).map_err(|_| fence("served message is not JSON"))?;
-            let original = cache
-                .parse(&source.ingest)
-                .map_err(|_| fence("source is not JSON"))?;
-            if !value.is_object() || value["role"] != original.value["role"] {
-                return Err(fence("served message role mismatch"));
+            let cached = verified.get(&source.mid);
+            if cached.is_some_and(|cached| cached.bytes.get() == served.bytes) {
+                if cached.unwrap().digest != served.digest {
+                    return Err(fence("served message digest mismatch"));
+                }
+            } else {
+                verified.insert(source.mid.clone(), verify_served(source, served, cache)?);
             }
-            return Ok(std::borrow::Cow::Owned(raw));
+            // Always replay the verified buffer, never the freshly loaded store copy.
+            return Ok(std::borrow::Cow::Borrowed(&verified[&source.mid].bytes));
         }
         if let Some(FrozenAnswer {
             outcome: MessageOutcome::Applied(subjects),
@@ -1739,6 +1772,10 @@ fn render_turn(
         .message_cache
         .lock()
         .map_err(|_| unavailable("message cache poisoned"))?;
+    let mut verified = lane
+        .verified_served
+        .lock()
+        .map_err(|_| unavailable("served verification cache poisoned"))?;
     let tool_names = super::tool_names::index(sources, &mut cache);
     if applied.range_to as usize > carried {
         return Err(fence(
@@ -1762,6 +1799,7 @@ fn render_turn(
             &tool_names,
             native_message.map(IngestMessage::raw),
             &mut cache,
+            &mut verified,
         )?;
         let original = native_message.filter(|message| message.raw().get() == rendered.get());
         // This request's native message already passed codec validation. Reuse it
@@ -1822,6 +1860,179 @@ fn render_turn(
     thalamus_core::validate_anthropic_outbound(&bytes)
         .map_err(|error| fence(format!("outbound gate: {error}")))?;
     Ok((bytes, served))
+}
+
+#[cfg(test)]
+mod served_cache_tests {
+    use super::*;
+    use crate::cc_step_lane::{message_cache::MessageCache, VerifiedServedCache};
+    use std::collections::HashMap;
+
+    fn fixture(ordinal: u64) -> (SourceMessage, StepRecord) {
+        let source = SourceMessage::native(
+            ordinal,
+            br#"{"role":"user","content":"literal \u00e9"}"#.to_vec(),
+            Vec::new(),
+        );
+        let served = ServedMessage::new(
+            &source.mid,
+            format!(r#"{{"role":"user","content":"§{ordinal}§ literal \u00e9"}}"#),
+        );
+        let record = StepRecord {
+            format: 2,
+            fence: StepFence {
+                request_id: "hook".into(),
+                source_mid: source.mid.clone(),
+                input_digest: sha256(&source.ingest),
+                declaration_generation: "generation".into(),
+                view: thalamus_core::mid::cc_step_state::ViewGeneration {
+                    compaction_id: "view".into(),
+                    version: 0,
+                },
+                parts: vec!["message".into()],
+            },
+            answer: Some(FrozenAnswer {
+                wire: Vec::new(),
+                outcome: MessageOutcome::Applied(vec![SubjectOutcome {
+                    part: "message".into(),
+                    operations: b"not JSON".to_vec(),
+                    tags: Vec::new(),
+                }]),
+            }),
+            served: Some(served),
+        };
+        (source, record)
+    }
+
+    fn replay(
+        source: &SourceMessage,
+        record: &StepRecord,
+        parsed: &mut MessageCache,
+        verified: &mut VerifiedServedCache,
+    ) -> String {
+        match render_source(
+            source,
+            Some(record),
+            &HashMap::new(),
+            None,
+            parsed,
+            verified,
+        ) {
+            Ok(raw) => raw.get().to_owned(),
+            Err(_) => panic!("valid served bytes must replay"),
+        }
+    }
+
+    #[test]
+    fn verified_served_lru_bounds_bytes_and_reverifies_evicted_mid() {
+        let messages: Vec<_> = (0..4).map(fixture).collect();
+        let size = messages[0].1.served.as_ref().unwrap().bytes.len();
+        let mut parsed = MessageCache::default();
+        // Scale the budget down to test eviction without allocating hundreds of MiB.
+        let mut verified = VerifiedServedCache {
+            max_bytes: size * 2,
+            ..Default::default()
+        };
+        for (source, record) in &messages[..2] {
+            assert_eq!(
+                replay(source, record, &mut parsed, &mut verified),
+                record.served.as_ref().unwrap().bytes
+            );
+        }
+        let evicted_buffer = verified[&messages[1].0.mid].bytes.clone();
+        replay(&messages[0].0, &messages[0].1, &mut parsed, &mut verified);
+        replay(&messages[2].0, &messages[2].1, &mut parsed, &mut verified);
+        assert_eq!(verified.entries.len(), 2);
+        assert_eq!(verified.bytes, size * 2);
+        assert!(
+            verified.contains_key(&messages[0].0.mid),
+            "recent hit must survive eviction"
+        );
+        assert!(
+            !verified.contains_key(&messages[1].0.mid),
+            "least recently used MID must be evicted"
+        );
+        replay(&messages[3].0, &messages[3].1, &mut parsed, &mut verified);
+        assert!(!verified.contains_key(&messages[0].0.mid));
+        assert!(verified.contains_key(&messages[2].0.mid));
+        assert!(verified.contains_key(&messages[3].0.mid));
+
+        let (source, original) = &messages[1];
+        let mut corrupt = original.clone();
+        corrupt.served.as_mut().unwrap().digest = "wrong".into();
+        assert!(render_source(
+            source,
+            Some(&corrupt),
+            &HashMap::new(),
+            None,
+            &mut parsed,
+            &mut verified
+        )
+        .is_err());
+        assert!(
+            !verified.contains_key(&source.mid),
+            "failed cold verification cannot populate the cache"
+        );
+        assert_eq!(
+            replay(source, original, &mut parsed, &mut verified),
+            original.served.as_ref().unwrap().bytes
+        );
+        assert!(
+            !Arc::ptr_eq(&evicted_buffer, &verified[&source.mid].bytes),
+            "evicted MID must be verified into a fresh buffer"
+        );
+        assert!(verified.bytes <= verified.max_bytes);
+        assert_eq!(
+            verified.bytes,
+            verified
+                .entries
+                .values()
+                .map(|entry| entry.bytes.get().len())
+                .sum::<usize>()
+        );
+        assert_eq!(verified.recency.len(), verified.entries.len());
+    }
+
+    #[test]
+    fn oversized_served_message_replays_without_caching() {
+        assert_eq!(VerifiedServedCache::default().max_bytes, 256 * 1024 * 1024);
+        let (source, record) = fixture(0);
+        let served = record.served.as_ref().unwrap();
+        let mut parsed = MessageCache::default();
+        let mut verified = VerifiedServedCache {
+            max_bytes: served.bytes.len() - 1,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let rendered = render_source(
+                &source,
+                Some(&record),
+                &HashMap::new(),
+                None,
+                &mut parsed,
+                &mut verified,
+            )
+            .unwrap_or_else(|_| panic!("oversized served bytes must replay"));
+            assert_eq!(rendered.get(), served.bytes);
+            assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+            assert!(verified.entries.is_empty());
+            assert!(verified.recency.is_empty());
+            assert_eq!(verified.bytes, 0);
+        }
+        let mut corrupt = record.clone();
+        corrupt.served.as_mut().unwrap().digest = "wrong".into();
+        assert!(render_source(
+            &source,
+            Some(&corrupt),
+            &HashMap::new(),
+            None,
+            &mut parsed,
+            &mut verified
+        )
+        .is_err());
+        assert!(verified.entries.is_empty());
+        assert_eq!(verified.bytes, 0);
+    }
 }
 
 #[cfg(test)]

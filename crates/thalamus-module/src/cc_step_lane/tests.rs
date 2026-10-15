@@ -1093,59 +1093,199 @@ async fn applicator_freezes_vector_splices_before_forwarding() {
 #[tokio::test]
 async fn format2_served_replay_fences_corrupt_records() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        for corruption in ["missing", "digest", "role", "json"] {
-            let rig = rig().await;
-            let messages = r#"[{"role":"user","content":"original"}]"#;
-            assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
-            let mut record = rig.hook_records().await.remove(0);
-            match corruption {
-                "missing" => record.served = None,
-                "digest" => record.served.as_mut().unwrap().digest = "wrong".into(),
-                "role" | "json" => {
-                    let bytes = if corruption == "role" {
-                        r#"{"role":"assistant","content":"wrong role"}"#
-                    } else {
-                        "invalid JSON"
-                    };
-                    record.served = Some(thalamus_core::mid::cc_step_state::ServedMessage::new(
-                        &record.fence.source_mid,
-                        bytes.into(),
-                    ));
+        for warm in [false, true] {
+            for corruption in ["missing", "digest", "role", "json"] {
+                let rig = rig().await;
+                let messages = r#"[{"role":"user","content":"original"}]"#;
+                assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+                let mut record = rig.hook_records().await.remove(0);
+                match corruption {
+                    "missing" => record.served = None,
+                    "digest" => record.served.as_mut().unwrap().digest = "wrong".into(),
+                    "role" | "json" => {
+                        let bytes = if corruption == "role" {
+                            r#"{"role":"assistant","content":"wrong role"}"#
+                        } else {
+                            "invalid JSON"
+                        };
+                        record.served =
+                            Some(thalamus_core::mid::cc_step_state::ServedMessage::new(
+                                &record.fence.source_mid,
+                                bytes.into(),
+                            ));
+                    }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
+                rig.mids
+                    .shared_store()
+                    .with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE cc_step_record SET record_json = ?1 WHERE source_mid = ?2",
+                            [
+                                serde_json::to_string(&record).unwrap(),
+                                record.fence.source_mid.clone(),
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                if !warm {
+                    rig.inner.verified_served.lock().unwrap().clear();
+                }
+                let response = rig.turn(messages).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 503"),
+                    "{corruption}: {response}"
+                );
+                assert_eq!(
+                    rig.forwarded_raw().len(),
+                    1,
+                    "{corruption}: corrupt replay never forwards"
+                );
+                assert_eq!(
+                    rig.mc.hooks.lock().unwrap().len(),
+                    1,
+                    "no repair by re-hooking"
+                );
             }
-            rig.mids
-                .shared_store()
-                .with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE cc_step_record SET record_json = ?1 WHERE source_mid = ?2",
-                        [
-                            serde_json::to_string(&record).unwrap(),
-                            record.fence.source_mid.clone(),
-                        ],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-            let response = rig.turn(messages).await;
-            assert!(
-                response.starts_with("HTTP/1.1 503"),
-                "{corruption}: {response}"
-            );
-            assert_eq!(
-                rig.forwarded_raw().len(),
-                1,
-                "{corruption}: corrupt replay never forwards"
-            );
-            assert_eq!(
-                rig.mc.hooks.lock().unwrap().len(),
-                1,
-                "no repair by re-hooking"
-            );
         }
     })
     .await
     .expect("corrupt replay turns completed");
+}
+
+fn replace_step_record(rig: &Rig, record: &thalamus_core::mid::cc_step_state::StepRecord) {
+    rig.mids
+        .shared_store()
+        .with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE cc_step_record SET record_json = ?1 WHERE source_mid = ?2",
+                [
+                    serde_json::to_string(record).unwrap(),
+                    record.fence.source_mid.clone(),
+                ],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+async fn assert_served_swap_fences(warm: bool, replace_digest: bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = rig().await;
+        let messages = r#"[{"role":"user","content":"original"},{"role":"assistant","content":"reply"},{"role":"user","content":"another"}]"#;
+        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+        let records = rig.hook_records().await;
+        let sources = rig.sources().await;
+        let mut record = records.iter().find(|record| record.fence.source_mid == sources[0].mid).unwrap().clone();
+        let donor = records.iter().find(|record| record.fence.source_mid == sources[2].mid).unwrap();
+        let original = record.served.as_ref().unwrap().clone();
+        let cached = rig.inner.verified_served.lock().unwrap()[&record.fence.source_mid]
+            .bytes.clone();
+        assert_eq!(cached.get(), original.bytes);
+        assert_ne!(original.bytes, donor.served.as_ref().unwrap().bytes);
+        record.served.as_mut().unwrap().bytes = donor.served.as_ref().unwrap().bytes.clone();
+        if replace_digest {
+            record.served.as_mut().unwrap().digest = donor.served.as_ref().unwrap().digest.clone();
+        }
+        replace_step_record(&rig, &record);
+        if !warm {
+            rig.inner.verified_served.lock().unwrap().clear();
+        }
+        let hooks = rig.mc.hooks.lock().unwrap().len();
+        let response = rig.turn(messages).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("overloaded_error"), "{response}");
+        assert!(response.contains("Retry later. (raw_only_fence)"), "{response}");
+        assert_eq!(rig.forwarded_raw().len(), 1, "corrupt replay must not dispatch");
+        assert_eq!(rig.mc.hooks.lock().unwrap().len(), hooks, "no repair by re-hooking");
+        if warm {
+            assert!(Arc::ptr_eq(&cached, &rig.inner.verified_served.lock().unwrap()[&record.fence.source_mid].bytes));
+        }
+    }).await.expect("served swap turns completed");
+}
+
+#[tokio::test]
+async fn format2_cold_same_role_bytes_and_digest_swap_fences() {
+    assert_served_swap_fences(false, true).await;
+}
+
+#[tokio::test]
+async fn format2_warm_changed_bytes_with_original_digest_fences() {
+    assert_served_swap_fences(true, false).await;
+}
+
+#[tokio::test]
+async fn format2_warm_same_role_bytes_and_digest_swap_fences() {
+    assert_served_swap_fences(true, true).await;
+}
+
+#[tokio::test]
+async fn format2_warm_changed_digest_with_original_bytes_fences() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = rig().await;
+        let messages = r#"[{"role":"user","content":"original"}]"#;
+        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+        let mut record = rig.hook_records().await.remove(0);
+        record.served.as_mut().unwrap().digest = "wrong".into();
+        replace_step_record(&rig, &record);
+        let response = rig.turn(messages).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert_eq!(
+            rig.forwarded_raw().len(),
+            1,
+            "corrupt replay must not dispatch"
+        );
+        assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+    })
+    .await
+    .expect("digest tamper turns completed");
+}
+
+#[tokio::test]
+async fn format2_replay_uses_verified_buffer_without_reading_ops() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = rig().await;
+        let messages = r#"[{"role":"user","content":"literal \u00e9 and \ud83d\ude80"}]"#;
+        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+        let mut record = rig.hook_records().await.remove(0);
+        let served = record.served.as_ref().unwrap().bytes.clone();
+        let thalamus_core::mid::cc_step_state::MessageOutcome::Applied(subjects) =
+            &mut record.answer.as_mut().unwrap().outcome
+        else {
+            panic!("expected Applied")
+        };
+        // Opaque operations must never be decoded or re-applied once served bytes exist.
+        subjects[0].operations = b"not JSON".to_vec();
+        replace_step_record(&rig, &record);
+        rig.inner.verified_served.lock().unwrap().clear();
+        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+        let cached = rig.inner.verified_served.lock().unwrap()[&record.fence.source_mid]
+            .bytes
+            .clone();
+        assert_eq!(cached.get(), served);
+        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+        assert!(Arc::ptr_eq(
+            &cached,
+            &rig.inner.verified_served.lock().unwrap()[&record.fence.source_mid].bytes
+        ));
+        for body in rig.forwarded_raw() {
+            let envelope: HashMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_str(&body).unwrap();
+            let messages: Vec<Box<serde_json::value::RawValue>> =
+                serde_json::from_str(envelope["messages"].get()).unwrap();
+            let normalized = crate::cc_step_codec::IngestMessage::from_raw(&messages[0]).unwrap();
+            assert_eq!(normalized.raw().get(), served, "{body}");
+        }
+        assert_eq!(
+            rig.mc.hooks.lock().unwrap().len(),
+            1,
+            "splice runs only at admission"
+        );
+    })
+    .await
+    .expect("verified buffer replay turns completed");
 }
 
 #[tokio::test]

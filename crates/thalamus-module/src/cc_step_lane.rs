@@ -23,7 +23,7 @@
 //! the proxy's verbatim 400; every other refusal is a retryable 503.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -182,6 +182,102 @@ pub(crate) struct LaneInner {
     deadline_stats: Arc<DeadlineStats>,
     ttl_stats: Arc<TtlStats>,
     message_cache: Mutex<message_cache::MessageCache>,
+    /// Bind verification to the exact immutable bytes, not just a mutable stored digest.
+    verified_served: Mutex<VerifiedServedCache>,
+}
+
+struct VerifiedServed {
+    bytes: Arc<serde_json::value::RawValue>,
+    digest: String,
+    last_used: u64,
+}
+
+// Long-lived gateways serve many sessions; bound retained message payloads so replay
+// verification cannot keep their entire histories resident for the process lifetime.
+const MAX_VERIFIED_SERVED_BYTES: usize = 256 * 1024 * 1024;
+
+struct VerifiedServedCache {
+    entries: HashMap<String, VerifiedServed>,
+    recency: BTreeMap<u64, String>,
+    next_use: u64,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for VerifiedServedCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            recency: BTreeMap::new(),
+            next_use: 0,
+            bytes: 0,
+            max_bytes: MAX_VERIFIED_SERVED_BYTES,
+        }
+    }
+}
+
+impl VerifiedServedCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.recency.clear();
+        self.bytes = 0;
+        self.next_use = 0;
+    }
+
+    fn next_use(&mut self) -> u64 {
+        if self.next_use == u64::MAX {
+            self.clear();
+        }
+        let next = self.next_use;
+        self.next_use += 1;
+        next
+    }
+
+    fn contains_key(&self, mid: &str) -> bool {
+        self.entries.contains_key(mid)
+    }
+
+    fn get(&mut self, mid: &str) -> Option<&VerifiedServed> {
+        if !self.contains_key(mid) {
+            return None;
+        }
+        let next = self.next_use();
+        let entry = self.entries.get_mut(mid)?;
+        self.recency.remove(&entry.last_used);
+        entry.last_used = next;
+        self.recency.insert(next, mid.to_owned());
+        Some(entry)
+    }
+
+    fn insert(&mut self, mid: String, mut verified: VerifiedServed) {
+        let size = verified.bytes.get().len();
+        if size > self.max_bytes {
+            return;
+        }
+        verified.last_used = self.next_use();
+        if let Some(previous) = self.entries.remove(&mid) {
+            self.recency.remove(&previous.last_used);
+            self.bytes -= previous.bytes.get().len();
+        }
+        // A miss only repeats verification, so evict cold payloads instead of growing
+        // memory or discarding the frequently replayed part of other sessions.
+        while self.bytes + size > self.max_bytes {
+            let (_, oldest) = self.recency.pop_first().expect("nonempty served cache");
+            let previous = self.entries.remove(&oldest).expect("cached served MID");
+            self.bytes -= previous.bytes.get().len();
+        }
+        self.bytes += size;
+        self.recency.insert(verified.last_used, mid.clone());
+        self.entries.insert(mid, verified);
+    }
+}
+
+impl std::ops::Index<&String> for VerifiedServedCache {
+    type Output = VerifiedServed;
+
+    fn index(&self, mid: &String) -> &Self::Output {
+        &self.entries[mid]
+    }
 }
 
 /// The lane as installed in the proxy's transform pipeline.
@@ -225,6 +321,7 @@ impl StepLane {
                 deadline_stats: Arc::new(DeadlineStats::default()),
                 ttl_stats: Arc::new(TtlStats::default()),
                 message_cache: Mutex::new(message_cache::MessageCache::default()),
+                verified_served: Mutex::new(VerifiedServedCache::default()),
             }),
         })
     }

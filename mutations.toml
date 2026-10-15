@@ -4241,3 +4241,125 @@ select = "expected"
 expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
 timeout_s = 30
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-compares-exact-bytes"
+guards = "A warm MID cache hit requires the exact verified bytes, not merely an unchanged stored digest."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if cached.is_some_and(|cached| cached.bytes.get() == served.bytes) {"
+new = "if cached.is_some() { // NON-VACUITY BREAK: trust a MID and digest despite changed bytes"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_warm_changed_bytes_with_original_digest_fences"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-requires-verified-digest"
+guards = "Unchanged cached bytes cannot authorize a corrupted stored digest."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if cached.unwrap().digest != served.digest {"
+new = "if false && cached.unwrap().digest != served.digest { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_warm_changed_digest_with_original_bytes_fences"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-reuses-immutable-buffer"
+guards = "Equal loaded bytes reuse the immutable verified buffer rather than rebuilding it on every render."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if cached.is_some_and(|cached| cached.bytes.get() == served.bytes) {"
+new = "if false && cached.is_some_and(|cached| cached.bytes.get() == served.bytes) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_replay_uses_verified_buffer_without_reading_ops"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-replay-never-reads-ops"
+guards = "A verified served record returns before decoding or applying frozen operations."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "return Ok(std::borrow::Cow::Borrowed(&verified[&source.mid].bytes));"
+new = "let _ = &verified[&source.mid].bytes; // NON-VACUITY BREAK: fall through to frozen operations"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_replay_uses_verified_buffer_without_reading_ops"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-reverifies-swapped-record"
+guards = "Changed bytes and a same-role donor's digest cannot bypass verification on a warm MID."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "verified.insert(source.mid.clone(), verify_served(source, served, cache)?);"
+new = '''if !verified.contains_key(&source.mid) { // NON-VACUITY BREAK: trust any earlier verification for the MID
+                    verified.insert(source.mid.clone(), verify_served(source, served, cache)?);
+                }'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::format2_warm_same_role_bytes_and_digest_swap_fences"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-evicts-to-byte-budget"
+guards = "Verified served payloads stay within the byte budget by evicting least recently used entries."
+file = "crates/thalamus-module/src/cc_step_lane.rs"
+old = "while self.bytes + size > self.max_bytes {"
+new = "while false && self.bytes + size > self.max_bytes { // NON-VACUITY BREAK: retain every served message"
+test_file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::turn::served_cache_tests::verified_served_lru_bounds_bytes_and_reverifies_evicted_mid"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-refreshes-recency-on-hit"
+guards = "A recently replayed MID outlives older unused entries under byte pressure."
+file = "crates/thalamus-module/src/cc_step_lane.rs"
+old = "let next = self.next_use();"
+new = "let next = self.entries[mid].last_used; // NON-VACUITY BREAK: preserve insertion order on a hit"
+test_file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::turn::served_cache_tests::verified_served_lru_bounds_bytes_and_reverifies_evicted_mid"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-cache-bypasses-oversized-payload"
+guards = "A message larger than the cache budget is verified and replayed without entering the cache."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if served.bytes.len() > verified.max_bytes {"
+new = "if false && served.bytes.len() > verified.max_bytes { // NON-VACUITY BREAK: force oversized cache insertion"
+test_file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::turn::served_cache_tests::oversized_served_message_replays_without_caching"]
+timeout_s = 30
+build_timeout_s = 1800
