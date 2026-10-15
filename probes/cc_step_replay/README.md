@@ -54,6 +54,19 @@ at exit, including on failure; the output contains only numeric observations,
 fixed labels and hashes of message/part identities, never original/served text.
 Do not replace `aggregate.json` with synthetic benchmark results.
 
+Add `--expect-tagging` when the supplied MC build is expected to have admission
+tagging enabled. The harness reads `session.status` once per replayed session after
+its final turn. With this flag, the report is written first, then the run fails if
+any conversation is absent or reports a disabled/non-`enabled` reason, if no tagged
+parts were observed overall, or if an enabled conversation has no tagged parts
+despite pre-user or post-assistant hook coverage. When timing data cannot establish
+that hook coverage, the `admission_tagging_hook_coverage` entry is `unknown` and the
+global zero-tag check remains the fallback. Without the flag, `admission_tags` and
+`cc_pending` are informational; the report records hashed conversation IDs and an
+aggregate `admission_tag_counts_by_reason`. Older MC builds that omit
+`admission_tags` are recorded as `absent`, and status errors are recorded by name
+rather than treated as disabled.
+
 ## Report semantics
 
 * Each turn lists `tagged_parts` (hashed MID/part identities), exact wire `replays`,

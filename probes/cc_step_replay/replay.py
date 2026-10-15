@@ -26,6 +26,158 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def _status_error_name(value):
+    if isinstance(value, BaseException):
+        if isinstance(value, subprocess.TimeoutExpired):
+            return 'control_timeout'
+        if isinstance(value, subprocess.CalledProcessError):
+            return 'control_exit_%s' % value.returncode
+        return type(value).__name__
+    if isinstance(value, dict):
+        for key in ('code', 'error', 'name'):
+            name = value.get(key)
+            if isinstance(name, str) and re.fullmatch('[A-Za-z0-9_.-]{1,80}', name):
+                return name
+            if isinstance(name, dict):
+                nested_name = _status_error_name(name)
+                if nested_name != 'status_error':
+                    return nested_name
+        if value.get('ok') is False:
+            return 'status_error'
+    return 'status_error'
+
+
+def _safe_cc_pending(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or type(value.get('count')) is not int or value['count'] < 0:
+        return {'error': 'invalid_cc_pending'}
+    reasons = value.get('reasons')
+    if not isinstance(reasons, dict) or any(
+            not isinstance(name, str) or not re.fullmatch('[A-Za-z0-9_.-]{1,80}', name)
+            or type(count) is not int or count < 0 for name, count in reasons.items()):
+        return {'error': 'invalid_cc_pending'}
+    return {'count': value['count'], 'reasons': dict(sorted(reasons.items()))}
+
+
+def read_mc_session_status(control, connection, project, conversation_id):
+    output = subprocess.check_output(
+        [str(control), 'session-status', str(connection), str(project), conversation_id],
+        timeout=90)
+    try:
+        return json.loads(output)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {'error': 'invalid_status_json'}
+
+
+def read_admission_tags(conversation_ids, status_reader, cc_pending=None):
+    """Read each session's MC status once; return hashed tags and collect its `cc_pending` separately."""
+    statuses = {}
+    pending = cc_pending if cc_pending is not None else {}
+    for conversation_id in conversation_ids:
+        conversation_hash = digest(conversation_id.encode())[:16]
+        try:
+            status = status_reader(conversation_id)
+        except Exception as error:
+            error_name = _status_error_name(error)
+            statuses[conversation_hash] = {'error': error_name}
+            pending[conversation_hash] = {'error': error_name}
+            continue
+        if not isinstance(status, dict):
+            statuses[conversation_hash] = {'error': 'invalid_status_reply'}
+            pending[conversation_hash] = {'error': 'invalid_status_reply'}
+            continue
+        if any(key in status for key in ('error', 'code')) or status.get('ok') is False:
+            error_name = _status_error_name(status)
+            statuses[conversation_hash] = {'error': error_name}
+            pending[conversation_hash] = {'error': error_name}
+            continue
+        raw_pending = status.get('cc_pending', 'absent')
+        pending[conversation_hash] = 'absent' if raw_pending == 'absent' else _safe_cc_pending(raw_pending)
+        if 'admission_tags' not in status:
+            statuses[conversation_hash] = 'absent'
+            continue
+        value = status['admission_tags']
+        if (not isinstance(value, dict) or type(value.get('enabled')) is not bool
+                or not isinstance(value.get('reason'), str)
+                or not re.fullmatch('[A-Za-z0-9_.-]{1,80}', value['reason'])):
+            statuses[conversation_hash] = {'error': 'invalid_admission_tags'}
+            continue
+        statuses[conversation_hash] = {'enabled': value['enabled'], 'reason': value['reason']}
+    return statuses
+
+
+def admission_tag_reason_counts(statuses):
+    counts = collections.Counter()
+    for value in statuses.values():
+        if value == 'absent':
+            reason = 'absent'
+        elif isinstance(value, dict):
+            reason = value.get('reason') or value.get('error') or 'invalid'
+        else:
+            reason = 'invalid'
+        counts[reason] += 1
+    return dict(sorted(counts.items()))
+
+
+def eligible_hook_coverage(turns):
+    """Use positive pre-user/post-assistant RPC counts as hook-eligibility evidence; missing timing stays unknown."""
+    saw_timing = False
+    complete = True
+    for turn in turns:
+        rows = turn.get('step_timing')
+        if not isinstance(rows, list) or not rows:
+            complete = False
+            continue
+        for timing in rows:
+            if not isinstance(timing, dict):
+                complete = False
+                continue
+            saw_timing = True
+            for phase in ('pre_user', 'post_assistant'):
+                if type(timing.get('transform_hook_%s_count' % phase)) is not int:
+                    complete = False
+                elif timing['transform_hook_%s_count' % phase] > 0:
+                    return True
+    if saw_timing and complete:
+        return False
+    return None
+
+
+def expect_tagging_failures(admission_tags, sessions, total_tagged_parts, expect=True):
+    if not expect:
+        return []
+    failures = []
+    for conversation_hash, status in sorted(admission_tags.items()):
+        if status == 'absent':
+            failures.append('conversation %s: admission_tags absent' % conversation_hash)
+        elif isinstance(status, dict) and 'error' in status:
+            failures.append('conversation %s: MC status error %s' % (conversation_hash, status['error']))
+        elif (not isinstance(status, dict) or status.get('enabled') is not True
+              or status.get('reason') != 'enabled'):
+            reason = status.get('reason', 'invalid') if isinstance(status, dict) else 'invalid'
+            enabled = status.get('enabled', 'invalid') if isinstance(status, dict) else 'invalid'
+            failures.append('conversation %s: admission tagging enabled=%s reason=%s'
+                            % (conversation_hash, enabled, reason))
+
+    if total_tagged_parts == 0:
+        unknown = sum(eligible_hook_coverage(session.get('turns', [])) is None for session in sessions)
+        note = ('; eligibility could not be determined for %d conversation(s), so the zero-tag check was used'
+                % unknown) if unknown else ''
+        failures.append('served_replay.tagged_parts is 0%s' % note)
+
+    for session in sessions:
+        conversation_hash = session.get('session_sha256', '')[:16]
+        status = admission_tags.get(conversation_hash)
+        if not isinstance(status, dict) or status.get('enabled') is not True or status.get('reason') != 'enabled':
+            continue
+        turns = session.get('turns', [])
+        if sum(len(turn.get('tagged_parts', [])) for turn in turns) == 0 and eligible_hook_coverage(turns) is True:
+            failures.append('conversation %s: no tagged parts despite pre_user/post_assistant hook coverage'
+                            % conversation_hash)
+    return failures
+
+
 def percentile(values, fraction):
     return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
 
@@ -958,11 +1110,11 @@ def replay(args):
                    'build': build, 'host_load_average_start': os.getloadavg(),
                    'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
                    'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
-                   'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
-                                         'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
+                    'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
+                                          'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
                     'mc_description_fields': field_fingerprints(describe_raw), 'usage_is_synthetic': True,
-                   'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
-                   'replay_feature': args.replay_feature}
+                    'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
+                    'replay_feature': args.replay_feature, 'expect_tagging': args.expect_tagging}
         stopped_at_attach = False
         stopped_at_refusal = False
         initial_sizes = store_sizes(private / 'data')
@@ -1286,6 +1438,20 @@ def replay(args):
             return report
 
         summary['sessions'] = run_sessions(corpus, run_session, args.concurrent)
+        session_ids_by_hash = {digest(sid.encode()): sid for sid, _ in corpus}
+        replayed_ids = [session_ids_by_hash[session['session_sha256']] for session in summary['sessions']]
+        cc_pending = {}
+        summary['admission_tags'] = read_admission_tags(
+            replayed_ids,
+            lambda sid: read_mc_session_status(args.control, connection, private / 'project', sid),
+            cc_pending)
+        summary['admission_tag_counts_by_reason'] = admission_tag_reason_counts(summary['admission_tags'])
+        summary['cc_pending'] = cc_pending
+        summary['admission_tagging_hook_coverage'] = {}
+        for session in summary['sessions']:
+            coverage = eligible_hook_coverage(session['turns'])
+            summary['admission_tagging_hook_coverage'][session['session_sha256'][:16]] = (
+                'observed' if coverage is True else 'not_observed' if coverage is False else 'unknown')
         stopped_at_refusal = any(s['stopped_at_refusal'] for s in summary['sessions'])
         stopped_at_attach = any(s['stopped_at_attach'] for s in summary['sessions'])
         for report in summary['sessions']:
@@ -1396,6 +1562,11 @@ def replay(args):
         summary['component_costs'] = json.loads(costs.stdout)
         args.output.write_text(json.dumps(summary, indent=2) + '\n')
         assert_stable_served(turns)
+        failures = expect_tagging_failures(
+            summary['admission_tags'], summary['sessions'], summary['served_replay']['tagged_parts'],
+            args.expect_tagging)
+        if failures:
+            raise ValueError('expected admission tagging was not observed: ' + '; '.join(failures))
         print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
     finally:
         stop_private_processes(processes)
@@ -1427,6 +1598,8 @@ def build_parser():
     mode.add_argument('--discover-bundle', type=Path, metavar='OUT',
                       help='Write the exact advertised claude_code bytes and exit')
     parser.add_argument('--replay-feature', action='store_true')
+    parser.add_argument('--expect-tagging', action='store_true',
+                        help='Fail after writing the report unless admission tagging is enabled and observed')
     parser.add_argument('--concurrent', action='store_true', help='Parallel sessions; turns within each session remain sequential')
     parser.add_argument('--profile', action='store_true', help='Opt-in numeric gateway phase timers')
     parser.add_argument('--bundle', type=Path, help='Actual advertised bundle; omit only for the authorized vector-bundle replay')

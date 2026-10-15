@@ -8,7 +8,7 @@ from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
 from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, decision_rows, phase_profiles
 from replay import active_lineage, MidContinuity, digest
-from replay import build_parser, write_discovered_bundle
+from replay import build_parser, write_discovered_bundle, read_admission_tags, admission_tag_reason_counts, expect_tagging_failures
 
 
 class BundleDiscovery(unittest.TestCase):
@@ -37,6 +37,115 @@ class BundleDiscovery(unittest.TestCase):
                         write_discovered_bundle(describe, output)
                     self.assertNotEqual(raised.exception.code, 0)
                     self.assertFalse(output.exists())
+
+
+class AdmissionTagging(unittest.TestCase):
+    def setUp(self):
+        self.session_id = 'synthetic-claude-session'
+        self.session_hash = digest(self.session_id.encode())
+        self.conversation_hash = self.session_hash[:16]
+
+    def read_status(self, payload):
+        calls = []
+
+        def reader(session_id):
+            calls.append(session_id)
+            return payload
+
+        cc_pending = {}
+        statuses = read_admission_tags([self.session_id], reader, cc_pending)
+        return statuses, cc_pending, calls
+
+    def session(self, tagged_parts=(), step_timing=None, session_id=None):
+        session_id = session_id or self.session_id
+        turn = {'tagged_parts': list(tagged_parts), 'step_timing': step_timing}
+        return {'session_sha256': digest(session_id.encode()), 'turns': [turn]}
+
+    def test_everything_enabled_with_tags_passes(self):
+        statuses, cc_pending, calls = self.read_status({
+            'admission_tags': {'enabled': True, 'reason': 'enabled'},
+            'cc_pending': None,
+        })
+        session = self.session([{'part_sha256': 'part'}], [
+            {'transform_hook_pre_user_count': 1, 'transform_hook_post_assistant_count': 0}])
+
+        self.assertEqual(statuses, {self.conversation_hash: {'enabled': True, 'reason': 'enabled'}})
+        self.assertEqual(cc_pending, {self.conversation_hash: None})
+        self.assertEqual(calls, [self.session_id])
+        self.assertEqual(expect_tagging_failures(statuses, [session], 1), [])
+
+    def test_enabled_without_tagged_parts_fails(self):
+        statuses, _, _ = self.read_status({'admission_tags': {'enabled': True, 'reason': 'enabled'}})
+        session = self.session(step_timing=[None])
+
+        failures = expect_tagging_failures(statuses, [session], 0)
+
+        self.assertTrue(any('tagged_parts is 0' in failure for failure in failures), failures)
+        self.assertTrue(any('eligibility could not be determined' in failure for failure in failures), failures)
+
+    def test_enabled_conversation_without_tags_fails_when_hook_coverage_is_positive(self):
+        other_session_id = 'other-claude-session'
+        statuses = {
+            self.conversation_hash: {'enabled': True, 'reason': 'enabled'},
+            digest(other_session_id.encode())[:16]: {'enabled': True, 'reason': 'enabled'},
+        }
+        eligible_without_tags = self.session(step_timing=[{
+            'transform_hook_pre_user_count': 0, 'transform_hook_post_assistant_count': 1,
+        }])
+        other = self.session([{'part_sha256': 'part'}], [
+            {'transform_hook_pre_user_count': 0, 'transform_hook_post_assistant_count': 1}], other_session_id)
+
+        failures = expect_tagging_failures(statuses, [eligible_without_tags, other], 1)
+
+        self.assertTrue(any(self.conversation_hash in failure and 'no tagged parts' in failure
+                            for failure in failures), failures)
+
+    def test_plan_predates_auto_tag_reason_fails_and_is_named(self):
+        statuses, _, _ = self.read_status({
+            'admission_tags': {'enabled': False, 'reason': 'plan_predates_auto_tag'},
+            'cc_pending': {'count': 2, 'reasons': {'waiting': 2}},
+        })
+        session = self.session([{'part_sha256': 'part'}])
+
+        failures = expect_tagging_failures(statuses, [session], 1)
+
+        self.assertTrue(any('plan_predates_auto_tag' in failure for failure in failures), failures)
+        self.assertTrue(any(self.conversation_hash in failure for failure in failures), failures)
+
+    def test_absent_field_is_recorded_and_ignored_without_flag(self):
+        statuses, cc_pending, _ = self.read_status({'cc_pending': {'count': 0, 'reasons': {}}})
+
+        self.assertEqual(statuses, {self.conversation_hash: 'absent'})
+        self.assertEqual(cc_pending, {self.conversation_hash: {'count': 0, 'reasons': {}}})
+        self.assertEqual(admission_tag_reason_counts(statuses), {'absent': 1})
+        self.assertEqual(expect_tagging_failures(statuses, [], 1, expect=False), [])
+
+    def test_absent_field_fails_with_expect_tagging(self):
+        statuses, _, _ = self.read_status({'cc_pending': None})
+
+        failures = expect_tagging_failures(statuses, [], 1)
+
+        self.assertTrue(any(self.conversation_hash in failure and 'absent' in failure for failure in failures),
+                        failures)
+
+    def test_status_error_is_recorded_by_name_and_fails(self):
+        statuses, cc_pending, _ = self.read_status({'code': 'route_unbound'})
+
+        self.assertEqual(statuses, {self.conversation_hash: {'error': 'route_unbound'}})
+        self.assertEqual(cc_pending, {self.conversation_hash: {'error': 'route_unbound'}})
+        self.assertEqual(admission_tag_reason_counts(statuses), {'route_unbound': 1})
+        self.assertTrue(any('route_unbound' in failure
+                            for failure in expect_tagging_failures(statuses, [], 1)), statuses)
+        nested, _, _ = self.read_status({'error': {'code': 'route_unbound'}})
+        self.assertEqual(nested, {self.conversation_hash: {'error': 'route_unbound'}})
+
+    def test_expect_tagging_flag_is_available(self):
+        args = build_parser().parse_args([
+            '--daemon', 'daemon', '--mc', 'mc', '--mc-store', 'store.db',
+            '--gateway', 'gateway', '--control', 'control', '--output', 'report.json',
+            '--expect-tagging'])
+
+        self.assertTrue(args.expect_tagging)
 
 
 class LineageMeasurements(unittest.TestCase):
