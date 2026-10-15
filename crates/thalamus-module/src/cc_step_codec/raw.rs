@@ -249,3 +249,58 @@ pub(super) fn replace_string_at(
     let replaced = replace_string_at(child.get(), rest, text)?;
     Ok(replace_value(raw, child, &replaced))
 }
+
+fn admission_text(raw: &str, part_index: usize) -> Result<&RawValue, CodecError> {
+    let members = object(raw)?;
+    let content = field(&members, "content")?;
+    if content.get().starts_with('"') {
+        return if part_index == 0 {
+            Ok(content)
+        } else {
+            Err(CodecError("scalar content index must be zero".into()))
+        };
+    }
+    let blocks: Vec<&RawValue> = serde_json::from_str(content.get())?;
+    let block = blocks
+        .get(part_index)
+        .ok_or_else(|| CodecError("admission part index out of range".into()))?;
+    let fields = object(block.get())?;
+    match kind(&fields)?.as_deref() {
+        Some("text") => field(&fields, "text"),
+        Some("tool_result") => {
+            let content = field(&fields, "content")?;
+            if content.get().starts_with('"') {
+                return Ok(content);
+            }
+            let children: Vec<&RawValue> = serde_json::from_str(content.get())?;
+            for child in children {
+                if child.get().starts_with('{') {
+                    let fields = object(child.get())?;
+                    if kind(&fields)?.as_deref() == Some("text") {
+                        return field(&fields, "text");
+                    }
+                }
+            }
+            Err(CodecError("tool result has no text carrier".into()))
+        }
+        _ => Err(CodecError("admission part has no text carrier".into())),
+    }
+}
+
+pub(super) fn splice_admission_tag(
+    raw: &str,
+    part_index: usize,
+    number: u64,
+) -> Result<String, CodecError> {
+    let text = admission_text(raw, part_index)?;
+    if !text.get().starts_with('"') {
+        return Err(CodecError("admission text carrier is not a string".into()));
+    }
+    // This RawValue borrows the source, so the opening quote's offset stays in
+    // the original byte coordinates even when earlier fields contain UTF-8.
+    let insertion = text.get().as_ptr() as usize - raw.as_ptr() as usize + 1;
+    let tag = format!("§{number}§ ");
+    let mut output = raw.to_owned();
+    output.insert_str(insertion, &tag);
+    Ok(output)
+}

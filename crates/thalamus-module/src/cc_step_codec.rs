@@ -155,7 +155,8 @@ pub enum PathStep<'a> {
 
 /// Rewrite the string at `path` (for example `content` / `2` / `text`) and keep every
 /// other byte of the message. Hook operations only ever change text, so this is the
-/// only edit the step lane makes to an admitted message.
+/// replacement edit the step lane makes to an admitted message. Admission tags
+/// use a separate splice to retain the target string's original JSON spelling.
 pub fn edit_text(
     message: &RawValue,
     path: &[PathStep<'_>],
@@ -165,6 +166,23 @@ pub fn edit_text(
         message.get(),
         path,
         text,
+    )?)?)
+}
+
+/// Insert `§N§ ` into an existing text carrier without re-encoding any source bytes.
+/// `part_index` is the native content index (0 for scalar content); a tool result
+/// targets its scalar content or its first text child, without adding a block.
+/// The caller remains responsible for admission policy, including signed thinking.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn splice_admission_tag(
+    message: &RawValue,
+    part_index: usize,
+    number: u64,
+) -> Result<Box<RawValue>, CodecError> {
+    Ok(RawValue::from_string(raw::splice_admission_tag(
+        message.get(),
+        part_index,
+        number,
     )?)?)
 }
 

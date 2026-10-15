@@ -1,6 +1,99 @@
 use super::*;
 use serde_json::json;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionTagVector {
+    name: String,
+    raw_message: String,
+    part_index: usize,
+    number: u64,
+    expected: String,
+    raw_input: Option<String>,
+}
+
+fn contains_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key("cache_control") || fields.values().any(contains_cache_control)
+        }
+        Value::Array(values) => values.iter().any(contains_cache_control),
+        _ => false,
+    }
+}
+
+#[test]
+fn admission_tag_vectors_preserve_exact_json_bytes() {
+    let vectors: Vec<AdmissionTagVector> =
+        serde_json::from_str(include_str!("vectors/admission-tags.json")).unwrap();
+    assert!(!vectors.is_empty());
+    let mut names = std::collections::HashSet::new();
+    for vector in &vectors {
+        assert!(
+            names.insert(&vector.name),
+            "duplicate vector {}",
+            vector.name
+        );
+        let source: Value = serde_json::from_str(&vector.raw_message).unwrap();
+        assert!(
+            !contains_cache_control(&source),
+            "{}: raw_message must be transport-free",
+            vector.name
+        );
+        let raw = RawValue::from_string(vector.raw_message.clone()).unwrap();
+        let spliced = splice_admission_tag(&raw, vector.part_index, vector.number)
+            .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
+        assert_eq!(
+            spliced.get().as_bytes(),
+            vector.expected.as_bytes(),
+            "{}: splice changed JSON bytes beyond the inserted tag",
+            vector.name
+        );
+        if let Some(input) = &vector.raw_input {
+            let marked: Value = serde_json::from_str(input).unwrap();
+            assert!(
+                contains_cache_control(&marked),
+                "{}: raw_input is only for marker-strip cases",
+                vector.name
+            );
+            assert_eq!(
+                native(input).raw().get().as_bytes(),
+                vector.raw_message.as_bytes(),
+                "{}: transport strip changed source bytes",
+                vector.name
+            );
+        }
+    }
+    println!("checked {} admission tag byte vectors", vectors.len());
+}
+
+#[test]
+fn admission_tag_splice_requires_existing_string_carrier() {
+    for (message, index) in [
+        (r#"{"role":"user","content":"scalar"}"#, 1),
+        (r#"{"role":"user","content":[]}"#, 0),
+        (
+            r#"{"role":"user","content":[{"type":"text","text":42}]}"#,
+            0,
+        ),
+        (
+            r#"{"role":"user","content":[{"type":"image","text":"not a carrier"}]}"#,
+            0,
+        ),
+        (
+            r#"{"role":"user","content":[{"type":"tool_result","content":[]}]}"#,
+            0,
+        ),
+        (
+            r#"{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":null},{"type":"text","text":"later"}]}]}"#,
+            0,
+        ),
+    ] {
+        let raw = RawValue::from_string(message.to_owned()).unwrap();
+        assert!(splice_admission_tag(&raw, index, 1).is_err(), "{message}");
+    }
+}
+
 // Synthetic requests include deliberately noncanonical JSON spelling so a typed
 // encode/decode detour cannot masquerade as preservation of signed block bytes.
 const GOLDEN: &str = r#"{

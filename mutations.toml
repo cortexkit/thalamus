@@ -3890,3 +3890,23 @@ select = "expected"
 expect_red = ["cc_step_lane::tests::endpoint_range_mismatch_records_structural_and_serves_prior_view"]
 timeout_s = 300
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-admission-tag-preserves-encoded-string"
+guards = "Admission tags splice into the original JSON string without normalizing its escapes or wrapper."
+file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
+old = "output.insert_str(insertion, &tag);"
+new = '''let decoded: String = serde_json::from_str(text.get())?;
+let encoded = serde_json::to_string(&(tag + &decoded))?; // NON-VACUITY BREAK
+output.replace_range(insertion - 1..insertion - 1 + text.get().len(), &encoded);'''
+test_file = "crates/thalamus-module/src/cc_step_codec/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_codec::tests::admission_tag_vectors_preserve_exact_json_bytes"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_codec::tests"
