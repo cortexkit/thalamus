@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from typing import cast
+from measurements import ServedReplay, assert_stable_served, latency_targets, require_release_build
 
 
 def digest(value):
@@ -341,7 +342,8 @@ def active_lineage(data_home, decisions):
             if len(parents) == 1:
                 parent_lineage = parents[0]
         return {'status': 'selected', 'lineage': lineage, 'current': current,
-                'sources': source_rows(conn, lineage), 'descent': descent,
+                 'sources': source_rows(conn, lineage), 'descent': descent,
+                 'served_records': served_rows(conn, lineage, current),
                 'fork_context_known': context is not None, 'parent_lineage': parent_lineage,
                 'fork_expected': bool(descent or head['fork']),
                 'parent_sources': source_rows(conn, parent_lineage) if parent_lineage in states else None}
@@ -355,6 +357,37 @@ def source_rows(conn, lineage):
     return [{'ordinal': ordinal, 'source_sha256': digest(bytes(ingest)), 'mid_sha256': digest(mid.encode())}
             for ordinal, mid, ingest in conn.execute(
                 'SELECT ordinal,mid,ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal', (lineage,))]
+
+
+def served_rows(conn, lineage, current):
+    try:
+        view = (current or {}).get('lane', {}).get('applied')
+        completion = conn.execute('SELECT carried_through FROM cc_step_completion WHERE lineage_id=? '
+                                  'ORDER BY dispatch_seq DESC LIMIT 1', (lineage,)).fetchone()
+        head = len(json.loads(view['bytes'])) if view else 0
+        rows = conn.execute('SELECT r.source_mid,r.record_json,s.ordinal FROM cc_step_record r '
+                            'JOIN cc_step_source s ON s.lineage_id=r.lineage_id AND s.mid=r.source_mid '
+                            'WHERE r.lineage_id=? ORDER BY s.ordinal', (lineage,))
+        result = []
+        for mid, raw, ordinal in rows:
+            record = json.loads(raw)
+            if record.get('served') is not None:
+                applied = ((record.get('answer') or {}).get('outcome') or {}).get('Applied', [])
+                parts = [subject['part'] for subject in applied
+                         if json.loads(bytes(subject['operations']))]
+                index = head + ordinal - view['range_to'] if (view and completion
+                    and view['range_to'] <= ordinal <= completion[0]) else None
+                result.append({'mid': mid, 'served': record['served']['bytes'], 'parts': parts,
+                               'wire_index': index})
+        return result
+    except sqlite3.OperationalError:
+        return []
+
+
+def stripped_messages(control, raw):
+    result = subprocess.run([str(control), 'strip'], input=raw + b'\n',
+                            stdout=subprocess.PIPE, check=True, timeout=30)
+    return [message.encode() for message in json.loads(result.stdout)]
 
 
 class MidContinuity:
@@ -854,6 +887,9 @@ def phase_profiles(private):
 
 
 def replay(args):
+    if args.build_receipt is None:
+        raise ValueError('--build-receipt is required for latency reports')
+    build = require_release_build(args.gateway, args.build_receipt)
     os.umask(0o077)
     private = Path(tempfile.mkdtemp(prefix='cc-step-replay-'))
     processes = []
@@ -885,7 +921,8 @@ def replay(args):
         env, connection, status, describe_raw, advertised, bundle_path, store_fixture = start_private_daemon(
             private, args, upstream, processes)
         bound = status['bound_addr']
-        summary = {'format': 5, 'pass': 'concurrent' if args.concurrent else 'sequential',
+        summary = {'format': 6, 'pass': 'concurrent' if args.concurrent else 'sequential',
+                   'build': build, 'host_load_average_start': os.getloadavg(),
                    'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
                    'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
                    'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
@@ -928,6 +965,7 @@ def replay(args):
             corpus_hash = hashlib.sha256()
             previous_prefix = previous_view = previous_main = previous_lineage = None
             before_sizes = store_sizes(private / 'data')
+            turn_sizes = before_sizes
             before_tables = store_tables(private / 'data')
             before_files = store_files(private / 'data')
             latencies = []
@@ -937,6 +975,7 @@ def replay(args):
             previous_managed = {}
             pending_summary = {}
             previous_lane_view = {}
+            served_replays = {}
             known_messages = None
             for turn, (body_path, meta_path) in enumerate(requests, 1):
                 if stop_event.is_set():
@@ -983,6 +1022,7 @@ def replay(args):
                 lineage_hash = digest(lineage.encode())[:16] if lineage else None
                 view_key = (view or {}).get('view_id'), (view or {}).get('version')
                 turn_report = {'turn': turn, 'input_bytes': len(raw), 'input_sha256': digest(raw),
+                                'input_messages': len(obj['messages']),
                                 'status': status_code, 'added_header_ms': round(added, 3),
                                'baseline_header_ms': round(baseline_ms, 3),
                                 'lineage_sha256': lineage_hash, 'lineage_selection': observed['status'],
@@ -994,6 +1034,12 @@ def replay(args):
                 turn_report['plan_wall_ms'] = [row['wall_ms'] for row in new_decisions]
                 turn_report['step_timing'] = [decision_timing(row) for row in new_decisions]
                 turn_report['decision_outcomes'] = [row['outcome'] for row in new_decisions]
+                after_turn_sizes = store_sizes(private / 'data')
+                turn_report['store_growth_bytes'] = {k: v - turn_sizes[k]
+                    for k, v in after_turn_sizes.items()}
+                turn_report['store_growth_scope'] = 'shared_store_between_session_turns'
+                turn_sizes = after_turn_sizes
+                turn_report['host_load_average'] = os.getloadavg()
                 turn_report['gateway_header_ms'] = round(gateway_ms, 3)
                 provider = provider_context(private / 'data', lineage)
                 turn_report['provider_context'] = provider
@@ -1046,6 +1092,9 @@ def replay(args):
                 records = session_records(server, sid)[count:]
                 assert len(records) <= 1, 'gateway retried or sent duplicate upstream bodies'
                 assert bool(records) == (200 <= status_code < 300), 'missing forwarded session correlation'
+                wire = stripped_messages(args.control, records[0][0].read_bytes()) if records else []
+                turn_report.update(served_replays.setdefault(agent, ServedReplay()).observe(
+                    observed.get('served_records', []), wire))
                 if records:
                     forwarded_path, sent_headers, upstream_trace = records[0]
                     turn_report['loopback_timing_ms'] = {
@@ -1300,7 +1349,20 @@ def replay(args):
                                                     for name, size in files.items()}
                                             for module, files in final_files.items()}}
         summary['latency_breakdown'] = timing_breakdown(summary['decision_rows'])
+        turns = [turn for session in summary['sessions'] for turn in session['turns']]
+        summary['served_replay'] = {
+            'tagged_parts': sum(len(turn['tagged_parts']) for turn in turns),
+            'replays': sum(len(turn['replays']) for turn in turns),
+            'served_messages_changed': sum(turn['served_messages_changed'] for turn in turns),
+            'served_wire_mismatches': sum(turn['served_wire_mismatches'] for turn in turns),
+            'coverage': 'committed_MIDs_compared_across_turns_and_exact_transport_free_wire_matches'}
+        summary['gateway_local_targets'] = latency_targets(turns, percentile)
+        summary['host_load_average_end'] = os.getloadavg()
+        costs = subprocess.run([str(args.control), 'costs'], stdout=subprocess.PIPE,
+                               check=True, timeout=30)
+        summary['component_costs'] = json.loads(costs.stdout)
         args.output.write_text(json.dumps(summary, indent=2) + '\n')
+        assert_stable_served(turns)
         print('outbound validated', len(results), 'overall', summary['overall'], flush=True)
     finally:
         stop_private_processes(processes)
@@ -1325,6 +1387,7 @@ def build_parser():
     store.add_argument('--mc-store', type=Path, help='Read-only pre-provisioned context.db fixture to copy into the private run')
     parser.add_argument('--gateway', type=Path, required=True)
     parser.add_argument('--control', type=Path, required=True)
+    parser.add_argument('--build-receipt', type=Path, help='Executable-bound Cargo release receipt from build_receipt.py')
     parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--output', type=Path, help='Write the replay report here')

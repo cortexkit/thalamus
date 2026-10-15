@@ -165,7 +165,14 @@ fn frozen_answer_is_replayed_byte_identically_after_restart() {
             .with_actor(&scope(), |actor| {
                 actor.admit(original.clone())?;
                 actor.begin_step(fence.clone())?;
-                assert_eq!(actor.freeze_step(&fence, frozen.clone())?, frozen);
+                assert_eq!(
+                    actor.freeze_step_with_served(
+                        &fence,
+                        frozen.clone(),
+                        Some(original.ingest.clone())
+                    )?,
+                    frozen
+                );
                 Ok(())
             })
             .unwrap();
@@ -175,7 +182,7 @@ fn frozen_answer_is_replayed_byte_identically_after_restart() {
         .with_actor(&scope(), |actor| {
             let recomputed = answer(b"{\"tag\":\"new-allocation\",\"escape\":\"a\"}");
             assert_eq!(
-                actor.freeze_step(&fence, recomputed)?,
+                actor.freeze_step_with_served(&fence, recomputed, Some(original.ingest.clone()))?,
                 frozen,
                 "recovery must replay the old answer, not newly allocated tags"
             );
@@ -287,13 +294,9 @@ fn format2_freeze_persists_served_bytes_and_digest_after_restart() {
                 frozen
             );
             assert_eq!(
-                actor.freeze_step(&fence, answer(b"old caller retry"))?,
-                frozen
-            );
-            assert_eq!(
                 actor.steps()?,
                 before,
-                "neither API may rewrite a committed served record"
+                "a retry may not rewrite a committed served record"
             );
             assert_eq!(
                 actor.sources()?,
@@ -525,10 +528,8 @@ fn failed_freeze_surfaces_store_error_and_commits_no_answer_or_served_bytes() {
         )).unwrap();
         let frozen = answer(b"frozen answer");
         let bytes = br#"{"role":"user","content":"served"}"#.to_vec();
-        for result in [
-            actor.freeze_step_with_served(&fence, frozen.clone(), Some(bytes.clone())),
-            actor.freeze_step(&fence, frozen.clone()),
-        ] {
+        {
+            let result = actor.freeze_step_with_served(&fence, frozen.clone(), Some(bytes.clone()));
             assert!(matches!(result, Err(Error::Store(_))), "storage failures must reach the lane's retryable unavailable mapping: {result:?}");
             assert_eq!(actor.steps()?, vec![pending.clone()]);
         }
@@ -584,7 +585,11 @@ fn crash_after_mc_commit_retains_pending_request_fence() {
                 Refusal::UnfrozenSource,
             );
             let recovered_mc_answer = answer(b"committed MC response bytes");
-            actor.freeze_step(&fence, recovered_mc_answer.clone())?;
+            actor.freeze_step_with_served(
+                &fence,
+                recovered_mc_answer.clone(),
+                Some(original.ingest.clone()),
+            )?;
             assert_eq!(
                 actor.steps()?[0].answer.as_ref(),
                 Some(&recovered_mc_answer)
@@ -608,7 +613,10 @@ fn partial_subject_outcomes_cannot_publish() {
             if let MessageOutcome::Applied(subjects) = &mut partial.outcome {
                 subjects.pop();
             }
-            refused(actor.freeze_step(&fence, partial), Refusal::PartialOutcome);
+            refused(
+                actor.freeze_step_with_served(&fence, partial, Some(original.ingest.clone())),
+                Refusal::PartialOutcome,
+            );
             assert!(actor.steps()?[0].answer.is_none());
             refused(
                 actor.prepare_publication(intent(&original)),
@@ -620,7 +628,7 @@ fn partial_subject_outcomes_cannot_publish() {
                     reason: "hook timeout".into(),
                 },
             };
-            actor.freeze_step(&fence, unavailable.clone())?;
+            actor.freeze_step_with_served(&fence, unavailable.clone(), None)?;
             assert_eq!(actor.steps()?[0].answer.as_ref(), Some(&unavailable));
             actor.prepare_publication(intent(&original))?;
             Ok(())
@@ -641,7 +649,11 @@ fn publication_restart_does_not_promote_unsent_bytes() {
             .with_actor(&scope(), |actor| {
                 actor.admit(original.clone())?;
                 actor.begin_step(fence(&original))?;
-                actor.freeze_step(&fence(&original), answer(b"frozen hook bytes"))?;
+                actor.freeze_step_with_served(
+                    &fence(&original),
+                    answer(b"frozen hook bytes"),
+                    Some(original.ingest.clone()),
+                )?;
                 actor.prepare_publication(expected.clone())
             })
             .unwrap();
@@ -1001,7 +1013,7 @@ fn failed_publication_commit_leaves_no_replayable_intent() {
     ledger.with_actor(&scope(), |actor| {
         actor.admit(original.clone())?;
         actor.begin_step(fence(&original))?;
-        actor.freeze_step(&fence(&original), answer(b"frozen"))?;
+        actor.freeze_step_with_served(&fence(&original), answer(b"frozen"), Some(original.ingest.clone()))?;
         db.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_step_write BEFORE INSERT ON cc_step_publication BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;")).unwrap();
         assert!(matches!(actor.prepare_publication(intent(&original)), Err(Error::Store(_))));
         db.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_step_write;")).unwrap();
@@ -1053,7 +1065,7 @@ fn store_cost_per_edit_at_conversation_sizes() {
                 fence.parts = vec!["user".into()];
                 let started = std::time::Instant::now();
                 actor.begin_step(fence.clone())?;
-                actor.freeze_step(
+                actor.freeze_step_with_served(
                     &fence,
                     FrozenAnswer {
                         wire: b"{\"answer\":\"pass\"}".to_vec(),
@@ -1063,6 +1075,7 @@ fn store_cost_per_edit_at_conversation_sizes() {
                             tags: Vec::new(),
                         }]),
                     },
+                    None,
                 )?;
                 freeze = started.elapsed();
                 // The whole-history read a turn makes when it renders.
@@ -1223,7 +1236,7 @@ fn publication_recipe_write_volume_is_bounded_and_assets_follow_last_reference()
             actor.admit(source.clone())?;
             let fence = fence(&source);
             actor.begin_step(fence.clone())?;
-            actor.freeze_step(&fence, answer(b"frozen operations"))?;
+            actor.freeze_step_with_served(&fence, answer(b"frozen operations"), Some(source.ingest.clone()))?;
             mids.push(source.mid.clone());
             // Insert a hook's tag into the source text. The unchanged suffix must
             // reference stored source bytes rather than write another copy.
@@ -1300,7 +1313,11 @@ fn publication_recipe_digest_mismatch_is_refused() {
             actor.admit(source.clone())?;
             let fence = fence(&source);
             actor.begin_step(fence.clone())?;
-            actor.freeze_step(&fence, answer(b"frozen"))?;
+            actor.freeze_step_with_served(
+                &fence,
+                answer(b"frozen"),
+                Some(source.ingest.clone()),
+            )?;
             let publication = actor.prepare_publication(intent(&source))?;
             ledger
                 .store

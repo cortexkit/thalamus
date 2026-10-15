@@ -6588,3 +6588,142 @@ package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
+
+[[control]]
+id = "cc-step-splice-requires-scalar-index-zero"
+guards = "Scalar admission tags require the only existing text carrier at index zero."
+file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
+old = "return if part_index == 0 {"
+new = "return if true { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_codec/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_codec::tests::admission_tag_splice_requires_existing_string_carrier"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-replay-detects-committed-byte-change"
+guards = "Replay compares exact committed served bytes for each MID between turns."
+file = "probes/cc_step_replay/measurements.py"
+old = "if old is not None and old != served:"
+new = "if False: # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ServedMeasurements.test_changed_committed_bytes_fail_stability_by_mid"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-detects-forwarded-byte-change"
+guards = "Replay compares the actual transport-free wire bytes for each retained served MID."
+file = "probes/cc_step_replay/measurements.py"
+old = "if mid in self.forwarded and self.forwarded[mid] != actual:"
+new = "if False: # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ServedMeasurements.test_changed_forwarded_bytes_fail_even_with_unchanged_record"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-refuses-changed-served-report"
+guards = "A report with a changed served message cannot exit as successful."
+file = "probes/cc_step_replay/measurements.py"
+old = "if any(turn['served_messages_changed'] != 0 for turn in turns):"
+new = "if False: # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ServedMeasurements.test_changed_committed_bytes_fail_stability_by_mid"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-refuses-served-wire-mismatch"
+guards = "A first-send wire mismatch cannot pass merely because no previous turn exists."
+file = "probes/cc_step_replay/measurements.py"
+old = "if any(turn['served_wire_mismatches'] != 0 for turn in turns):"
+new = "if False: # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ServedMeasurements.test_first_send_wire_mismatch_is_not_zero_change_success"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-receipt-requires-release-artifact"
+guards = "A debug Cargo artifact cannot mint a latency receipt even if renamed."
+file = "probes/cc_step_replay/measurements.py"
+old = """profile = artifacts[-1]['profile']
+    if profile.get('debug_assertions') is not False or profile.get('opt_level') not in ('2', '3', 's', 'z'):"""
+new = """profile = artifacts[-1]['profile']
+    if False: # NON-VACUITY BREAK"""
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ReleaseMeasurements.test_debug_profile_cannot_produce_latency_receipt"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-latency-requires-release-receipt"
+guards = "Replay rejects debug profile receipts before producing latency data."
+file = "probes/cc_step_replay/measurements.py"
+old = """profile = receipt.get('profile', {})
+    if profile.get('debug_assertions') is not False or profile.get('opt_level') not in ('2', '3', 's', 'z'):"""
+new = """profile = receipt.get('profile', {})
+    if False: # NON-VACUITY BREAK"""
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ReleaseMeasurements.test_debug_receipt_cannot_admit_latency"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-release-receipt-binds-executable"
+guards = "A receipt for one executable cannot admit latency for different bytes."
+file = "probes/cc_step_replay/measurements.py"
+old = "if receipt.get('format') != 1 or receipt.get('executable_sha256') != sha256(gateway.read_bytes()):"
+new = "if False: # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ReleaseMeasurements.test_release_profile_bound_to_executable_bytes"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-component-costs-refuse-debug"
+guards = "The component benchmark cannot label debug-process costs as release measurements."
+file = "probes/cc_step_replay/src/costs.rs"
+old = """pub fn build_mode() -> Result<&'static str, &'static str> {
+    if cfg!(debug_assertions) {"""
+new = """pub fn build_mode() -> Result<&'static str, &'static str> {
+    if false { // NON-VACUITY BREAK"""
+test_file = "probes/cc_step_replay/src/costs.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "--manifest-path", "probes/cc_step_replay/Cargo.toml", "-j", "4", "{test}", "--", "--exact"]
+test_count_pattern = "running {count} test"
+expect_red = ["costs::tests::debug_cost_measurements_are_refused"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-replay-large-target-needs-large-samples"
+guards = "Small corpus turns cannot claim evidence for the 1500-message latency target."
+file = "probes/cc_step_replay/measurements.py"
+old = "if lower < turn['input_messages'] <= limit for timing in turn['step_timing'] if timing]"
+new = "if turn['input_messages'] <= limit for timing in turn['step_timing'] if timing] # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_measurements.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_measurements.ReleaseMeasurements.test_latency_targets_use_decision_local_cost_and_report_missing_coverage"]
+timeout_s = 30

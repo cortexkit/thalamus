@@ -2,14 +2,33 @@
 //! validator as the real-daemon tests, rather than approximating either in Python.
 #[path = "../../../crates/thalamus-module/tests/common/mod.rs"]
 mod common;
+mod costs;
+mod wire;
 
 use serde_json::{json, Value};
-use std::{io::BufRead, path::Path};
+use std::{
+    io::{BufRead, Read},
+    path::Path,
+};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1] == "strip" {
+        let mut body = String::new();
+        std::io::stdin().read_to_string(&mut body).unwrap();
+        println!("{}", serde_json::to_string(&wire::messages(&body)).unwrap());
+        return;
+    }
+    if args[1] == "costs" {
+        if let Err(reason) = costs::build_mode() {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
+        costs::report().await;
+        return;
+    }
     if args[1] == "validate" {
         for line in std::io::stdin().lock().lines() {
             let path = line.unwrap();

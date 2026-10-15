@@ -560,20 +560,6 @@ impl LineageActor<'_> {
         })
     }
 
-    /// Freeze the whole message's operations and tag references before publication.
-    /// A later attempt returns the original FrozenAnswer even if a caller has
-    /// recomputed operations or allocated different tag references.
-    /// This format-1 compatibility path remains until the Claude Code lane supplies
-    /// the message bytes it will send. That integration removes this method in favor
-    /// of `freeze_step_with_served`.
-    pub fn freeze_step(
-        &self,
-        fence: &StepFence,
-        answer: FrozenAnswer,
-    ) -> Result<FrozenAnswer, Error> {
-        self.freeze_step_inner(fence, answer, 1, None, &[])
-    }
-
     /// Freeze an answer in format 2 together with its validated upstream message
     /// bytes, excluding transport metadata. Non-empty Applied operations require
     /// those bytes; empty operations and Unavailable answers may omit them.
@@ -599,17 +585,17 @@ impl LineageActor<'_> {
         served: Option<Vec<u8>>,
         acknowledged: &[UnservedSubject],
     ) -> Result<FrozenAnswer, Error> {
-        self.freeze_step_inner(fence, answer, 2, served, acknowledged)
+        self.freeze_step_inner(fence, answer, served, acknowledged)
     }
 
     fn freeze_step_inner(
         &self,
         fence: &StepFence,
         answer: FrozenAnswer,
-        format: u32,
         served: Option<Vec<u8>>,
         acknowledged: &[UnservedSubject],
     ) -> Result<FrozenAnswer, Error> {
+        let format = 2;
         self.tx(|tx, state| {
             let Some(mut record) = record_by_mid(tx, &fence.source_mid)? else {
                 return Ok(Err(Refusal::UnknownSource));

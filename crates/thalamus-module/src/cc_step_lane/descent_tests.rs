@@ -263,9 +263,9 @@ async fn fork_copies_only_answered_retained_state_and_bounded_watermark() {
             legacy_fence.source_mid = sources[3].mid.clone();
             legacy_fence.input_digest = sha256(&sources[3].ingest);
             actor.begin_step(legacy_fence.clone()).unwrap();
-            actor.freeze_step(&legacy_fence, thalamus_core::mid::cc_step_state::FrozenAnswer {
+            actor.freeze_step_with_served(&legacy_fence, thalamus_core::mid::cc_step_state::FrozenAnswer {
                 wire: b"legacy wire".to_vec(), outcome: MessageOutcome::Applied(vec![thalamus_core::mid::cc_step_state::SubjectOutcome { part: "text".into(), operations: b"[]".to_vec(), tags: Vec::new() }]),
-            }).unwrap();
+            }, None).unwrap();
             let pending_subjects: Vec<_> = [0, 2, 4].map(|index| UnservedSubject {
                 subject_mid: sources[index].mid.clone(), hook: UnservedHook::PreUser, subject_part: None,
             }).into();
