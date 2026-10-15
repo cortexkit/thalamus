@@ -363,8 +363,10 @@ impl LineageActor<'_> {
                 return Ok(Err(Refusal::PartialOutcome));
             }
             let record = StepRecord {
+                format: 1,
                 fence,
                 answer: None,
+                served: None,
             };
             save_record(tx, &record, true)?;
             Ok(Ok(record))
@@ -388,10 +390,38 @@ impl LineageActor<'_> {
     /// Freeze the whole message's operations and tag references before publication.
     /// A later attempt returns the original FrozenAnswer even if a caller has
     /// recomputed operations or allocated different tag references.
+    /// This format-1 compatibility path remains until the Claude Code lane supplies
+    /// the message bytes it will send. That integration removes this method in favor
+    /// of `freeze_step_with_served`.
     pub fn freeze_step(
         &self,
         fence: &StepFence,
         answer: FrozenAnswer,
+    ) -> Result<FrozenAnswer, Error> {
+        self.freeze_step_inner(fence, answer, 1, None)
+    }
+
+    /// Freeze an answer in format 2 together with its validated upstream message
+    /// bytes, excluding transport metadata. Non-empty Applied operations require
+    /// those bytes; empty operations and Unavailable answers may omit them.
+    /// The store computes the digest, so callers cannot supply another source's
+    /// digest. Answered records are never rewritten, including legacy records
+    /// encountered during recovery.
+    pub fn freeze_step_with_served(
+        &self,
+        fence: &StepFence,
+        answer: FrozenAnswer,
+        served: Option<Vec<u8>>,
+    ) -> Result<FrozenAnswer, Error> {
+        self.freeze_step_inner(fence, answer, 2, served)
+    }
+
+    fn freeze_step_inner(
+        &self,
+        fence: &StepFence,
+        answer: FrozenAnswer,
+        format: u32,
+        served: Option<Vec<u8>>,
     ) -> Result<FrozenAnswer, Error> {
         self.tx(|tx, _| {
             let Some(mut record) = record_by_mid(tx, &fence.source_mid)? else {
@@ -412,7 +442,22 @@ impl LineageActor<'_> {
                 {
                     return Ok(Err(Refusal::PartialOutcome));
                 }
+                // Malformed operation bytes cannot establish that there are no edits.
+                // Require served bytes rather than committing an ambiguous answer.
+                let has_ops = subjects.iter().any(|subject| {
+                    serde_json::from_slice::<Vec<serde_json::Value>>(&subject.operations)
+                        .map_or(true, |ops| !ops.is_empty())
+                });
+                if format == 2 && has_ops && served.is_none() {
+                    return Ok(Err(Refusal::MissingServedMessage));
+                }
             }
+            let served = match served.map(String::from_utf8).transpose() {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(Err(Refusal::InvalidServedUtf8)),
+            };
+            record.format = format;
+            record.served = served.map(|bytes| ServedMessage::new(&fence.source_mid, bytes));
             record.answer = Some(answer.clone());
             save_record(tx, &record, false)?;
             Ok(Ok(answer))

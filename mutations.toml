@@ -3910,3 +3910,154 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "cc_step_codec::tests"
+
+[[control]]
+id = "cc-step-absent-format-is-legacy"
+guards = "Pre-format Applied records with empty or non-empty operations load as format 1 without served bytes."
+file = "crates/thalamus-core/src/cc_step_state.rs"
+old = '''fn legacy_step_format() -> u32 {
+    1
+}'''
+new = '''fn legacy_step_format() -> u32 {
+    2 // NON-VACUITY BREAK
+}'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::pre_format_store_loads_legacy_empty_and_nonempty_applied_records"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-freeze-marks-format2"
+guards = "A served-message freeze serializes format 2 in the same durable record as the answer."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "record.format = format;"
+new = "record.format = 1; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::format2_freeze_persists_served_bytes_and_digest_after_restart"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-freeze-persists-bytes"
+guards = "The frozen answer carries the exact served bytes and digest across process restarts."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "record.served = served.map(|bytes| ServedMessage::new(&fence.source_mid, bytes));"
+new = "record.served = None; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::format2_freeze_persists_served_bytes_and_digest_after_restart"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-digest-binds-source"
+guards = "The SHA-256 served-message digest binds both the original source MID and the exact served bytes."
+file = "crates/thalamus-core/src/cc_step_state.rs"
+old = "digest_fields(&[source_mid.as_bytes(), bytes])"
+new = "digest_fields(&[bytes]) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::served_digest_binds_source_mid_and_exact_bytes"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-format2-ops-require-served"
+guards = "The format-2 API cannot commit non-empty Applied operations without a served message."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if format == 2 && has_ops && served.is_none() {"
+new = "if false && format == 2 && has_ops && served.is_none() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::format2_applied_ops_require_served_bytes"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-format2-malformed-ops-are-not-empty"
+guards = "Malformed opaque operation bytes cannot authorize a format-2 Applied freeze without served bytes."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = ".map_or(true, |ops| !ops.is_empty())"
+new = ".map_or(false, |ops| !ops.is_empty()) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::format2_applied_ops_require_served_bytes"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-freeze-write-failure-propagates"
+guards = "A failed freeze transaction surfaces a storage error instead of reporting an answer whose served bytes were not committed."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "save_record(tx, &record, false)?;"
+new = "let _ = save_record(tx, &record, false); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::failed_freeze_surfaces_store_error_and_commits_no_answer_or_served_bytes"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-bytes-stay-compact-text"
+guards = "Whole served messages are stored as exact UTF-8 JSON strings without number-array storage amplification."
+file = "crates/thalamus-core/src/cc_step_state.rs"
+old = '''pub struct ServedMessage {
+    /// Store UTF-8 as text so whole messages do not expand into JSON number arrays.
+    pub bytes: String,
+    pub digest: String,
+}'''
+new = '''pub struct ServedMessage {
+    /// Store UTF-8 as text so whole messages do not expand into JSON number arrays.
+    #[serde(serialize_with = "serialize_served_as_number_array")]
+    pub bytes: String,
+    pub digest: String,
+}
+fn serialize_served_as_number_array<S: serde::Serializer>(bytes: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(bytes.as_bytes(), serializer) // NON-VACUITY BREAK
+}'''
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::format2_freeze_persists_served_bytes_and_digest_after_restart"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-text-rejects-invalid-utf8"
+guards = "Non-UTF-8 served bytes are refused before freezing rather than repaired into different bytes."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "Err(_) => return Ok(Err(Refusal::InvalidServedUtf8)),"
+new = "Err(error) => Some(String::from_utf8_lossy(error.as_bytes()).into_owned()), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["mid::cc_step_state::tests::format2_freeze_rejects_non_utf8_served_bytes"]
+timeout_s = 30
+build_timeout_s = 1800

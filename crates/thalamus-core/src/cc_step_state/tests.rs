@@ -186,6 +186,364 @@ fn frozen_answer_is_replayed_byte_identically_after_restart() {
 }
 
 #[test]
+fn served_digest_binds_source_mid_and_exact_bytes() {
+    let bytes = "{\"role\":\"user\",\"content\":\"§1§ \\u0061\"}".as_bytes();
+    let served = ServedMessage::new("ccs-source", String::from_utf8(bytes.to_vec()).unwrap());
+    // Independent SHA-256 vector: each field has an eight-byte big-endian length.
+    assert_eq!(
+        served.digest,
+        "8c95aa7835563e883a1c6053207e009d4bcec6c56b94dece57f5889424805e95"
+    );
+    assert_ne!(served.digest, ServedMessage::digest_for("ccs-other", bytes));
+    assert_ne!(
+        served.digest,
+        ServedMessage::digest_for(
+            "ccs-source",
+            r#"{"role":"user","content":"§1§ a"}"#.as_bytes()
+        )
+    );
+    assert_ne!(
+        ServedMessage::digest_for("a", b"bc"),
+        ServedMessage::digest_for("ab", b"c")
+    );
+}
+
+#[test]
+fn format2_freeze_persists_served_bytes_and_digest_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = descriptor(&dir);
+    let original = source(0, "subject");
+    let fence = fence(&original);
+    let frozen = answer(b"exact provider answer");
+    let prefix = "{ \"role\": \"user\", \"content\": \"§7§ \\u0061";
+    let suffix = "\" }\n";
+    let bytes = format!(
+        "{prefix}{}{suffix}",
+        "x".repeat(64 * 1024 - prefix.len() - suffix.len())
+    );
+    assert_eq!(bytes.len(), 64 * 1024);
+    {
+        let ledger = StepLedger::open(&descriptor).unwrap();
+        ledger
+            .with_actor(&scope(), |actor| {
+                actor.admit(original.clone())?;
+                actor.begin_step(fence.clone())?;
+                assert_eq!(
+                    actor.freeze_step_with_served(
+                        &fence,
+                        frozen.clone(),
+                        Some(bytes.as_bytes().to_vec())
+                    )?,
+                    frozen
+                );
+                // Check the serialized row, not just the in-memory candidate.
+                let encoded: String = ledger
+                    .store
+                    .with_conn(|conn| {
+                        conn.query_row(
+                            "SELECT record_json FROM cc_step_record WHERE source_mid = ?1",
+                            [&original.mid],
+                            |row| row.get(0),
+                        )
+                    })
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+                assert_eq!(json["format"], 2);
+                assert!(
+                    encoded.len() * 10 < bytes.len() * 13,
+                    "served record expanded {} message bytes to {} stored bytes",
+                    bytes.len(),
+                    encoded.len()
+                );
+                assert_eq!(json["served"]["bytes"].as_str(), Some(bytes.as_str()));
+                assert_eq!(
+                    json["served"]["digest"],
+                    ServedMessage::digest_for(&original.mid, bytes.as_bytes())
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            assert_eq!(
+                actor.steps()?,
+                vec![StepRecord {
+                    format: 2,
+                    fence: fence.clone(),
+                    answer: Some(frozen.clone()),
+                    served: Some(ServedMessage::new(&original.mid, bytes)),
+                }]
+            );
+            let before = actor.steps()?;
+            assert_eq!(
+                actor.freeze_step_with_served(
+                    &fence,
+                    answer(b"new answer"),
+                    Some(b"new bytes".to_vec())
+                )?,
+                frozen
+            );
+            assert_eq!(
+                actor.freeze_step(&fence, answer(b"old caller retry"))?,
+                frozen
+            );
+            assert_eq!(
+                actor.steps()?,
+                before,
+                "neither API may rewrite a committed served record"
+            );
+            assert_eq!(
+                actor.sources()?,
+                vec![original],
+                "served bytes never replace ingest"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn format2_applied_ops_require_served_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let original = source(0, "needs served bytes");
+            let fence = fence(&original);
+            actor.admit(original)?;
+            actor.begin_step(fence.clone())?;
+            for operations in [
+                br#"[{"op":"prepend","text":"tag"}]"#.as_slice(),
+                b"malformed ops",
+            ] {
+                let mut candidate = answer(b"provider answer");
+                if let MessageOutcome::Applied(subjects) = &mut candidate.outcome {
+                    subjects[0].operations = b" [ ] \n".to_vec();
+                    subjects[1].operations = operations.to_vec();
+                }
+                refused(
+                    actor.freeze_step_with_served(&fence, candidate, None),
+                    Refusal::MissingServedMessage,
+                );
+                let pending = actor.steps()?.remove(0);
+                assert!(pending.answer.is_none());
+                assert!(pending.served.is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn format2_freeze_rejects_non_utf8_served_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let original = source(0, "invalid served text");
+            let fence = fence(&original);
+            actor.admit(original)?;
+            let pending = actor.begin_step(fence.clone())?;
+            refused(
+                actor.freeze_step_with_served(&fence, answer(b"provider answer"), Some(vec![0xff])),
+                Refusal::InvalidServedUtf8,
+            );
+            assert_eq!(actor.steps()?, vec![pending]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn format2_empty_and_unavailable_answers_need_no_served_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = StepLedger::open(&descriptor(&dir)).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let mut empty = answer(b"empty ops");
+            if let MessageOutcome::Applied(subjects) = &mut empty.outcome {
+                for subject in subjects {
+                    subject.operations = b" [ ] \n".to_vec();
+                }
+            }
+            let unavailable = FrozenAnswer {
+                wire: Vec::new(),
+                outcome: MessageOutcome::Unavailable {
+                    reason: "hook unavailable".into(),
+                },
+            };
+            for (ordinal, candidate) in [empty, unavailable].into_iter().enumerate() {
+                let original = source(ordinal as u64, "no served record");
+                let fence = fence(&original);
+                actor.admit(original)?;
+                actor.begin_step(fence.clone())?;
+                actor.freeze_step_with_served(&fence, candidate, None)?;
+            }
+            for record in actor.steps()? {
+                assert_eq!(record.format, 2);
+                assert!(record.answer.is_some());
+                assert!(record.served.is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+// Literal pre-format rows keep this fixture independent of the current serializers.
+// E has empty operations; N has a prepend. Neither row ever stored served bytes.
+const LEGACY_STEP_RECORDS: [&str; 2] = [
+    r#"{
+        "fence": {
+            "request_id": "hook-E",
+            "source_mid": "ccs-7b8b82f3c912cb7ae58a394366891ded19cdb4d46f75bb1b571501d94e750165",
+            "input_digest": "e5c0030f0a8616984ebbfc2c0a7a5b9885d5b375b07c6c83d4f5e6fbd17ee383",
+            "declaration_generation": "legacy-generation",
+            "view": {"compaction_id": "head", "version": 1},
+            "parts": ["user"]
+        },
+        "answer": {"wire": [123,125], "outcome": {"Applied": [
+            {"part": "user", "operations": [91,93], "tags": []}
+        ]}}
+    }"#,
+    r#"{
+        "fence": {
+            "request_id": "hook-N",
+            "source_mid": "ccs-fa1ea4be0dc846641aa39c10bdb2af32b68962d0abcbfa50022b2ac084088aa2",
+            "input_digest": "893062a249c9e625c4c8ca9d6fe896736816e29f617d448e14a42290801cebc2",
+            "declaration_generation": "legacy-generation",
+            "view": {"compaction_id": "head", "version": 1},
+            "parts": ["user"]
+        },
+        "answer": {"wire": [123,125], "outcome": {"Applied": [
+            {"part": "user", "operations": [91,123,34,111,112,34,58,34,112,114,101,112,101,110,100,34,44,34,98,108,111,99,107,34,58,48,44,34,116,101,120,116,34,58,34,108,101,103,97,99,121,32,34,125,93], "tags": []}
+        ]}}
+    }"#,
+];
+
+#[test]
+fn pre_format_store_loads_legacy_empty_and_nonempty_applied_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = descriptor(&dir);
+    {
+        let db = cortexkit_store::open_sqlite(&descriptor).unwrap();
+        db.migrate(NAMESPACE, MIGRATIONS).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO cc_step_lineage VALUES (?1, ?2)",
+                rusqlite::params![
+                    scope().lineage_id(),
+                    r#"{
+                    "scope": {"project":"/project", "conversation_key":"session", "epoch":0},
+                    "next_ordinal":2,
+                    "lane": {"cursor":1, "applied":null, "not_applied":null,
+                        "notice":null, "notice_ack":null, "snapshot":null, "status_template":null}
+                }"#
+                ],
+            )?;
+            for (ordinal, encoded) in LEGACY_STEP_RECORDS.iter().enumerate() {
+                let json: serde_json::Value = serde_json::from_str(encoded).unwrap();
+                assert!(json.get("format").is_none());
+                assert!(json.get("served").is_none());
+                let mid = json["fence"]["source_mid"].as_str().unwrap();
+                let request = json["fence"]["request_id"].as_str().unwrap();
+                let ingest = if ordinal == 0 {
+                    br#"{"role":"user","content":"legacy E"}"#.as_slice()
+                } else {
+                    br#"{"role":"user","content":"legacy N"}"#.as_slice()
+                };
+                conn.execute(
+                    "INSERT INTO cc_step_source VALUES (?1, ?2, ?3, ?4, ?4)",
+                    rusqlite::params![scope().lineage_id(), ordinal, mid, ingest],
+                )?;
+                conn.execute(
+                    "INSERT INTO cc_step_record VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![scope().lineage_id(), mid, request, encoded],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            assert_eq!(actor.next_ordinal()?, 2);
+            assert_eq!(actor.lane()?.cursor, Some(1));
+            let records = actor.steps()?;
+            assert_eq!(records.len(), 2);
+            for (index, record) in records.iter().enumerate() {
+                assert_eq!(record.format, 1);
+                assert!(record.served.is_none());
+                let MessageOutcome::Applied(subjects) = &record.answer.as_ref().unwrap().outcome
+                else {
+                    panic!("fixture must contain Applied records");
+                };
+                assert_eq!(subjects.len(), 1);
+                let ops: Vec<serde_json::Value> =
+                    serde_json::from_slice(&subjects[0].operations).unwrap();
+                assert_eq!(ops.is_empty(), index == 0);
+                // Recovered legacy answers must not acquire a new served baseline.
+                actor.freeze_step_with_served(
+                    &record.fence,
+                    answer(b"new answer"),
+                    Some(b"new bytes".to_vec()),
+                )?;
+            }
+            assert_eq!(actor.steps()?, records);
+            for original in actor.sources()? {
+                assert_eq!(
+                    SourceMessage::native(
+                        original.ordinal,
+                        original.ingest.clone(),
+                        original.provenance.clone()
+                    ),
+                    original
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn failed_freeze_surfaces_store_error_and_commits_no_answer_or_served_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
+    let ledger = StepLedger::from_shared(db.clone()).unwrap();
+    ledger.with_actor(&scope(), |actor| {
+        let original = source(0, "atomic served record");
+        let fence = fence(&original);
+        actor.admit(original.clone())?;
+        let pending = actor.begin_step(fence.clone())?;
+        // Abort after SQLite has performed the UPDATE, forcing transaction rollback.
+        db.with_conn(|conn| conn.execute_batch(
+            "CREATE TRIGGER fail_freeze AFTER UPDATE ON cc_step_record
+             BEGIN SELECT RAISE(ABORT, 'simulated freeze storage failure'); END;"
+        )).unwrap();
+        let frozen = answer(b"frozen answer");
+        let bytes = br#"{"role":"user","content":"served"}"#.to_vec();
+        for result in [
+            actor.freeze_step_with_served(&fence, frozen.clone(), Some(bytes.clone())),
+            actor.freeze_step(&fence, frozen.clone()),
+        ] {
+            assert!(matches!(result, Err(Error::Store(_))), "storage failures must reach the lane's retryable unavailable mapping: {result:?}");
+            assert_eq!(actor.steps()?, vec![pending.clone()]);
+        }
+        db.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_freeze;")).unwrap();
+        actor.freeze_step_with_served(&fence, frozen.clone(), Some(bytes.clone()))?;
+        assert_eq!(actor.steps()?, vec![StepRecord {
+            format: 2,
+            fence,
+            answer: Some(frozen),
+            served: Some(ServedMessage::new(&original.mid, String::from_utf8(bytes).unwrap())),
+        }]);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn crash_after_mc_commit_retains_pending_request_fence() {
     let dir = tempfile::tempdir().unwrap();
     let descriptor = descriptor(&dir);
@@ -209,8 +567,10 @@ fn crash_after_mc_commit_retains_pending_request_fence() {
             assert_eq!(
                 actor.steps()?,
                 vec![StepRecord {
+                    format: 1,
                     fence: fence.clone(),
-                    answer: None
+                    answer: None,
+                    served: None,
                 }]
             );
             let mut retry = fence.clone();

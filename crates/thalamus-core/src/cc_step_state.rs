@@ -230,10 +230,42 @@ pub struct FrozenAnswer {
     pub outcome: MessageOutcome,
 }
 
+/// Exact upstream message bytes, without transport metadata such as cache markers,
+/// retained so retries and later turns send the same message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServedMessage {
+    /// Store UTF-8 as text so whole messages do not expand into JSON number arrays.
+    pub bytes: String,
+    pub digest: String,
+}
+
+impl ServedMessage {
+    pub fn new(source_mid: &str, bytes: String) -> Self {
+        let digest = Self::digest_for(source_mid, bytes.as_bytes());
+        Self { bytes, digest }
+    }
+
+    /// Length-prefix both fields so moving bytes between the MID and message cannot
+    /// preserve the digest. Source identity itself still uses only original ingest.
+    pub fn digest_for(source_mid: &str, bytes: &[u8]) -> String {
+        digest_fields(&[source_mid.as_bytes(), bytes])
+    }
+}
+
+fn legacy_step_format() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRecord {
+    /// When the format field is absent, replay operations as before rather than
+    /// replaying stored served bytes.
+    #[serde(default = "legacy_step_format")]
+    pub format: u32,
     pub fence: StepFence,
     pub answer: Option<FrozenAnswer>,
+    #[serde(default)]
+    pub served: Option<ServedMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +301,8 @@ pub enum Refusal {
     UnknownSource,
     FenceMismatch,
     PartialOutcome,
+    MissingServedMessage,
+    InvalidServedUtf8,
     UnfrozenSource,
     PublicationMismatch,
     NotDispatched,
