@@ -6028,3 +6028,250 @@ expect_red = ["cc_step_lane::tests::freshness_tests::freshness_restart_resumes_e
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-copies-answered-records"
+guards = "A retained answered step is present in the child before admission."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if record.answer.is_some() {"
+new = "if record.answer.is_some() && false { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-excludes-unanswered-records"
+guards = "An unanswered parent fence is not inherited by the child."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if record.answer.is_some() {"
+new = "if true { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-preserves-record-payload"
+guards = "Descent copies the stored record payload unchanged, including legacy format absence and opaque fields."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '''record.fence.request_id,
+                        encoded'''
+new = '''record.fence.request_id,
+                        serde_json::to_string(&record).unwrap() /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-inclusive-boundary"
+guards = "The record at through_ordinal is retained, not just earlier records."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "WHERE s.lineage_id = ?1 AND ?2 >= s.ordinal ORDER BY s.ordinal"
+new = "WHERE s.lineage_id = ?1 AND s.ordinal < ?2 ORDER BY s.ordinal /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-excludes-divergent-tail"
+guards = "Answered records after through_ordinal do not enter the child."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "WHERE s.lineage_id = ?1 AND ?2 >= s.ordinal ORDER BY s.ordinal"
+new = "WHERE s.lineage_id = ?1 AND s.ordinal <= ?2 + 1000 ORDER BY s.ordinal /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-clamps-parent-watermark"
+guards = "A parent's watermark beyond the retained prefix is clamped at through_ordinal."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = ".map(|ordinal| ordinal.min(through_ordinal));"
+new = ".map(|ordinal| ordinal); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-preserves-lower-watermark"
+guards = "Descent cannot advance a parent's lower watermark to the retained boundary."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = ".map(|ordinal| ordinal.min(through_ordinal));"
+new = ".map(|_ordinal| through_ordinal); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-preserves-absent-watermark"
+guards = "No clean parent evidence means no child watermark, rather than ordinal zero."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = ".map(|ordinal| ordinal.min(through_ordinal));"
+new = ".map(|ordinal| ordinal.min(through_ordinal)).or(Some(0)); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-copies-retained-unserved-subjects"
+guards = "Pending unserved subjects for retained messages survive descent."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = ".filter(|subject| retained_mids.contains(&subject.subject_mid))"
+new = ".filter(|_subject| false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-excludes-tail-unserved-subjects"
+guards = "Unserved subjects outside the retained prefix do not enter the child."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = ".filter(|subject| retained_mids.contains(&subject.subject_mid))"
+new = ".filter(|_subject| true) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-context-durable-before-admission"
+guards = "A fork committed before admission retains the parent's provider session and descent boundary after restart."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context)?;"
+new = "let _ = &context; /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_commit_before_admission_survives_restart_with_provider_context"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-context-failure-rolls-back"
+guards = "A provider-context storage failure cannot commit the child's head or inherited records."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context)?;"
+new = "let _ = ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_storage_failure_rolls_back_head_records_and_context"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-context-first-assignment-wins"
+guards = "Forking and post-admission attachment cannot replace an already assigned child provider context."
+file = "crates/thalamus-core/src/mid/provider_context.rs"
+old = "INSERT OR IGNORE INTO cc_step_provider_context (lineage_id, context_json)"
+new = "INSERT OR REPLACE INTO cc_step_provider_context (lineage_id, context_json) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_provider_context_first_assignment_wins"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-does-not-inherit-completion-rows"
+guards = "Parent completion rows never become child freshness evidence."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "save_state(&child_tx, &state)?;"
+new = '''save_state(&child_tx, &state)?;
+    conn.execute("INSERT INTO cc_step_completion SELECT ?1, request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled FROM cc_step_completion WHERE lineage_id = ?2", rusqlite::params![child_tx.lineage, parent_tx.lineage])?; /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-classifier-repin-inherits-served-replay"
+guards = "A classifier re-pin retains tagged bytes and MIDs without re-hooking or decoding saved operations."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''let scope = lane
+            .ledger
+            .fork(held.scope(), key, provider_parent.clone())'''
+new = '''let scope = lane
+            .ledger
+            .current_scope(project, key) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::tagged_replay_survives_retry_restart_descent_and_wrapper_flip"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-descent-crash-wrapper-uses-parent-ingest"
+guards = "After a fork commits before child admission, a wrapper flip still uses the parent's original MID and served bytes without a hook."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "held.actor().retained_sources().map_err(ledger_error)?"
+new = "Vec::new() /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_commit_before_admission_survives_restart_with_provider_context"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

@@ -47,6 +47,9 @@ mod burns_tests;
 #[path = "freshness_tests.rs"]
 mod freshness_tests;
 
+#[path = "descent_tests.rs"]
+mod descent_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),

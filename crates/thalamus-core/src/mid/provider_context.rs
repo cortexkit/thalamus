@@ -62,50 +62,64 @@ impl ProviderContexts {
         lineage_id: &str,
         proposed: ProviderContext,
     ) -> Result<ProviderContext, StoreError> {
-        let encoded = serde_json::to_string(&proposed)
-            .map_err(|error| StoreError::Io(std::io::Error::other(error)))?;
-        self.store.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO cc_step_provider_context (lineage_id, context_json)
-                 VALUES (?1, ?2)",
-                params![lineage_id, encoded],
-            )?;
-            let stored: String = conn.query_row(
-                "SELECT context_json FROM cc_step_provider_context WHERE lineage_id = ?1",
-                [lineage_id],
-                |row| row.get(0),
-            )?;
-            serde_json::from_str(&stored).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })
+        self.store
+            .with_conn(|conn| Self::get_or_insert_on(conn, lineage_id, &proposed))
+    }
+
+    /// Use the caller's transaction so a child cannot inherit served bytes without
+    /// also inheriting the provider session that assigned their tags.
+    pub(crate) fn get_or_insert_on(
+        conn: &rusqlite::Connection,
+        lineage_id: &str,
+        proposed: &ProviderContext,
+    ) -> rusqlite::Result<ProviderContext> {
+        let encoded = serde_json::to_string(proposed)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO cc_step_provider_context (lineage_id, context_json)
+             VALUES (?1, ?2)",
+            params![lineage_id, encoded],
+        )?;
+        let stored: String = conn.query_row(
+            "SELECT context_json FROM cc_step_provider_context WHERE lineage_id = ?1",
+            [lineage_id],
+            |row| row.get(0),
+        )?;
+        serde_json::from_str(&stored).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
         })
     }
 
     pub fn load(&self, lineage_id: &str) -> Result<Option<ProviderContext>, StoreError> {
-        self.store.with_conn(|conn| {
-            let stored: Option<String> = conn
-                .query_row(
-                    "SELECT context_json FROM cc_step_provider_context WHERE lineage_id = ?1",
-                    [lineage_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            stored
-                .map(|stored| {
-                    serde_json::from_str(&stored).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })
+        self.store.with_conn(|conn| Self::load_on(conn, lineage_id))
+    }
+
+    pub(crate) fn load_on(
+        conn: &rusqlite::Connection,
+        lineage_id: &str,
+    ) -> rusqlite::Result<Option<ProviderContext>> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT context_json FROM cc_step_provider_context WHERE lineage_id = ?1",
+                [lineage_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|stored| {
+                serde_json::from_str(&stored).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
                 })
-                .transpose()
-        })
+            })
+            .transpose()
     }
 }
 

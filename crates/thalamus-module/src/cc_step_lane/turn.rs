@@ -303,7 +303,13 @@ async fn prepare<'a>(
     // block that carried cache_control. Compare against the original ledger bytes
     // so this transport-only change cannot re-pin a MID or fork the lineage.
     // Keep the current native form separately for rendering; never update the ledger.
-    for (bytes, source) in logical.iter_mut().zip(&known) {
+    let retained = if known.is_empty() {
+        held.actor().retained_sources().map_err(ledger_error)?
+    } else {
+        Vec::new()
+    };
+    let comparison = if known.is_empty() { &retained } else { &known };
+    for (bytes, source) in logical.iter_mut().zip(comparison) {
         if super::source::same_source(&source.ingest, bytes) {
             bytes.clone_from(&source.ingest);
         }
@@ -482,11 +488,11 @@ async fn run(
         // Context unavailable, such a change cannot fall back to any view.
         diverged_under_view |= diverges_under_view(&held, &known, &logical)?;
         provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
-        drop(held);
         let scope = lane
             .ledger
-            .current_scope(project, key)
+            .fork(held.scope(), key, provider_parent.clone())
             .map_err(ledger_error)?;
+        drop(held);
         held = lane.ledger.hold(scope).await.map_err(ledger_error)?;
         completion::reconcile_before_admission(&held.actor()).map_err(ledger_error)?;
         known = held.actor().sources().map_err(ledger_error)?;
@@ -534,7 +540,10 @@ async fn run(
             ));
         }
         provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
-        let forked = lane.ledger.fork(held.scope()).map_err(ledger_error)?;
+        let forked = lane
+            .ledger
+            .fork(held.scope(), key, provider_parent.clone())
+            .map_err(ledger_error)?;
         drop(held);
         held = lane.ledger.hold(forked).await.map_err(ledger_error)?;
         completion::reconcile_before_admission(&held.actor()).map_err(ledger_error)?;

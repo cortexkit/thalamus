@@ -1,3 +1,4 @@
+use crate::mid::provider_context::{ProviderContext, ProviderContexts};
 use cortexkit_store::StorageDescriptor;
 use rusqlite::OptionalExtension;
 
@@ -112,8 +113,16 @@ impl StepLedger {
 
     /// Move a key to a fresh lineage after its served history diverged from immutable
     /// ingest. Only the lineage the caller observed may be moved, so two racing turns
-    /// cannot fork twice for one divergence.
-    pub fn fork(&self, from: &Scope) -> Result<Scope, Error> {
+    /// cannot fork twice for one divergence. A classifier re-pin creates a head under
+    /// its new key instead. Retained answers and provider ancestry commit with that
+    /// head, before the child re-admits its immutable source messages.
+    pub fn fork(
+        &self,
+        from: &Scope,
+        conversation_key: &str,
+        retained_provider_context: Option<ProviderContext>,
+    ) -> Result<Scope, Error> {
+        ProviderContexts::from_shared(Arc::clone(&self.store))?;
         self.store
             .with_conn_fenced(|conn| {
                 let Some(head) = load_head(conn, &from.conversation_key)? else {
@@ -122,19 +131,44 @@ impl StepLedger {
                 if head.project != from.project || head.fork != from.epoch {
                     return Ok(Err(Refusal::ScopeMismatch));
                 }
-                let Some(fork) = head.fork.checked_add(1) else {
-                    return Ok(Err(Refusal::ExhaustedOrdinal));
+                let fork = if conversation_key == from.conversation_key {
+                    let Some(fork) = head.fork.checked_add(1) else {
+                        return Ok(Err(Refusal::ExhaustedOrdinal));
+                    };
+                    fork
+                } else if let Some(existing) = load_head(conn, conversation_key)? {
+                    return Ok(if existing.project == from.project {
+                        Ok(Scope {
+                            project: existing.project,
+                            conversation_key: conversation_key.to_owned(),
+                            epoch: existing.fork,
+                        })
+                    } else {
+                        Err(Refusal::ScopeMismatch)
+                    });
+                } else {
+                    0
                 };
+                let child = Scope {
+                    project: head.project.clone(),
+                    conversation_key: conversation_key.to_owned(),
+                    epoch: fork,
+                };
+                let context = retained_provider_context
+                    .unwrap_or_else(|| ProviderContext::fresh(&child.lineage_id()));
+                if let Some(descent) = &context.descends_from {
+                    if descent.lineage_id != from.lineage_id() {
+                        return Ok(Err(Refusal::ScopeMismatch));
+                    }
+                    inherit_retained(conn, from, &child, descent.through_ordinal)?;
+                }
+                ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context)?;
                 let head = Head {
                     project: head.project,
                     fork,
                 };
-                save_head(conn, &from.conversation_key, &head)?;
-                Ok(Ok(Scope {
-                    project: head.project,
-                    conversation_key: from.conversation_key.clone(),
-                    epoch: fork,
-                }))
+                save_head(conn, conversation_key, &head)?;
+                Ok(Ok(child))
             })?
             .map_err(Error::Refused)
     }
@@ -350,6 +384,29 @@ impl LineageActor<'_> {
 
     pub fn sources(&self) -> Result<Vec<SourceMessage>, Error> {
         self.tx(|tx, _| Ok(Ok(load_sources(tx)?)))
+    }
+
+    /// Before a forked child admits its first request, compare equivalent wrappers
+    /// against the parent's original ingest, never the inherited served bytes.
+    /// A restart can otherwise assign a new MID to a scalar/block form flip.
+    pub fn retained_sources(&self) -> Result<Vec<SourceMessage>, Error> {
+        self.tx(|tx, _| {
+            let context = ProviderContexts::load_on(tx.conn, &tx.lineage)?;
+            let Some(descent) = context.and_then(|context| context.descends_from) else {
+                return Ok(Ok(Vec::new()));
+            };
+            let mut statement = tx.conn.prepare(
+                "SELECT ordinal, mid, ingest, provenance FROM cc_step_source
+                 WHERE lineage_id = ?1 AND ordinal <= ?2 ORDER BY ordinal",
+            )?;
+            let sources = statement
+                .query_map(
+                    rusqlite::params![descent.lineage_id, descent.through_ordinal],
+                    row_source,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Ok(sources))
+        })
     }
 
     pub fn admit(&self, source: SourceMessage) -> Result<Admission, Error> {
@@ -701,6 +758,72 @@ impl LineageActor<'_> {
 pub(super) struct Tx<'c> {
     pub(super) conn: &'c rusqlite::Transaction<'c>,
     pub(super) lineage: String,
+}
+
+fn inherit_retained(
+    conn: &rusqlite::Transaction<'_>,
+    from: &Scope,
+    child: &Scope,
+    through_ordinal: u64,
+) -> rusqlite::Result<()> {
+    let parent_tx = Tx {
+        conn,
+        lineage: from.lineage_id(),
+    };
+    let child_tx = Tx {
+        conn,
+        lineage: child.lineage_id(),
+    };
+    let parent = load_state(&parent_tx, from)?;
+    let mut state = LineageState::new(child.clone());
+    let mut retained_mids = HashSet::new();
+    let mut statement = conn.prepare(
+        "SELECT s.mid, r.record_json FROM cc_step_source s LEFT JOIN cc_step_record r
+         ON s.lineage_id = r.lineage_id AND s.mid = r.source_mid
+         WHERE s.lineage_id = ?1 AND ?2 >= s.ordinal ORDER BY s.ordinal",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![parent_tx.lineage, through_ordinal],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    )?;
+    for row in rows {
+        let (mid, encoded) = row?;
+        retained_mids.insert(mid);
+        if let Some(encoded) = encoded {
+            let record: StepRecord = serde_json::from_str(&encoded).map_err(json_error)?;
+            if record.answer.is_some() {
+                // Copy the stored payload, not a reconstructed answer: format, bytes,
+                // digest and the report mark must survive even before child admission.
+                conn.execute(
+                    "INSERT INTO cc_step_record (lineage_id, source_mid, request_id, record_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        child_tx.lineage,
+                        record.fence.source_mid,
+                        record.fence.request_id,
+                        encoded
+                    ],
+                )?;
+            }
+        }
+    }
+    state.lane.unserved_subjects = parent
+        .lane
+        .unserved_subjects
+        .into_iter()
+        .filter(|subject| retained_mids.contains(&subject.subject_mid))
+        .collect();
+    save_state(&child_tx, &state)?;
+    let watermark = load_service(&parent_tx)?
+        .served_through_ordinal
+        .map(|ordinal| ordinal.min(through_ordinal));
+    // Completion evidence belongs to requests made by this lineage, not its parent.
+    conn.execute(
+        "INSERT INTO cc_step_service (lineage_id, served_through_ordinal, next_dispatch_seq)
+         VALUES (?1, ?2, 1)",
+        rusqlite::params![child_tx.lineage, watermark],
+    )?;
+    Ok(())
 }
 
 /// Queue unserved hook subjects for messages that a compaction replacement removes
