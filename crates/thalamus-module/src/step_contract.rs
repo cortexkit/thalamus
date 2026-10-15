@@ -36,6 +36,15 @@ fn status_page_bytes(overhead: usize, payload: usize, more: bool) -> usize {
     overhead + payload + if more { br#","more":true"#.len() } else { 0 }
 }
 
+fn step_answer_tag(answer: &compaction::answer::StepAnswer) -> &'static str {
+    match answer {
+        compaction::answer::StepAnswer::Noop { .. } => "noop",
+        compaction::answer::StepAnswer::CompactionMessage { .. } => "compaction_message",
+        compaction::answer::StepAnswer::Wait { .. } => "wait",
+        compaction::answer::StepAnswer::Refuse { .. } => "refuse",
+    }
+}
+
 #[async_trait]
 pub trait StepTransport: Send + Sync {
     async fn call(
@@ -538,6 +547,12 @@ impl StepClient {
             .map_err(|error| Failure::local(error.field))?;
         let deadline = Instant::now() + budget;
         let started = Instant::now();
+        thalamus_core::decision_log::timing::step_sent(
+            status
+                .prefix_rebuilding
+                .as_ref()
+                .map(|reason| reason.reason.as_str()),
+        );
         let (answer, wire): (compaction::answer::StepAnswer, _) = self
             .rpc(
                 "compaction.step",
@@ -546,6 +561,9 @@ impl StepClient {
                 deadline,
             )
             .await?;
+        // Record the response kind before validation can reject it, without
+        // serializing potentially large replacement messages just for their tag.
+        thalamus_core::decision_log::timing::step_answered(step_answer_tag(&answer));
         let arrived = status
             .now
             .saturating_add(started.elapsed().as_millis() as u64);

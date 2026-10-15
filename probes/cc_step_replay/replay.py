@@ -704,7 +704,8 @@ def start_private_daemon(private, args, upstream, processes):
     bundle_path = private / 'bundle.json'
     stage_bundle(args.bundle, bundle_path, args.repo)
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_'))}
+           if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_')
+                               + getattr(args, 'private_env_excludes', ()))}
     env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
                 'XDG_RUNTIME_DIR': str(private / 'runtime'), 'XDG_DATA_HOME': str(private / 'data'),
                 'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
@@ -725,10 +726,15 @@ def start_private_daemon(private, args, upstream, processes):
                                     'env': {'MAGIC_CONTEXT_STORAGE_DIR': str(private / 'data/cortexkit/magic-context')}},
                   'thalamus': {'program': str(private / 'bin/ckdev-thalamus'), 'reserved': True, 'args': [],
                                'env': {'AIPROXY_LISTEN': '127.0.0.1:0', 'AIPROXY_CAPTURE_DIR': str(private / 'gateway-captures'),
-                                       'AIPROXY_STATE_DIR': str(private / 'state'), 'AIPROXY_UPSTREAM_HTTP': upstream,
+                                       'AIPROXY_STATE_DIR': str(private / 'state'),
                                        'CK_LOG': 'debug',
                                        'AIPROXY_TRANSFORM_TARGET': 'magic-context',
                                        'AIPROXY_CC_STEP_BUNDLE': str(bundle_path)}}}}
+    # Omitting the override selects the gateway's real HTTPS provider transport.
+    if upstream is not None:
+        config['modules']['thalamus']['env']['AIPROXY_UPSTREAM_HTTP'] = upstream
+    if getattr(args, 'context_limit_tokens', None) is not None:
+        config['modules']['thalamus']['env']['AIPROXY_CONTEXT_LIMIT_TOKENS'] = str(args.context_limit_tokens)
     if getattr(args, 'profile', False):
         config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
     (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))

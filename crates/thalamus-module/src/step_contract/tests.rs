@@ -29,6 +29,37 @@ fn vector(name: &str) -> Value {
 fn bundle() -> ClaudeCodeCapabilities {
     serde_json::from_value(vector("transform")["bundle"].clone()).unwrap()
 }
+
+#[test]
+fn step_answer_tags_match_serialized_wire_tags() {
+    let cases = [
+        ("noop", vector("compaction")["noop"].clone()),
+        (
+            "compaction_message",
+            vector("compaction")["replacement"].clone(),
+        ),
+        (
+            "wait",
+            serde_json::json!({"answer":"wait", "request_id":"r1",
+            "reason":"More originals", "bound_ms":1}),
+        ),
+        (
+            "refuse",
+            serde_json::json!({"answer":"refuse", "request_id":"r1",
+            "code":"window_too_small", "reason":"Cannot fit protected results"}),
+        ),
+    ];
+    for (expected, fixture) in cases {
+        let answer: StepAnswer = serde_json::from_value(fixture).unwrap();
+        let serialized = serde_json::to_value(&answer).unwrap();
+        assert_eq!(serialized["answer"], expected);
+        assert_eq!(
+            step_answer_tag(&answer),
+            serialized["answer"].as_str().unwrap()
+        );
+    }
+}
+
 fn sources(status: &StepStatus) -> Vec<SourceMessage> {
     status
         .messages
@@ -579,6 +610,102 @@ async fn inline_replacement_is_exact_and_noop_does_not_create_a_view() {
         .unwrap();
     assert!(result.view.is_none());
 }
+
+async fn assert_endpoint_reason(expected: &str) {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake).await;
+    client.plan.as_mut().unwrap().bundle.partial_message_cut = false;
+    let status = replacement_status();
+    let mut sources = sources(&status);
+    let mut reply = vector("compaction")["replacement"].clone();
+    match expected {
+        "endpoint_no_coverage" => reply["coverage"] = Value::Null,
+        "endpoint_unknown_mid" => sources.clear(),
+        "endpoint_unreadable_source" => sources[0].ingest = b"not JSON".to_vec(),
+        "endpoint_mismatch" => reply["coverage"]["endpoint"]["part_index"] = 1.into(),
+        "endpoint_end_mid" => reply["coverage"]["end_mid"] = "different-mid".into(),
+        "endpoint_ordinal" => reply["coverage"]["ordinal"] = 99.into(),
+        "endpoint_range_to" => reply["compaction"]["range"]["to"] = 2.into(),
+        "endpoint_part_out_of_range" => {
+            reply["compaction"]["raw_view"]["endpoint"]["part_index"] = 99.into();
+            reply["coverage"]["endpoint"]["part_index"] = 99.into();
+        }
+        "endpoint_not_last_part" => sources[0].ingest =
+            br#"{"role":"assistant","content":[{"type":"thinking","thinking":"private reasoning","signature":"private signature"},{"type":"text","text":"private answer"}]}"#.to_vec(),
+        _ => panic!("unknown endpoint case"),
+    }
+    let replacement: CompactionMessage =
+        serde_json::from_value(reply["compaction"].clone()).unwrap();
+    let coverage: Option<compaction::answer::Coverage> =
+        serde_json::from_value(reply["coverage"].clone()).unwrap();
+    let result = client
+        .verify_view(
+            &replacement,
+            coverage.as_ref(),
+            "r1",
+            "l1",
+            &sources,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+    let Err(Failure::Refused { code, message, .. }) = result else {
+        panic!("expected endpoint refusal {expected}");
+    };
+    assert_eq!(code, expected);
+    assert!(!message.contains("private"));
+    let details: Value = serde_json::from_str(&message).unwrap();
+    assert_eq!(
+        details["part_index"],
+        reply["compaction"]["raw_view"]["endpoint"]["part_index"]
+    );
+    assert_eq!(details["partial_message_cut"], false);
+    if expected == "endpoint_not_last_part" {
+        assert_eq!(
+            details,
+            serde_json::json!({"part_index":0,"part_count":2,
+            "role":"assistant","coverage_ordinal":0,"source_ordinal":0,
+            "range_from":0,"range_to":1,"partial_message_cut":false})
+        );
+    }
+}
+
+#[tokio::test]
+async fn endpoint_no_coverage() {
+    assert_endpoint_reason("endpoint_no_coverage").await;
+}
+#[tokio::test]
+async fn endpoint_unknown_mid() {
+    assert_endpoint_reason("endpoint_unknown_mid").await;
+}
+#[tokio::test]
+async fn endpoint_unreadable_source() {
+    assert_endpoint_reason("endpoint_unreadable_source").await;
+}
+#[tokio::test]
+async fn endpoint_mismatch() {
+    assert_endpoint_reason("endpoint_mismatch").await;
+}
+#[tokio::test]
+async fn endpoint_end_mid() {
+    assert_endpoint_reason("endpoint_end_mid").await;
+}
+#[tokio::test]
+async fn endpoint_ordinal() {
+    assert_endpoint_reason("endpoint_ordinal").await;
+}
+#[tokio::test]
+async fn endpoint_range_to() {
+    assert_endpoint_reason("endpoint_range_to").await;
+}
+#[tokio::test]
+async fn endpoint_part_out_of_range() {
+    assert_endpoint_reason("endpoint_part_out_of_range").await;
+}
+#[tokio::test]
+async fn endpoint_not_last_part() {
+    assert_endpoint_reason("endpoint_not_last_part").await;
+}
+
 fn reference_reply(fake: &FakeMc) -> Value {
     let mut reply = vector("compaction")["replacement"].clone();
     let frozen: FrozenView =
@@ -690,7 +817,7 @@ async fn stale_request_version_generation_and_endpoint_are_refused() {
     for (field, value, expected) in [
         ("request", "old", "superseded_request"),
         ("generation", "wrong", "raw_view"),
-        ("endpoint", "unknown-mid", "endpoint"),
+        ("endpoint", "unknown-mid", "endpoint_unknown_mid"),
     ] {
         let s = replacement_status();
         let mut reply = vector("compaction")["replacement"].clone();

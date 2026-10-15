@@ -1837,6 +1837,37 @@ async fn forward(
                 "upstream rejected rewritten body with {status}; refused the turn"
             ));
         }
+        if capture.is_enabled() {
+            // Claude still receives the same 503, but diagnostics need the provider's
+            // actual error. TeeBody retains bounded raw response bytes and uses the
+            // private capture writer. Do not record usage or enqueue ctx_reduce calls
+            // from a rejected reply, and bound the diagnostic read's time as well.
+            let (parts, body) = upstream_resp.into_parts();
+            let headers = header_pairs_for_capture(&parts.headers);
+            let mut tee = TeeBody::new(
+                body,
+                capture,
+                exchange_id,
+                status,
+                headers,
+                ResponseRecords {
+                    usage: None,
+                    reduce: None,
+                    lineage: None,
+                },
+            );
+            let _ = tokio::time::timeout(timeout, async {
+                while let Some(Ok(_)) = tee.frame().await {
+                    if tee.body_len >= TEE_ACCUMULATE_CAP {
+                        break;
+                    }
+                }
+            })
+            .await;
+            // TeeBody::drop writes the retained response bytes and status even when
+            // the diagnostic read stopped at the byte cap, failed, or timed out.
+            drop(tee);
+        }
         return Ok(provider_rejected_rewrite(status));
     }
 
@@ -5247,12 +5278,17 @@ mod tests {
     /// different guidance variant in the system prompt.
     #[tokio::test]
     async fn rewritten_upstream_400_refuses_rather_than_resending_the_harness_array() {
-        assert_rewritten_rejection(400).await;
+        assert_rewritten_rejection(400, true).await;
     }
 
     #[tokio::test]
     async fn rewritten_upstream_422_refuses_rather_than_resending_the_harness_array() {
-        assert_rewritten_rejection(422).await;
+        assert_rewritten_rejection(422, true).await;
+    }
+
+    #[tokio::test]
+    async fn rewritten_refusal_without_capture_writes_no_response_capture() {
+        assert_rewritten_rejection(400, false).await;
     }
 
     #[tokio::test]
@@ -5465,7 +5501,7 @@ mod tests {
         let _ = upstream_task.await;
     }
 
-    async fn assert_rewritten_rejection(rejected_status: u16) {
+    async fn assert_rewritten_rejection(rejected_status: u16, capture_enabled: bool) {
         use crate::{
             pipeline::TransformPipeline,
             transform::{Transform, TransformInput, TransformOutcome, TransformResult},
@@ -5501,8 +5537,8 @@ mod tests {
                 let (status, content_type, response_body) = if n == 0 {
                     (
                         rejected_status,
-                        "text/plain",
-                        Bytes::from_static(b"rejected"),
+                        "application/json",
+                        Bytes::from_static(br#"{"type":"error","error":{"type":"invalid_request_error","message":"private upstream error"}}"#),
                     )
                 } else {
                     (
@@ -5600,7 +5636,11 @@ data: {"type":"message_stop"}
         let guidance = empty_guidance_slot();
         *guidance.write().unwrap() = Some(Arc::new(FixedGuidance));
         let mut state = test_proxy_state(upstream_port);
-        state.capture = CaptureSink::to_dir(&capture_dir);
+        state.capture = if capture_enabled {
+            CaptureSink::to_dir(&capture_dir)
+        } else {
+            CaptureSink::disabled()
+        };
         state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
         state.pipeline = slot;
         state.usage_store = Some(usage_store.clone());
@@ -5641,6 +5681,50 @@ data: {"type":"message_stop"}
         assert!(head.contains("The original request was not resent"));
         assert!(!head.contains("this turn was not sent"));
         assert!(!head.contains("conversation is intact"));
+        let (_, response_body) = head.split_once("\r\n\r\n").unwrap();
+        let expected_body = format!(
+            r#"{{"error":{{"message":"The provider received this turn and rejected the transformed request (HTTP {rejected_status}). The original request was not resent.","type":"overloaded_error"}},"type":"error"}}"#
+        );
+        let expected_wire = format!(
+            "{:X}\r\n{}\r\n0\r\n\r\n",
+            expected_body.len(),
+            expected_body
+        );
+        assert_eq!(
+            response_body.as_bytes(),
+            expected_wire.as_bytes(),
+            "capturing the provider error must not change the synthetic refusal bytes"
+        );
+        if capture_enabled {
+            let captured = fs::read(capture_dir.join("000-resp-body")).unwrap();
+            assert_eq!(captured, br#"{"type":"error","error":{"type":"invalid_request_error","message":"private upstream error"}}"#);
+            let meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(capture_dir.join("000-resp-meta.json")).unwrap())
+                    .unwrap();
+            assert_eq!(meta["status"], rejected_status);
+            assert_eq!(meta["body_len"], captured.len());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&capture_dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                for name in ["000-resp-body", "000-resp-meta.json"] {
+                    assert_eq!(
+                        fs::metadata(capture_dir.join(name))
+                            .unwrap()
+                            .permissions()
+                            .mode()
+                            & 0o777,
+                        0o600
+                    );
+                }
+            }
+        } else {
+            assert!(!capture_dir.join("000-resp-body").exists());
+            assert!(!capture_dir.join("000-resp-meta.json").exists());
+        }
         let bodies = calls.1.lock().unwrap().clone();
         assert_eq!(
             bodies.len(),
@@ -5714,24 +5798,26 @@ data: {"type":"message_stop"}
         // is written before the send and still reads "rewritten", and the counters give a
         // number without a body. Whoever reads this the next morning needs the array the
         // provider rejected, and nothing else on disk holds a copy of it.
-        let rejected = fs::read(capture_dir.join("000-fwd-body-rejected"))
-            .expect("the refused body was not kept under the rejected name");
-        let rejected = String::from_utf8(rejected).expect("kept body is not utf-8");
-        assert!(
-            rejected.contains(r#""content":"rewritten""#),
-            "the kept bytes are not the rewritten array the provider refused"
-        );
-        assert!(
-            !capture_dir.join("000-fwd-body").exists(),
-            "the refused body is still under the ordinary name, so a reader cannot tell \
+        if capture_enabled {
+            let rejected = fs::read(capture_dir.join("000-fwd-body-rejected"))
+                .expect("the refused body was not kept under the rejected name");
+            let rejected = String::from_utf8(rejected).expect("kept body is not utf-8");
+            assert!(
+                rejected.contains(r#""content":"rewritten""#),
+                "the kept bytes are not the rewritten array the provider refused"
+            );
+            assert!(
+                !capture_dir.join("000-fwd-body").exists(),
+                "the refused body is still under the ordinary name, so a reader cannot tell \
              it apart from a pass that succeeded"
-        );
-        let refusal = fs::read_to_string(capture_dir.join("000-fwd-refusal.json"))
-            .expect("no refusal record was written beside the kept body");
-        assert!(
-            refusal.contains(&format!("\"upstream_status\":{rejected_status}")),
-            "the refusal record does not name the status: {refusal}"
-        );
+            );
+            let refusal = fs::read_to_string(capture_dir.join("000-fwd-refusal.json"))
+                .expect("no refusal record was written beside the kept body");
+            assert!(
+                refusal.contains(&format!("\"upstream_status\":{rejected_status}")),
+                "the refusal record does not name the status: {refusal}"
+            );
+        }
         let _ = fs::remove_dir_all(capture_dir);
     }
 

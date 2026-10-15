@@ -1771,6 +1771,8 @@ async fn protected_tool_results_over_limit_is_a_terminal_400() {
     assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     assert!(response.contains("Protected tool results exceed the context window."));
     assert!(rig.forwarded().is_empty());
+    let rows = rig.decision_rows(1).await;
+    assert_eq!(rows[0]["step_timing"]["mc_step_answer"], "refuse");
 }
 
 /// An error code Magic Context never documented refuses the turn (retryable 503) with
@@ -1823,6 +1825,30 @@ async fn a_truncated_request_keeps_its_lineage_and_a_continued_edit_forks() {
 
 const HELLO: &str = r#"[{"role":"user","content":"hello"}]"#;
 const HELLO_NEXT: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]"#;
+
+#[tokio::test]
+async fn decision_row_keeps_compaction_answer_rejected_by_view_verification() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    rig.mc.push(StepScript::Stale);
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let rows = rig.decision_rows(2).await;
+    assert_eq!(
+        rows[1]["step_timing"]["mc_step_answer"],
+        "compaction_message"
+    );
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let scope = rig.inner.ledger.current_scope("/w/p", &key).unwrap();
+    let held = rig.inner.ledger.hold(scope).await.unwrap();
+    assert_eq!(
+        held.actor().lane().unwrap().cursor,
+        Some(0),
+        "a rejected stale view must not advance past the previous step's cursor"
+    );
+}
 
 /// Magic Context did not answer a step usably (an outage, or a stale view the role
 /// client's request fence rejects): an append past the last view's range is served as
@@ -2309,6 +2335,64 @@ async fn prefix_rebuilding_model_switch_is_sent_without_model_command() {
     );
     assert_eq!(steps[0]["lineage_id"], steps[1]["lineage_id"]);
     assert_eq!(rig.forwarded()[1]["model"], "claude-opus-5");
+}
+
+#[tokio::test]
+async fn decision_row_records_expired_cache_and_compaction_message() {
+    let rig = rig().await;
+    let first = r#"[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral","ttl":"5m"}}]}]"#;
+    assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let scope = rig.inner.ledger.current_scope("/w/p", &key).unwrap();
+    let lineage = scope.lineage_id().to_owned();
+    // Record a previous provider request as cleanly completed over five minutes
+    // ago. The next request sees expiry without a wall-clock wait or a TTL change.
+    let now = thalamus_core::capture::now_ms() as i64;
+    let mut predecessor = rig
+        .inner
+        .commands
+        .response_observations
+        .begin_request(&key, 2, now)
+        .unwrap();
+    let observer = super::turn::prefix::observe(None, predecessor.outgoing_recorder(), lineage);
+    observer
+        .0
+        .before_dispatch(&serde_json::to_vec(&rig.forwarded()[0]).unwrap())
+        .unwrap();
+    predecessor.finish(true, now - 5 * 60 * 1000 - 1);
+    rig.mc.push(StepScript::Identity);
+    let next = r#"[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral","ttl":"5m"}}]},{"role":"assistant","content":"answer"},{"role":"user","content":"continue"}]"#;
+    assert!(rig.turn(next).await.starts_with("HTTP/1.1 200"));
+    let statuses = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(
+        statuses[1]["prefix_rebuilding"],
+        json!({"reason": "expired_cache"})
+    );
+    let rows = rig.decision_rows(2).await;
+    assert_eq!(rows[1]["step_timing"]["prefix_rebuilding"], "expired_cache");
+    assert_eq!(
+        rows[1]["step_timing"]["mc_step_answer"],
+        "compaction_message"
+    );
+    assert!(rows[0]["step_timing"].get("prefix_rebuilding").is_none());
+    assert_eq!(rows[0]["step_timing"]["mc_step_answer"], "noop");
+}
+
+#[tokio::test]
+async fn decision_row_omits_step_metadata_when_no_step_ran() {
+    let rig = rig().await;
+    rig.mc.down.store(true, Ordering::SeqCst);
+    assert!(rig
+        .turn(r#"[{"role":"user","content":"hello"}]"#)
+        .await
+        .starts_with("HTTP/1.1 503"));
+    let rows = rig.decision_rows(1).await;
+    let timing = rows[0]["step_timing"].as_object().unwrap();
+    assert!(!timing.contains_key("prefix_rebuilding"));
+    assert!(!timing.contains_key("mc_step_answer"));
 }
 
 #[test]

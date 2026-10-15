@@ -22,6 +22,14 @@ pub struct StepTiming {
     pub other_mc_wait_us: u64,
     pub other_mc_count: u64,
     pub first_step_after_setup: bool,
+    /// Cache-rebuild reason (for example `expired_cache`) sent on the last
+    /// `compaction.step` request; absent when that request did not signal a rebuild.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_rebuilding: Option<String>,
+    /// Last `compaction.step` response's serialized `answer` value, such as `noop`
+    /// or `compaction_message`, including answers that later fail validation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mc_step_answer: Option<String>,
 }
 
 #[derive(Default)]
@@ -65,6 +73,22 @@ pub async fn capture<F: Future>(plan: F) -> (F::Output, Option<StepTiming>) {
 
 pub fn activate() {
     let _ = TIMING.try_with(|s| s.borrow_mut().active = true);
+}
+
+/// Record only the actual status page sent to MC. A new page clears the previous
+/// answer so a failed final page cannot be reported as having answered successfully.
+pub fn step_sent(prefix_rebuilding: Option<&str>) {
+    let _ = TIMING.try_with(|state| {
+        let row = &mut state.borrow_mut().row;
+        row.prefix_rebuilding = prefix_rebuilding.map(str::to_owned);
+        row.mc_step_answer = None;
+    });
+}
+
+pub fn step_answered(answer: &str) {
+    let _ = TIMING.try_with(|state| {
+        state.borrow_mut().row.mc_step_answer = Some(answer.to_owned());
+    });
 }
 
 pub struct Wait {

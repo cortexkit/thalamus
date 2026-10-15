@@ -44,7 +44,7 @@ function hasToolResult(message) {
   return Array.isArray(message?.content) && message.content.some((b) => b.type === 'tool_result')
 }
 
-export function startFakeProvider({ port = 0, log = () => {} } = {}) {
+export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, observeRequest = () => {} } = {}) {
   const requests = []
   const gateway = { takes: [], reports: [], unreported: [], cuts: [] }
   let armedSteers = []
@@ -98,7 +98,32 @@ export function startFakeProvider({ port = 0, log = () => {} } = {}) {
     const bash = /MARK_BASH<<([\s\S]*?)>>/.exec(joined)
     const mcp = /MARK_MCP=([a-z_]+)/.exec(joined)
     const toolId = `toolu_probe_${String(n).padStart(4, '0')}`
-    if (bash) {
+    if (liveStep) {
+      const calls = messages.flatMap((m) => Array.isArray(m.content) ? m.content : [])
+        .filter((b) => b.type === 'tool_use')
+      const read = calls.find((b) => b.name === 'Read')
+      const reduced = calls.some((b) => b.name === 'mcp__subc__magic-context_ctx_reduce')
+      if (!read && /LIVE_STEP_CHECK_READ/.test(JSON.stringify(messages))) {
+        content = [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: liveStep.filePath } }]
+        stop = 'tool_use'
+      } else if (liveStep.withDrop && read && !reduced) {
+        const result = messages.flatMap((m) => Array.isArray(m.content) ? m.content : [])
+          .find((b) => b.type === 'tool_result' && b.tool_use_id === read.id)
+        const tag = /§(\d+)§/.exec(JSON.stringify(result))
+        if (!tag) {
+          res.writeHead(422, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ type: 'error', error: { type: 'missing_rendered_tag' } }))
+          return
+        }
+        content = [{ type: 'tool_use', id: toolId, name: 'mcp__subc__magic-context_ctx_reduce', input: { drop: tag[1] } }]
+        stop = 'tool_use'
+      } else {
+        // Later requests replay this signature after the Read result. Rewriting that
+        // result must therefore either preserve the signature or deliberately omit it.
+        content = [{ type: 'thinking', thinking: 'Private synthetic reasoning.', signature: 'fake-signature-not-anthropic' },
+          { type: 'text', text: 'Private synthetic answer.' }]
+      }
+    } else if (bash) {
       content = [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: bash[1], description: 'probe' } }]
       stop = 'tool_use'
     } else if (/MARK_WRITE/.test(joined)) {
@@ -173,6 +198,10 @@ export function startFakeProvider({ port = 0, log = () => {} } = {}) {
         if (block.type === 'text') {
           ev('content_block_start', { index, content_block: { type: 'text', text: '' } })
           ev('content_block_delta', { index, delta: { type: 'text_delta', text: block.text } })
+        } else if (block.type === 'thinking') {
+          ev('content_block_start', { index, content_block: { type: 'thinking', thinking: '' } })
+          ev('content_block_delta', { index, delta: { type: 'thinking_delta', thinking: block.thinking } })
+          ev('content_block_delta', { index, delta: { type: 'signature_delta', signature: block.signature } })
         } else {
           ev('content_block_start', { index, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } })
           ev('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } })
@@ -250,6 +279,7 @@ export function startFakeProvider({ port = 0, log = () => {} } = {}) {
       const path = (req.url ?? '').split('?')[0]
       const record = { at: Date.now(), method: req.method, path, headers: req.headers, body }
       requests.push(record)
+      observeRequest(record, raw)
       if (path.startsWith('/thalamus/')) return gatewayAnswer(path, body, res)
       if (path === '/v1/messages/count_tokens') {
         res.writeHead(200, { 'content-type': 'application/json' })

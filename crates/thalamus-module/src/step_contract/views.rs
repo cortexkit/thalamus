@@ -64,26 +64,69 @@ impl StepClient {
             return Err(Failure::local("view_fence"));
         }
         if !compaction.range.is_empty() {
-            let coverage = coverage.ok_or_else(|| Failure::local("endpoint"))?;
+            // Record only part counts, ordinals, range bounds and the message role,
+            // never source contents or IDs. Distinct codes identify the endpoint
+            // consistency condition that prevented the rebuilt view from being used.
+            let endpoint_failure = |code: &str| {
+                let source = sources.iter().find(|s| s.mid == frozen.endpoint.message_id);
+                let native: Option<serde_json::Value> =
+                    source.and_then(|s| serde_json::from_slice(&s.ingest).ok());
+                let count = native.as_ref().map(|message| {
+                    if message["content"].is_string() {
+                        1
+                    } else {
+                        message["content"].as_array().map_or(0, |parts| parts.len())
+                    }
+                });
+                let role = native
+                    .as_ref()
+                    .and_then(|message| message["role"].as_str())
+                    .filter(|role| matches!(*role, "user" | "assistant" | "system"));
+                let details = serde_json::json!({
+                    "part_index": frozen.endpoint.part_index,
+                    "part_count": count,
+                    "role": role,
+                    "coverage_ordinal": coverage.map(|c| c.ordinal),
+                    "source_ordinal": source.map(|s| s.ordinal),
+                    "range_from": compaction.range.from,
+                    "range_to": compaction.range.to,
+                    "partial_message_cut": bundle.partial_message_cut,
+                });
+                let mut failure = Failure::local(code);
+                if let Failure::Refused { message, .. } = &mut failure {
+                    *message = details.to_string();
+                }
+                failure
+            };
+            let coverage = coverage.ok_or_else(|| endpoint_failure("endpoint_no_coverage"))?;
             let source = sources
                 .iter()
                 .find(|s| s.mid == frozen.endpoint.message_id)
-                .ok_or_else(|| Failure::local("endpoint"))?;
-            let native: serde_json::Value =
-                serde_json::from_slice(&source.ingest).map_err(|_| Failure::local("endpoint"))?;
+                .ok_or_else(|| endpoint_failure("endpoint_unknown_mid"))?;
+            let native: serde_json::Value = serde_json::from_slice(&source.ingest)
+                .map_err(|_| endpoint_failure("endpoint_unreadable_source"))?;
             let count = if native["content"].is_string() {
                 1
             } else {
                 native["content"].as_array().map_or(0, |a| a.len())
             };
-            if coverage.endpoint.as_ref() != Some(&frozen.endpoint)
-                || coverage.end_mid != frozen.endpoint.message_id
-                || coverage.ordinal != source.ordinal
-                || source.ordinal.checked_add(1) != Some(compaction.range.to)
-                || frozen.endpoint.part_index >= count as u64
-                || (!bundle.partial_message_cut && frozen.endpoint.part_index + 1 != count as u64)
-            {
-                return Err(Failure::local("endpoint"));
+            if coverage.endpoint.as_ref() != Some(&frozen.endpoint) {
+                return Err(endpoint_failure("endpoint_mismatch"));
+            }
+            if coverage.end_mid != frozen.endpoint.message_id {
+                return Err(endpoint_failure("endpoint_end_mid"));
+            }
+            if coverage.ordinal != source.ordinal {
+                return Err(endpoint_failure("endpoint_ordinal"));
+            }
+            if source.ordinal.checked_add(1) != Some(compaction.range.to) {
+                return Err(endpoint_failure("endpoint_range_to"));
+            }
+            if frozen.endpoint.part_index >= count as u64 {
+                return Err(endpoint_failure("endpoint_part_out_of_range"));
+            }
+            if !bundle.partial_message_cut && frozen.endpoint.part_index + 1 != count as u64 {
+                return Err(endpoint_failure("endpoint_not_last_part"));
             }
         }
         let bytes = match &frozen.payload {

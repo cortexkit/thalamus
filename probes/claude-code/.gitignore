@@ -1,1 +1,3 @@
 .question-surface-runtime/
+live-step-report*.json
+live_step_*report*.json
