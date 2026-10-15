@@ -47,6 +47,26 @@ def blocks(body):
             if isinstance(message.get('content'), list) for block in message['content']]
 
 
+def marker_ttls(body):
+    """Cache-marker lifetimes on the request actually sent, in prompt-cache order.
+
+    The gateway reports `expired_cache` only after the longest lifetime sent on the
+    previous request has passed, so a run that waits shorter than that sees no expiry.
+    Claude Code signed in with a subscription writes one-hour markers itself. Values are
+    the marker's `ttl`, or "default" when the marker has none (Anthropic's five minutes).
+    """
+    found = []
+    carriers = list(body.get('tools', []))
+    system = body.get('system')
+    carriers += system if isinstance(system, list) else []
+    carriers += blocks(body)
+    for carrier in carriers:
+        marker = carrier.get('cache_control') if isinstance(carrier, dict) else None
+        if isinstance(marker, dict):
+            found.append(marker.get('ttl', 'default'))
+    return found
+
+
 def history_shape(body):
     messages = body.get('messages', [])
     rows = []
@@ -132,6 +152,7 @@ def measure_exchange(meta_path, provider_records):
     return {'exchange_id': request['exchange_id'], 'model': body.get('model'),
             'thinking': safe_thinking, 'thinking_binding_drop_block': control,
             'anthropic_beta': beta_evidence, 'signed_thinking_blocks': len(signed),
+            'cache_marker_ttls': marker_ttls(body),
             'signed_blocks_sha256': [sha(json.dumps(b, sort_keys=True).encode()) for b in signed],
             'ctx_reduce_exact_surface': len(tools) == 1 and tools[0].get('input_schema') == SCHEMA,
             'received_history_shape': history_shape(original),
@@ -326,7 +347,13 @@ def run(args):
         shutil.copyfile(HERE / 'ctx_reduce_mcp.py', private / 'ctx_reduce_mcp.py')
         (private / 'mcp.json').write_text(json.dumps({'mcpServers': {'subc': {
             'command': sys.executable, 'args': [str(private / 'ctx_reduce_mcp.py')]}}}))
-        first_prompt = 'LIVE_STEP_CHECK_READ: Read only the file tiny.txt once. '
+        # Asking for a short reasoning step first makes adaptive thinking likely, so the
+        # history the later turns resend carries signed thinking blocks; without them the
+        # check never tests that Anthropic accepts a rebuilt prefix ahead of a signature.
+        # "ultrathink" is Claude Code's own keyword for its highest thinking effort.
+        first_prompt = ('LIVE_STEP_CHECK_READ: ultrathink. First reason carefully, without tools, about '
+                        'whether 9.11 or 9.9 is larger and why. Then read only the file '
+                        'tiny.txt once. ')
         if args.with_drop:
             first_prompt += ('Then call mcp__subc__magic-context_ctx_reduce with {"drop":"N"}, '
                              'replacing N with the numeric §N§ tag of that Read tool result '
