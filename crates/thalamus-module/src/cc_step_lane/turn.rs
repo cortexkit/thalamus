@@ -256,6 +256,7 @@ async fn prepare<'a>(
         .hold(pre_scope)
         .await
         .map_err(|error| unavailable(format!("step ledger: {error}")))?;
+    completion::reconcile_before_admission(&held.actor());
     let (installed, known) = {
         #[cfg(test)]
         let _phase = super::benchmark::phase(super::benchmark::LEDGER);
@@ -484,6 +485,7 @@ async fn run(
             .current_scope(project, key)
             .map_err(ledger_error)?;
         held = lane.ledger.hold(scope).await.map_err(ledger_error)?;
+        completion::reconcile_before_admission(&held.actor());
         known = held.actor().sources().map_err(ledger_error)?;
     }
 
@@ -532,6 +534,7 @@ async fn run(
         let forked = lane.ledger.fork(held.scope()).map_err(ledger_error)?;
         drop(held);
         held = lane.ledger.hold(forked).await.map_err(ledger_error)?;
+        completion::reconcile_before_admission(&held.actor());
         known.clear();
     }
     let sources = admit(&held, known, &logical, &wire_raw)?;
@@ -1200,6 +1203,12 @@ async fn run_hooks(
         transform::hook::DescendsFrom::new(parent.lineage_id, parent.through_ordinal)
     });
     let lane_state = actor.lane().map_err(ledger_error)?;
+    // One hook pass reports a single committed delivery bound, even if another
+    // response finishes while these hooks are being answered.
+    let served_through = actor
+        .service()
+        .map_err(ledger_error)?
+        .served_through_ordinal;
     let applied = lane_state
         .applied
         .clone()
@@ -1300,6 +1309,7 @@ async fn run_hooks(
             // and retained ordinal now to recognize inherited tool calls. Repeat those
             // unchanged values on every hook so retries declare the same history.
             call.descends_from = descent.clone();
+            call.served_through_ordinal = served_through;
             if spec.hook == transform::subscription::Hook::PostTool {
                 call = call.with_subject_part(spec.part.clone());
             }
@@ -1456,6 +1466,10 @@ async fn step(
             },
         )?;
         status.descends_from = provider_descent(&context);
+        status.served_through_ordinal = actor
+            .service()
+            .map_err(ledger_error)?
+            .served_through_ordinal;
         status.mid_turn = Some(input.mid_turn);
         status.prefix_rebuilding = prefix::rebuilding(
             lineage_request,

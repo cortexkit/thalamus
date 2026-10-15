@@ -5435,3 +5435,142 @@ package = "thalamus-core"
 target = "--lib"
 select = "expected"
 expect_red = ["proxy::tests::completion_detector_midstream_error_is_unclean"]
+
+[[control]]
+id = "cc-watermark-hook-omits-absent-bound"
+guards = "Before any clean completion a hook omits the service watermark rather than claiming ordinal zero."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "call.served_through_ordinal = served_through;"
+new = "call.served_through_ordinal = Some(served_through.unwrap_or(0)); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_and_step_report_only_committed_clean_bound"]
+
+[[control]]
+id = "cc-watermark-hook-sends-committed-bound"
+guards = "Every new hook pass carries the watermark committed by the previous clean provider response."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "call.served_through_ordinal = served_through;"
+new = "call.served_through_ordinal = served_through.filter(|_| false); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_and_step_report_only_committed_clean_bound"]
+
+[[control]]
+id = "cc-watermark-hook-pass-keeps-one-snapshot"
+guards = "A completion during a hook pass cannot change the bound between that pass's hook calls."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "call.served_through_ordinal = served_through;"
+new = "call.served_through_ordinal = actor.service().map_err(ledger_error)?.served_through_ordinal.or(served_through); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_pass_is_stable_and_step_refreshes_after_completion"]
+
+[[control]]
+id = "cc-watermark-step-omits-absent-bound"
+guards = "A compaction step before any clean response omits the watermark, including ordinal zero."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''status.served_through_ordinal = actor
+            .service()
+            .map_err(ledger_error)?
+            .served_through_ordinal;'''
+new = "status.served_through_ordinal = Some(actor.service().map_err(ledger_error)?.served_through_ordinal.unwrap_or(0)); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_and_step_report_only_committed_clean_bound"]
+
+[[control]]
+id = "cc-watermark-step-refreshes-after-hook-pass"
+guards = "The compaction step reads the durable watermark after hooks, including completions that committed during the pass."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''status.served_through_ordinal = actor
+            .service()
+            .map_err(ledger_error)?
+            .served_through_ordinal;'''
+new = "status.served_through_ordinal = None; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_pass_is_stable_and_step_refreshes_after_completion"]
+
+[[control]]
+id = "cc-watermark-cut-refreshes-template-bound"
+guards = "A hook cut reports the current durable service bound, not the older wire turn's stored template."
+file = "crates/thalamus-module/src/cc_step_lane/cut.rs"
+old = '''status.served_through_ordinal = actor
+        .service()
+        .map_err(|error| error.to_string())?
+        .served_through_ordinal;'''
+new = "let _ = &actor; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_cut_refreshes_the_stored_status_template"]
+
+[[control]]
+id = "cc-watermark-preserves-evidence-until-atomic-burns"
+guards = "Production requests must not reconcile or prune abandoned completion rows before their subjects can be burned atomically."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "let _live_request_ids = live_request_ids();"
+new = "let _live_request_ids = live_request_ids(); _actor.reconcile_completions(boot_id(), &_live_request_ids).unwrap(); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_production_paths_preserve_unreconciled_evidence"]
+
+[[control]]
+id = "cc-watermark-overlap-finishes-own-row"
+guards = "Each overlapping provider response must finish its own completion row even after another request has finished."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "let request = self.request.clone();"
+new = "let request = format!(\"{}-missing\", self.request); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_overlapping_finishes_only_update_their_own_rows"]
+
+[[control]]
+id = "cc-watermark-unclean-leaves-bound-unchanged"
+guards = "An unclean provider response cannot raise the watermark sent on the next hook or step."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "if clean_eof && self.status == Some(200) {"
+new = "if clean_eof || self.status == Some(500) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_unclean_completion_keeps_previous_bound"]
+
+[[control]]
+id = "cc-watermark-failed-terminal-must-return-before-recovery"
+guards = "A failed terminal writer must leave the live set so the next request can atomically recover its abandoned row."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = ".remove(&self.request);"
+new = ".contains(&self.request); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_terminal_failure_preserves_evidence_for_the_next_request"]

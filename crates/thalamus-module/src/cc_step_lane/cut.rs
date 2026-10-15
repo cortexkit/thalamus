@@ -50,6 +50,7 @@ async fn try_cut(lane: &LaneInner, request: &CutRequest) -> Result<CutResponse, 
         .actor(&scope)
         .await
         .map_err(|error| error.to_string())?;
+    super::turn::completion::reconcile_before_admission(&actor);
     let lineage = actor.lineage_id();
     let client = lane
         .clients
@@ -92,6 +93,12 @@ async fn try_cut(lane: &LaneInner, request: &CutRequest) -> Result<CutResponse, 
     status.request_id = id.clone();
     status.step_id = id.clone();
     status.now = now_ms();
+    // The stored template predates the wire response's completion. Refresh its
+    // delivery bound rather than reporting that earlier snapshot on a hook cut.
+    status.served_through_ordinal = actor
+        .service()
+        .map_err(|error| error.to_string())?
+        .served_through_ordinal;
     status.after_ordinal = Some(frontier);
     status.messages.clear();
     status.more = false;

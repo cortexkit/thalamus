@@ -38,6 +38,9 @@ use crate::step_contract::StepTransport;
 #[path = "completion_tests.rs"]
 mod completion_tests;
 
+#[path = "watermark_tests.rs"]
+mod watermark_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),
@@ -95,6 +98,7 @@ struct FakeMc {
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
     hook_ops: Mutex<HashMap<String, Value>>,
+    hook_gate: Mutex<Option<HookGate>>,
     refuse_unavailable: std::sync::atomic::AtomicBool,
     post_tool_hooks: std::sync::atomic::AtomicBool,
     enforce_pairing: std::sync::atomic::AtomicBool,
@@ -102,6 +106,11 @@ struct FakeMc {
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
+}
+
+struct HookGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -445,6 +454,14 @@ impl StepTransport for FakeMc {
                 answer
             }
             "transform.hook" => {
+                let gate = self.hook_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(30), gate.release)
+                        .await
+                        .expect("hook barrier released")
+                        .unwrap();
+                }
                 let paired = {
                     let mut hooks = self.hooks.lock().unwrap();
                     let paired = params["hook"] != "post_tool"

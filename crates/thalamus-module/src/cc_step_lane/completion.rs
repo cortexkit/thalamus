@@ -8,7 +8,8 @@ use std::{
 
 use thalamus_core::{
     mid::cc_step_state::{
-        CompletionOutcome, Error, HeldActor, Refusal, Scope, SourceMessage, StepLedger,
+        CompletionOutcome, Error, HeldActor, LineageActor, Refusal, Scope, SourceMessage,
+        StepLedger,
     },
     transform::{CompletionHandle, CompletionObserver, DispatchHandle, DispatchObserver},
     TransformResult,
@@ -63,12 +64,18 @@ fn live() -> &'static Mutex<HashSet<String>> {
 
 /// List the request ids whose completion writers have not returned yet. Request ids
 /// are process-unique, so independent conversation lineages can share the set.
-#[cfg(test)]
 pub(in crate::cc_step_lane) fn live_request_ids() -> HashSet<String> {
     live()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+pub(in crate::cc_step_lane) fn reconcile_before_admission(_actor: &LineageActor<'_>) {
+    let _live_request_ids = live_request_ids();
+    // Reconciliation must mark abandoned rows and persist their unserved subjects
+    // in one transaction. Until that combined transaction is available, leave rows
+    // untouched so a later request can recover all of their delivery evidence.
 }
 
 pub(super) fn open(
@@ -287,15 +294,22 @@ mod tests {
         let held = ledger.hold(scope).await.unwrap();
         let live = live_request_ids();
         let still_live = live.contains(&request);
+        reconcile_before_admission(&held.actor());
         let reconciled = held
             .actor()
             .reconcile_completions(boot_id(), &live)
             .unwrap();
+        let during_write = held.actor().completions().unwrap();
         release_tx.send(()).unwrap();
         wait_for_terminal(&request).await;
         assert!(!scheduled_twice, "duplicate terminal transaction");
         assert!(still_live, "terminal transaction has not returned yet");
         assert!(reconciled.is_empty());
+        assert_eq!(
+            during_write[0].state,
+            thalamus_core::mid::cc_step_state::CompletionState::Opened
+        );
+        assert!(!during_write[0].reconciled);
         assert!(!live_request_ids().contains(&request));
         assert_eq!(
             held.actor().completions().unwrap()[0].state,
