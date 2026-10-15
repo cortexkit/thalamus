@@ -9,8 +9,9 @@ use thalamus_harness::agent_data::{digest, CutItem, Door, FORMAT, STREAM};
 mod live;
 pub use live::LiveClient;
 
-// Leave room for Engram's 17-byte framing and the `reserved:thalamus-harness` label.
-pub const PAYLOAD_CAP: usize = 3 * 1024 * 1024 - 17 - STREAM.len();
+// Engram's fixed 1 MiB per-call cap keeps hex-encoded JSON payloads under the
+// daemon's 4 MiB module-to-client frame limit.
+pub const PAYLOAD_CAP: usize = 1_048_576;
 
 #[derive(Debug)]
 pub struct DoorError {

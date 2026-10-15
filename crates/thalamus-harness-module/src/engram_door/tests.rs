@@ -89,9 +89,8 @@ impl Client for FakeClient {
                         .ok_or_else(|| refused("invalid_request"))?,
                 )
                 .map_err(|_| refused("invalid_request"))?;
-                // Compute the framed record size without the adapter's constant so a
-                // too-large chunk in the adapter is actually refused by this fake.
-                if bytes.len() + 17 + self.principal.len() > 3 * 1024 * 1024 {
+                // Keep the fake's fixed Engram limit independent of the adapter constant.
+                if bytes.len() > 1_048_576 {
                     return Err(refused("record_too_large"));
                 }
                 if state
@@ -158,6 +157,9 @@ impl Client for FakeClient {
                 let limit = params["limit"]
                     .as_u64()
                     .ok_or_else(|| refused("invalid_request"))?;
+                if limit > 1_048_576 {
+                    return Err(refused("record_too_large"));
+                }
                 if from > end || limit == 0 {
                     return Err(refused("invalid_request"));
                 }
@@ -197,7 +199,7 @@ fn read(door: &dyn Door) -> Result<Vec<CutItem>, ErrorBody> {
 fn door_chunks_at_exact_cap_and_imports_the_sealed_range() {
     let fake = Arc::new(FakeDoor::default());
     let client = fake.client();
-    let cap = 3 * 1024 * 1024 - 17 - "reserved:thalamus-harness".len();
+    let cap = PAYLOAD_CAP;
     assert_eq!(
         client
             .call(
@@ -209,8 +211,9 @@ fn door_chunks_at_exact_cap_and_imports_the_sealed_range() {
         "record_too_large"
     );
     assert!(fake.stream(SESSION, STREAM).is_empty());
+    fake.state.lock().unwrap().calls.clear();
     let door = EngramDoor::new(client);
-    let item = item(vec![42; cap + 37]);
+    let item = item(vec![42; 3 * cap]);
     door.admit(&item).unwrap();
     let chunks = fake
         .calls()
@@ -218,9 +221,18 @@ fn door_chunks_at_exact_cap_and_imports_the_sealed_range() {
         .filter(|(op, _)| op == "session.admit")
         .map(|(_, p)| p)
         .collect::<Vec<_>>();
-    assert_eq!(chunks.len(), 3); // One refused direct admit, then two adapter chunks.
-    assert_eq!(chunks[1]["bytes"].as_str().unwrap().len(), cap * 2);
-    assert_eq!(chunks[2]["fromOffset"], json!(cap));
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|params| params["fromOffset"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, cap as u64, (2 * cap) as u64]
+    );
+    assert!(chunks
+        .iter()
+        .all(|params| params["bytes"].as_str().unwrap().len() == cap * 2));
+    assert_eq!(fake.stream(SESSION, STREAM), item.bytes);
     fake.publish(CUT);
     // A later local tail must not leak into a read at the sealed move point.
     fake.state
@@ -233,9 +245,32 @@ fn door_chunks_at_exact_cap_and_imports_the_sealed_range() {
     let incoming = read(&door).unwrap().remove(0);
     assert_eq!(incoming.bytes, item.bytes);
     assert_eq!(incoming.digest, item.digest);
-    assert!(fake.calls().iter().any(|(op, p)| op == "session.read"
-        && p["cutId"] == CUT
-        && p["fromOffset"].as_u64().unwrap() > 0));
+    let read_calls = fake
+        .calls()
+        .into_iter()
+        .filter(|(op, params)| op == "session.read" && params["cutId"] == CUT)
+        .map(|(_, params)| params)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        read_calls
+            .iter()
+            .map(|params| params["fromOffset"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, cap as u64, (2 * cap) as u64]
+    );
+    assert!(read_calls
+        .iter()
+        .all(|params| params["limit"].as_u64().unwrap() <= cap as u64));
+    assert_eq!(
+        fake.client()
+            .call(
+                "session.read",
+                json!({"sessionRef":SESSION,"cutId":CUT,"fromOffset":0,"limit":cap + 1})
+            )
+            .unwrap_err()
+            .code,
+        "record_too_large"
+    );
 }
 
 #[test]

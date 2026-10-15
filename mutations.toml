@@ -3280,10 +3280,10 @@ expect_message = "called `Result::unwrap_err()` on an `Ok` value"
 
 [[control]]
 id = "harness-session-door-payload-cap"
-guards = "Every admitted chunk fits Engram's payload cap including principal-label framing"
+guards = "Every admitted chunk fits Engram's fixed 1 MiB per-call cap"
 file = "crates/thalamus-harness-module/src/engram_door.rs"
-old = "pub const PAYLOAD_CAP: usize = 3 * 1024 * 1024 - 17 - STREAM.len();"
-new = "pub const PAYLOAD_CAP: usize = 3 * 1024 * 1024; // NON-VACUITY BREAK: ignore record framing"
+old = "pub const PAYLOAD_CAP: usize = 1_048_576;"
+new = "pub const PAYLOAD_CAP: usize = 3 * 1024 * 1024 - 17 - STREAM.len(); // NON-VACUITY BREAK: restore the old per-stream cap"
 test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
