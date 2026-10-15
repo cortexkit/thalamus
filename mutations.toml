@@ -4363,3 +4363,165 @@ select = "expected"
 expect_red = ["cc_step_lane::turn::served_cache_tests::oversized_served_message_replays_without_caching"]
 timeout_s = 30
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-legacy-render-selected-by-format"
+guards = "Absent-format Applied records with operations use legacy replay, not format-2 missing-served fencing."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'record.filter(|record| record.format == 2)'
+new = 'record /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::legacy_records_apply_ops_in_both_current_wrappers_without_rehooking"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-legacy-render-applies-frozen-operations"
+guards = "Legacy nonempty operations still render their original edits in scalar and block wrappers."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''for subject in subjects {
+        let spec = specs'''
+new = '''for subject in subjects.iter().take(0) { /* NON-VACUITY BREAK */
+        let spec = specs'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::legacy_records_apply_ops_in_both_current_wrappers_without_rehooking"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-legacy-answers-are-never-rehooked"
+guards = "Recovered legacy answers remain frozen rather than acquiring new hook answers or tags."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
+        let existing = steps.get(source.mid.as_str()).copied();
+        if existing.is_some_and(|step| step.answer.is_some()) {'''
+new = '''for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
+        let existing = steps.get(source.mid.as_str()).copied();
+        if existing.is_some_and(|step| step.answer.is_some() && step.format == 2) { /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::legacy_records_apply_ops_in_both_current_wrappers_without_rehooking"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-format2-resaved-empty-legacy-answer-needs-no-served"
+guards = "Re-saving an empty legacy answer with format 2 preserves current-wrapper rendering without served bytes."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''if !ops.is_empty() {
+                    return Err(fence("served message missing for applied operations"));'''
+new = '''if true { /* NON-VACUITY BREAK */
+                    return Err(fence("served message missing for applied operations"));'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::format2_resaved_empty_legacy_record_uses_current_wrapper"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-format2-resaved-nonempty-legacy-answer-fences"
+guards = "A format-2 marker on the legacy nonempty fixture requires served bytes and forbids legacy fallback."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''if !ops.is_empty() {
+                    return Err(fence("served message missing for applied operations"));'''
+new = '''if false { /* NON-VACUITY BREAK */
+                    return Err(fence("served message missing for applied operations"));'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::format2_resaved_nonempty_legacy_record_fences_without_served_bytes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-no-served-record-follows-current-wrapper"
+guards = "Empty-op Applied and Unavailable records without served bytes forward the request's equivalent wrapper."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'Some(raw) if super::source::same_source(&source.ingest, raw.get().as_bytes()) => raw,'
+new = 'Some(raw) if false => raw, /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::empty_and_unavailable_without_served_bytes_follow_current_wrapper"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-record-wins-over-current-wrapper"
+guards = "Committed served bytes fix their scalar or block wrapper for Applied and Unavailable outcomes."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'if let Some(served) = &record.served {'
+new = 'if let Some(served) = record.served.as_ref().filter(|_| current.is_none_or(|raw| raw.get().as_bytes() == source.ingest)) { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-scalar-is-never-a-marker-anchor"
+guards = "A served scalar remains scalar when the request's marker budget has room."
+file = "crates/thalamus-module/src/cc_step_codec.rs"
+old = 'Ok(messages.remove(0))'
+new = 'let mut message = messages.remove(0); message.provider_extras.clear(); /* NON-VACUITY BREAK */ Ok(message)'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-served-marker-budget-is-request-local"
+guards = "Replaying served bytes replans markers against this request's envelope budget without rewriting the record."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''.unwrap_or(preserved)
+        .min(preserved)'''
+new = '''.unwrap_or(preserved)
+        .min(0) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::served_marker_planning_uses_only_the_current_request_budget"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-unavailable-served-bytes-fix-the-wrapper"
+guards = "An Unavailable record with committed served bytes replays those exact bytes instead of following a wrapper flip."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'if let Some(served) = &record.served {'
+new = 'if let Some(served) = record.served.as_ref().filter(|_| !matches!(record.answer.as_ref().map(|answer| &answer.outcome), Some(MessageOutcome::Unavailable { .. }))) { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

@@ -1664,8 +1664,10 @@ fn verify_served_raw(
     Ok(raw)
 }
 
-/// Replay committed served bytes, or apply legacy operations to the current wrapper
-/// when it represents the same source message. Neither path changes the original MID.
+/// New-format records replay the exact committed wire message, including its scalar
+/// or block wrapper, even for Unavailable outcomes. Without committed bytes, use the
+/// request's equivalent wrapper; only old-format records may apply edits to it.
+/// Rendering never changes the original source message ID.
 fn render_source<'a>(
     source: &'a SourceMessage,
     record: Option<&StepRecord>,

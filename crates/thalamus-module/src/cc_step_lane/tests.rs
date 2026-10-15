@@ -1609,6 +1609,287 @@ async fn cache_marker_form_flip(role: &str) {
     assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1);
 }
 
+// These are the empty-edit (E) and nonempty-edit (N) answers from the pre-format
+// store fixtures. Literal payloads avoid StepRecord's current serializer; the old
+// "legacy " prepend must still run even though new edits use committed wire bytes.
+const PRE_FORMAT_ANSWERS: [&str; 2] = [
+    r#"{"wire":[123,125],"outcome":{"Applied":[{"part":"user","operations":[91,93],"tags":[]}]}}"#,
+    r#"{"wire":[123,125],"outcome":{"Applied":[{"part":"user","operations":[91,123,34,111,112,34,58,34,112,114,101,112,101,110,100,34,44,34,98,108,111,99,107,34,58,48,44,34,116,101,120,116,34,58,34,108,101,103,97,99,121,32,34,125,93],"tags":[]}]}}"#,
+];
+
+async fn pre_format_rig(nonempty: bool) -> Rig {
+    let mut rig = rig().await;
+    let name = if nonempty { "N" } else { "E" };
+    assert!(rig
+        .turn(&format!(r#"[{{"role":"user","content":"legacy {name}"}}]"#))
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let record = rig.hook_records().await.remove(0);
+    let fixture = json!({
+        "fence": record.fence,
+        "answer": serde_json::from_str::<Value>(PRE_FORMAT_ANSWERS[usize::from(nonempty)]).unwrap()
+    });
+    assert!(fixture.get("format").is_none());
+    assert!(fixture.get("served").is_none());
+    rig.mids
+        .shared_store()
+        .with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE cc_step_record SET record_json = ?1 WHERE source_mid = ?2",
+                    [fixture.to_string(), record.fence.source_mid.clone()],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    let dir = rig.dir.clone();
+    let mc = Arc::clone(&rig.mc);
+    rig.proxy.abort();
+    rig.provider.task.abort();
+    let _ = (&mut rig.proxy).await;
+    let _ = (&mut rig.provider.task).await;
+    drop(rig);
+    // Reopen the store so no in-process answer or message cache can stand in for
+    // loading the old row, which deliberately omits both new record members.
+    rig_in_dir(dir, bundle(), mc).await
+}
+
+fn wrapper_message(text: &str, blocks: bool) -> String {
+    if blocks {
+        format!(r#"{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}}"#)
+    } else {
+        format!(r#"{{"role":"user","content":"{text}"}}"#)
+    }
+}
+
+#[tokio::test]
+async fn legacy_records_apply_ops_in_both_current_wrappers_without_rehooking() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for nonempty in [false, true] {
+            let rig = pre_format_rig(nonempty).await;
+            let records = rig.hook_records().await;
+            assert_eq!(records[0].format, 1);
+            assert!(records[0].served.is_none());
+            let sources = rig.sources().await;
+            let text = if nonempty { "legacy N" } else { "legacy E" };
+            let expected = if nonempty {
+                "legacy legacy N"
+            } else {
+                "legacy E"
+            };
+            for blocks in [false, true, false] {
+                let response = rig
+                    .turn(&format!("[{}]", wrapper_message(text, blocks)))
+                    .await;
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                let forwarded = rig.forwarded_raw().pop().unwrap();
+                let messages = crate::cc_step_codec::ingest_request(forwarded.as_bytes()).unwrap();
+                assert_eq!(messages[0].raw().get(), wrapper_message(expected, blocks));
+                assert_eq!(
+                    rig.mc.hooks.lock().unwrap().len(),
+                    1,
+                    "legacy answers are never re-hooked"
+                );
+                assert_eq!(
+                    rig.hook_records().await,
+                    records,
+                    "legacy answers are never newly tagged"
+                );
+                assert_eq!(rig.sources().await, sources);
+            }
+        }
+    })
+    .await
+    .expect("legacy wrapper replay completed");
+}
+
+#[tokio::test]
+async fn format2_resaved_empty_legacy_record_uses_current_wrapper() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = pre_format_rig(false).await;
+        let mut record = rig.hook_records().await.remove(0);
+        record.format = 2;
+        replace_step_record(&rig, &record);
+        let sources = rig.sources().await;
+        for blocks in [true, false] {
+            let message = wrapper_message("legacy E", blocks);
+            let response = rig.turn(&format!("[{message}]")).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let forwarded = rig.forwarded_raw().pop().unwrap();
+            let messages = crate::cc_step_codec::ingest_request(forwarded.as_bytes()).unwrap();
+            assert_eq!(messages[0].raw().get(), message);
+            assert_eq!(rig.hook_records().await, [record.clone()]);
+            assert_eq!(rig.sources().await, sources);
+        }
+        assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+    })
+    .await
+    .expect("empty format-2 wrapper replay completed");
+}
+
+#[tokio::test]
+async fn format2_resaved_nonempty_legacy_record_fences_without_served_bytes() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = pre_format_rig(true).await;
+        let mut record = rig.hook_records().await.remove(0);
+        record.format = 2;
+        replace_step_record(&rig, &record);
+        for blocks in [false, true] {
+            let response = rig
+                .turn(&format!("[{}]", wrapper_message("legacy N", blocks)))
+                .await;
+            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+            assert!(response.contains("raw_only_fence"), "{response}");
+            assert!(
+                rig.forwarded_raw().is_empty(),
+                "missing served bytes never fall back to apply_ops"
+            );
+            assert_eq!(rig.hook_records().await, [record.clone()]);
+        }
+        assert_eq!(
+            rig.mc.hooks.lock().unwrap().len(),
+            1,
+            "a fence cannot repair by re-hooking"
+        );
+    })
+    .await
+    .expect("nonempty format-2 wrapper fence completed");
+}
+
+#[tokio::test]
+async fn empty_and_unavailable_without_served_bytes_follow_current_wrapper() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for unavailable in [false, true] {
+            for first_blocks in [false, true] {
+                let rig = rig().await;
+                rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+                if unavailable {
+                    // The pass policy forwards the unedited message when a hook's
+                    // answer violates the contract, without committing served bytes.
+                    rig.mc.hook_ops.lock().unwrap().insert(
+                        "pre_user".into(),
+                        json!([{"op":"prepend","block":99,"text":"§1§ "}]),
+                    );
+                }
+                for blocks in [first_blocks, !first_blocks, first_blocks] {
+                    let message = wrapper_message("same", blocks);
+                    let response = rig.turn(&format!("[{message}]")).await;
+                    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                    let forwarded = rig.forwarded_raw().pop().unwrap();
+                    let messages =
+                        crate::cc_step_codec::ingest_request(forwarded.as_bytes()).unwrap();
+                    assert_eq!(messages[0].raw().get(), message);
+                    let records = rig.hook_records().await;
+                    assert!(records[0].served.is_none());
+                    assert_eq!(
+                        matches!(
+                            records[0].answer.as_ref().unwrap().outcome,
+                            thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable { .. }
+                        ),
+                        unavailable
+                    );
+                    assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+                }
+            }
+        }
+    })
+    .await
+    .expect("unserved wrapper replay completed");
+}
+
+#[tokio::test]
+async fn served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for unavailable in [false, true] {
+            for first_blocks in [false, true] {
+                let rig = rig().await;
+                if unavailable {
+                    rig.mc.hook_ops.lock().unwrap().insert(
+                        "pre_user".into(),
+                        json!([{"op":"append","block":0,"text":"§1§ "}]),
+                    );
+                }
+                let first = wrapper_message("same", first_blocks);
+                assert!(rig
+                    .turn(&format!("[{first}]"))
+                    .await
+                    .starts_with("HTTP/1.1 200"));
+                let records = rig.hook_records().await;
+                let served = &records[0].served.as_ref().unwrap().bytes;
+                assert_eq!(
+                    matches!(
+                        records[0].answer.as_ref().unwrap().outcome,
+                        thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable { .. }
+                    ),
+                    unavailable
+                );
+                let sources = rig.sources().await;
+                assert_eq!(
+                    serde_json::from_str::<Value>(served).unwrap()["content"].is_array(),
+                    first_blocks
+                );
+                for blocks in [!first_blocks, first_blocks] {
+                    let response = rig
+                        .turn(&format!("[{}]", wrapper_message("same", blocks)))
+                        .await;
+                    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                }
+                for forwarded in rig.forwarded_raw() {
+                    let messages =
+                        crate::cc_step_codec::ingest_request(forwarded.as_bytes()).unwrap();
+                    assert_eq!(
+                        messages[0].raw().get(),
+                        served,
+                        "committed bytes include their wrapper, even for Unavailable"
+                    );
+                }
+                assert_eq!(rig.hook_records().await, records);
+                assert_eq!(rig.sources().await, sources);
+                assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+            }
+        }
+    })
+    .await
+    .expect("served wrapper replay completed");
+}
+
+#[tokio::test]
+async fn served_marker_planning_uses_only_the_current_request_budget() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = rig().await;
+        let messages = format!("[{}]", wrapper_message("same", true));
+        assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+        let records = rig.hook_records().await;
+        let served = &records[0].served.as_ref().unwrap().bytes;
+        assert!(!served.contains("cache_control"));
+        let sources = rig.sources().await;
+        let mut full_budget: Value = serde_json::from_slice(&body(&messages)).unwrap();
+        full_budget["system"][0]["cache_control"] = json!({"type":"ephemeral"});
+        full_budget["tools"] = json!((0..3).map(|i| json!({
+            "name": format!("tool_{i}"), "description": "tool", "input_schema": {"type":"object","properties":{}},
+            "cache_control": {"type":"ephemeral"}
+        })).collect::<Vec<_>>());
+        // Change only the envelope's budget: serializing the message itself would
+        // reorder its keys and create a different source identity.
+        let current = serde_json::value::RawValue::from_string(wrapper_message("same", true)).unwrap();
+        let full_budget = thalamus_core::replace_messages_array(&serde_json::to_vec(&full_budget).unwrap(), &[current]).unwrap();
+        let response = rig.post("/v1/messages", &full_budget).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+        for (index, forwarded) in rig.forwarded_raw().iter().enumerate() {
+            let wire: Value = serde_json::from_str(forwarded).unwrap();
+            assert_eq!(wire["messages"][0]["content"][0].get("cache_control").is_some(), index != 1);
+            let messages = crate::cc_step_codec::ingest_request(forwarded.as_bytes()).unwrap();
+            assert_eq!(messages[0].raw().get(), served);
+        }
+        assert_eq!(rig.hook_records().await, records, "marker plans must not rewrite the served record");
+        assert_eq!(rig.sources().await, sources);
+        assert_eq!(rig.mc.hooks.lock().unwrap().len(), 1);
+    }).await.expect("request-local marker planning completed");
+}
+
 #[tokio::test]
 async fn a_form_flip_replays_committed_served_wrapper() {
     let rig = rig().await;
