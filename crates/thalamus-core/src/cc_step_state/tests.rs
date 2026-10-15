@@ -271,6 +271,7 @@ fn format2_freeze_persists_served_bytes_and_digest_after_restart() {
                 actor.steps()?,
                 vec![StepRecord {
                     format: 2,
+                    reported: false,
                     fence: fence.clone(),
                     answer: Some(frozen.clone()),
                     served: Some(ServedMessage::new(&original.mid, bytes)),
@@ -535,6 +536,7 @@ fn failed_freeze_surfaces_store_error_and_commits_no_answer_or_served_bytes() {
         actor.freeze_step_with_served(&fence, frozen.clone(), Some(bytes.clone()))?;
         assert_eq!(actor.steps()?, vec![StepRecord {
             format: 2,
+            reported: false,
             fence,
             answer: Some(frozen),
             served: Some(ServedMessage::new(&original.mid, String::from_utf8(bytes).unwrap())),
@@ -568,6 +570,7 @@ fn crash_after_mc_commit_retains_pending_request_fence() {
                 actor.steps()?,
                 vec![StepRecord {
                     format: 1,
+                    reported: false,
                     fence: fence.clone(),
                     answer: None,
                     served: None,

@@ -5524,17 +5524,17 @@ select = "expected"
 expect_red = ["cc_step_lane::tests::watermark_tests::watermark_cut_refreshes_the_stored_status_template"]
 
 [[control]]
-id = "cc-watermark-preserves-evidence-until-atomic-burns"
-guards = "Production requests must not reconcile or prune abandoned completion rows before their subjects can be burned atomically."
-file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = "let _live_request_ids = live_request_ids();"
-new = "let _live_request_ids = live_request_ids(); _actor.reconcile_completions(boot_id(), &_live_request_ids).unwrap(); // NON-VACUITY BREAK"
+id = "cc-watermark-reconcile-failure-rolls-back-before-retention"
+guards = "A failure after an abandoned row UPDATE rolls back reconciliation and preserves every completion row before retention."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if reconcile_completion(tx, &completion.request_id)? {"
+new = "if false { // NON-VACUITY BREAK: omit the reconcile UPDATE"
 test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_production_paths_preserve_unreconciled_evidence"]
+expect_red = ["cc_step_lane::tests::watermark_tests::watermark_production_paths_reconcile_failure_rolls_back_before_retention"]
 
 [[control]]
 id = "cc-watermark-overlap-finishes-own-row"
@@ -5574,3 +5574,217 @@ package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["cc_step_lane::tests::watermark_tests::watermark_terminal_failure_preserves_evidence_for_the_next_request"]
+
+[[control]]
+id = "cc-burn-unavailable-freeze-queues-subjects"
+guards = "An unavailable hook freezes the whole message and queues its subjects immediately, without waiting for provider failure."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if format == 2 && matches!(answer.outcome, MessageOutcome::Unavailable { .. }) {"
+new = "if false && format == 2 && matches!(answer.outcome, MessageOutcome::Unavailable { .. }) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_hook_timeout_pass_freezes_untagged_once"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-partial-tool-answer-reports-all-subjects"
+guards = "A partial answer burns every tool-result subject in the frozen message, including the unanswered one."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "for part in &record.fence.parts {"
+new = "for part in record.fence.parts.iter().take(1) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_partial_answer_pass_freezes_all_tool_subjects_untagged"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-freeze-persists-queue"
+guards = "A lost hook reply's unserved subjects are persisted in the same transaction as its unavailable answer."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if state.lane != before {"
+new = "if false && state.lane != before { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_lost_hook_reply_pass_freezes_untagged_once"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-reconcile-before-admission"
+guards = "Restart recovery reconciles the earlier process's frozen-but-unsent messages before admission and replays their committed bytes."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "actor.reconcile_completions(boot_id(), &live_request_ids())?;"
+new = "let _ = actor; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::replay_crash_after_freeze_before_send_preserves_tags_without_burning"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-message-reported-once"
+guards = "A message dropped by a view is reported only once, even when a later view advances while still above the watermark."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "record.reported = true;"
+new = "record.reported = false; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_view_update_and_report_marks_roll_back_together"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-watermark-excludes-served-prefix"
+guards = "Messages already confirmed by a clean provider completion must not appear in a replacement view's unserved list."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "AND (?3 IS NULL OR s.ordinal > ?3)"
+new = "AND (?3 IS NULL OR 1 = 1) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-reconcile-never-burns-replayable-output"
+guards = "A failed send leaves committed tags available for replay and clean-watermark promotion, never burned."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if let Some(last_ordinal) = state.next_ordinal.checked_sub(1) {"
+new = '''if let Some(through) = reconciled.iter().map(|row| row.carried_through).max() {
+                report_served(tx, state, through)?; // NON-VACUITY BREAK
+                save_state(tx, state)?;
+            }
+            if let Some(last_ordinal) = state.next_ordinal.checked_sub(1) {'''
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::replay_provider_refusal_preserves_tags_without_burning"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-compaction-view-reports-covered-messages"
+guards = "Applying a compaction view queues covered, unreported served subjects in its lane update, without forwarding their bytes."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "report_served(tx, state, range_to - 1)?;"
+new = "let _ = range_to; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-hook-carries-pending-report"
+guards = "Every later hook carries outstanding unserved subjects until a valid reply is frozen."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "call.unserved_subjects = wire_unserved(&pending);"
+new = "call.unserved_subjects = None; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_answered_hook_clears_only_its_report_and_does_not_requeue"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-hook-answer-acknowledges-report"
+guards = "A successfully frozen hook reply clears the report before the next message's hook."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = ".freeze_step_with_report(&step_fence, answer, served, &acknowledged)"
+new = ".freeze_step_with_report(&step_fence, answer, served, &[]) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_answered_hook_clears_only_its_report_and_does_not_requeue"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-step-carries-pending-report"
+guards = "A compaction step carries persisted unserved subjects after restart, even when there are no new hooks."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "status.unserved_subjects = wire_unserved(&state.unserved_subjects);"
+new = "status.unserved_subjects = None; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_failed_report_persists_until_answer_and_clear_survives_restart"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-step-answer-clears-report-durably"
+guards = "A recorded compaction answer durably clears only the subjects carried by its call."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "state.acknowledge_unserved(&state_unserved);"
+new = "let _ = &state_unserved; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_failed_report_persists_until_answer_and_clear_survives_restart"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-refusal-freeze-keeps-new-subject"
+guards = "A refusal's freeze clears earlier acknowledged reports before queuing its newly unserved subject."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "state.lane.acknowledge_unserved(acknowledged);"
+new = "let _ = acknowledged; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_freeze_and_report_clear_roll_back_with_the_answer"]
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-burn-view-reports-only-covered-messages"
+guards = "A replacement view reports only removed messages, never committed tagged bytes still present in its retained tail."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "s.ordinal <= ?2"
+new = "(?2 IS NOT NULL) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
+timeout_s = 30
+build_timeout_s = 1800

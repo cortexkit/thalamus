@@ -227,6 +227,13 @@ impl LineageActor<'_> {
         self.tx(|tx, state| {
             let before = state.lane.clone();
             let result = action(&mut state.lane);
+            if result.is_ok() {
+                let range_to = state.lane.applied.as_ref().map_or(0, |view| view.range_to);
+                let previous = before.applied.as_ref().map_or(0, |view| view.range_to);
+                if range_to > previous {
+                    report_served(tx, state, range_to - 1)?;
+                }
+            }
             if result.is_ok() && state.lane != before {
                 save_state(tx, state)?;
             }
@@ -307,7 +314,10 @@ impl LineageActor<'_> {
     /// keeps each response writer in the live set until its terminal transaction
     /// returns, including a failed write. Boot identity prevents an old process's
     /// unfinished row from appearing live.
-    /// Returned rows can be used to reconcile the messages those sends carried.
+    /// Do not report these requests' hook edits as unserved: saved message bytes,
+    /// including their admission tags, still replay on a later send. Such reports
+    /// belong only to edits that can never reach the provider because the message
+    /// was frozen without them or removed from history by compaction.
     pub fn reconcile_completions(
         &self,
         boot_id: &str,
@@ -472,6 +482,7 @@ impl LineageActor<'_> {
                 fence,
                 answer: None,
                 served: None,
+                reported: false,
             };
             save_record(tx, &record, true)?;
             Ok(Ok(record))
@@ -503,7 +514,7 @@ impl LineageActor<'_> {
         fence: &StepFence,
         answer: FrozenAnswer,
     ) -> Result<FrozenAnswer, Error> {
-        self.freeze_step_inner(fence, answer, 1, None)
+        self.freeze_step_inner(fence, answer, 1, None, &[])
     }
 
     /// Freeze an answer in format 2 together with its validated upstream message
@@ -518,7 +529,20 @@ impl LineageActor<'_> {
         answer: FrozenAnswer,
         served: Option<Vec<u8>>,
     ) -> Result<FrozenAnswer, Error> {
-        self.freeze_step_inner(fence, answer, 2, served)
+        self.freeze_step_with_report(fence, answer, served, &[])
+    }
+
+    /// Remove subjects reported on successfully validated hook replies only when
+    /// their message answer is durably frozen. If this answer is unavailable, its
+    /// own subjects are added after the removal so they still need a later report.
+    pub fn freeze_step_with_report(
+        &self,
+        fence: &StepFence,
+        answer: FrozenAnswer,
+        served: Option<Vec<u8>>,
+        acknowledged: &[UnservedSubject],
+    ) -> Result<FrozenAnswer, Error> {
+        self.freeze_step_inner(fence, answer, 2, served, acknowledged)
     }
 
     fn freeze_step_inner(
@@ -527,8 +551,9 @@ impl LineageActor<'_> {
         answer: FrozenAnswer,
         format: u32,
         served: Option<Vec<u8>>,
+        acknowledged: &[UnservedSubject],
     ) -> Result<FrozenAnswer, Error> {
-        self.tx(|tx, _| {
+        self.tx(|tx, state| {
             let Some(mut record) = record_by_mid(tx, &fence.source_mid)? else {
                 return Ok(Err(Refusal::UnknownSource));
             };
@@ -564,7 +589,15 @@ impl LineageActor<'_> {
             record.format = format;
             record.served = served.map(|bytes| ServedMessage::new(&fence.source_mid, bytes));
             record.answer = Some(answer.clone());
+            let before = state.lane.clone();
+            state.lane.acknowledge_unserved(acknowledged);
+            if format == 2 && matches!(answer.outcome, MessageOutcome::Unavailable { .. }) {
+                report_record(tx, &mut state.lane, &mut record)?;
+            }
             save_record(tx, &record, false)?;
+            if state.lane != before {
+                save_state(tx, state)?;
+            }
             Ok(Ok(answer))
         })
     }
@@ -668,6 +701,68 @@ impl LineageActor<'_> {
 pub(super) struct Tx<'c> {
     pub(super) conn: &'c rusqlite::Transaction<'c>,
     pub(super) lineage: String,
+}
+
+/// Queue unserved hook subjects for messages that a compaction replacement removes
+/// from history: their saved admission-tagged bytes will never be sent again.
+/// Exclude messages confirmed by a clean provider response.
+/// The per-message report marks and the queued identities commit together.
+fn report_served(tx: &Tx<'_>, state: &mut LineageState, through: u64) -> rusqlite::Result<()> {
+    let watermark = load_service(tx)?.served_through_ordinal;
+    let mut statement = tx.conn.prepare(
+        "SELECT r.record_json FROM cc_step_record r JOIN cc_step_source s
+         ON r.lineage_id = s.lineage_id AND r.source_mid = s.mid
+         WHERE r.lineage_id = ?1 AND s.ordinal <= ?2 AND (?3 IS NULL OR s.ordinal > ?3)
+         ORDER BY s.ordinal",
+    )?;
+    let records = statement
+        .query_map(rusqlite::params![tx.lineage, through, watermark], |row| {
+            row.get::<_, String>(0)
+        })?;
+    for record in records {
+        let mut step: StepRecord = serde_json::from_str(&record?).map_err(json_error)?;
+        if step.served.is_some() && !step.reported {
+            report_record(tx, &mut state.lane, &mut step)?;
+            save_record(tx, &step, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn report_record(
+    tx: &Tx<'_>,
+    lane: &mut LaneState,
+    record: &mut StepRecord,
+) -> rusqlite::Result<()> {
+    if record.reported {
+        return Ok(());
+    }
+    let source =
+        source_by_mid(tx, &record.fence.source_mid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let message: serde_json::Value = serde_json::from_slice(&source.ingest).map_err(json_error)?;
+    let hook = if message["role"] == "assistant" {
+        UnservedHook::PostAssistant
+    } else if message["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
+    {
+        UnservedHook::PostTool
+    } else {
+        UnservedHook::PreUser
+    };
+    let mut subjects = HashSet::new();
+    for part in &record.fence.parts {
+        let subject = UnservedSubject {
+            subject_mid: record.fence.source_mid.clone(),
+            hook,
+            subject_part: (hook == UnservedHook::PostTool).then(|| part.clone()),
+        };
+        if subjects.insert(subject.clone()) {
+            lane.unserved_subjects.push(subject);
+        }
+    }
+    record.reported = true;
+    Ok(())
 }
 
 fn load_service(tx: &Tx<'_>) -> rusqlite::Result<ServiceState> {

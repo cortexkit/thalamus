@@ -50,7 +50,8 @@ async fn try_cut(lane: &LaneInner, request: &CutRequest) -> Result<CutResponse, 
         .actor(&scope)
         .await
         .map_err(|error| error.to_string())?;
-    super::turn::completion::reconcile_before_admission(&actor);
+    super::turn::completion::reconcile_before_admission(&actor)
+        .map_err(|error| error.to_string())?;
     let lineage = actor.lineage_id();
     let client = lane
         .clients
@@ -99,6 +100,7 @@ async fn try_cut(lane: &LaneInner, request: &CutRequest) -> Result<CutResponse, 
         .service()
         .map_err(|error| error.to_string())?
         .served_through_ordinal;
+    status.unserved_subjects = super::turn::wire_unserved(&state.unserved_subjects);
     status.after_ordinal = Some(frontier);
     status.messages.clear();
     status.more = false;

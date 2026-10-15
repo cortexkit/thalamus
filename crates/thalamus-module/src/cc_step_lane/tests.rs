@@ -41,6 +41,9 @@ mod completion_tests;
 #[path = "watermark_tests.rs"]
 mod watermark_tests;
 
+#[path = "burns_tests.rs"]
+mod burns_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),
@@ -75,6 +78,10 @@ enum StepScript {
     Stale,
     /// Fold ordinal 0 into a synthetic head, covering `[0, 1)`.
     Fold,
+    FoldThrough {
+        end: u64,
+        part: u64,
+    },
     EndpointRangeMismatch,
     HeadWithSource(String),
     Identity,
@@ -98,6 +105,7 @@ struct FakeMc {
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
     hook_ops: Mutex<HashMap<String, Value>>,
+    hook_failures: Mutex<HashMap<String, HookFailure>>,
     hook_gate: Mutex<Option<HookGate>>,
     refuse_unavailable: std::sync::atomic::AtomicBool,
     post_tool_hooks: std::sync::atomic::AtomicBool,
@@ -106,6 +114,13 @@ struct FakeMc {
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
+}
+
+#[derive(Clone, Copy)]
+enum HookFailure {
+    Timeout,
+    Partial,
+    LostReply,
 }
 
 struct HookGate {
@@ -236,11 +251,16 @@ impl FakeMc {
             }
             StepScript::Stale
             | StepScript::Fold
+            | StepScript::FoldThrough { .. }
             | StepScript::EndpointRangeMismatch
             | StepScript::HeadWithSource(_) => {
                 let stale = matches!(script, StepScript::Stale);
                 let mismatch = matches!(script, StepScript::EndpointRangeMismatch);
-                let ordinal = if mismatch { 8 } else { 0 };
+                let ordinal = match script {
+                    StepScript::FoldThrough { end, .. } => end,
+                    _ if mismatch => 8,
+                    _ => 0,
+                };
                 let lineage = params["lineage_id"].clone();
                 let mid = self.mid(ordinal);
                 let (bytes, part_index) = match &script {
@@ -252,6 +272,9 @@ impl FakeMc {
                         format!(r#"[{{"role":"user","content":"managed head"}},{source}]"#),
                         1,
                     ),
+                    StepScript::FoldThrough { part, .. } => {
+                        (r#"[{"role":"user","content":"folded"}]"#.to_string(), *part)
+                    }
                     _ => (r#"[{"role":"user","content":"folded"}]"#.to_string(), 0),
                 };
                 let version = if matches!(script, StepScript::HeadWithSource(_)) {
@@ -267,7 +290,8 @@ impl FakeMc {
                 let compaction = &mut answer["compaction"];
                 compaction["compaction_id"] = if mismatch { "bad-endpoint" } else { "fold" }.into();
                 compaction["version"] = version.into();
-                compaction["range"] = json!({"from": 0, "to": if mismatch { 11 } else { 1 }});
+                compaction["range"] =
+                    json!({"from": 0, "to": if mismatch { 11 } else { ordinal + 1 }});
                 compaction["replacement"] = serde_json::from_str(&bytes).unwrap();
                 let raw = compaction["raw_view"].as_object_mut().unwrap();
                 raw.remove("cut_replacement_ref");
@@ -492,6 +516,19 @@ impl StepTransport for FakeMc {
                 let key = params["subject_part"]
                     .as_str()
                     .unwrap_or_else(|| params["hook"].as_str().unwrap());
+                let failure = self.hook_failures.lock().unwrap().get(key).copied();
+                match failure {
+                    Some(HookFailure::Timeout) => std::future::pending::<()>().await,
+                    Some(HookFailure::Partial) => return Ok(br#"{"answer":"ops","ops":["#.to_vec()),
+                    Some(HookFailure::LostReply) => {
+                        return Err(CallError::Module(subc_protocol::ErrorBody {
+                            code: "store_unavailable".into(),
+                            message: "reply lost after tag allocation".into(),
+                            detail: None,
+                        }));
+                    }
+                    None => {}
+                }
                 let scripted = self.hook_ops.lock().unwrap().get(key).cloned();
                 if let Some(ops) = scripted {
                     json!({"answer": "ops", "ops": ops})
@@ -993,6 +1030,29 @@ async fn assert_applicator_refusal(
         let forwarded =
             crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
         assert_eq!(forwarded[index].raw().get(), message);
+        let expected = if part == "t2" {
+            json!([
+                {"subject_mid":sources[index].mid,"hook":"post_tool","subject_part":"t1"},
+                {"subject_mid":sources[index].mid,"hook":"post_tool","subject_part":"t2"}
+            ])
+        } else {
+            json!([{"subject_mid":sources[index].mid,"hook":part}])
+        };
+        let reports: Vec<Value> = rig
+            .mc
+            .hooks
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(rig.mc.statuses.lock().unwrap().iter())
+            .filter_map(|call| call.get("unserved_subjects").cloned())
+            .collect();
+        assert_eq!(
+            reports,
+            vec![expected],
+            "every subject of an applicator refusal is reported once at freeze"
+        );
+        assert!(record.reported);
         let hooks = rig.mc.hooks.lock().unwrap().len();
         assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
         assert_eq!(

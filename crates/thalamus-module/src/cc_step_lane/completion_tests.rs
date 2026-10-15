@@ -180,9 +180,18 @@ async fn completion_no_view_fallback_still_finishes() {
     let side = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"side"}]"#;
     assert!(rig.turn(side).await.starts_with("HTTP/1.1 200"));
     let rows = completed(&rig).await;
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[2].carried_through, 0);
-    assert_eq!(rows[2].state, CompletionState::Clean);
+    assert_eq!(
+        rows.len(),
+        2,
+        "reconciliation prunes the older clean request through zero"
+    );
+    let side = rows.last().unwrap();
+    assert_eq!(
+        side.dispatch_seq, 3,
+        "retention cannot reuse a dispatch sequence"
+    );
+    assert_eq!(side.carried_through, 0);
+    assert_eq!(side.state, CompletionState::Clean);
 }
 
 #[tokio::test]

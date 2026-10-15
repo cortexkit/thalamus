@@ -288,6 +288,10 @@ pub struct StepRecord {
     pub answer: Option<FrozenAnswer>,
     #[serde(default)]
     pub served: Option<ServedMessage>,
+    /// Whether this message's undelivered subjects have already been queued for
+    /// reporting. Several failed sends must not report the same message again.
+    #[serde(default)]
+    pub reported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +481,37 @@ pub struct LaneState {
     /// The last status sent on a wire turn, without messages, so the compaction hook
     /// reports the same geometry and usage instead of computing its own.
     pub status_template: Option<String>,
+    /// Undelivered hook subjects to report until a later hook or compaction call
+    /// carrying them has its answer recorded. The queue survives process restarts.
+    #[serde(default)]
+    pub unserved_subjects: Vec<UnservedSubject>,
+}
+
+/// Identifies the message and optional tool-result part whose hook output was not
+/// delivered. The lane translates this stored identity into the role's wire type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UnservedSubject {
+    pub subject_mid: String,
+    pub hook: UnservedHook,
+    pub subject_part: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnservedHook {
+    PreUser,
+    PostAssistant,
+    PostTool,
+}
+
+impl LaneState {
+    /// Remove only subjects sent on the answered call. Subjects added since that
+    /// call was made still need a later report and must remain queued.
+    pub fn acknowledge_unserved(&mut self, subjects: &[UnservedSubject]) {
+        let subjects: HashSet<_> = subjects.iter().collect();
+        self.unserved_subjects
+            .retain(|subject| !subjects.contains(subject));
+    }
 }
 
 /// Which lineage (project and fork number) a conversation key currently serves; stored

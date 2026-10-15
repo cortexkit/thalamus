@@ -13,6 +13,7 @@ use thalamus_core::{
     mid::cc_step_state::{
         AppliedView, FrozenAnswer, HeldActor, LaneState, MessageOutcome, NotAppliedView,
         PendingNotice, ServedMessage, SourceMessage, StepFence, StepRecord, SubjectOutcome,
+        UnservedHook, UnservedSubject,
     },
     AtomicCommandBind, BoundCommand, MessageFps, TransformInput, TransformOutcome, TransformResult,
     TransformSurfaceState,
@@ -256,7 +257,7 @@ async fn prepare<'a>(
         .hold(pre_scope)
         .await
         .map_err(|error| unavailable(format!("step ledger: {error}")))?;
-    completion::reconcile_before_admission(&held.actor());
+    completion::reconcile_before_admission(&held.actor()).map_err(ledger_error)?;
     let (installed, known) = {
         #[cfg(test)]
         let _phase = super::benchmark::phase(super::benchmark::LEDGER);
@@ -485,7 +486,7 @@ async fn run(
             .current_scope(project, key)
             .map_err(ledger_error)?;
         held = lane.ledger.hold(scope).await.map_err(ledger_error)?;
-        completion::reconcile_before_admission(&held.actor());
+        completion::reconcile_before_admission(&held.actor()).map_err(ledger_error)?;
         known = held.actor().sources().map_err(ledger_error)?;
     }
 
@@ -534,7 +535,7 @@ async fn run(
         let forked = lane.ledger.fork(held.scope()).map_err(ledger_error)?;
         drop(held);
         held = lane.ledger.hold(forked).await.map_err(ledger_error)?;
-        completion::reconcile_before_admission(&held.actor());
+        completion::reconcile_before_admission(&held.actor()).map_err(ledger_error)?;
         known.clear();
     }
     let sources = admit(&held, known, &logical, &wire_raw)?;
@@ -1025,7 +1026,7 @@ fn freeze_unavailable(
         };
         actor.begin_step(step_fence.clone()).map_err(ledger_error)?;
         actor
-            .freeze_step(
+            .freeze_step_with_served(
                 &step_fence,
                 FrozenAnswer {
                     wire: Vec::new(),
@@ -1033,6 +1034,7 @@ fn freeze_unavailable(
                         reason: reason.to_string(),
                     },
                 },
+                None,
             )
             .map_err(ledger_error)?;
     }
@@ -1272,6 +1274,7 @@ async fn run_hooks(
         let mut unavailable_reason = None;
         let mut applicator_refused = false;
         let mut edits = Vec::new();
+        let mut acknowledged = std::collections::HashSet::new();
         for spec in &specs {
             let declared = subscription_for(&plan, spec).expect("filtered above");
             let subject = match spec.hook {
@@ -1310,6 +1313,8 @@ async fn run_hooks(
             // unchanged values on every hook so retries declare the same history.
             call.descends_from = descent.clone();
             call.served_through_ordinal = served_through;
+            let pending = actor.lane().map_err(ledger_error)?.unserved_subjects;
+            call.unserved_subjects = wire_unserved(&pending);
             if spec.hook == transform::subscription::Hook::PostTool {
                 call = call.with_subject_part(spec.part.clone());
             }
@@ -1318,6 +1323,7 @@ async fn run_hooks(
                     return Err(fence("hook answer correlated with another fence"));
                 }
                 Ok(result) => {
+                    acknowledged.extend(pending);
                     let ops = match &result.answer {
                         transform::answer::HookAnswer::Ops { ops } => ops.clone(),
                         _ => Vec::new(),
@@ -1388,11 +1394,36 @@ async fn run_hooks(
         } else {
             None
         };
+        let acknowledged: Vec<_> = acknowledged.into_iter().collect();
         actor
-            .freeze_step_with_served(&step_fence, answer, served)
+            .freeze_step_with_report(&step_fence, answer, served, &acknowledged)
             .map_err(ledger_error)?;
     }
     Ok(())
+}
+
+pub(super) fn wire_unserved(
+    subjects: &[UnservedSubject],
+) -> Option<Vec<transform::subscription::UnservedSubject>> {
+    if subjects.is_empty() {
+        return None;
+    }
+    Some(
+        subjects
+            .iter()
+            .map(|subject| {
+                let hook = match subject.hook {
+                    UnservedHook::PreUser => transform::subscription::Hook::PreUser,
+                    UnservedHook::PostAssistant => transform::subscription::Hook::PostAssistant,
+                    UnservedHook::PostTool => transform::subscription::Hook::PostTool,
+                };
+                let mut wire =
+                    transform::subscription::UnservedSubject::new(&subject.subject_mid, hook);
+                wire.subject_part = subject.subject_part.clone();
+                wire
+            })
+            .collect(),
+    )
 }
 
 fn subscription_for<'a>(
@@ -1434,6 +1465,7 @@ async fn step(
     let usage = lane.usage_store.latest(key);
     loop {
         let state = actor.lane().map_err(ledger_error)?;
+        let state_unserved = state.unserved_subjects.clone();
         let applied = state
             .applied
             .clone()
@@ -1470,6 +1502,7 @@ async fn step(
             .service()
             .map_err(ledger_error)?
             .served_through_ordinal;
+        status.unserved_subjects = wire_unserved(&state.unserved_subjects);
         status.mid_turn = Some(input.mid_turn);
         status.prefix_rebuilding = prefix::rebuilding(
             lineage_request,
@@ -1577,6 +1610,7 @@ async fn step(
         };
         actor
             .update_lane(|state| {
+                state.acknowledge_unserved(&state_unserved);
                 state.cursor = result.cursor.or(state.cursor);
                 state.status_template = Some(template.clone());
                 if let Some(delivered) = reported.as_ref() {
@@ -1938,6 +1972,7 @@ mod served_cache_tests {
                 }]),
             }),
             served: Some(served),
+            reported: false,
         };
         (source, record)
     }

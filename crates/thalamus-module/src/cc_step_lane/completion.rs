@@ -71,11 +71,11 @@ pub(in crate::cc_step_lane) fn live_request_ids() -> HashSet<String> {
         .clone()
 }
 
-pub(in crate::cc_step_lane) fn reconcile_before_admission(_actor: &LineageActor<'_>) {
-    let _live_request_ids = live_request_ids();
-    // Reconciliation must mark abandoned rows and persist their unserved subjects
-    // in one transaction. Until that combined transaction is available, leave rows
-    // untouched so a later request can recover all of their delivery evidence.
+pub(in crate::cc_step_lane) fn reconcile_before_admission(
+    actor: &LineageActor<'_>,
+) -> Result<(), Error> {
+    actor.reconcile_completions(boot_id(), &live_request_ids())?;
+    Ok(())
 }
 
 pub(super) fn open(
@@ -294,7 +294,7 @@ mod tests {
         let held = ledger.hold(scope).await.unwrap();
         let live = live_request_ids();
         let still_live = live.contains(&request);
-        reconcile_before_admission(&held.actor());
+        reconcile_before_admission(&held.actor()).unwrap();
         let reconciled = held
             .actor()
             .reconcile_completions(boot_id(), &live)

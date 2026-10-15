@@ -1,8 +1,6 @@
 use super::super::turn::completion;
 use super::*;
-use thalamus_core::mid::cc_step_state::{
-    Completion, CompletionOutcome, CompletionState, HeldActor,
-};
+use thalamus_core::mid::cc_step_state::{Completion, CompletionState, HeldActor};
 
 const LATER: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"},{"role":"assistant","content":"reply"},{"role":"user","content":"later"}]"#;
 const SIDE: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"side"}]"#;
@@ -52,7 +50,10 @@ fn calls_since(rig: &Rig, hooks: usize, steps: usize, bound: Option<u64>) {
     assert!(rig.mc.statuses.lock().unwrap().len() > steps);
 }
 
-async fn gated_turn(rig: &Rig, messages: &str) -> (TcpStream, tokio::sync::oneshot::Sender<()>) {
+pub(super) async fn gated_turn(
+    rig: &Rig,
+    messages: &str,
+) -> (TcpStream, tokio::sync::oneshot::Sender<()>) {
     let (release, gate) = tokio::sync::oneshot::channel();
     *rig.provider.eof_gate.lock().unwrap() = Some(gate);
     let mut client = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
@@ -73,7 +74,7 @@ async fn gated_turn(rig: &Rig, messages: &str) -> (TcpStream, tokio::sync::onesh
     (client, release)
 }
 
-async fn release_turn(
+pub(super) async fn release_turn(
     mut client: TcpStream,
     release: tokio::sync::oneshot::Sender<()>,
     request: &str,
@@ -276,85 +277,19 @@ async fn watermark_terminal_failure_preserves_evidence_for_the_next_request() {
     assert!(rig.turn(LATER).await.starts_with("HTTP/1.1 200"));
     latest_terminal(&rig).await;
     calls_since(&rig, hooks, steps, Some(0));
-    assert_eq!(
-        rows(&rig)
-            .await
-            .iter()
-            .find(|row| row.request_id == failed.request_id),
-        Some(&failed)
+    let recovered = rows(&rig)
+        .await
+        .into_iter()
+        .find(|row| row.request_id == failed.request_id)
+        .unwrap();
+    assert_eq!(recovered.state, CompletionState::Unclean);
+    assert!(
+        recovered.reconciled,
+        "the next request must recover a failed terminal write"
     );
 }
 
 #[tokio::test]
-async fn watermark_production_paths_preserve_unreconciled_evidence() {
-    let mut rig = rig().await;
-    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
-    latest_terminal(&rig).await;
-    let actor = held(&rig).await;
-    actor
-        .actor()
-        .open_completion("preserve-current", completion::boot_id(), 0)
-        .unwrap();
-    actor
-        .actor()
-        .open_completion("preserve-prior", "prior-boot", 0)
-        .unwrap();
-    actor
-        .actor()
-        .open_completion("preserve-unclean", completion::boot_id(), 0)
-        .unwrap();
-    rig.inner
-        .ledger
-        .finish_completion(
-            actor.scope(),
-            "preserve-unclean",
-            CompletionOutcome::Unclean {
-                failed_before_headers: false,
-            },
-        )
-        .unwrap();
-    let expected: Vec<_> = actor
-        .actor()
-        .completions()
-        .unwrap()
-        .into_iter()
-        .filter(|row| row.request_id.starts_with("preserve-"))
-        .collect();
-    drop(actor);
-
-    for messages in [HELLO, SIDE, HELLO_NEXT] {
-        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
-        latest_terminal(&rig).await;
-    }
-    cut_request(&rig).await;
-    let preserved: Vec<_> = rows(&rig)
-        .await
-        .into_iter()
-        .filter(|row| row.request_id.starts_with("preserve-"))
-        .collect();
-    assert_eq!(
-        preserved, expected,
-        "reconciling or pruning now would lose unreported subjects"
-    );
-
-    let dir = rig.dir.clone();
-    let mc = Arc::clone(&rig.mc);
-    rig.proxy.abort();
-    rig.provider.task.abort();
-    let _ = (&mut rig.proxy).await;
-    let _ = (&mut rig.provider.task).await;
-    drop(rig);
-    let restarted = rig_in_dir(dir, bundle(), mc).await;
-    assert!(restarted.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
-    latest_terminal(&restarted).await;
-    let preserved: Vec<_> = rows(&restarted)
-        .await
-        .into_iter()
-        .filter(|row| row.request_id.starts_with("preserve-"))
-        .collect();
-    assert_eq!(
-        preserved, expected,
-        "a restart must leave abandoned rows available to the burn transaction"
-    );
-    assert_eq!(watermark(&restarted).await, Some(2));
+async fn watermark_production_paths_reconcile_failure_rolls_back_before_retention() {
+    super::burns_tests::assert_reconcile_atomic().await;
 }
