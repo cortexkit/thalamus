@@ -100,6 +100,8 @@ async fn try_cut(lane: &LaneInner, request: &CutRequest) -> Result<CutResponse, 
         .service()
         .map_err(|error| error.to_string())?
         .served_through_ordinal;
+    // The cut only aligns host history with an already-reported fold; repeated reports
+    // are idempotent until a normal hook or step clears them.
     status.unserved_subjects = super::turn::wire_unserved(&state.unserved_subjects);
     status.after_ordinal = Some(frontier);
     status.messages.clear();

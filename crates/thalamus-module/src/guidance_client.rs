@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
+use thalamus_core::guidance::{GuidanceFreezes, StoreError};
 use thalamus_core::{GuidanceMaterial, GuidanceProvider, GuidanceVariant};
 
 const NO_REDUCE_VARIANT: &str = "no_reduce";
@@ -52,26 +53,7 @@ fn variant_name(variant: GuidanceVariant) -> &'static str {
     }
 }
 
-/// A resolved-and-frozen guidance record for one session.
-#[derive(Debug, Clone)]
-struct Frozen {
-    /// The block bytes to append (a complete JSON `system` content object), or `None`
-    /// when magic-context definitively reports that this session has no usable guidance.
-    /// Transient or malformed responses are not stored here.
-    block: Option<Vec<u8>>,
-    /// The render_config `g` member: the first 16 hex chars of the content hash, or
-    /// `"0"` when there is no guidance. Frozen with `block`.
-    hash16: String,
-}
-
-impl Frozen {
-    fn none() -> Self {
-        Self {
-            block: None,
-            hash16: "0".to_string(),
-        }
-    }
-}
+type Frozen = GuidanceMaterial;
 
 /// The outcome of one guidance resolution attempt — the distinction that decides
 /// whether the result may be FROZEN for the session's lifetime.
@@ -115,6 +97,7 @@ pub struct GuidanceCache {
     /// key is inserted ONLY for a positive block or a definitive-none; a transient
     /// failure leaves the key ABSENT so the next touch re-attempts.
     frozen: Mutex<HashMap<(String, GuidanceVariant), Arc<Frozen>>>,
+    durable: GuidanceFreezes,
 }
 
 impl GuidanceCache {
@@ -123,6 +106,7 @@ impl GuidanceCache {
         module_id: impl Into<String>,
         harness: impl Into<String>,
         bind_root: impl Into<String>,
+        durable: GuidanceFreezes,
     ) -> Self {
         Self {
             consumer,
@@ -130,6 +114,7 @@ impl GuidanceCache {
             harness: harness.into(),
             bind_root: bind_root.into(),
             frozen: Mutex::new(HashMap::new()),
+            durable,
         }
     }
 
@@ -144,26 +129,23 @@ impl GuidanceCache {
         session_id: &str,
         variant: GuidanceVariant,
     ) -> Arc<Frozen> {
-        if let Some(hit) = self.get_cached(session_id, variant) {
-            return hit;
-        }
-        // Fetch outside the lock, then settle against the map again. The second lookup
-        // is load-bearing: a concurrent successful fetch may have frozen guidance while
-        // this request was awaiting a transient result.
-        settle_resolution(
+        match resolve_record(
             &self.frozen,
+            &self.durable,
             session_id,
             variant,
-            self.fetch(session_id, variant).await,
+            self.fetch(session_id, variant),
         )
-    }
-
-    fn get_cached(&self, session_id: &str, variant: GuidanceVariant) -> Option<Arc<Frozen>> {
-        let map = match self.frozen.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        };
-        map.get(&(session_id.to_string(), variant)).map(Arc::clone)
+        .await
+        {
+            Ok(frozen) => frozen,
+            Err(error) => {
+                // Do not fetch a new generation or cache a value that was not pinned.
+                // A later request retries storage instead of making the failure permanent.
+                tracing::warn!(target: "guidance", ?error, "guidance freeze storage unavailable");
+                Arc::new(Frozen::none())
+            }
+        }
     }
 
     /// Fetch guidance.get for one session and CLASSIFY the outcome (block /
@@ -260,22 +242,54 @@ fn freeze_decision(outcome: FetchOutcome) -> (Arc<Frozen>, bool) {
     }
 }
 
+async fn resolve_record(
+    frozen: &Mutex<HashMap<(String, GuidanceVariant), Arc<Frozen>>>,
+    durable: &GuidanceFreezes,
+    session_id: &str,
+    variant: GuidanceVariant,
+    fetch: impl std::future::Future<Output = FetchOutcome>,
+) -> Result<Arc<Frozen>, StoreError> {
+    let key = (session_id.to_string(), variant);
+    {
+        let mut map = frozen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = map.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        if let Some(stored) = durable.load(session_id, variant)? {
+            let stored = Arc::new(stored);
+            map.insert(key, Arc::clone(&stored));
+            return Ok(stored);
+        }
+    }
+    // Fetch outside the lock, then check again: a concurrent resolve may have pinned
+    // a value while this request awaited a transient or a different generation.
+    settle_resolution(frozen, durable, session_id, variant, fetch.await)
+}
+
 fn settle_resolution(
     frozen: &Mutex<HashMap<(String, GuidanceVariant), Arc<Frozen>>>,
+    durable: &GuidanceFreezes,
     session_id: &str,
     variant: GuidanceVariant,
     outcome: FetchOutcome,
-) -> Arc<Frozen> {
+) -> Result<Arc<Frozen>, StoreError> {
     let (serve, should_freeze) = freeze_decision(outcome);
     let mut map = match frozen.lock() {
         Ok(map) => map,
         Err(poisoned) => poisoned.into_inner(),
     };
     let key = (session_id.to_string(), variant);
-    if !should_freeze {
-        return map.get(&key).cloned().unwrap_or(serve);
+    if let Some(hit) = map.get(&key) {
+        return Ok(Arc::clone(hit));
     }
-    Arc::clone(map.entry(key).or_insert(serve))
+    if !should_freeze {
+        return Ok(serve);
+    }
+    let stored = Arc::new(durable.get_or_insert(session_id, variant, &serve)?);
+    map.insert(key, Arc::clone(&stored));
+    Ok(stored)
 }
 
 /// Whether a well-formed guidance.get response is an explicit "no guidance for this
@@ -466,6 +480,165 @@ fn parse_guidance_response(resp: &[u8]) -> Option<Frozen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct StoreFixture {
+        root: std::path::PathBuf,
+        descriptor: cortexkit_store::StorageDescriptor,
+    }
+
+    impl StoreFixture {
+        pub(super) fn new() -> Self {
+            let root = thalamus_core::test_scratch_dir("guidance-freeze");
+            std::fs::create_dir_all(&root).unwrap();
+            let descriptor = cortexkit_store::StorageDescriptor {
+                module_id: "thalamus".into(),
+                storage_namespace: "thalamus".into(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: root.join("store.db").to_string_lossy().into_owned(),
+                },
+            };
+            Self { root, descriptor }
+        }
+
+        pub(super) fn open(&self) -> Arc<cortexkit_store::SqliteStore> {
+            Arc::new(cortexkit_store::open_sqlite(&self.descriptor).unwrap())
+        }
+    }
+
+    impl Drop for StoreFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_guidance_restart_replays_exact_pair_without_fetch() {
+        let fixture = StoreFixture::new();
+        let expected = GuidanceMaterial {
+            hash16: "0123456789abcdef".into(),
+            block: Some(br#"{ "type":"text", "text":"old\n\u00e9" }"#.to_vec()),
+        };
+        {
+            let durable = GuidanceFreezes::from_shared(fixture.open()).unwrap();
+            let frozen = Mutex::new(HashMap::new());
+            let first = resolve_record(&frozen, &durable, "s", GuidanceVariant::Full, async {
+                FetchOutcome::Block(expected.clone())
+            })
+            .await
+            .unwrap();
+            assert_eq!(*first, expected);
+            assert_eq!(
+                durable.load("s", GuidanceVariant::Full).unwrap(),
+                Some(expected.clone())
+            );
+        }
+        let durable = GuidanceFreezes::from_shared(fixture.open()).unwrap();
+        let frozen = Mutex::new(HashMap::new());
+        let restarted = resolve_record(&frozen, &durable, "s", GuidanceVariant::Full, async {
+            panic!("a stored key must not fetch a newer generation")
+        })
+        .await
+        .unwrap();
+        assert_eq!(*restarted, expected);
+    }
+
+    #[tokio::test]
+    async fn durable_guidance_transient_stores_nothing_and_generation_is_first_assignment() {
+        let fixture = StoreFixture::new();
+        let durable = GuidanceFreezes::from_shared(fixture.open()).unwrap();
+        let frozen = Mutex::new(HashMap::new());
+        let transient = resolve_record(&frozen, &durable, "s", GuidanceVariant::Full, async {
+            FetchOutcome::Transient
+        })
+        .await
+        .unwrap();
+        assert_eq!(*transient, GuidanceMaterial::none());
+        assert!(frozen.lock().unwrap().is_empty());
+        assert_eq!(durable.load("s", GuidanceVariant::Full).unwrap(), None);
+        let old = GuidanceMaterial {
+            hash16: "1111111111111111".into(),
+            block: Some(b"old".to_vec()),
+        };
+        let new = GuidanceMaterial {
+            hash16: "2222222222222222".into(),
+            block: Some(b"new".to_vec()),
+        };
+        settle_resolution(
+            &frozen,
+            &durable,
+            "s",
+            GuidanceVariant::Full,
+            FetchOutcome::Block(old.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            durable
+                .get_or_insert("s", GuidanceVariant::Full, &new)
+                .unwrap(),
+            old
+        );
+        assert_eq!(
+            *resolve_record(&frozen, &durable, "s", GuidanceVariant::Full, async {
+                panic!("publishing a generation does not invalidate frozen keys")
+            })
+            .await
+            .unwrap(),
+            old
+        );
+        assert_eq!(
+            *resolve_record(
+                &frozen,
+                &durable,
+                "new-session",
+                GuidanceVariant::Full,
+                async { FetchOutcome::Block(new.clone()) }
+            )
+            .await
+            .unwrap(),
+            new
+        );
+        assert_eq!(
+            *resolve_record(&frozen, &durable, "s", GuidanceVariant::NoReduce, async {
+                FetchOutcome::DefinitiveNone
+            })
+            .await
+            .unwrap(),
+            GuidanceMaterial::none()
+        );
+        assert_eq!(
+            durable.load("s", GuidanceVariant::NoReduce).unwrap(),
+            Some(GuidanceMaterial::none())
+        );
+        drop(durable);
+        let durable = GuidanceFreezes::from_shared(fixture.open()).unwrap();
+        assert_eq!(
+            *resolve_record(
+                &Mutex::new(HashMap::new()),
+                &durable,
+                "s",
+                GuidanceVariant::NoReduce,
+                async { panic!("definitive none also survives a restart") }
+            )
+            .await
+            .unwrap(),
+            GuidanceMaterial::none()
+        );
+    }
+
+    #[test]
+    fn durable_guidance_refuses_store_ahead_schema() {
+        let fixture = StoreFixture::new();
+        let store = fixture.open();
+        store.migrate("cc_guidance_freeze", &[cortexkit_store::Migration {
+            version: 1,
+            statements: "CREATE TABLE cc_guidance_freeze (session_id TEXT, variant TEXT, hash16 TEXT, block BLOB);",
+        }, cortexkit_store::Migration { version: 2, statements: "SELECT 1;" }]).unwrap();
+        let error = GuidanceFreezes::from_shared(store)
+            .err()
+            .expect("ahead schema refused");
+        assert!(format!("{error:?}").contains("guidance freeze schema is ahead"));
+    }
 
     #[test]
     fn parses_ok_response_with_content_hash() {
@@ -691,22 +864,28 @@ mod concurrency_tests {
 
     #[test]
     fn concurrent_transient_cannot_regress_an_already_frozen_block_to_g0() {
+        let fixture = tests::StoreFixture::new();
+        let durable = GuidanceFreezes::from_shared(fixture.open()).unwrap();
         let frozen = Mutex::new(HashMap::new());
         let expected = settle_resolution(
             &frozen,
+            &durable,
             "session",
             GuidanceVariant::NoReduce,
             FetchOutcome::Block(Frozen {
                 block: Some(br#"{"type":"text","text":"guidance"}"#.to_vec()),
                 hash16: "0123456789abcdef".to_string(),
             }),
-        );
+        )
+        .unwrap();
         let late_transient = settle_resolution(
             &frozen,
+            &durable,
             "session",
             GuidanceVariant::NoReduce,
             FetchOutcome::Transient,
-        );
+        )
+        .unwrap();
 
         assert_eq!(late_transient.hash16, expected.hash16);
         assert_eq!(late_transient.block, expected.block);
@@ -714,25 +893,31 @@ mod concurrency_tests {
 
     #[test]
     fn variants_freeze_independently_for_one_session() {
+        let fixture = tests::StoreFixture::new();
+        let durable = GuidanceFreezes::from_shared(fixture.open()).unwrap();
         let frozen = Mutex::new(HashMap::new());
         let no_reduce = settle_resolution(
             &frozen,
+            &durable,
             "session",
             GuidanceVariant::NoReduce,
             FetchOutcome::Block(Frozen {
                 block: Some(b"no-reduce".to_vec()),
                 hash16: "0000000000000001".to_string(),
             }),
-        );
+        )
+        .unwrap();
         let full = settle_resolution(
             &frozen,
+            &durable,
             "session",
             GuidanceVariant::Full,
             FetchOutcome::Block(Frozen {
                 block: Some(b"full".to_vec()),
                 hash16: "0000000000000002".to_string(),
             }),
-        );
+        )
+        .unwrap();
 
         assert_ne!(no_reduce.hash16, full.hash16);
         assert_eq!(frozen.lock().unwrap().len(), 2);

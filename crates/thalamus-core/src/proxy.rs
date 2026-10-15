@@ -35,6 +35,7 @@
 //! which requires the whole array in hand — so buffering the request is correct,
 //! not a shortcut. The RESPONSE is what must never be buffered.
 
+use crate::transform::CompletionUncleanReason;
 use std::{
     convert::Infallible,
     net::SocketAddr,
@@ -2321,38 +2322,6 @@ const DELIVERY_FRAME_SLICE_BYTES: usize = 4 * 1024;
 /// Delivered bytes allowed before forcing a cooperative scheduler turn.
 const DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
 
-/// Stable diagnostic categories; response content and decoder error text never enter logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompletionUncleanReason {
-    FailedBeforeHeaders,
-    TransportError,
-    HttpStatus,
-    UnsupportedEncoding,
-    DecodeFailure,
-    UnsupportedMediaType,
-    EmptyBody,
-    ErrorEvent,
-    MissingMessageStop,
-    InvalidJsonMessage,
-}
-
-impl CompletionUncleanReason {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::FailedBeforeHeaders => "failed_before_headers",
-            Self::TransportError => "transport_error",
-            Self::HttpStatus => "http_status",
-            Self::UnsupportedEncoding => "unsupported_encoding",
-            Self::DecodeFailure => "decode_failure",
-            Self::UnsupportedMediaType => "unsupported_media_type",
-            Self::EmptyBody => "empty_body",
-            Self::ErrorEvent => "error_event",
-            Self::MissingMessageStop => "missing_message_stop",
-            Self::InvalidJsonMessage => "invalid_json_message",
-        }
-    }
-}
-
 /// Own the semantic decision beside the durable writer, including pre-header drops.
 /// Keeping this independent of capture lets a large stream complete without retaining it.
 struct DetectedCompletion {
@@ -2360,6 +2329,29 @@ struct DetectedCompletion {
     lineage_key: String,
     detector: Option<ResponseDetector>,
     finished: bool,
+}
+
+/// Attach the proxy's streaming completion classifier to a durable observer.
+/// The observer receives the same reason the proxy logs, without decoding the body again.
+pub fn observe_completion(
+    inner: crate::transform::CompletionHandle,
+    lineage_key: String,
+) -> crate::transform::CompletionHandle {
+    DetectedCompletion::wrap(inner, lineage_key)
+}
+
+/// Classify a completion abandoned before the proxy attached its body detector.
+/// This also covers an observer dropped on a pre-dispatch refusal.
+pub fn completion_without_body(
+    clean_eof: bool,
+    status: Option<u16>,
+    saw_headers: bool,
+) -> Result<(), CompletionUncleanReason> {
+    match (clean_eof, status, saw_headers) {
+        (true, Some(200), _) => Ok(()),
+        (_, _, false) => Err(CompletionUncleanReason::FailedBeforeHeaders),
+        _ => Err(CompletionUncleanReason::TransportError),
+    }
 }
 
 impl DetectedCompletion {
@@ -2388,7 +2380,7 @@ impl DetectedCompletion {
             tracing::warn!(target: "thalamus.proxy", lineage_key = %self.lineage_key,
                 reason = reason.as_str(), "unclean provider completion");
         }
-        self.inner.0.finish(result.is_ok());
+        self.inner.0.finish_with(result);
     }
 }
 

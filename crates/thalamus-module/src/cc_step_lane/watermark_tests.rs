@@ -122,7 +122,9 @@ async fn watermark_hook_pass_is_stable_and_step_refreshes_after_completion() {
         entered: entered_tx,
         release: hook_gate,
     });
-    let next = rig.turn(HELLO_NEXT);
+    // An in-flight producing request withholds post_assistant, so use two new user
+    // messages to force two eligible hooks on opposite sides of the completion.
+    let next = rig.turn(r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"},{"role":"user","content":"another"}]"#);
     tokio::pin!(next);
     tokio::select! {
         result = &mut next => panic!("request finished before the hook barrier: {result}"),
@@ -135,7 +137,8 @@ async fn watermark_hook_pass_is_stable_and_step_refreshes_after_completion() {
     assert!(next.await.starts_with("HTTP/1.1 200"));
     assert_eq!(latest_terminal(&rig).await.state, CompletionState::Clean);
     let calls = rig.mc.hooks.lock().unwrap();
-    assert_eq!(calls.len() - hooks, 1);
+    assert_eq!(calls.len() - hooks, 2);
+    assert!(calls[hooks..].iter().all(|call| call["hook"] == "pre_user"));
     for call in &calls[hooks..] {
         assert!(call.get("served_through_ordinal").is_none(), "{call}");
     }

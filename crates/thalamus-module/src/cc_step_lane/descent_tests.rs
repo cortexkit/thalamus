@@ -26,7 +26,7 @@ fn context(parent: &Scope, session: String, through_ordinal: u64) -> ProviderCon
     }
 }
 
-async fn shutdown(mut rig: Rig) -> (std::path::PathBuf, Arc<FakeMc>) {
+pub(super) async fn shutdown(mut rig: Rig) -> (std::path::PathBuf, Arc<FakeMc>) {
     let dir = rig.dir.clone();
     let mc = Arc::clone(&rig.mc);
     rig.proxy.abort();

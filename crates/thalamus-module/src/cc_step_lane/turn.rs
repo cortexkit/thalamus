@@ -479,7 +479,6 @@ async fn run(
     let _phase = super::benchmark::phase(super::benchmark::LEDGER);
     let _profile = super::profile::phase(super::profile::LEDGER);
     let mut diverged_under_view = false;
-    let mut provider_parent = None;
     // The classifier may have moved this conversation to a new key (a `/clear` or a
     // rewritten history). Release the old lineage before taking the new one, so two
     // turns can never wait on each other's lineages.
@@ -487,7 +486,7 @@ async fn run(
         // Remember whether the history the old lineage's view covered changed: with Magic
         // Context unavailable, such a change cannot fall back to any view.
         diverged_under_view |= diverges_under_view(&held, &known, &logical)?;
-        provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
+        let provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
         let scope = lane
             .ledger
             .fork(held.scope(), key, provider_parent.clone())
@@ -539,10 +538,10 @@ async fn run(
                 "installed hook view no longer matches source history",
             ));
         }
-        provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
+        let provider_parent = retained_provider_context(lane, &held, &known, &logical)?;
         let forked = lane
             .ledger
-            .fork(held.scope(), key, provider_parent.clone())
+            .fork(held.scope(), key, provider_parent)
             .map_err(ledger_error)?;
         drop(held);
         held = lane.ledger.hold(forked).await.map_err(ledger_error)?;
@@ -553,14 +552,21 @@ async fn run(
     let completion =
         completion::open(lane, &held, &sources[..logical.len()]).map_err(ledger_error)?;
     let lineage = held.actor().lineage_id();
-    lane.provider_contexts
-        .get_or_insert(
-            &lineage,
-            provider_parent.unwrap_or_else(|| {
-                thalamus_core::mid::provider_context::ProviderContext::fresh(&lineage)
-            }),
-        )
-        .map_err(|error| unavailable(format!("provider context: {error}")))?;
+    // Forks already committed their provider context with the child head; only a
+    // lineage's first unforked admission needs to assign its initial session here.
+    if lane
+        .provider_contexts
+        .load(&lineage)
+        .map_err(|error| unavailable(format!("provider context: {error}")))?
+        .is_none()
+    {
+        lane.provider_contexts
+            .get_or_insert(
+                &lineage,
+                thalamus_core::mid::provider_context::ProviderContext::fresh(&lineage),
+            )
+            .map_err(|error| unavailable(format!("provider context: {error}")))?;
+    }
     // prepare already normalized this request. Check that its source-message count
     // and bytes match the admitted history, so the compaction hook sees the same
     // ordered snapshot without decoding and hashing every message twice more.

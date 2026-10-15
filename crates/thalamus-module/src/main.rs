@@ -648,6 +648,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         transform_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
         ttl_stats: Mutex::new(None),
+        step_stats: Mutex::new(None),
         instance_map: instance_map.clone(),
         subagent_parse_miss: Arc::clone(&subagent_parse_miss),
         compaction_seen: Arc::clone(&compaction_seen),
@@ -894,6 +895,7 @@ struct StatusView {
     /// counters. `None` when no transform is configured.
     deadline_stats: Mutex<Option<Arc<DeadlineStats>>>,
     ttl_stats: Mutex<Option<Arc<crate::cc_step_lane::TtlStats>>>,
+    step_stats: Mutex<Option<Arc<crate::cc_step_lane::StepStats>>>,
     /// The instance-token → conversation-key map (shared with the serve loop), read
     /// by the `session.resolve` management op. `None` when no transform is configured.
     instance_map: Option<InstanceMap>,
@@ -1096,6 +1098,22 @@ impl StatusView {
             .filter(|timestamp| *timestamp >= self.boot_started_at_ms);
         let storage = self.storage.lock().ok().and_then(|g| g.clone());
         let reduce = self.reduce_stats.snapshot();
+        let cc_step = self
+            .step_stats
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|stats| {
+                let mids = self.store_guard.lock().ok().and_then(|slot| slot.clone());
+                match mids
+                    .as_deref()
+                    .ok_or_else(|| "step store unavailable".to_string())
+                    .and_then(|mids| crate::cc_step_lane::status::snapshot(mids, &stats))
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => json!({"lineages": null, "snapshot_error": error}),
+                }
+            });
         let mid_latency = self
             .mid_latency_stats
             .lock()
@@ -1197,6 +1215,7 @@ impl StatusView {
                 "error": r.error,
             })),
             "mid_latency": mid_latency,
+            "cc_step": cc_step,
             // First-class value-leg (transform plane) liveness.
             "transform_configured": self.transform_configured,
             "transform_installed": self.value_leg.lock().ok().and_then(|g| *g)
@@ -1407,6 +1426,7 @@ where
                 pipeline,
                 deadline_stats,
                 ttl_stats,
+                step_stats,
                 guidance,
                 smoke,
                 reduce_sink,
@@ -1428,6 +1448,9 @@ where
                 }
                 if let Ok(mut slot) = status.ttl_stats.lock() {
                     *slot = Some(ttl_stats);
+                }
+                if let Ok(mut slot) = status.step_stats.lock() {
+                    *slot = Some(step_stats);
                 }
                 if let Ok(mut slot) = status.deadline_stats.lock() {
                     *slot = Some(deadline_stats);
@@ -1615,6 +1638,7 @@ async fn install_pipeline(
         TransformPipeline,
         Arc<DeadlineStats>,
         Arc<crate::cc_step_lane::TtlStats>,
+        Arc<crate::cc_step_lane::StepStats>,
         Arc<GuidanceCache>,
         GuidanceSmoke,
         Arc<ReduceEnqueueSink>,
@@ -1688,11 +1712,20 @@ async fn install_pipeline(
     // GuidanceCache::bind_root. magic-context confirmed guidance.get is purely
     // (session_id, variant) keyed and a state_dir-rooted bind mints no durable state on
     // its side.
+    let guidance_freezes = thalamus_core::guidance::GuidanceFreezes::from_shared(
+        mids.shared_store(),
+    )
+    .map_err(|error| InstallFailure {
+        leg: ValueLeg::StoreBootFailed,
+        message: format!("open guidance freeze store: {error:?}"),
+        attach_check: None,
+    })?;
     let guidance_cache = Arc::new(GuidanceCache::new(
         Arc::clone(&consumer),
         target.to_string(),
         HARNESS_CLAUDE_CODE,
         config.state_dir.to_string_lossy().to_string(),
+        guidance_freezes,
     ));
     // Deploy-gate smoke: guidance append activates only when magic-context honors the
     // `variant` field (the two variants differ) AND the reduce-less variant is coherent
@@ -1772,6 +1805,7 @@ async fn install_pipeline(
     // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
     let deadline_stats = transform.deadline_stats();
     let ttl_stats = transform.ttl_stats();
+    let step_stats = transform.step_stats();
     let mut pipeline = TransformPipeline::new(Box::new(transform));
     if let Some(ledger) = steer_ledger {
         pipeline = pipeline.with_steer_ledger(ledger);
@@ -1780,6 +1814,7 @@ async fn install_pipeline(
         pipeline,
         deadline_stats,
         ttl_stats,
+        step_stats,
         guidance_cache,
         smoke,
         reduce_sink,
@@ -2898,6 +2933,7 @@ mod tests {
             transform_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
             ttl_stats: Mutex::new(None),
+            step_stats: Mutex::new(None),
             instance_map: None,
             subagent_parse_miss: Arc::new(AtomicU64::new(0)),
             compaction_seen: Arc::new(AtomicU64::new(0)),

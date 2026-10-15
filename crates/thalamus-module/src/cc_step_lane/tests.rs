@@ -50,6 +50,9 @@ mod freshness_tests;
 #[path = "descent_tests.rs"]
 mod descent_tests;
 
+#[path = "guidance_hookcut_status_tests.rs"]
+mod guidance_hookcut_status_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),
@@ -104,6 +107,7 @@ struct FakeMc {
     hook_counter: AtomicUsize,
     setups: AtomicUsize,
     setup_requests: Mutex<Vec<Value>>,
+    declares: Mutex<Vec<Value>>,
     setup_answers: Mutex<Vec<Value>>,
     enforce_lineage: std::sync::atomic::AtomicBool,
     conversations: Mutex<HashMap<String, FakeConversation>>,
@@ -415,6 +419,7 @@ impl StepTransport for FakeMc {
                 describe
             }
             "transform.declare" => {
+                self.declares.lock().unwrap().push(params.clone());
                 let mut declaration = json!({
                 "claude_code": self.bundle(),
                 "subscriptions": [

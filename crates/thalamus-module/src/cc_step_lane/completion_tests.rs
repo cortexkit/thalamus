@@ -44,7 +44,7 @@ async fn completion_legacy_plain_ok_is_unclean_without_advancing_watermark() {
     );
 }
 
-async fn held(rig: &Rig) -> HeldActor {
+pub(super) async fn held(rig: &Rig) -> HeldActor {
     let key = rig
         .mids
         .current_conversation_key("step-session", None)
@@ -57,7 +57,7 @@ async fn completions(rig: &Rig) -> Vec<Completion> {
     held(rig).await.actor().completions().unwrap()
 }
 
-async fn completed(rig: &Rig) -> Vec<Completion> {
+pub(super) async fn completed(rig: &Rig) -> Vec<Completion> {
     let rows = completions(rig).await;
     for row in rows {
         super::super::turn::completion::wait_for_terminal(&row.request_id).await;
@@ -72,7 +72,7 @@ fn execute(rig: &Rig, sql: &str) {
         .unwrap();
 }
 
-fn input() -> TransformInput {
+pub(super) fn input() -> TransformInput {
     TransformInput {
         mid_turn: false,
         body: body(HELLO),

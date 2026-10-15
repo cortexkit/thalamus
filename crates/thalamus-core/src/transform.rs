@@ -84,6 +84,38 @@ pub trait DispatchObserver: Send + Sync {
     }
 }
 
+/// Stable diagnostic categories; response content and decoder error text never enter logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionUncleanReason {
+    FailedBeforeHeaders,
+    TransportError,
+    HttpStatus,
+    UnsupportedEncoding,
+    DecodeFailure,
+    UnsupportedMediaType,
+    EmptyBody,
+    ErrorEvent,
+    MissingMessageStop,
+    InvalidJsonMessage,
+}
+
+impl CompletionUncleanReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FailedBeforeHeaders => "failed_before_headers",
+            Self::TransportError => "transport_error",
+            Self::HttpStatus => "http_status",
+            Self::UnsupportedEncoding => "unsupported_encoding",
+            Self::DecodeFailure => "decode_failure",
+            Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::EmptyBody => "empty_body",
+            Self::ErrorEvent => "error_event",
+            Self::MissingMessageStop => "missing_message_stop",
+            Self::InvalidJsonMessage => "invalid_json_message",
+        }
+    }
+}
+
 /// Request-lifetime completion, independent of the optional usage/cohort stamp.
 /// Implementations must finish dirty on drop if the response never reaches EOF.
 pub trait CompletionObserver: Send + Sync {
@@ -97,6 +129,10 @@ pub trait CompletionObserver: Send + Sync {
     /// False includes transport errors and body cancellation; durable writes may finish
     /// later on the blocking pool while the request remains live for reconciliation.
     fn finish(&mut self, clean_eof: bool);
+    /// Preserve the detector's diagnostic reason without making other observers classify bodies.
+    fn finish_with(&mut self, outcome: Result<(), CompletionUncleanReason>) {
+        self.finish(outcome.is_ok());
+    }
 }
 
 /// Owned completion writer carried from the transform into the streaming response.

@@ -11,7 +11,10 @@ use thalamus_core::{
         CompletionOutcome, Error, HeldActor, LineageActor, Refusal, Scope, SourceMessage,
         StepLedger,
     },
-    transform::{CompletionHandle, CompletionObserver, DispatchHandle, DispatchObserver},
+    transform::{
+        CompletionHandle, CompletionObserver, CompletionUncleanReason, DispatchHandle,
+        DispatchObserver,
+    },
     TransformResult,
 };
 
@@ -101,6 +104,7 @@ pub(super) fn open(
         request,
         saw_headers: false,
         status: None,
+        stats: Arc::clone(&lane.step_stats),
         finished: false,
     })
 }
@@ -111,13 +115,14 @@ pub(super) struct Sink {
     request: String,
     saw_headers: bool,
     status: Option<u16>,
+    stats: Arc<super::super::StepStats>,
     finished: bool,
     #[cfg(test)]
     terminal: tokio::sync::watch::Sender<bool>,
 }
 
 impl Sink {
-    fn finish_with(
+    fn queue_terminal(
         &mut self,
         clean_eof: bool,
         write: impl FnOnce(CompletionOutcome) -> Result<bool, Error> + Send + 'static,
@@ -192,12 +197,20 @@ impl CompletionObserver for Sink {
     }
 
     fn finish(&mut self, clean_eof: bool) {
+        let outcome =
+            thalamus_core::proxy::completion_without_body(clean_eof, self.status, self.saw_headers);
+        self.finish_with(outcome);
+    }
+
+    fn finish_with(&mut self, outcome: Result<(), CompletionUncleanReason>) {
         let ledger = Arc::clone(&self.ledger);
         let scope = self.scope.clone();
         let request = self.request.clone();
-        self.finish_with(clean_eof, move |outcome| {
+        if self.queue_terminal(outcome.is_ok(), move |outcome| {
             ledger.finish_completion(&scope, &request, outcome)
-        });
+        }) {
+            self.stats.record(&self.scope.lineage_id(), outcome);
+        }
     }
 }
 
@@ -275,6 +288,7 @@ mod tests {
             request: request.clone(),
             saw_headers: true,
             status: Some(200),
+            stats: Arc::new(super::super::super::StepStats::default()),
             finished: false,
             terminal: terminal_signal(&request),
         };
@@ -284,12 +298,12 @@ mod tests {
         let writer_ledger = Arc::clone(&ledger);
         let writer_scope = scope.clone();
         let writer_request = request.clone();
-        assert!(sink.finish_with(true, move |outcome| {
+        assert!(sink.queue_terminal(true, move |outcome| {
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             writer_ledger.finish_completion(&writer_scope, &writer_request, outcome)
         }));
-        let scheduled_twice = sink.finish_with(false, |_| Ok(true));
+        let scheduled_twice = sink.queue_terminal(false, |_| Ok(true));
         entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let held = ledger.hold(scope).await.unwrap();
         let live = live_request_ids();

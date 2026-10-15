@@ -50,6 +50,8 @@ mod message_cache;
 pub(crate) mod profile;
 mod render;
 mod source;
+pub(crate) mod status;
+pub use status::StepStats;
 #[cfg(test)]
 mod tests;
 mod tool_names;
@@ -181,9 +183,10 @@ pub(crate) struct LaneInner {
     clients: Mutex<HashMap<String, Arc<tokio::sync::Mutex<StepClient>>>>,
     deadline_stats: Arc<DeadlineStats>,
     ttl_stats: Arc<TtlStats>,
+    step_stats: Arc<StepStats>,
     message_cache: Mutex<message_cache::MessageCache>,
     /// Bind verification to the exact immutable bytes, not just a mutable stored digest.
-    verified_served: Mutex<VerifiedServedCache>,
+    verified_served: Arc<Mutex<VerifiedServedCache>>,
 }
 
 struct VerifiedServed {
@@ -304,6 +307,8 @@ impl StepLane {
         let provider_contexts =
             ProviderContexts::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
         let journal = CutJournal::from_shared(shared)?;
+        let verified_served = Arc::new(Mutex::new(VerifiedServedCache::default()));
+        let step_stats = Arc::new(StepStats::with_served_cache(Arc::clone(&verified_served)));
         Ok(Self {
             inner: Arc::new(LaneInner {
                 transport: config.transport,
@@ -320,8 +325,9 @@ impl StepLane {
                 clients: Mutex::new(HashMap::new()),
                 deadline_stats: Arc::new(DeadlineStats::default()),
                 ttl_stats: Arc::new(TtlStats::default()),
+                step_stats,
                 message_cache: Mutex::new(message_cache::MessageCache::default()),
-                verified_served: Mutex::new(VerifiedServedCache::default()),
+                verified_served,
             }),
         })
     }
@@ -346,6 +352,10 @@ impl StepLane {
 
     pub fn ttl_stats(&self) -> Arc<TtlStats> {
         Arc::clone(&self.inner.ttl_stats)
+    }
+
+    pub fn step_stats(&self) -> Arc<StepStats> {
+        Arc::clone(&self.inner.step_stats)
     }
 }
 

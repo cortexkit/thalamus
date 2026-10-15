@@ -47,6 +47,10 @@
 //! fields.
 
 use async_trait::async_trait;
+pub use cortexkit_store::StoreError;
+use cortexkit_store::{Migration, SqliteStore};
+use rusqlite::{params, OptionalExtension};
+use std::sync::Arc;
 
 /// The guidance policy selected for one provider request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,6 +73,91 @@ impl GuidanceMaterial {
         Self {
             hash16: "0".to_string(),
             block: None,
+        }
+    }
+}
+
+/// Durable, first-assignment-wins guidance, shared with the conversation store.
+/// Keeping the hash and block together prevents a restart from mixing generations.
+pub struct GuidanceFreezes {
+    store: Arc<SqliteStore>,
+}
+
+impl GuidanceFreezes {
+    pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
+        let migration = store.migrate(
+            "cc_guidance_freeze",
+            &[Migration {
+                version: 1,
+                statements: "CREATE TABLE cc_guidance_freeze (
+                    session_id TEXT NOT NULL,
+                    variant TEXT NOT NULL,
+                    hash16 TEXT NOT NULL,
+                    block BLOB,
+                    PRIMARY KEY (session_id, variant)
+                );",
+            }],
+        )?;
+        if migration.store_ahead() {
+            return Err(StoreError::Io(std::io::Error::other(
+                "guidance freeze schema is ahead of this binary",
+            )));
+        }
+        Ok(Self { store })
+    }
+
+    pub fn load(
+        &self,
+        session_id: &str,
+        variant: GuidanceVariant,
+    ) -> Result<Option<GuidanceMaterial>, StoreError> {
+        self.store
+            .with_conn(|conn| Self::load_on(conn, session_id, variant))
+    }
+
+    pub fn get_or_insert(
+        &self,
+        session_id: &str,
+        variant: GuidanceVariant,
+        proposed: &GuidanceMaterial,
+    ) -> Result<GuidanceMaterial, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO cc_guidance_freeze (session_id, variant, hash16, block)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    session_id,
+                    Self::variant_key(variant),
+                    proposed.hash16,
+                    proposed.block
+                ],
+            )?;
+            Self::load_on(conn, session_id, variant)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+        })
+    }
+
+    fn load_on(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        variant: GuidanceVariant,
+    ) -> rusqlite::Result<Option<GuidanceMaterial>> {
+        conn.query_row(
+            "SELECT hash16, block FROM cc_guidance_freeze WHERE session_id = ?1 AND variant = ?2",
+            params![session_id, Self::variant_key(variant)],
+            |row| {
+                Ok(GuidanceMaterial {
+                    hash16: row.get(0)?,
+                    block: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    fn variant_key(variant: GuidanceVariant) -> &'static str {
+        match variant {
+            GuidanceVariant::NoReduce => "no_reduce",
+            GuidanceVariant::Full => "full",
         }
     }
 }

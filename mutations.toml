@@ -694,9 +694,9 @@ build_timeout_s = 1800
 [[control]]
 id = "cc-step-no-prefix-needs-fresh-provider-session"
 guards = "A source-ledger fork with no retained prefix is a fresh provider conversation, even when MID classification kept the same key."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'thalamus_core::mid::provider_context::ProviderContext::fresh(&lineage)'
-new = 'thalamus_core::mid::provider_context::ProviderContext::fresh(key) /* NON-VACUITY BREAK */'
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = 'ProviderContext::fresh(&child.lineage_id())'
+new = 'ProviderContext::fresh(&from.lineage_id()) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -6275,3 +6275,316 @@ expect_red = ["cc_step_lane::tests::descent_tests::fork_commit_before_admission_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-guidance-durable-read-before-fetch"
+guards = "Restarted guidance resolution returns the stored pair without fetching a new generation."
+file = "crates/thalamus-module/src/guidance_client.rs"
+old = "if let Some(stored) = durable.load(session_id, variant)? {"
+new = "if let Some(stored) = None::<Frozen> { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/guidance_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["guidance_client::tests::durable_guidance_restart_replays_exact_pair_without_fetch"]
+
+[[control]]
+id = "cc-guidance-freeze-persists-pair"
+guards = "A first freezing resolve durably stores its hash and exact block before caching them."
+file = "crates/thalamus-module/src/guidance_client.rs"
+old = "let stored = Arc::new(durable.get_or_insert(session_id, variant, &serve)?);"
+new = "let stored = serve; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/guidance_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["guidance_client::tests::durable_guidance_restart_replays_exact_pair_without_fetch"]
+
+[[control]]
+id = "cc-guidance-transient-never-durable"
+guards = "Transient guidance failures leave the durable key and memory cache absent."
+file = "crates/thalamus-module/src/guidance_client.rs"
+old = "FetchOutcome::Transient => (Arc::new(Frozen::none()), false),"
+new = "FetchOutcome::Transient => (Arc::new(Frozen::none()), true), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/guidance_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["guidance_client::tests::durable_guidance_transient_stores_nothing_and_generation_is_first_assignment"]
+
+[[control]]
+id = "cc-guidance-stored-generation-immutable"
+guards = "Publishing a guidance generation cannot overwrite a previously frozen key."
+file = "crates/thalamus-core/src/guidance.rs"
+old = "INSERT OR IGNORE INTO cc_guidance_freeze"
+new = "INSERT OR REPLACE INTO cc_guidance_freeze /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/guidance_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["guidance_client::tests::durable_guidance_transient_stores_nothing_and_generation_is_first_assignment"]
+
+[[control]]
+id = "cc-guidance-refuses-store-ahead"
+guards = "An unknown guidance schema prevents installing a reader for an older format."
+file = "crates/thalamus-core/src/guidance.rs"
+old = "if migration.store_ahead() {"
+new = "if false && migration.store_ahead() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/guidance_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["guidance_client::tests::durable_guidance_refuses_store_ahead_schema"]
+
+[[control]]
+id = "cc-guidance-durable-variants-independent"
+guards = "Full and no-reduce guidance freeze under distinct durable keys for the same session."
+file = "crates/thalamus-core/src/guidance.rs"
+old = 'GuidanceVariant::Full => "full",'
+new = 'GuidanceVariant::Full => "no_reduce", // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/guidance_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["guidance_client::concurrency_tests::variants_freeze_independently_for_one_session"]
+
+[[control]]
+id = "cc-tagged-hook-cut-recovers-before-admission"
+guards = "A restarted installed hook head restores original source history and replays its tagged kept tail."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "if installed.is_some() {\n        logical.extend("
+new = "if false && installed.is_some() { // NON-VACUITY BREAK\n        logical.extend("
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::tagged_hook_cut_recovers_original_tail_after_restart"]
+
+[[control]]
+id = "cc-hook-cut-kept-tail-is-original-ingest"
+guards = "Tagged served bytes in a kept tail are not proof that the hook head was installed."
+file = "crates/thalamus-core/src/hook_cut/journal.rs"
+old = ".all(|(m, bytes)| &m.ingest == bytes)"
+new = ".all(|(_m, _bytes)| true /* NON-VACUITY BREAK */)"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::tagged_served_tail_is_not_an_installed_hook_head"]
+
+[[control]]
+id = "cc-served-wire-keeps-own-source-identity"
+guards = "A wire message equal to tagged served bytes never aliases the original source MID through same_source."
+file = "crates/thalamus-module/src/cc_step_lane/source.rs"
+old = "    left == right\n"
+new = '''    left == right || String::from_utf8_lossy(right).replace("§1§ ", "").as_bytes() == left // NON-VACUITY BREAK
+'''
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::served_wire_message_admits_its_own_identity_not_original_mid"]
+
+[[control]]
+id = "cc-single-provider-empty-declare-composition"
+guards = "The single-provider declare sends an empty composition rather than inventing a prepend provider."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = ".with_composition(Map::new())"
+new = '.with_composition(Map::from_iter([("prepend".into(), Value::Bool(true))])) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::declare_has_empty_composition_for_single_provider"]
+
+[[control]]
+id = "cc-status-lineage-service-watermark"
+guards = "proxy.status reads each lineage's durable served-through watermark."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = 'entry["served_through_ordinal"] = json!(watermark);'
+new = 'entry["served_through_ordinal"] = json!(null); let _ = watermark; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
+
+[[control]]
+id = "cc-status-lineage-unserved-subjects"
+guards = "proxy.status exposes the actual persisted unserved-subject queue length."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = "COALESCE(json_array_length(json_extract(state_json, '$.lane.unserved_subjects')), 0)"
+new = "0 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
+
+[[control]]
+id = "cc-status-lineage-unavailable-messages"
+guards = "proxy.status counts whole messages frozen Unavailable, not tagged Applied messages."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = "COUNT(*) AS unavailable"
+new = "0 AS unavailable /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
+
+[[control]]
+id = "cc-status-lineage-applicator-refusal-reasons"
+guards = "proxy.status groups applicator refusals by their frozen reason."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = 'if reason.starts_with("applicator_refused:") {'
+new = 'if false && reason.starts_with("applicator_refused:") { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
+
+[[control]]
+id = "cc-completion-propagates-detector-reason"
+guards = "The durable observer receives the detector's exact outcome instead of a lossy clean boolean."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "self.inner.0.finish_with(result);"
+new = "self.inner.0.finish(result.is_ok()); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
+
+[[control]]
+id = "cc-completion-sink-counts-detector-reason"
+guards = "The module completion sink counts the proxy's reason under the ledger lineage id."
+file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
+old = "self.stats.record(&self.scope.lineage_id(), outcome);"
+new = "self.stats.record(&self.scope.lineage_id(), Ok(())); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
+
+[[control]]
+id = "cc-status-completion-observed-denominator"
+guards = "Per-reason completion counts include an observed-completion denominator, including clean outcomes."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = "counts.completions_observed = counts.completions_observed.saturating_add(1);"
+new = "counts.completions_observed = counts.completions_observed.saturating_add(0); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
+
+[[control]]
+id = "cc-status-completion-reason-counts-visible"
+guards = "proxy.status exposes the boot-local reasons counted by the completion sink."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = 'entry["unclean_completions_by_reason"] = json!(counts.unclean_completions_by_reason);'
+new = 'entry["unclean_completions_by_reason"] = json!({}); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
+
+[[control]]
+id = "cc-status-completion-lineage-idle-retention"
+guards = "Boot-local completion counters expire after the lineage cohort's idle retention period."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = "now_ms.saturating_sub(counts.last_touch_ms) < LINEAGE_COHORT_IDLE_TTL_MS"
+new = "true || now_ms.saturating_sub(counts.last_touch_ms) < LINEAGE_COHORT_IDLE_TTL_MS // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::status::tests::completion_counts_expire_and_are_bounded"]
+
+[[control]]
+id = "cc-status-completion-lineage-cap"
+guards = "A busy gateway cannot retain unbounded per-lineage completion counters within the idle TTL."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = "map.remove(&oldest);"
+new = "map.get(&oldest); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::status::tests::completion_counts_expire_and_are_bounded"]
+
+[[control]]
+id = "cc-status-large-served-record-aggregation"
+guards = "SQL aggregation counts every Unavailable record in a reason group beside a large served payload."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = "COUNT(*) AS unavailable"
+new = "1 AS unavailable /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_aggregates_large_served_records"]
+
+[[control]]
+id = "cc-status-served-verification-cache-entries"
+guards = "proxy.status reads the live served-verification cache entry count under the cache lock."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = '"entries": cache.entries.len(),'
+new = '"entries": 0 * cache.entries.len(), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
+
+[[control]]
+id = "cc-status-served-verification-cache-bytes"
+guards = "proxy.status reads the served-verification cache's retained bytes rather than reporting zero."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = '"retained_bytes": cache.bytes,'
+new = '"retained_bytes": 0 * cache.bytes, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
+
+[[control]]
+id = "cc-status-served-verification-cache-budget"
+guards = "proxy.status exposes the served-verification cache's actual byte budget."
+file = "crates/thalamus-module/src/cc_step_lane/status.rs"
+old = '"budget_bytes": cache.max_bytes,'
+new = '"budget_bytes": 0 * cache.max_bytes, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
