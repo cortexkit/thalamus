@@ -246,6 +246,10 @@ def classify(path, body, name):
         return "diagnostic", "most-recent semantics: the next occurrence replaces it"
     if name.endswith("_stats") or name in {"storage", "store_guard", "command_store"}:
         return "publication", "holds a handle created once, not a verdict about health"
+    if (path, name) == ("crates/thalamus-module/src/main.rs", "replay_lane"):
+        # Compiled only with the test-only replay-harness feature: the installed step lane,
+        # published once at pipeline install so a replay can read Magic Context's status.
+        return "publication", "replay-harness only: the installed step lane's handle, not a health verdict"
     return "UNCLASSIFIED", "no rule matches: decide whether it holds a verdict"
 
 
@@ -268,6 +272,8 @@ CONTROL_LIVE = [
     ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
     ("crates/other/src/native_tools.rs", "route", "UNCLASSIFIED"),
+    ("crates/thalamus-module/src/main.rs", "replay_lane", "publication"),
+    ("crates/other/src/main.rs", "replay_lane", "UNCLASSIFIED"),
 ]
 CONTROL_NON_SLOTS = [
     "    name: String,",
