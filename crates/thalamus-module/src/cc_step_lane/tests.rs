@@ -53,6 +53,9 @@ mod descent_tests;
 #[path = "guidance_hookcut_status_tests.rs"]
 mod guidance_hookcut_status_tests;
 
+#[path = "reduce_tests.rs"]
+mod reduce_tests;
+
 fn vector(name: &str) -> Value {
     serde_json::from_str(match name {
         "transform" => include_str!("../step_contract/vectors/transform.json"),
@@ -104,8 +107,8 @@ enum StepScript {
 
 #[derive(Default)]
 struct FakeMc {
-    #[cfg(feature = "replay-harness")]
     route_calls: Mutex<Vec<(Value, Value, Value)>>,
+    reduce_replies: Mutex<VecDeque<Result<Value, CallError>>>,
     selected_bundle: Option<Value>,
     setup_descends_from: Mutex<Option<bool>>,
     script: Mutex<VecDeque<StepScript>>,
@@ -398,13 +401,24 @@ impl StepTransport for FakeMc {
         _options: CallOptions,
     ) -> Result<Vec<u8>, CallError> {
         let op: Value = serde_json::from_slice(&body).unwrap();
+        self.route_calls.lock().unwrap().push((
+            op.clone(),
+            serde_json::to_value(&_target).unwrap(),
+            serde_json::to_value(&_bind).unwrap(),
+        ));
+        if op["method"] == "agent_drops.append" {
+            return Ok(br#"{"ok":true,"queued":1}"#.to_vec());
+        }
+        if op["name"] == "ctx_reduce" {
+            let reply = self.reduce_replies.lock().unwrap().pop_front()
+                .unwrap_or_else(|| Ok(json!({"content":[{"type":"text","text":"2 tags stamped. tags 99 not found."}],"isError":false})));
+            if matches!(&reply, Ok(reply) if reply["lose_reply"] == true) {
+                return std::future::pending().await;
+            }
+            return reply.map(|reply| serde_json::to_vec(&reply).unwrap());
+        }
         #[cfg(feature = "replay-harness")]
         {
-            self.route_calls.lock().unwrap().push((
-                op.clone(),
-                serde_json::to_value(&_target).unwrap(),
-                serde_json::to_value(&_bind).unwrap(),
-            ));
             if op["method"] == "session.status" {
                 return Ok(b" { \"admission_tags\" : {\"enabled\":true,\"reason\":\"enabled\"}, \"cc_pending\":null }\n".to_vec());
             }
@@ -619,6 +633,7 @@ impl thalamus_core::CommandWakeSink for Wake {
 /// A recording provider. Each request takes the next scripted status (200 when the
 /// script is empty) and is recorded whatever it gets.
 struct Provider {
+    responses: Arc<Mutex<VecDeque<Vec<u8>>>>,
     port: u16,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     headers: Arc<Mutex<Vec<hyper::HeaderMap>>>,
@@ -659,6 +674,8 @@ async fn provider() -> Provider {
     let response_gate = Arc::clone(&eof_gate);
     let reject_connections = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reject = Arc::clone(&reject_connections);
+    let responses = Arc::new(Mutex::new(VecDeque::new()));
+    let response_script = Arc::clone(&responses);
     let (seen, script) = (Arc::clone(&bodies), Arc::clone(&statuses));
     let task = tokio::spawn(async move {
         loop {
@@ -672,11 +689,13 @@ async fn provider() -> Provider {
             let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
             let observed_headers = observed_headers.clone();
             let response_gate = Arc::clone(&response_gate);
+            let response_script = Arc::clone(&response_script);
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                     let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
                     let observed_headers = observed_headers.clone();
                     let response_gate = Arc::clone(&response_gate);
+                    let response_script = Arc::clone(&response_script);
                     async move {
                         observed_headers.lock().unwrap().push(req.headers().clone());
                         let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -697,14 +716,19 @@ async fn provider() -> Provider {
                                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                             ).as_bytes()
                         };
+                        let response = response_script
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(|| response.to_vec());
                         let eof = response_gate.lock().unwrap().take();
                         let response_body = match eof {
                             Some(eof) => GatedProviderBody {
-                                data: Some(Bytes::from_static(response)),
+                                data: Some(Bytes::from(response)),
                                 eof,
                             }
                             .boxed(),
-                            None => Full::new(Bytes::from_static(response)).boxed(),
+                            None => Full::new(Bytes::from(response)).boxed(),
                         };
                         let response =
                             Response::builder().status(if legacy_plain_ok { 200 } else { status });
@@ -723,6 +747,7 @@ async fn provider() -> Provider {
         }
     });
     Provider {
+        responses,
         port,
         bodies,
         headers,
@@ -734,6 +759,8 @@ async fn provider() -> Provider {
 }
 
 struct Rig {
+    reduce_stats: Arc<ReduceStats>,
+    guidance: thalamus_core::proxy::GuidanceSlot,
     plugin_secret: String,
     dir: std::path::PathBuf,
     credentials:
@@ -781,7 +808,9 @@ async fn rig_in_dir(dir: std::path::PathBuf, selected_bundle: Value, mc: Arc<Fak
     let mids = Arc::new(MidStore::open(&descriptor).unwrap());
     let commands = Arc::new(DeferredCommandStore::from_shared(mids.shared_store()).unwrap());
     let usage = UsageStore::new();
+    let reduce_stats = Arc::new(ReduceStats::default());
     let lane = StepLane::new(StepLaneConfig {
+        reduce_stats: Arc::clone(&reduce_stats),
         transport: Arc::clone(&mc) as Arc<dyn StepTransport>,
         module_id: "magic-context".into(),
         mids: Arc::clone(&mids),
@@ -803,6 +832,7 @@ async fn rig_in_dir(dir: std::path::PathBuf, selected_bundle: Value, mc: Arc<Fak
     let plugin_auth = thalamus_core::plugin_auth::PluginAuth::create(&dir).unwrap();
     let plugin_secret =
         std::fs::read_to_string(dir.join(thalamus_core::plugin_auth::PLUGIN_SECRET_FILE)).unwrap();
+    let guidance = empty_guidance_slot();
     let state = ProxyState {
         plugin_auth,
         credentials: credentials.clone(),
@@ -824,9 +854,9 @@ async fn rig_in_dir(dir: std::path::PathBuf, selected_bundle: Value, mc: Arc<Fak
         decision_log: decision_log.clone(),
         context_1m_seen: Default::default(),
         connection_semaphore: default_connection_semaphore(),
-        guidance: empty_guidance_slot(),
+        guidance: Arc::clone(&guidance),
         reduce_sink: empty_reduce_sink_slot(),
-        reduce_stats: Arc::new(ReduceStats::default()),
+        reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::new(IngressAllocator::new()),
     };
     *state.pipeline.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(lane))));
@@ -836,6 +866,8 @@ async fn rig_in_dir(dir: std::path::PathBuf, selected_bundle: Value, mc: Arc<Fak
         let _ = run_listener(listener, state).await;
     });
     Rig {
+        reduce_stats,
+        guidance,
         plugin_secret,
         dir,
         credentials,

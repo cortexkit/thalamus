@@ -1969,11 +1969,10 @@ async fn forward(
         let resolved_key = plan.resolved_scope_key.as_ref()?;
         let expected_tool_name = plan.authorized_reduce_tool_name.as_ref()?;
         state.reduce_stats.record_armed();
-        state
-            .reduce_sink
-            .read()
-            .ok()
-            .and_then(|slot| slot.clone())
+        plan.response_reduce_sink
+            .as_ref()
+            .map(|sink| Arc::clone(&sink.0))
+            .or_else(|| state.reduce_sink.read().ok().and_then(|slot| slot.clone()))
             .map(|sink| {
                 (
                     sink,
@@ -3736,6 +3735,7 @@ mod tests {
                     dispatch_observer: Some(DispatchHandle(Box::new(Dispatch(
                         self.0.lock().unwrap().take(),
                     )))),
+                    response_reduce_sink: None,
                 }
             }
         }
@@ -4103,6 +4103,7 @@ mod tests {
                 crate::TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: crate::TransformOutcome::Passthrough,
                     conversation_key: Some("sess-timeout".into()),
                     resolved_conversation_key: Some("sess-timeout".into()),
@@ -4234,6 +4235,7 @@ mod tests {
                 TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-count".to_string()),
                     resolved_conversation_key: Some("sess-count".to_string()),
@@ -4371,6 +4373,7 @@ mod tests {
                 TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: TransformOutcome::Rewritten(invalid),
                     conversation_key: Some("sess-invalid".to_string()),
                     resolved_conversation_key: Some("sess-invalid".to_string()),
@@ -5308,6 +5311,7 @@ mod tests {
                 TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: TransformOutcome::Passthrough,
                     conversation_key: Some("sess-relay".to_string()),
                     resolved_conversation_key: Some("sess-relay".to_string()),
@@ -5332,6 +5336,7 @@ mod tests {
                 TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compaction".to_string()),
                     resolved_conversation_key: Some("sess-compaction".to_string()),
@@ -5730,6 +5735,7 @@ mod tests {
                     surface_state: crate::transform::TransformSurfaceState::Active,
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     row_version: None,
                     send_permit: None,
                     lineage_request: None,
@@ -6189,6 +6195,7 @@ mod tests {
                 TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-compact".to_string()),
                     resolved_conversation_key: Some("sess-compact".to_string()),
@@ -6606,6 +6613,7 @@ data: {"type":"message_stop"}
                 TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: TransformOutcome::Rewritten(rewritten),
                     conversation_key: Some("sess-retry".to_string()),
                     resolved_conversation_key: Some("sess-retry".to_string()),
@@ -7122,6 +7130,7 @@ data: {"type":"message_stop"}
                 crate::transform::TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: crate::transform::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some("sess-drift".to_string()),
                     resolved_conversation_key: Some("sess-drift".to_string()),
@@ -7875,6 +7884,7 @@ data: {"type":"message_stop"}
                 crate::TransformResult {
                     channel2_directive: None,
                     dispatch_observer: None,
+                    response_reduce_sink: None,
                     outcome: crate::TransformOutcome::Rewritten(input.body.clone()),
                     conversation_key: Some(input.session_id.clone()),
                     resolved_conversation_key: Some(input.session_id.clone()),

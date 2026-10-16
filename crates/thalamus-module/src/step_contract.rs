@@ -20,6 +20,7 @@ pub mod adapters;
 mod errors;
 #[cfg(feature = "replay-harness")]
 pub(crate) mod hook_tee;
+pub(crate) mod reduce;
 #[cfg(test)]
 mod tests;
 mod views;

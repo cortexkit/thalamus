@@ -207,6 +207,8 @@ pub struct TransformInput {
 /// use that exact key and skip work when it is absent.
 #[derive(Debug)]
 pub struct TransformResult {
+    /// Overrides shared delivery only for this response; captures its lane and route.
+    pub response_reduce_sink: Option<crate::reduce_intercept::ResponseReduceSink>,
     pub outcome: TransformOutcome,
     pub conversation_key: Option<String>,
     pub resolved_conversation_key: Option<String>,
@@ -318,6 +320,7 @@ impl Transform for IdentityTransform {
         TransformResult {
             channel2_directive: None,
             dispatch_observer: None,
+            response_reduce_sink: None,
             outcome: TransformOutcome::Passthrough,
             conversation_key: None,
             resolved_conversation_key: None,

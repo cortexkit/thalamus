@@ -20,6 +20,7 @@ use crate::{
 /// The forwarding plan produced before the upstream call.
 #[derive(Debug)]
 pub struct ForwardPlan {
+    pub response_reduce_sink: Option<crate::reduce_intercept::ResponseReduceSink>,
     /// The exact bytes to forward upstream.
     pub bytes: Vec<u8>,
     /// Resolved lineage when available, otherwise the bare session id. Diagnostics and
@@ -439,6 +440,7 @@ impl TransformPipeline {
         geometry: crate::TransformGeometry,
     ) -> ForwardPlan {
         let TransformResult {
+            response_reduce_sink,
             mut outcome,
             conversation_key,
             resolved_conversation_key,
@@ -500,6 +502,7 @@ impl TransformPipeline {
             .as_mut()
             .and_then(|observer| observer.0.take_completion());
         ForwardPlan {
+            response_reduce_sink,
             channel2_directive,
             dispatch_observer,
             completion,
@@ -545,6 +548,7 @@ mod tests {
         let mut plan = ForwardPlan {
             channel2_directive: None,
             dispatch_observer: None,
+            response_reduce_sink: None,
             completion: None,
             bytes: transformed.clone(),
             scope_key: "s1".to_string(),
@@ -608,6 +612,7 @@ mod tests {
             stats.record_plan(&ForwardPlan {
                 channel2_directive: None,
                 dispatch_observer: None,
+                response_reduce_sink: None,
                 completion: None,
                 bytes: Vec::new(),
                 scope_key: "s1".to_string(),
@@ -708,6 +713,7 @@ mod tests {
             TransformResult {
                 channel2_directive: None,
                 dispatch_observer: None,
+                response_reduce_sink: None,
                 outcome: self.outcome.clone(),
                 conversation_key: Some("s1␟resolved".to_string()),
                 resolved_conversation_key: self.resolved.then(|| "s1␟resolved".to_string()),

@@ -48,6 +48,7 @@ mod cut;
 mod delivery;
 mod message_cache;
 pub(crate) mod profile;
+mod reduce_delivery;
 mod render;
 mod source;
 pub(crate) mod status;
@@ -181,6 +182,7 @@ pub(crate) struct LaneInner {
     /// One declared and set-up role client per lineage. A client is never shared
     /// between lineages: its frozen plan and setup belong to one conversation.
     clients: Mutex<HashMap<String, Arc<tokio::sync::Mutex<StepClient>>>>,
+    reduce_queue: reduce_delivery::Queue,
     deadline_stats: Arc<DeadlineStats>,
     ttl_stats: Arc<TtlStats>,
     step_stats: Arc<StepStats>,
@@ -290,6 +292,7 @@ pub struct StepLane {
 }
 
 pub struct StepLaneConfig {
+    pub reduce_stats: Arc<thalamus_core::ReduceStats>,
     pub transport: Arc<dyn StepTransport>,
     pub module_id: String,
     pub mids: Arc<MidStore>,
@@ -349,6 +352,7 @@ impl StepLane {
                 expected_bundle: config.expected_bundle,
                 budgets: config.budgets,
                 clients: Mutex::new(HashMap::new()),
+                reduce_queue: reduce_delivery::Queue::new(config.reduce_stats),
                 deadline_stats: Arc::new(DeadlineStats::default()),
                 ttl_stats: Arc::new(TtlStats::default()),
                 step_stats,
@@ -437,6 +441,7 @@ pub(crate) fn refusal(
         lineage_request: None,
         channel2_directive: None,
         dispatch_observer: None,
+        response_reduce_sink: None,
     }
 }
 

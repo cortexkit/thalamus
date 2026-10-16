@@ -43,8 +43,8 @@ pub const REDUCE_DROP_ARG: &str = "drop";
 /// diagnostics/correlation) and the raw drop-range string exactly as the model emitted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReduceCall {
-    /// The `tool_use` block id (e.g. `toolu_01...`), used as the durable command id
-    /// for idempotent delivery under one exact conversation lineage.
+    /// The `tool_use` block id (e.g. `toolu_01...`): a durable full-array command id,
+    /// or a process-local deduplication id on the step route that served the response.
     pub tool_use_id: String,
     /// The raw value of the `drop` argument, verbatim (e.g. `"3-5,9"`). Empty when the
     /// model emitted the tool with no/empty `drop` — the caller may skip enqueuing those.
@@ -79,6 +79,16 @@ pub trait ReduceSink: Send + Sync {
     ) -> Result<(), ReduceQueueError>;
 }
 
+/// A request-local delivery endpoint, captured before a response starts streaming.
+#[derive(Clone)]
+pub struct ResponseReduceSink(pub std::sync::Arc<dyn ReduceSink>);
+
+impl std::fmt::Debug for ResponseReduceSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseReduceSink").finish_non_exhaustive()
+    }
+}
+
 /// Bounded counters for the complete interception and enqueue path.
 #[derive(Debug, Default)]
 pub struct ReduceStats {
@@ -91,6 +101,11 @@ pub struct ReduceStats {
     server_queued: AtomicU64,
     server_noop: AtomicU64,
     server_duplicate: AtomicU64,
+    server_unknown: AtomicU64,
+    server_unknown_after_retry: AtomicU64,
+    step_tags_acknowledged: AtomicU64,
+    step_delivered: AtomicU64,
+    step_duplicate: AtomicU64,
     enqueue_failed: AtomicU64,
     resolved: AtomicU64,
     tool_unauthorized: AtomicU64,
@@ -117,14 +132,29 @@ pub struct ReduceStatsSnapshot {
     pub server_queued: u64,
     pub server_noop: u64,
     pub server_duplicate: u64,
+    /// Tag numbers Magic Context did not recognize on a first-attempt tool reply.
+    pub server_unknown: u64,
+    /// Tag numbers Magic Context did not recognize after a transport retry; an
+    /// earlier attempt may already have applied their drops.
+    pub server_unknown_after_retry: u64,
+    /// Sum of the step provider's "N tags stamped" counts, including already-pending
+    /// tags. These are acknowledgements, not newly queued drops; `server_queued`
+    /// remains exclusive to full-array append receipts.
+    pub step_tags_acknowledged: u64,
+    /// Facade calls with a wire reply, including unknown-only or rejected replies.
+    /// Transport/module errors and locally suppressed duplicates do not count.
+    pub step_delivered: u64,
+    /// Calls suppressed locally because this route already answered that tool-use ID.
+    pub step_duplicate: u64,
     pub enqueue_failed: u64,
     /// Queued calls whose delivery reached a verdict, successful or not.
     ///
     /// This exists to be subtracted from `queued`, which is the only way to see calls that
     /// were admitted and then never resolved. The counters beside it cannot answer that:
     /// `server_noop` and `server_duplicate` fire only on their own shapes, `enqueue_failed`
-    /// only on exhaustion, and an ordinary success raises `server_queued` by the store's own
-    /// count of dropped tags rather than by one per call. So none of them totals the calls
+    /// only on failure, and an ordinary success raises `server_queued` or
+    /// `step_tags_acknowledged` by a tag count rather than by one per call.
+    /// So none of them totals the calls
     /// that finished, and the difference this one makes computable would otherwise be
     /// invisible rather than merely uncounted.
     ///
@@ -198,6 +228,28 @@ impl ReduceStats {
         self.resolved.fetch_add(count as u64, Ordering::Relaxed);
     }
 
+    pub fn record_unknown(&self, count: u64, after_retry: bool) {
+        let counter = if after_retry {
+            &self.server_unknown_after_retry
+        } else {
+            &self.server_unknown
+        };
+        counter.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn record_step_answered(&self) {
+        self.step_delivered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_step_result(&self, acknowledged: u64, duplicate: bool) {
+        self.step_tags_acknowledged
+            .fetch_add(acknowledged, Ordering::Relaxed);
+        if duplicate {
+            self.step_duplicate.fetch_add(1, Ordering::Relaxed);
+        }
+        self.resolved.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns true only on entry into the refused state, for transition-only logging.
     pub fn record_tool_unauthorized(&self) -> bool {
         self.tool_unauthorized.fetch_add(1, Ordering::Relaxed);
@@ -231,6 +283,11 @@ impl ReduceStats {
             server_queued: self.server_queued.load(Ordering::Relaxed),
             server_noop: self.server_noop.load(Ordering::Relaxed),
             server_duplicate: self.server_duplicate.load(Ordering::Relaxed),
+            server_unknown: self.server_unknown.load(Ordering::Relaxed),
+            server_unknown_after_retry: self.server_unknown_after_retry.load(Ordering::Relaxed),
+            step_tags_acknowledged: self.step_tags_acknowledged.load(Ordering::Relaxed),
+            step_delivered: self.step_delivered.load(Ordering::Relaxed),
+            step_duplicate: self.step_duplicate.load(Ordering::Relaxed),
             enqueue_failed: self.enqueue_failed.load(Ordering::Relaxed),
             resolved: self.resolved.load(Ordering::Relaxed),
             tool_unauthorized: self.tool_unauthorized.load(Ordering::Relaxed),

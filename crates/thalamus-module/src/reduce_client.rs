@@ -23,8 +23,8 @@ const REDUCE_QUEUE_CAPACITY: usize = 1024;
 /// Repeating an attempt is safe because every one carries the same command identifier,
 /// which the consumer treats as the command's durable identity: a redelivery of one that
 /// already landed is recognised rather than applied a second time.
-const MAX_ATTEMPTS: usize = 10;
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_ATTEMPTS: usize = 10;
+pub(crate) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const METHOD: &str = "agent_drops.append";
 
 struct Work {
@@ -221,6 +221,16 @@ async fn enqueue_one(
         conversation_key.to_string(),
     );
     let body = enqueue_request_body(conversation_key, command_id, drop_ranges_raw)?;
+    send_append(consumer, Some(consumer), target, identity, body).await
+}
+
+async fn send_append(
+    transport: &dyn crate::step_contract::StepTransport,
+    consumer: Option<&SubcConsumer>,
+    target: RouteTarget,
+    identity: BindIdentity,
+    body: Vec<u8>,
+) -> Result<(u64, bool), String> {
     let started = Instant::now();
 
     for attempt in 0..MAX_ATTEMPTS {
@@ -228,7 +238,7 @@ async fn enqueue_one(
             timeout: ATTEMPT_TIMEOUT,
             ..CallOptions::default()
         };
-        let call = consumer.call(target.clone(), identity.clone(), body.clone(), options);
+        let call = transport.call(target.clone(), identity.clone(), body.clone(), options);
         match tokio::time::timeout(ATTEMPT_TIMEOUT, call).await {
             Ok(Ok(bytes)) => {
                 let response: EnqueueResponse = serde_json::from_slice(&bytes)
@@ -246,7 +256,9 @@ async fn enqueue_one(
                     && retryable(&error)
                     && trace_attempt(attempt, &error, started) =>
             {
-                if matches!(&error, CallError::Module(body) if body.code == "route_unbound") {
+                if let Some(consumer) = consumer.filter(
+                    |_| matches!(&error, CallError::Module(body) if body.code == "route_unbound"),
+                ) {
                     let close = consumer.close_route(
                         target.clone(),
                         identity.clone(),
@@ -298,7 +310,7 @@ async fn enqueue_one(
     Err("retry loop exhausted".to_string())
 }
 
-fn retryable(error: &CallError) -> bool {
+pub(crate) fn retryable(error: &CallError) -> bool {
     match error {
         CallError::NotSent(_) | CallError::StaleRouteHandle(_) => true,
         CallError::OutcomeUnknown(_) => true,
@@ -327,7 +339,7 @@ fn retryable_module_code(code: &str) -> bool {
 /// as it takes and is not hurried by asking again sooner. The ceiling matters as much as
 /// the growth: without it a large attempt number waits effectively forever, and the calls
 /// queued behind this one wait with it.
-fn retry_delay(attempt: usize) -> Duration {
+pub(crate) fn retry_delay(attempt: usize) -> Duration {
     const BASE_MS: u64 = 250;
     const CEILING: Duration = Duration::from_secs(60);
     let doubled = BASE_MS.saturating_mul(1u64 << attempt.min(16));
@@ -537,5 +549,52 @@ mod tests {
         assert_eq!(value["session_id"], "scope␟7");
         assert_eq!(value["command_id"], "toolu_abc");
         assert_eq!(value["drop"], "3-5,9");
+    }
+
+    #[tokio::test]
+    async fn full_array_drop_still_sends_append_unchanged() {
+        #[derive(Default)]
+        struct Fake(std::sync::Mutex<Vec<(RouteTarget, BindIdentity, Vec<u8>)>>);
+        #[async_trait::async_trait]
+        impl crate::step_contract::StepTransport for Fake {
+            async fn call(
+                &self,
+                target: RouteTarget,
+                bind: BindIdentity,
+                body: Vec<u8>,
+                _: CallOptions,
+            ) -> Result<Vec<u8>, CallError> {
+                self.0.lock().unwrap().push((target, bind, body));
+                Ok(br#"{"ok":true,"queued":2}"#.to_vec())
+            }
+        }
+        let fake = Fake::default();
+        let target = RouteTarget::ToolProvider {
+            module_id: "magic-context".into(),
+        };
+        let bind = BindIdentity::new("/gateway-state", "claude-code", "session␟7");
+        let body = enqueue_request_body("session␟7", "toolu_full", " 3-5,9\n").unwrap();
+        assert_eq!(
+            send_append(&fake, None, target.clone(), bind.clone(), body)
+                .await
+                .unwrap(),
+            (2, false)
+        );
+        let calls = fake.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&calls[0].0).unwrap(),
+            serde_json::to_value(target).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&calls[0].1).unwrap(),
+            serde_json::to_value(bind).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&calls[0].2).unwrap(),
+            serde_json::json!({
+                "method":"agent_drops.append", "v":1, "session_id":"session␟7", "command_id":"toolu_full", "drop":" 3-5,9\n",
+            })
+        );
     }
 }

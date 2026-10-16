@@ -711,6 +711,7 @@ async fn run(
         text: notice.text,
         directive_id: notice.directive_id,
     });
+    let response_reduce_sink = response_sink(lane, &lineage);
     let publication = TurnPublication {
         request_id: request_id(&format!("{lineage}-send")),
         input_digest: sha256(&input.body),
@@ -744,6 +745,7 @@ async fn run(
             send_permit: None,
             lineage_request: None,
             channel2_directive,
+            response_reduce_sink: Some(response_reduce_sink),
             dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
                 publication,
             ))),
@@ -953,6 +955,7 @@ fn serve_last_view(
             directive_id: notice.directive_id,
         });
     let lineage = held.actor().lineage_id();
+    let response_reduce_sink = response_sink(lane, &lineage);
     let publication = TurnPublication {
         request_id: request_id(&format!("{lineage}-send")),
         input_digest: sha256(&input.body),
@@ -982,12 +985,26 @@ fn serve_last_view(
             send_permit: None,
             lineage_request: None,
             channel2_directive,
+            response_reduce_sink: Some(response_reduce_sink),
             dispatch_observer: Some(thalamus_core::transform::DispatchHandle(Box::new(
                 publication,
             ))),
         },
         completion,
     ))
+}
+
+fn response_sink(
+    lane: &LaneInner,
+    lineage: &str,
+) -> thalamus_core::reduce_intercept::ResponseReduceSink {
+    let client = lane
+        .clients
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(lineage)
+        .cloned();
+    lane.reduce_queue.capture(lineage.to_string(), client)
 }
 
 /// Proof that an unchanged request fits: the conversation's last provider-measured

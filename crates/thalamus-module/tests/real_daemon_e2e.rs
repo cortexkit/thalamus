@@ -652,7 +652,7 @@ struct MockTransform {
 
 #[async_trait]
 impl ModuleHandler for MockTransform {
-    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         if self.unavailable.load(Ordering::SeqCst) {
             // `store_unavailable` is Magic Context's outage-class code. Required
             // transforms must refuse the turn rather than forward raw history.
@@ -687,8 +687,25 @@ impl ModuleHandler for MockTransform {
                 serde_json::to_vec(&serde_json::json!({ "ok": true, "queued": 1 })).unwrap(),
             );
         }
+        if req["name"] == "ctx_reduce" {
+            self.reduce_seen.lock().unwrap().push(serde_json::json!({
+                "request": req,
+                "route": {"channel": ctx.route_handle().channel, "epoch": ctx.route_handle().epoch},
+            }));
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&serde_json::json!({
+                    "content": [{"type":"text", "text":"1 tag stamped."}], "isError": false,
+                }))
+                .unwrap(),
+            );
+        }
         if let Some(method) = req.get("method").and_then(|method| method.as_str()) {
             if let Some(answer) = self.role_answer(method, &req["params"]) {
+                if method == "compaction.step" {
+                    self.transform_seen.lock().unwrap().last_mut().unwrap()["_route"] = serde_json::json!({
+                        "channel": ctx.route_handle().channel, "epoch": ctx.route_handle().epoch,
+                    });
+                }
                 return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
             }
         }
@@ -1481,15 +1498,15 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-/// The first response queues under the bare parent key. A same-session non-prefix
-/// rewrite then mints a parent epoch, and the second response must queue under that
-/// exact composite key rather than the stale bare session id.
+/// Replacing history within one Claude Code session creates a new provider conversation.
+/// Each response must send its reduction on the daemon channel that served its step:
+/// a separate binding has neither that channel's frozen generation nor its tag table.
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
+async fn response_tee_delivers_ctx_reduce_on_its_step_channel() {
     let (upstream_port, _upstream_record) = spawn_mock_upstream_with_sse(true, REDUCE_SSE).await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let (_unavailable, _usage, reduce_seen, _transform) =
+    let (_unavailable, _usage, reduce_seen, transform_seen) =
         spawn_mock_transform_full(&daemon.connection_file);
 
     let mut consumer = connect_consumer(&daemon.connection_file).await;
@@ -1522,16 +1539,22 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     }
     let calls = reduce_seen.lock().unwrap().clone();
     assert_eq!(calls.len(), 2, "each response tool_use yields one enqueue");
-    assert_eq!(calls[0]["method"], "agent_drops.append");
-    assert_eq!(calls[0]["v"], 1);
-    assert_eq!(calls[0]["session_id"], "sess-reduce");
-    let switched_key = calls[1]["session_id"].as_str().unwrap();
-    assert_ne!(switched_key, "sess-reduce");
-    assert!(switched_key.starts_with("sess-reduce␟"));
-    assert_eq!(calls[0]["command_id"], "toolu_reduce_e2e");
-    assert_eq!(calls[1]["command_id"], "toolu_reduce_e2e");
-    assert_eq!(calls[0]["drop"], "3-5,9");
-    assert_eq!(calls[1]["drop"], "3-5,9");
+    let steps = transform_seen.lock().unwrap().clone();
+    assert_eq!(steps.len(), 2);
+    assert_ne!(steps[0]["session"], steps[1]["session"]);
+    for (call, step) in calls.iter().zip(steps.iter()) {
+        assert_eq!(
+            call["request"],
+            serde_json::json!({
+                "name":"ctx_reduce", "arguments":{"drop":"3-5,9"},
+            })
+        );
+        assert_eq!(
+            call["route"], step["_route"],
+            "facade must reuse the step channel and epoch"
+        );
+        assert_ne!(call["method"], "agent_drops.append");
+    }
 
     let status = proxy_status(&mut consumer, route_channel, 3).await;
     // Both requests must report their responses as watched. The counters below start from
@@ -1542,7 +1565,9 @@ async fn response_tee_enqueues_ctx_reduce_under_exact_conversation() {
     assert_eq!(status["ctx_reduce"]["intercepted"], 2);
     assert_eq!(status["ctx_reduce"]["queued"], 2);
     assert_eq!(status["ctx_reduce"]["queue_dropped"], 0);
-    assert_eq!(status["ctx_reduce"]["server_queued"], 2);
+    assert_eq!(status["ctx_reduce"]["server_queued"], 0);
+    assert_eq!(status["ctx_reduce"]["step_tags_acknowledged"], 2);
+    assert_eq!(status["ctx_reduce"]["step_delivered"], 2);
     assert_eq!(status["ctx_reduce"]["server_duplicate"], 0);
     assert_eq!(status["ctx_reduce"]["enqueue_failed"], 0);
     // Both deliveries finished, so nothing is outstanding. This is the only place the

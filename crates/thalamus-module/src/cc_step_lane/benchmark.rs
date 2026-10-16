@@ -378,6 +378,7 @@ async fn healthy_turn_cost() {
         let shared = mids.shared_store();
         let mc = Arc::new(NoChange::default());
         let lane = StepLane::new(StepLaneConfig {
+            reduce_stats: Arc::new(thalamus_core::ReduceStats::default()),
             transport: Arc::clone(&mc) as Arc<dyn StepTransport>,
             module_id: "magic-context".into(),
             mids: Arc::clone(&mids),

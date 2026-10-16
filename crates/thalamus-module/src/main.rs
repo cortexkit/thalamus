@@ -1296,6 +1296,11 @@ impl StatusView {
                 "parse_failed": reduce.parse_failed,
                 "last_parse_error": self.reduce_stats.last_parse_error(),
                 "server_queued": reduce.server_queued,
+                "server_unknown": reduce.server_unknown,
+                "server_unknown_after_retry": reduce.server_unknown_after_retry,
+                "step_tags_acknowledged": reduce.step_tags_acknowledged,
+                "step_delivered": reduce.step_delivered,
+                "step_duplicate": reduce.step_duplicate,
                 "server_noop": reduce.server_noop,
                 "server_duplicate": reduce.server_duplicate,
                 "enqueue_failed": reduce.enqueue_failed,
@@ -1746,7 +1751,7 @@ async fn install_pipeline(
         target.to_string(),
         HARNESS_CLAUDE_CODE.to_string(),
         config.state_dir.clone(),
-        reduce_stats,
+        Arc::clone(&reduce_stats),
     );
 
     // The transform reads token-pressure under the resolved conversation key, so it
@@ -1787,6 +1792,7 @@ async fn install_pipeline(
         attach_check: Some(attach.clone()),
     })?;
     let lane = StepLane::new(cc_step_lane::StepLaneConfig {
+        reduce_stats,
         transport: Arc::clone(&consumer) as Arc<dyn step_contract::StepTransport>,
         module_id: target.to_string(),
         mids,
