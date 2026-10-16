@@ -6934,7 +6934,7 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-replay-served-bytes-compared-per-provider-session"
-guards = "The replay compares a message's tagged bytes only within one Magic Context provider session, so a fresh session after a fork may retag reused messages while a change inside one session still fails the run."
+guards = "The replay compares a message's tagged bytes only within one Magic Context conversation (the provider session id the gateway sends with every step). A fork that keeps none of the old history starts a new conversation, where Magic Context tags reused messages afresh, so that is not a change; different bytes for one message inside one conversation still fail the run."
 file = "probes/cc_step_replay/replay.py"
 old = "    return agent, (provider or {}).get('session_sha256')"
 new = "    return agent, None # NON-VACUITY BREAK"
@@ -6947,7 +6947,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-burn-compaction-preserves-exact-served-reemissions"
-guards = "A covered message re-emitted byte-for-byte in the applied view still sends its admission tags and must not be reported unserved."
+guards = "When Magic Context's history view replaces a range of messages but repeats one of them byte for byte with its tags, that message's tags still reach the provider, so the gateway must not report them to Magic Context as never sent."
 file = "crates/thalamus-core/src/cc_step_state/store.rs"
 old = "if step.served.is_some() && !step.reported && !reemitted {"
 new = "if step.served.is_some() && !step.reported { let _ = reemitted; // NON-VACUITY BREAK"
