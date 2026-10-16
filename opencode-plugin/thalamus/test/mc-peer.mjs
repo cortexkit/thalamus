@@ -22,10 +22,17 @@ try {
   } else if (action === "management") {
     const input = JSON.parse(readFileSync(0, "utf8"));
     const owner = JSON.parse(readFileSync(input.scopeFile, "utf8"));
-    const route = await client.routeOpen({ kind: "management_surface", module_id: "thalamus-harness" },
-      { project_root: projectRoot, harness: "harness-e2e", session: "mc-relay-e2e" },
-      { consumerIdentity: owner.consumer_identity });
-    console.log(JSON.stringify(await client.request(route, input.request, { timeoutMs: 60_000 })));
+    let route;
+    try {
+      route = await client.routeOpen({ kind: "management_surface", module_id: "thalamus-harness" },
+        { project_root: projectRoot, harness: "harness-e2e", session: "mc-relay-e2e" },
+        { consumerIdentity: owner.consumer_identity });
+    } catch (error) {
+      // Only route-open failures may be retried; the management operation must run once.
+      console.log(JSON.stringify({ route_open_error: { code: error.code, message: error.message } }));
+      process.exitCode = 1;
+    }
+    if (route) console.log(JSON.stringify(await client.request(route, input.request, { timeoutMs: 60_000 })));
   } else throw Error("Unknown test control action");
 } finally {
   client.close();

@@ -19,6 +19,7 @@ from http.server import ThreadingHTTPServer
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("opencode_probe", ROOT / "probes/opencode/probe.py")
+assert spec is not None and spec.loader is not None
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 MC_SHA = "9cbab426b0626cbecee8c7454ab3e6bed3c9873ba87432a2d6be10fb0ffa85b3"
@@ -70,6 +71,12 @@ def listener():
     return result.stdout.strip()
 
 
+class RouteOpenError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(f"route.open failed ({code}): {message}")
+        self.code = code
+
+
 class Flow:
     def __init__(self, root):
         self.root = root
@@ -110,7 +117,7 @@ class Flow:
         self.daemon = subprocess.Popen([str(required("THALAMUS_SUBC_BIN"))], cwd=self.project, env=self.env, stdout=log, stderr=log, start_new_session=True)
         self.processes.append(self.daemon)
         until(lambda: self.connection.exists() and (root / "scopes.json").exists(), "private daemon and authorized core scope")
-        until(self.registered, "supervised harness and MC catalog")
+        until(self.registered, "MC catalog registration")
         opened = self.management("harness.open", {"harness": "opencode", "project_root": str(self.project), "scope": {"owner": "reserved:prefrontal-core", "ref": "carrier", "epoch": 1}, "requires_magic_context": True})
         assert opened["result"]["ok"] is True, opened
         self.session = opened["result"]["session"]
@@ -119,13 +126,34 @@ class Flow:
         self.base, self.password = host["base"], host["password"]
         assert ":9999" not in self.base
 
-    def peer(self, action, *args, body=None):
-        result = subprocess.run([self.bun, str(ROOT / "opencode-plugin/thalamus/test/mc-peer.mjs"), str(self.host_runner), str(self.connection), action, *map(str, args)], env=self.env, input=None if body is None else json.dumps(body), capture_output=True, text=True, timeout=75)
+    def peer(self, action, *args, body=None, timeout: float = 75):
+        assert self.bun is not None
+        result = subprocess.run([self.bun, str(ROOT / "opencode-plugin/thalamus/test/mc-peer.mjs"), str(self.host_runner), str(self.connection), action, *map(str, args)], env=self.env, input=None if body is None else json.dumps(body), capture_output=True, text=True, timeout=timeout)
+        if result.returncode:
+            try:
+                error = json.loads(result.stdout).get("route_open_error")
+            except (json.JSONDecodeError, AttributeError):
+                error = None
+            if isinstance(error, dict) and isinstance(error.get("code"), str):
+                raise RouteOpenError(error["code"], error.get("message", ""))
         assert result.returncode == 0, result.stderr[-4000:]
         return json.loads(result.stdout)
 
-    def management(self, method, params):
-        return self.peer("management", self.project, body={"scopeFile": str(self.root / "scopes.json"), "request": {"method": method, "params": params}})
+    def management(self, method, params, *, deadline=None):
+        deadline = time.monotonic() + 60 if deadline is None else deadline
+        last_error = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("harness management route did not become live before its startup deadline") from last_error
+            try:
+                return self.peer("management", self.project, body={"scopeFile": str(self.root / "scopes.json"), "request": {"method": method, "params": params}}, timeout=remaining)
+            except RouteOpenError as error:
+                # Catalog presence precedes liveness. Retry only a refused route.open,
+                # never an RPC that could already have opened an OpenCode session.
+                if error.code not in ("module_warming", "target_unavailable"):
+                    raise
+                last_error = error
 
     def registered(self):
         assert self.daemon.poll() is None, "private daemon exited"
@@ -175,6 +203,7 @@ export async function createBridgeAdapter(options) {{
 
     def prepare_daemon(self):
         root = self.root
+        assert self.server is not None
         providers = {"model": "probe/probe", "enabled_providers": ["probe"], "permission": "allow", "provider": {"probe": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": f"http://127.0.0.1:{self.server.server_port}/v1", "apiKey": "fake"}, "models": {"probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}}}}}}
         harness = {"executable": str(self.opencode), "plugin": str(root / "plugin/index.mjs"), "providers": providers, "magic_context": {"enabled": True, "host_runner": str(root / "plugin/host-runner.mjs"), "project_root": str(self.project), "connection_file": str(root / "forbidden-direct-connection.json"), "storage_dir": str(self.store), "config_path": str(self.mc_config)}, "mc_relay": {"enabled": True, "connection_file": str(self.connection)}}
         (root / "harness.json").write_text(json.dumps(harness))
