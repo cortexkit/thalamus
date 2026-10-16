@@ -72,7 +72,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
           let reason = null;
           let versionMismatch;
           try {
-            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient }), { now });
+            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings }), { now });
           } catch (error) {
             if (error?.code === "store_version_mismatch" && Number.isSafeInteger(error.found) && error.found >= 0 && Number.isSafeInteger(error.expected) && error.expected >= 0) {
               reason = "store_version_mismatch";

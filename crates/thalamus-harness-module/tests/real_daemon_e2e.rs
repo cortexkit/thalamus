@@ -155,6 +155,7 @@ mod mc_relay_daemon {
                             ),
                         )
                         .header("content-type", "application/octet-stream")
+                        .header("x-thalamus-project-root", rig.to_str().unwrap())
                         .header(
                             "x-thalamus-session",
                             opened["result"]["session"]["native_id"].as_str().unwrap(),

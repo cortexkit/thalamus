@@ -38,6 +38,7 @@ pub(super) async fn exchange(
     }
     if request.uri().path() != "/bridge/v2/mc/request"
         || header("content-type") != Some("application/octet-stream")
+        || !header("x-thalamus-project-root").is_some_and(|root| relay.accepts_root(root))
     {
         return error(Code::RelayUnavailable);
     }

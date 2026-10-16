@@ -101,6 +101,23 @@ impl MagicContextConfig {
 fn empty_object() -> Value {
     json!({})
 }
+
+#[cfg(test)]
+mod relay_config_tests {
+    #[test]
+    fn mc_lane_requires_relay_before_launch_or_plugin_read() {
+        let config: super::Config = serde_json::from_value(serde_json::json!({
+            "executable":"/does-not-exist/opencode", "plugin":"/does-not-exist/plugin.mjs",
+            "magic_context":{"enabled":true}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.check().unwrap_err().to_string(),
+            "mc_lane_requires_relay"
+        );
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, Error> {
         let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
@@ -114,6 +131,13 @@ impl Config {
         Ok(config)
     }
     fn check(&self) -> Result<(), Error> {
+        if self.magic_context.enabled
+            && self.opencode2.is_none()
+            && !self.executable.as_os_str().is_empty()
+            && !self.mc_relay.enabled
+        {
+            return Err("mc_lane_requires_relay".into());
+        }
         if !self.providers.is_object()
             || self
                 .opencode2
@@ -535,11 +559,16 @@ impl Manager {
             .map_err(|_| Refusal::HostUnavailable)?;
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         if self.config.mc_relay.enabled {
-            launch.relay_scope(self.bridge.mc_relay_session(
-                scope.cloned(),
-                project_root.unwrap_or(&self.root).to_path_buf(),
-                if pi { "pi" } else { "opencode" }.into(),
-            ));
+            launch.relay_scope(
+                self.bridge.mc_relay_session(
+                    scope.cloned(),
+                    project_root
+                        .or_else(|| magic_context.as_ref().map(|mc| mc.project_root.as_path()))
+                        .unwrap_or(&self.root)
+                        .to_path_buf(),
+                    if pi { "pi" } else { "opencode" }.into(),
+                ),
+            );
         }
         if pi {
             launch.select(Lane::Pi, self.ledger.clone());

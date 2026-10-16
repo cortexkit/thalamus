@@ -158,3 +158,107 @@ a denied `shell` call returns `THALAMUS_TOOL_REFUSED` and its command does not
 run; with Magic Context owning history a manual compaction fails with the
 refusal and makes no model request. 2.0.26 lists configured plugins shortly
 after `/api/info` answers, so the test waits for `active` before any turn.
+
+## Magic Context: module-owned relay (OpenCode 1 only)
+
+Both switches default off. Enabling the OpenCode 1 MC lane now requires
+`magic_context.enabled: true` **and** `mc_relay.enabled: true`; an active MC lane
+without the relay fails configuration validation with `mc_lane_requires_relay`
+before reading the plugin or launching a host. OpenCode 2 and Pi do not select
+this MC lane. Once admitted, the OpenCode 1 plugin always injects the module's
+relay. There is no direct MC connection mode or refusal fallback in this lane.
+`connectionFile` is still passed because MC's public constructor requires it;
+the injected branch does not read it. MC's own non-injected callers outside
+this plugin are unchanged.
+
+`mc-relay.mjs` sends each already encoded frame (including each `reply.page`)
+once, with the existing per-launch bridge credential. `deadlineMs` from MC is
+already an absolute Unix-ms timestamp. Abort sends a separate cancel using the
+original request UUID. Relay JSON rejects as `{source:"relay",code}`; an MC Error
+frame rejects as `{source:"module",...originalError}` so MC retains its existing
+module-error policy. Neither case can trigger a direct connection. Answer bytes
+are returned unchanged and MC assembles pages. To prevent reusing a route bound
+to another project, the
+`x-thalamus-project-root` header must exactly match the module session's admitted
+root, before it opens or reuses any route. MC payloads remain opaque.
+
+### Adapter-owned relay-v1 obligations
+
+The host record engine is MC's public adapter, not a second implementation in
+this plugin. At pinned MC commit `9833a2a4`, these tests under
+`packages/plugin/src/hooks/magic-context/host-runner/` exercise the delegated
+properties (the module's transport vector replay alone does **not** prove them):
+
+| Obligation | MC source test |
+| --- | --- |
+| Applied-once frozen bytes, exact retry and restart | `outcome-process.test.ts`: `OpenCode v1 SIGKILL between steps replays durable per-subject ops and unavailable identically`; `record.test.ts`: `module-ahead descent drops speculative hook answers and retries the same ordinals` |
+| Hydrate saved operation versions, not the latest | `record.test.ts`: `restart replays pinned op versions; unknown version declares a prefix event` |
+| Whole-message raw freeze and all sibling/part subjects burned | `record.test.ts`: `A9 partial failure freezes raw, burns every part subject and resends one message`; `record-review.test.ts`: `partial failure and restart retain raw bytes, even after a durable status resend` |
+| Independent served and ingested cursors, exact ingest and receipts | `provider-client.test.ts`: `hooks carry committed high-water, burn list, part identity and final pass barrier with verbatim ingest`; `ordinary status sends only un-ingested content and never advances a durable cursor by itself`; `bootstrap continuation wait sends the next encoded page immediately, after durable acknowledgement` |
+| Structural/late/superseded replacement refusal; preserved coverage and last-not-applied | `record.test.ts`: `checks run in contract order and only applied coverage may move a marker`; `provider-client-review.test.ts`: `mismatched, superseded and duplicate step answers cannot apply a view` |
+| Accepted replacement plus frozen tail; coverage retains raw end-message ID and ordinal, not only a watermark | `record.test.ts`: `structural validator sees replacement plus frozen served tail, not live host bytes`; `opencode-adapter.test.ts`: `marker rows have no ordinal, hook or status slot; markers move only on applied views` |
+| Pi branch/entry aliases | Not applicable: this is the OpenCode 1 lane; Pi alias projection remains in MC's Pi adapter. |
+
+These are source-level delegation evidence, not a claim that this repository
+replays every adapter snapshot in `relay-v1.json`. Plugin tests independently
+assert opaque bytes, cancel correlation, absolute deadlines, error provenance,
+no retries, no direct transport, and commit/frozen-view publication fences.
+
+### Local real-module proof
+
+The registered ignored test is
+`opencode::tests::real_opencode_magic_context_lane`. Its previous fake HTTP
+bridge/direct-MC live flow was removed because it cannot satisfy MC's strict
+host-lane admission. The replacement uses a supervised real harness module,
+real MC, real OpenCode 1.18.35, and a supervised fake prefrontal-core to mint the
+same `owner_authorized` carrier scope as the real-daemon integration tests.
+Only the model is fake. No paid provider or operator state is used.
+
+Build the daemon from the pin into **this worktree's** build directory, and build
+the module and scope-owner fixture. Capture Cargo's actual paths rather than
+assuming its configured target directory:
+
+```sh
+export THALAMUS_SUBCONSCIOUS_ROOT=/Users/sampleuser/.local/share/cortexkit/thalamus/verification/subc031-668dfbde
+export THALAMUS_MC_HOST_RUNNER=/Users/sampleuser/Work/Projects/CortexKit-scratch/magic-context-pin-9833a2a4/packages/plugin/dist/host-runner.js
+export THALAMUS_MC_BIN=/Users/sampleuser/Work/Projects/CortexKit-scratch/mc-bridge-9833a2a4/ckdev-mc
+export THALAMUS_MC_CONTEXT_FIXTURE=/Users/sampleuser/Work/Projects/CortexKit-scratch/mc-bridge-9833a2a4/context-v100.db
+export THALAMUS_OPENCODE_BIN=/Users/sampleuser/.opencode/bin/opencode
+export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
+export THALAMUS_SUBC_BIN="$(CARGO_TARGET_DIR="$PWD/target/local-subc" cargo build --locked --manifest-path "$THALAMUS_SUBCONSCIOUS_ROOT/Cargo.toml" --bin ck-subc --message-format=json | python3 -c 'import sys,json; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="ck-subc"))')"
+eval "$(cargo build --locked -p thalamus-harness-module --bins --message-format=json | python3 -c 'import sys,json,shlex; names={"ck-thalamus-harness":"THALAMUS_HARNESS_BIN","harness-native-fixture":"THALAMUS_SCOPE_FIXTURE_BIN"}; [print("export "+names[m["target"]["name"]]+"="+shlex.quote(m["executable"])) for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"] in names]')"
+cargo test --locked -p thalamus-harness-module --lib opencode::tests::real_opencode_magic_context_lane -- --ignored --exact --nocapture
+```
+
+The Rust test checks both staged input checksums before staging **all launched
+binaries** with `ckdev_binary`. The probe copies the fixture into private scratch
+before opening it. `THALAMUS_MC_RELAY_EVIDENCE` optionally overrides the evidence
+directory (default `.cortexkit/internal-docs/research/mc-relay-live`, uncommitted).
+It saves only test provider/relay records, never launch credentials.
+
+Expected final output:
+
+```text
+MC memory and transform: reached fake provider through real module; direct connections=0
+MC relay deadline: named deadline; failed provider sends=0; late results not applied
+MC relay abort: named aborted; failed provider sends=0; late results not applied
+MC stopped: relay_unavailable; provider sends=0; no direct fallback
+OpenCode 1.18.35 port 9999: unchanged before/after
+1 real module/MC/OpenCode relay end-to-end flow passed
+```
+
+Deadline and abort controls suspend the real MC process mid-call; the module's
+real cancellation/deadline path is exercised. After resuming MC, the next managed
+send must retain the frozen provider prefix and outcomes. A stopped-MC control
+disables its test launcher before killing it, so daemon restart cannot mask the
+outage. The plugin's MC `connectionFile` deliberately names a nonexistent path,
+while only the module receives the real connection file. A public-constructor
+wrapper rejects any missing injected transport and records actual relay results;
+it otherwise delegates unchanged to MC's real adapter. No extra MC route kind
+is opened if admission refuses. Port 9999's listener is compared before and after,
+including failure cleanup.
+
+The local proof needs permission to publish development-named binary copies under
+`/tmp` through `ckdev_binary`, process signaling and `lsof`. It is not
+part of the Linux gate. Its scratch-setup controls can run without those services:
+`python3 -m unittest probes/opencode/test_mc_relay_live.py`.

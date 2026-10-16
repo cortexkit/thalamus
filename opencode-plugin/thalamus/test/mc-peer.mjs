@@ -1,7 +1,8 @@
 // This peer is test control-plane only. The production plugin constructs no second
-// client: its provider traffic stays inside Magic Context's public adapter.
+// client: its provider traffic uses the public adapter's injected module relay.
 import { pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
 
 const [hostRunner, connectionFile, action, projectRoot, content] = process.argv.slice(2);
 if (!hostRunner || !connectionFile) throw Error("MC export and scratch connection file are required");
@@ -18,6 +19,13 @@ try {
   if (action === "catalog") {
     const entries = await client.catalogList();
     console.log(JSON.stringify({ registered: entries.filter((entry) => entry.module_id === "magic-context").length }));
+  } else if (action === "management") {
+    const input = JSON.parse(readFileSync(0, "utf8"));
+    const owner = JSON.parse(readFileSync(input.scopeFile, "utf8"));
+    const route = await client.routeOpen({ kind: "management_surface", module_id: "thalamus-harness" },
+      { project_root: projectRoot, harness: "harness-e2e", session: "mc-relay-e2e" },
+      { consumerIdentity: owner.consumer_identity });
+    console.log(JSON.stringify(await client.request(route, input.request, { timeoutMs: 60_000 })));
   } else throw Error("Unknown test control action");
 } finally {
   client.close();

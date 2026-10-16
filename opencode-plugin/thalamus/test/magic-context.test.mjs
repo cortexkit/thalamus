@@ -6,6 +6,9 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeModule, envFor, history } from "./helpers.mjs";
+import { bridgeTransport } from "../mc-relay.mjs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 
 const binding = {
   enabled: true, session: "ses_test", harness: "opencode", project_root: "/scratch/project",
@@ -143,6 +146,21 @@ test("admissible fallback serves exactly MC's view, never unmanaged history", as
   assert.equal(result.lastFailure, "magic_context_step_failed");
 });
 
+test("MC relay fail-closed refusals cannot reopen an otherwise admissible fallback", async () => {
+  for (const error of [
+    Object.assign(Error("Magic Context relay refused"), { code: "EMERGENCY_FAIL_CLOSED" }),
+    ...["relay_unavailable", "session_scope_missing", "deadline", "aborted"].map((code) => ({ source: "relay", code })),
+  ]) {
+    let fallback = 0;
+    const lane = magicContextLane(adapter({
+      run: async () => { throw error; },
+      isFallbackAdmissible: () => { fallback++; return { admissible: true, view: history().messages }; },
+    }));
+    await assert.rejects(lane.transform({ session: "ses_test", messages: history().messages }), (received) => received === error);
+    assert.equal(fallback, 0);
+  }
+});
+
 test("outer watchdog expires through MC fallback without guessing pass kind", async () => {
   assert.equal(STEP_WATCHDOG_MS, 30_000);
   let calls = 0;
@@ -192,8 +210,10 @@ test("public constructor gets explicit roots and client but never migration perm
     return { options, run() {}, isFallbackAdmissible() {}, recordProviderUsage() {}, onOutcome() {}, dispose() {} };
   }`);
   const client = { fixture: "OpenCode SDK client" };
-  const loaded = await loadPinnedAdapter({ ...binding, host_runner: file }, { openCodeClient: client });
-  assert.deepEqual(loaded.options, {
+  const loaded = await loadPinnedAdapter({ ...binding, host_runner: file }, { openCodeClient: client, settings: { origin: "http://127.0.0.1:1", token: "test" } });
+  assert.equal(typeof loaded.options.transport.request, "function");
+  const { transport, ...options } = loaded.options;
+  assert.deepEqual(options, {
     openCodeClient: client, projectRoot: "/scratch/project", connectionFile: "/scratch/subc-connection.json", storageDir: "/scratch/mc", configPath: "/scratch/mc.jsonc",
   });
   assert(!Object.hasOwn(loaded.options, "allowMigration"));
@@ -280,4 +300,142 @@ test("MC inserted heads remain in OpenCode's original messages array", async (t)
   assert.strictEqual(output.messages, original, "MC view replaced OpenCode's retained array reference");
   assert.deepEqual(original, [head, correction, raw], "MC's inserted synthetic heads were lost");
   await b.idle();
+});
+
+async function relayService(t, handle) {
+  const calls = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const call = { path: request.url, headers: request.headers, body: Buffer.concat(chunks) };
+    calls.push(call);
+    await handle(call, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const settings = { origin: `http://127.0.0.1:${server.address().port}`, token: "private-test-token" };
+  return { calls, settings, transport: bridgeTransport(settings, binding) };
+}
+
+function answer(response, body, source = "answer") {
+  response.writeHead(200, { "content-type": "application/octet-stream", "x-thalamus-mc-source": source });
+  response.end(body);
+}
+
+test("MC relay preserves opaque frame bytes and sends one request per page", async (t) => {
+  const raw = Buffer.from([255, 0, 123, 32, 125, 10]);
+  const service = await relayService(t, (call, response) => answer(response, call.body));
+  const deadlineMs = Date.now() + 2000;
+  assert.deepEqual(await service.transport.request("not-a-dispatch-key", raw, { deadlineMs }), raw);
+  const page = Buffer.from('{ "method": "reply.page", "reply_page_index": 1 }\n');
+  assert.deepEqual(await service.transport.request("reply.page", page, { deadlineMs }), page);
+  assert.equal(service.calls.length, 2);
+  for (const call of service.calls) {
+    assert.equal(call.path, "/bridge/v2/mc/request");
+    assert.equal(call.headers.authorization, "Bearer private-test-token");
+    assert.equal(call.headers["content-type"], "application/octet-stream");
+    assert.equal(call.headers["x-thalamus-session"], binding.session);
+    assert.equal(call.headers["x-thalamus-project-root"], binding.project_root);
+    assert.equal(call.headers["x-thalamus-deadline-ms"], String(deadlineMs));
+    assert.match(call.headers["x-thalamus-request-id"], /^[0-9a-f-]{36}$/);
+  }
+  assert.notEqual(service.calls[0].headers["x-thalamus-request-id"], service.calls[1].headers["x-thalamus-request-id"]);
+});
+
+test("MC relay abort sends cancel with original correlation and rejects aborted", async (t) => {
+  let entered;
+  let cancelled;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const cancelReceived = new Promise((resolve) => { cancelled = resolve; });
+  const service = await relayService(t, (call, response) => {
+    if (call.path.endsWith("/cancel")) {
+      response.end('{}');
+      cancelled();
+    } else entered();
+  });
+  const abort = new AbortController();
+  const pending = service.transport.request("session.status", Buffer.from("{}"), { deadlineMs: Date.now() + 2000, signal: abort.signal });
+  await started;
+  abort.abort();
+  await assert.rejects(pending, { source: "relay", code: "aborted" });
+  await Promise.race([cancelReceived, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(Error("cancel never arrived")), 500);
+    cancelReceived.finally(() => clearTimeout(timer));
+  })]);
+  assert.equal(service.calls.length, 2);
+  assert.equal(service.calls[0].headers["x-thalamus-request-id"], service.calls[1].headers["x-thalamus-request-id"]);
+  assert.equal(service.calls[1].headers["x-thalamus-session"], binding.session);
+});
+
+test("MC relay deadline rejects a late answer without retry or publication", async (t) => {
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const service = await relayService(t, (call, response) => {
+    if (call.path.endsWith("/cancel")) return response.end('{}');
+    release = () => answer(response, Buffer.from('{"late":true}'));
+    entered();
+  });
+  let applied = 0;
+  const pending = service.transport.request("slow", Buffer.from("{}"), { deadlineMs: Date.now() + 80 }).then(() => { applied++; });
+  await started;
+  await assert.rejects(pending, { source: "relay", code: "deadline" });
+  release();
+  await new Promise(setImmediate);
+  assert.equal(applied, 0);
+  assert.equal(service.calls.filter((call) => call.path.endsWith("/request")).length, 1);
+});
+
+test("MC relay JSON refusals remain relay errors and MC Error frames remain module errors", async (t) => {
+  let reply;
+  const service = await relayService(t, (_call, response) => reply(response));
+  for (const code of ["relay_unavailable", "session_scope_missing", "deadline", "aborted"]) {
+    reply = (response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ source: "relay", code }));
+    };
+    await assert.rejects(service.transport.request("status", Buffer.from("{}"), { deadlineMs: Date.now() + 2000 }), { source: "relay", code });
+  }
+  const error = { code: "host_lane_scope_missing", message: "MC original", details: { root: "/original" } };
+  reply = (response) => answer(response, Buffer.from(JSON.stringify(error)), "module");
+  await assert.rejects(service.transport.request("status", Buffer.from("{}"), { deadlineMs: Date.now() + 2000 }), { ...error, source: "module" });
+  reply = (response) => answer(response, Buffer.from('{ "code": "deadline" }\n'), "module");
+  await assert.rejects(service.transport.request("status", Buffer.from("{}"), { deadlineMs: Date.now() + 2000 }), { code: "deadline", source: "module" });
+  assert.equal(service.calls.length, 6);
+});
+
+test("MC relay invalid HTTP replies and network errors fail unavailable without retry", async (t) => {
+  let reply;
+  const service = await relayService(t, (_call, response) => reply(response));
+  for (const [status, headers, body] of [
+    [503, {}, "down"], [200, { "content-type": "application/octet-stream" }, "{}"],
+    [200, { "content-type": "application/json" }, '{"source":"relay","code":"unknown"}'],
+    [200, { "content-type": "application/json" }, "garbage"],
+    [200, { "content-type": "application/octet-stream", "x-thalamus-mc-source": "module" }, '{}'],
+  ]) {
+    reply = (response) => { response.writeHead(status, headers); response.end(body); };
+    await assert.rejects(service.transport.request("status", Buffer.from("{}"), { deadlineMs: Date.now() + 2000 }), { source: "relay", code: "relay_unavailable" });
+  }
+  assert.equal(service.calls.length, 5);
+  const offline = bridgeTransport({ ...service.settings, origin: "http://127.0.0.1:1" }, binding);
+  await assert.rejects(offline.request("status", Buffer.from("{}"), { deadlineMs: Date.now() + 2000 }), { source: "relay", code: "relay_unavailable" });
+});
+
+test("MC bridge always injects relay and never opens a direct connection on refusal", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "thalamus-mc-no-direct-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "host-runner.mjs");
+  await writeFile(file, `export async function createBridgeAdapter(options) {
+    if (!options.transport) throw Error("direct ck-mc connection attempted");
+    return { run: () => options.transport.request("status", Buffer.from("{}"), {deadlineMs: Date.now()+2000}),
+      isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, onOutcome() {}, dispose() {} };
+  }`);
+  const service = await relayService(t, (_call, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end('{"source":"relay","code":"relay_unavailable"}');
+  });
+  const loaded = await loadPinnedAdapter({ ...binding, host_runner: file }, { settings: service.settings });
+  await assert.rejects(loaded.run(), { source: "relay", code: "relay_unavailable" });
+  assert.equal(service.calls.length, 1);
 });

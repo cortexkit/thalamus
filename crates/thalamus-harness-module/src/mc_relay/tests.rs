@@ -417,7 +417,7 @@ fn mc_headers(session: &str, id: &str) -> String {
         .unwrap()
         .as_millis()
         + 3000;
-    format!("Content-Type: application/octet-stream\r\nx-thalamus-session: {session}\r\nx-thalamus-request-id: {id}\r\nx-thalamus-deadline-ms: {deadline}\r\n")
+    format!("Content-Type: application/octet-stream\r\nx-thalamus-session: {session}\r\nx-thalamus-request-id: {id}\r\nx-thalamus-deadline-ms: {deadline}\r\nx-thalamus-project-root: /relay-test\r\n")
 }
 async fn admit(bridge: &crate::bridge::Bridge, launch: &crate::bridge::Launch) {
     let body = serde_json::json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000000","session_id":"session","plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":crate::lanes::Lane::V1.capabilities(false)}).to_string();
@@ -477,6 +477,23 @@ async fn http_endpoint_preserves_bytes_errors_and_fences_session() {
     .await;
     assert!(head.contains("x-thalamus-mc-source: answer"));
     assert_eq!(actual, bytes);
+    let (_, refused) = http_reply(
+        http_socket(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/mc/request",
+            &mc_headers("session", id).replace("/relay-test", "/another-project"),
+            &bytes,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&refused).unwrap(),
+        serde_json::json!({"source":"relay","code":"relay_unavailable"})
+    );
+    assert_eq!(fake.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
     let (head, actual) = http_reply(
         http_socket(
             &bridge.url,

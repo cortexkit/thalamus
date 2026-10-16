@@ -130,6 +130,9 @@ impl Drop for Call<'_> {
     }
 }
 impl Session {
+    pub fn accepts_root(&self, root: &str) -> bool {
+        self.root.as_os_str() == std::ffi::OsStr::new(root)
+    }
     pub fn cancel(&self, id: &str) {
         if let Some(call) = self.calls.lock().expect("relay calls").get(id) {
             call.send_replace(true);

@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Test Magic Context memory delivery, cancellation and failures through a real harness module and OpenCode."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("opencode_probe", ROOT / "probes/opencode/probe.py")
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+MC_SHA = "9cbab426b0626cbecee8c7454ab3e6bed3c9873ba87432a2d6be10fb0ffa85b3"
+FIXTURE_SHA = "7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f"
+
+
+def required(name):
+    path = Path(os.environ[name])
+    assert path.is_absolute(), name + " must be absolute"
+    return path.resolve(strict=True)
+
+
+def check_inputs():
+    binary = required("THALAMUS_MC_BIN")
+    fixture = required("THALAMUS_MC_CONTEXT_FIXTURE")
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() == MC_SHA, "ck-mc checksum mismatch"
+    assert hashlib.sha256(fixture.read_bytes()).hexdigest() == FIXTURE_SHA, "fixture checksum mismatch"
+    sums = (fixture.parent / "SHA256SUMS").read_text()
+    assert MC_SHA in sums and FIXTURE_SHA in sums, "staged SHA256SUMS mismatch"
+    root = required("THALAMUS_SUBCONSCIOUS_ROOT")
+    assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
+    for name in ("THALAMUS_MC_HOST_RUNNER", "THALAMUS_OPENCODE_BIN", "THALAMUS_SUBC_BIN", "THALAMUS_HARNESS_BIN", "THALAMUS_SCOPE_FIXTURE_BIN"):
+        required(name)
+    print("MC binary and v100 fixture: 2 SHA256 checks passed; daemon pin verified", flush=True)
+
+
+def until(check, label, seconds=40):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return
+        time.sleep(0.05)
+    raise AssertionError("Timed out: " + label)
+
+
+def stop(process):
+    if process and process.poll() is None:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+
+def listener():
+    result = subprocess.run(["lsof", "-nP", "-iTCP:9999", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=10)
+    assert result.returncode in (0, 1), result.stderr
+    return result.stdout.strip()
+
+
+class Flow:
+    def __init__(self, root):
+        self.root = root
+        self.processes, self.logs = [], []
+        self.server = None
+        self.host_runner = required("THALAMUS_MC_HOST_RUNNER")
+        self.mc = required("THALAMUS_MC_BIN")
+        self.opencode = required("THALAMUS_OPENCODE_BIN")
+        self.bun = shutil.which("bun")
+        assert self.bun, "Bun required for MC fixture/control-plane helpers"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("OPENCODE_", "SUBC_", "MAGIC_CONTEXT_", "THALAMUS_")) and k not in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")}
+        for directory in ("project", "home", "config/cortexkit", "runtime", "data", "cache", "state", "mc", "mc-config", "plugin"):
+            (root / directory).mkdir(parents=True, exist_ok=True)
+            (root / directory).chmod(0o700)
+        self.env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_RUNTIME_DIR=str(root / "runtime"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"), SUBC_PORT="0", NO_COLOR="1")
+        assert subprocess.check_output([str(self.opencode), "--version"], env=self.env, text=True).strip() == "1.18.35"
+        assert "9833a2a4" in subprocess.check_output([str(self.mc), "--version"], env=self.env, text=True)
+        self.project = root / "project"
+        subprocess.run(["git", "init", "--quiet", str(self.project)], check=True)
+        self.store = root / "mc"
+        shutil.copyfile(required("THALAMUS_MC_CONTEXT_FIXTURE"), self.store / "context.db")
+        self.connection = root / "runtime/subc-connection.json"
+        self.marker = "mcrelaymemory" + secrets.token_hex(10)
+        seed = self.peer("seed", self.project, self.marker)
+        now = int(time.time() * 1000)
+        with sqlite3.connect(self.store / "context.db") as db:
+            db.execute("INSERT INTO memories (project_path,category,content,normalized_hash,scope,status,first_seen_at,created_at,updated_at,last_seen_at) VALUES (?,?,?,?,?,?,?,?,?,?)", (seed["projectIdentity"], "ARCHITECTURE", self.marker, seed["normalizedHash"], "project", "active", now, now, now, now))
+        self.mc_config = root / "mc-config/magic-context.jsonc"
+        self.mc_config.write_text(json.dumps({"compaction": {"enabled": True}, "memory": {"enabled": True, "injection_budget_tokens": 4000}, "historian": {"disable": True, "host_runner": {"enabled": False}}, "dreamer": {"disable": True}}))
+        probe.Mock.requests = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), probe.Mock)
+        assert self.server.server_port != 9999
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.prepare_plugin()
+        self.prepare_daemon()
+        log = (root / "daemon.log").open("w+")
+        self.logs.append(log)
+        self.daemon = subprocess.Popen([str(required("THALAMUS_SUBC_BIN"))], cwd=self.project, env=self.env, stdout=log, stderr=log, start_new_session=True)
+        self.processes.append(self.daemon)
+        until(lambda: self.connection.exists() and (root / "scopes.json").exists(), "private daemon and authorized core scope")
+        until(self.registered, "supervised harness and MC catalog")
+        opened = self.management("harness.open", {"harness": "opencode", "project_root": str(self.project), "scope": {"owner": "reserved:prefrontal-core", "ref": "carrier", "epoch": 1}, "requires_magic_context": True})
+        assert opened["result"]["ok"] is True, opened
+        self.session = opened["result"]["session"]
+        until(lambda: (root / "host.json").exists(), "real plugin initialization")
+        host = json.loads((root / "host.json").read_text())
+        self.base, self.password = host["base"], host["password"]
+        assert ":9999" not in self.base
+
+    def peer(self, action, *args, body=None):
+        result = subprocess.run([self.bun, str(ROOT / "opencode-plugin/thalamus/test/mc-peer.mjs"), str(self.host_runner), str(self.connection), action, *map(str, args)], env=self.env, input=None if body is None else json.dumps(body), capture_output=True, text=True, timeout=75)
+        assert result.returncode == 0, result.stderr[-4000:]
+        return json.loads(result.stdout)
+
+    def management(self, method, params):
+        return self.peer("management", self.project, body={"scopeFile": str(self.root / "scopes.json"), "request": {"method": method, "params": params}})
+
+    def registered(self):
+        assert self.daemon.poll() is None, "private daemon exited"
+        try:
+            return self.peer("catalog")["registered"] >= 1
+        except AssertionError:
+            return False
+
+    def prepare_plugin(self):
+        plugin = self.root / "plugin"
+        (plugin / "index.mjs").write_text(f'''import realPlugin from {json.dumps((ROOT / "opencode-plugin/thalamus/index.mjs").as_uri())};
+import {{writeFileSync}} from "node:fs";
+export default async function(input) {{
+  const port = process.argv[process.argv.indexOf("--port") + 1];
+  writeFileSync({json.dumps(str(self.root / "host.json"))}, JSON.stringify({{base: String(input.serverUrl ?? `http://127.0.0.1:${{port}}`), password: process.env.OPENCODE_SERVER_PASSWORD}}), {{mode:0o600}});
+  return realPlugin(input);
+}}
+''')
+        (plugin / "host-runner.mjs").write_text(f'''import {{createBridgeAdapter as realAdapter}} from {json.dumps(self.host_runner.as_uri())};
+import {{appendFileSync, readFileSync}} from "node:fs";
+const log = (entry) => appendFileSync({json.dumps(str(self.root / "relay.jsonl"))}, JSON.stringify(entry)+"\\n", {{mode:0o600}});
+const originalFetch = globalThis.fetch;
+globalThis.fetch = (url, opts) => {{
+  if (String(url).endsWith("/mc/cancel")) log({{cancel: opts.headers["x-thalamus-request-id"]}});
+  return originalFetch(url, opts);
+}};
+export async function createBridgeAdapter(options) {{
+  if (!options.transport) throw Error("direct ck-mc connection attempted");
+  const relay = options.transport;
+  return realAdapter({{...options, transport: {{async request(method, body, opts) {{
+    const mode = readFileSync({json.dumps(str(self.root / "mode"))}, "utf8");
+    const abort = new AbortController();
+    let timer;
+    if (mode === "deadline") opts = {{...opts, deadlineMs:Date.now()+150}};
+    if (mode === "abort") {{
+      opts = {{...opts, signal: AbortSignal.any([opts.signal, abort.signal].filter(Boolean))}};
+      timer = setTimeout(() => abort.abort(), 80);
+    }}
+    log({{request: method, mode}});
+    try {{ const reply = await relay.request(method, body, opts); log({{answer:method, mode}}); return reply; }}
+    catch(error) {{ log({{error, mode}}); throw error; }}
+    finally {{clearTimeout(timer);}}
+  }}}}}});
+}}
+''')
+        (self.root / "mode").write_text("normal")
+
+    def prepare_daemon(self):
+        root = self.root
+        providers = {"model": "probe/probe", "enabled_providers": ["probe"], "permission": "allow", "provider": {"probe": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": f"http://127.0.0.1:{self.server.server_port}/v1", "apiKey": "fake"}, "models": {"probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}}}}}}
+        harness = {"executable": str(self.opencode), "plugin": str(root / "plugin/index.mjs"), "providers": providers, "magic_context": {"enabled": True, "host_runner": str(root / "plugin/host-runner.mjs"), "project_root": str(self.project), "connection_file": str(root / "forbidden-direct-connection.json"), "storage_dir": str(self.store), "config_path": str(self.mc_config)}, "mc_relay": {"enabled": True, "connection_file": str(self.connection)}}
+        (root / "harness.json").write_text(json.dumps(harness))
+        # The restart guard keeps a supervised MC outage real even if the daemon retries it.
+        mc_command = f'if test -e "{root}/mc-disable"; then exit 0; fi; echo $$ > "{root}/mc.pid"; exec "$@"'
+        modules = {"prefrontal-core": {"program": str(required("THALAMUS_SCOPE_FIXTURE_BIN")), "reserved": True, "args": [], "env": {"FIXTURE_EVIDENCE": str(root / "scopes.json")}}, "magic-context": {"program": "/bin/sh", "reserved": True, "args": ["-c", mc_command, "mc", str(self.mc)], "env": {"MAGIC_CONTEXT_CONFIG_PATH": str(self.mc_config), "MAGIC_CONTEXT_STORAGE_DIR": str(self.store)}}, "thalamus-harness": {"program": str(required("THALAMUS_HARNESS_BIN")), "reserved": True, "args": [], "env": {"THALAMUS_HARNESS_CONFIG": str(root / "harness.json")}}}
+        (root / "config/cortexkit/subc.jsonc").write_text(json.dumps({"version": 1, "scope_authority_owners": ["prefrontal-core"], "storage": {"backend": "sqlite", "data_home": str(root / "data")}, "modules": modules}))
+
+    def events(self):
+        path = self.root / "relay.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def prompt(self, text):
+        before = len(probe.Mock.requests)
+        status, result = probe.request(self.base, "POST", "/session/" + self.session["native_id"] + "/message", {"model": {"providerID": "probe", "modelID": "probe"}, "parts": [{"type": "text", "text": text}]}, password=self.password, timeout=45)
+        return status, result, probe.Mock.requests[before:]
+
+    def frozen(self):
+        with sqlite3.connect(self.store / "context.db") as db:
+            return dict(db.execute("SELECT message_id,hook_json FROM host_runner_entries WHERE session_id=? AND harness='opencode'", (self.session["native_id"],)).fetchall())
+
+    def prove(self):
+        _, result, first = self.prompt("MC_RELAY_BOOTSTRAP")
+        assert len(first) == 1, "bootstrap refusal (no alternate route attempted): " + str(result)[:1000] + " relay=" + str(self.events()[-5:])
+        _, result, second = self.prompt("MC_RELAY_ORDINARY")
+        assert len(second) == 1, result
+        assert all(self.marker in json.dumps(request["body"]) for request in [first[0], second[0]]), "MC memory missing at fake provider"
+        assert "§" in json.dumps(second[0]["body"], ensure_ascii=False), "MC's message-tag transform missing at fake provider"
+        assert not (self.root / "forbidden-direct-connection.json").exists(), "direct MC connection unexpectedly configured"
+        methods = [event["request"] for event in self.events() if "request" in event]
+        assert "transform.declare" in methods and "transform.hook" in methods, methods
+        print("MC memory and transform: reached fake provider through real module; direct connections=0", flush=True)
+        frozen = self.frozen()
+        assert frozen and any(json.loads(value).get("outcomes") for value in frozen.values()), "no durable MC hook outcomes"
+        prefix = second[0]["body"]["messages"]
+        _, _, third = self.prompt("MC_RELAY_FROZEN")
+        assert len(third) == 1 and third[0]["body"]["messages"][:len(prefix)] == prefix
+        assert all(self.frozen().get(key) == value for key, value in frozen.items())
+        pid = int((self.root / "mc.pid").read_text())
+        for mode, code in [("deadline", "deadline"), ("abort", "aborted")]:
+            before = len(self.events())
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                (self.root / "mode").write_text(mode)
+                _, result, sent = self.prompt("MC_RELAY_" + mode.upper())
+                assert not sent, "failed relay call reached provider"
+                assert "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
+                events = self.events()[before:]
+                assert any(event.get("error", {}).get("source") == "relay" and event["error"]["code"] == code for event in events), events
+                if mode == "abort":
+                    until(lambda: any("cancel" in event for event in self.events()[before:]), "abort cancel endpoint")
+                assert not any("answer" in event and event.get("mode") == mode for event in events), "late result applied"
+            finally:
+                os.kill(pid, signal.SIGCONT)
+                (self.root / "mode").write_text("normal")
+            _, result, recovered = self.prompt("MC_RELAY_RECOVER_" + mode.upper())
+            assert len(recovered) == 1, result
+            assert recovered[0]["body"]["messages"][:len(prefix)] == prefix, "late/cancelled reply changed frozen provider prefix"
+            assert all(self.frozen().get(key) == value for key, value in frozen.items()), "late/cancelled reply changed durable outcomes"
+            print("MC relay " + mode + ": named " + code + "; failed provider sends=0; late results not applied", flush=True)
+        (self.root / "mc-disable").touch()
+        os.kill(pid, signal.SIGKILL)
+        before = len(self.events())
+        _, result, sent = self.prompt("MC_RELAY_STOPPED")
+        assert not sent and "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
+        assert any(event.get("error", {}).get("code") == "relay_unavailable" for event in self.events()[before:]), self.events()[before:]
+        print("MC stopped: relay_unavailable; provider sends=0; no direct fallback", flush=True)
+
+    def close(self):
+        for process in reversed(self.processes):
+            stop(process)
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+        for log in self.logs:
+            log.close()
+
+
+def main():
+    print("Python", sys.version.split()[0], flush=True)
+    check_inputs()
+    if "--check-inputs" in sys.argv:
+        return
+    before = listener()
+    # Keep failure evidence out of build directories and never copy test credentials into it.
+    evidence = Path(os.environ.get("THALAMUS_MC_RELAY_EVIDENCE", str(ROOT / ".cortexkit/internal-docs/research/mc-relay-live")))
+    evidence.mkdir(parents=True, exist_ok=True)
+    flow = Flow.__new__(Flow)
+    try:
+        with tempfile.TemporaryDirectory(prefix="thalamus-mc-relay-") as temporary:
+            os.chmod(temporary, 0o700)
+            try:
+                flow.__init__(Path(temporary))
+                flow.prove()
+                (evidence / "relay.jsonl").write_text((flow.root / "relay.jsonl").read_text())
+                (evidence / "provider.json").write_text(json.dumps(probe.Mock.requests, indent=2))
+            except Exception:
+                if hasattr(flow, "root"):
+                    for name in ("daemon.log", "relay.jsonl"):
+                        path = flow.root / name
+                        if path.exists():
+                            text = path.read_text(errors="replace")
+                            if getattr(flow, "password", None):
+                                text = text.replace(flow.password, "[redacted]")
+                            (evidence / name).write_text(text)
+                            print(name + ":\n" + text[-6000:], file=sys.stderr)
+                raise
+            finally:
+                if hasattr(flow, "processes"):
+                    flow.close()
+    finally:
+        assert listener() == before, "operator OpenCode listener on port 9999 changed"
+    print("OpenCode 1.18.35 port 9999: unchanged before/after", flush=True)
+    print("1 real module/MC/OpenCode relay end-to-end flow passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

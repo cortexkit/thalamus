@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { isAbsolute, basename } from "node:path";
 import { failure, within } from "./transport.mjs";
+import { bridgeTransport } from "./mc-relay.mjs";
 
 export const STEP_WATCHDOG_MS = 30_000;
 
@@ -8,9 +9,9 @@ export function mcFailureCode(error, otherwise = "magic_context_step_failed") {
   return typeof error?.code === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(error.code) ? error.code : otherwise;
 }
 
-// Magic Context owns store initialization and its direct client. Only its public
-// constructor may load those dependencies; private imports would bypass its schema validation.
-export async function loadPinnedAdapter(binding, { openCodeClient } = {}) {
+// Only Magic Context's public constructor may initialize its store; private
+// storage imports would bypass its schema validation.
+export async function loadPinnedAdapter(binding, { openCodeClient, settings } = {}) {
   for (const path of [binding.host_runner, binding.project_root, binding.storage_dir, binding.config_path, binding.subc?.connection_file]) {
     if (typeof path !== "string" || !isAbsolute(path)) throw failure("magic_context_invalid_path");
   }
@@ -22,6 +23,7 @@ export async function loadPinnedAdapter(binding, { openCodeClient } = {}) {
     projectRoot: binding.project_root,
     connectionFile: binding.subc.connection_file,
     storageDir: binding.storage_dir,
+    transport: bridgeTransport(settings, binding),
     configPath: binding.config_path,
   });
   for (const method of ["run", "isFallbackAdmissible", "recordProviderUsage", "onOutcome", "dispose"]) {
@@ -64,6 +66,8 @@ export function magicContextLane(adapter, { now = () => performance.now() } = {}
         } catch (error) {
           if (typeof error?.kind === "string" && /^[a-z_]{1,32}$/.test(error.kind)) kind = error.kind;
           lastFailure = mcFailureCode(error);
+          // An explicit MC fail-closed refusal cannot authorize a second-chance provider send.
+          if (error?.code === "EMERGENCY_FAIL_CLOSED" || error?.source === "relay") throw error;
           const fallback = adapter.isFallbackAdmissible(input.session, input.fallback ?? { messages: input.messages });
           if (fallback?.admissible !== true) {
             const refused = failure("magic_context_fallback_refused");

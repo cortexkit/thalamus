@@ -82,8 +82,13 @@ LOCAL_HOST_BINARY = {
     # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
     "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
     "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
-    # Built Magic Context export, OpenCode/MC/daemon binaries and schema-100 context.db fixture;
-    # every database is a scratch copy so the test cannot migrate a live shared store.
+    # THALAMUS_MC_HOST_RUNNER, THALAMUS_OPENCODE_BIN, THALAMUS_MC_BIN,
+    # THALAMUS_MC_CONTEXT_FIXTURE, THALAMUS_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT,
+    # THALAMUS_HARNESS_BIN and THALAMUS_SCOPE_FIXTURE_BIN supply the adapter export,
+    # binaries, store fixture and daemon source pin for the real MC relay test.
+    # It checks memory delivery and fail-closed cancellation, deadline and outage.
+    # All launched binaries pass through ckdev_binary; checksummed schema-100 data
+    # is copied to scratch. No operator store, daemon or OpenCode listener is used.
     "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven

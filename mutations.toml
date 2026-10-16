@@ -7263,3 +7263,69 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["mc_relay::conformance::conformance_rejects_unhandled_steps"]
 select = "expected"
+
+[[control]]
+id = "opencode-mc-relay-opaque-body"
+guards = "MC frame payloads cross the plugin relay byte for byte, without a JSON round trip."
+file = "opencode-plugin/thalamus/mc-relay.mjs"
+old = '''            body,
+          });'''
+new = '''            body: Buffer.from(JSON.stringify(body)), // NON-VACUITY BREAK
+          });'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC relay preserves opaque frame bytes and sends one request per page"]
+
+[[control]]
+id = "opencode-mc-relay-abort-cancel"
+guards = "An aborted MC request sends a cancel with its original request ID."
+file = "opencode-plugin/thalamus/mc-relay.mjs"
+old = '''          cancel();
+          controller.abort();
+          reject(refusal("aborted"));'''
+new = '''          // NON-VACUITY BREAK: omit the explicit cancel.
+          controller.abort();
+          reject(refusal("aborted"));'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC relay abort sends cancel with original correlation and rejects aborted"]
+
+[[control]]
+id = "opencode-mc-relay-error-source"
+guards = "Relay JSON refusals cannot be mistaken for MC module errors."
+file = "opencode-plugin/thalamus/mc-relay.mjs"
+old = '            throw refusal(error.code);'
+new = '            throw { source: "module", code: error.code }; // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC relay JSON refusals remain relay errors and MC Error frames remain module errors"]
+
+[[control]]
+id = "opencode-mc-relay-no-direct"
+guards = "The OpenCode MC lane always injects the module relay and cannot open a direct MC connection."
+file = "opencode-plugin/thalamus/magic-context.mjs"
+old = '    transport: bridgeTransport(settings, binding),'
+new = '    transport: undefined, // NON-VACUITY BREAK: select MC native direct transport.'
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC bridge always injects relay and never opens a direct connection on refusal"]
+
+[[control]]
+id = "opencode-mc-relay-fail-closed-fallback"
+guards = "A fail-closed MC relay refusal must not become an otherwise admissible fallback send."
+file = "opencode-plugin/thalamus/magic-context.mjs"
+old = '          if (error?.code === "EMERGENCY_FAIL_CLOSED" || error?.source === "relay") throw error;'
+new = '          // NON-VACUITY BREAK: allow fallback after an explicit relay refusal.'
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC relay fail-closed refusals cannot reopen an otherwise admissible fallback"]

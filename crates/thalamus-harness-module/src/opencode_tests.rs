@@ -941,7 +941,7 @@ fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
 }
 
 #[test]
-#[ignore = "requires real OpenCode, the pinned MC dist, a local MC/daemon binary and a throwaway v100 fixture"]
+#[ignore = "local-only: real OpenCode, pinned MC/daemon, harness/scope fixture binaries and v100 scratch store"]
 fn real_opencode_magic_context_lane() {
     for variable in [
         "THALAMUS_OPENCODE_BIN",
@@ -949,19 +949,43 @@ fn real_opencode_magic_context_lane() {
         "THALAMUS_MC_BIN",
         "THALAMUS_MC_CONTEXT_FIXTURE",
         "THALAMUS_SUBC_BIN",
+        "THALAMUS_SUBCONSCIOUS_ROOT",
+        "THALAMUS_HARNESS_BIN",
+        "THALAMUS_SCOPE_FIXTURE_BIN",
     ] {
         assert!(
             std::env::var_os(variable).is_some(),
             "set {variable} for the local-only MC proof"
         );
     }
-    let output = Command::new("python3")
-        .arg(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../opencode-plugin/thalamus/test/magic-context-live.py"),
-        )
+    let probe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../probes/opencode/magic-context-live.py");
+    let checked = Command::new("python3")
+        .arg(&probe)
+        .arg("--check-inputs")
         .output()
         .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let mut command = Command::new("python3");
+    command.arg(probe);
+    for variable in [
+        "THALAMUS_MC_BIN",
+        "THALAMUS_SUBC_BIN",
+        "THALAMUS_HARNESS_BIN",
+        "THALAMUS_SCOPE_FIXTURE_BIN",
+        "THALAMUS_OPENCODE_BIN",
+    ] {
+        command.env(
+            variable,
+            cortexkit_test_support::ckdev_binary(std::env::var_os(variable).unwrap()),
+        );
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "{}{}",
