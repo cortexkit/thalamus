@@ -162,6 +162,16 @@ structured protocol identity fields. Opaque user payloads (`message`,
 IDs, signatures, operations, and answer bytes are otherwise unchanged. The second
 lineage need not be the child: first-seen order, not ancestry, defines the mapping.
 
+`live-hooks.json` has one further, uniform text substitution, applied after the
+fixture was written: the run's private temporary folder
+(`/private/var/folders/<…>/T/cc-live-<random>`) became `/tmp/g8-live`, and the
+machine's user name became `user`, and the signed-in account's email address,
+which Claude Code puts in a `# userEmail` system-reminder block, became
+`user@example.com`, so no local path, account name or email is committed.
+It was applied to the whole file, so `params` and `served` still agree byte for
+byte. Tags are prepended by block index, never by offset, so answer bytes are
+unaffected.
+
 `expected` holds exact `answer_bytes`, plus exactly one committed result:
 
 - `"applied": [...]`: this subject's decoded frozen operations, including an empty

@@ -4,7 +4,7 @@
   "Count the words in notes.txt using wc -w. Reply with the count.",
   "Write a two-line summary of notes.txt to summary.txt using the Write tool.",
   "[G8_REMINDER] Read summary.txt. Follow the attached reminder and acknowledge it briefly.",
-  "ultrathink. Without tools, reason carefully about whether 9.11 or 9.9 is larger, then give a short answer.",
+  "ultrathink. First reason carefully, without tools, about whether 9.11 or 9.9 is larger and why. Then read notes.txt once with the Read tool, and reply with a short answer.",
   "Read notes.txt once more with the Read tool. Reply with the three color names.",
   "Count the words in summary.txt using wc -w. Reply with only the count.",
   "Without tools, give one short sentence comparing the note and its summary.",

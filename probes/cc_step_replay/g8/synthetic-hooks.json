@@ -1,0 +1,1511 @@
+{
+  "hooks": [
+    {
+      "params": {
+        "blocks": [
+          "Read notes.txt and count its words.",
+          "<system-reminder>Only use the harmless fixture folder.</system-reminder>"
+        ],
+        "harness": "claude-code",
+        "hook": "pre_user",
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "text": "Read notes.txt and count its words.",
+              "type": "text"
+            },
+            {
+              "text": "<system-reminder>Only use the harmless fixture folder.</system-reminder>",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Read notes.txt and count its words.\"},{\"type\":\"text\",\"text\":\"<system-reminder>Only use the harmless fixture folder.</system-reminder>\"}]}",
+        "session": "cc",
+        "subject_mid": "ccs-3ba4a67972ccfd392afa5edd84042a9751a426c586c34e2ebe2ebeaadfc659f1",
+        "subject_ordinal": 0
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          49,
+          194,
+          167,
+          32,
+          34,
+          125,
+          44,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          49,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          50,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§1§ "
+          },
+          {
+            "op": "prepend",
+            "block": 1,
+            "text": "§2§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§1§ Read notes.txt and count its words.\"},{\"type\":\"text\",\"text\":\"§2§ <system-reminder>Only use the harmless fixture folder.</system-reminder>\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Reading the note."
+        ],
+        "harness": "claude-code",
+        "hook": "post_assistant",
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "signature": "synthetic-signature-not-valid-for-Anthropic",
+              "thinking": "I will read the fixture before counting.",
+              "type": "thinking"
+            },
+            {
+              "text": "Reading the note.",
+              "type": "text"
+            },
+            {
+              "id": "toolu_g8_read",
+              "input": {
+                "file_path": "/tmp/g8-fixture/notes.txt"
+              },
+              "name": "Read",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"I will read the fixture before counting.\",\"signature\":\"synthetic-signature-not-valid-for-Anthropic\"},{\"type\":\"text\",\"text\":\"Reading the note.\"},{\"type\":\"tool_use\",\"id\":\"toolu_g8_read\",\"name\":\"Read\",\"input\":{\"file_path\":\"/tmp/g8-fixture/notes.txt\"}}]}",
+        "served_through_ordinal": 0,
+        "session": "cc",
+        "step_id": "ccl-a040397b3f2670afb78ebed99d23e84603a4fdab4de22e86c1ffe69379fafd2d-hook-1",
+        "subject_mid": "ccs-c0ef891b2692fcf056c0f99d008cf2e6b76bfcb8873d4a9ab3135e3ce1edd7b6",
+        "subject_ordinal": 1
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          51,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§3§ "
+          }
+        ],
+        "served": "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"I will read the fixture before counting.\",\"signature\":\"synthetic-signature-not-valid-for-Anthropic\"},{\"type\":\"text\",\"text\":\"§3§ Reading the note.\"},{\"type\":\"tool_use\",\"id\":\"toolu_g8_read\",\"name\":\"Read\",\"input\":{\"file_path\":\"/tmp/g8-fixture/notes.txt\"}}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "red green blue\n",
+          "End of harmless fixture."
+        ],
+        "harness": "claude-code",
+        "hook": "post_tool",
+        "is_error": false,
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "content": [
+                {
+                  "text": "red green blue\n",
+                  "type": "text"
+                },
+                {
+                  "text": "End of harmless fixture.",
+                  "type": "text"
+                }
+              ],
+              "tool_use_id": "toolu_g8_read",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_g8_read\",\"content\":[{\"type\":\"text\",\"text\":\"red green blue\\n\"},{\"type\":\"text\",\"text\":\"End of harmless fixture.\"}]}]}",
+        "served_through_ordinal": 0,
+        "session": "cc",
+        "step_id": "ccl-a040397b3f2670afb78ebed99d23e84603a4fdab4de22e86c1ffe69379fafd2d-hook-2",
+        "subject_mid": "ccs-5e135f0a5ddd865c97fa325b9703696d23cf88ce4ccfcd24337b97b4dd9e1658",
+        "subject_ordinal": 2,
+        "subject_part": "toolu_g8_read",
+        "tool": "Read",
+        "tool_call_id": "toolu_g8_read"
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          52,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§4§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_g8_read\",\"content\":[{\"type\":\"text\",\"text\":\"§4§ red green blue\\n\"},{\"type\":\"text\",\"text\":\"End of harmless fixture.\"}]}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "The note has three words."
+        ],
+        "harness": "claude-code",
+        "hook": "post_assistant",
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "text": "The note has three words.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The note has three words.\"}]}",
+        "served_through_ordinal": 2,
+        "session": "cc",
+        "step_id": "ccl-a040397b3f2670afb78ebed99d23e84603a4fdab4de22e86c1ffe69379fafd2d-hook-3",
+        "subject_mid": "ccs-877c7fd22bd24592f83d3618f30b48e73ecf5bd35a829a3d4a66f1d45cd75df8",
+        "subject_ordinal": 3
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          53,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§5§ "
+          }
+        ],
+        "served": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"§5§ The note has three words.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Write a short summary."
+        ],
+        "harness": "claude-code",
+        "hook": "pre_user",
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "text": "Write a short summary.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Write a short summary.\"}]}",
+        "served_through_ordinal": 2,
+        "session": "cc",
+        "subject_mid": "ccs-1f3ecfc5fb934b8a9f2c014447b3904f373081770731016e3d10eabeeea41de9",
+        "subject_ordinal": 4
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          54,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§6§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§6§ Write a short summary.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "It lists three colors."
+        ],
+        "harness": "claude-code",
+        "hook": "post_assistant",
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "text": "It lists three colors.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"It lists three colors.\"}]}",
+        "served_through_ordinal": 4,
+        "session": "cc",
+        "step_id": "ccl-a040397b3f2670afb78ebed99d23e84603a4fdab4de22e86c1ffe69379fafd2d-hook-5",
+        "subject_mid": "ccs-b5c0c6c40b5a6104bafa4e12a81f520546a6677324fa4ecd42d53a54729a717c",
+        "subject_ordinal": 5
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          55,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§7§ "
+          }
+        ],
+        "served": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"§7§ It lists three colors.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Confirm the colors are harmless."
+        ],
+        "harness": "claude-code",
+        "hook": "pre_user",
+        "lineage_id": "L",
+        "message": {
+          "content": [
+            {
+              "text": "Confirm the colors are harmless.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Confirm the colors are harmless.\"}]}",
+        "served_through_ordinal": 4,
+        "session": "cc",
+        "subject_mid": "ccs-e2175a093e0bb283dd3317a7df19478c714408b633fe2f819fb4f803cea917c3",
+        "subject_ordinal": 6
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          56,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§8§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§8§ Confirm the colors are harmless.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Fork: the note lists three colors."
+        ],
+        "descends_from": {
+          "lineage_id": "L",
+          "through_ordinal": 2
+        },
+        "harness": "claude-code",
+        "hook": "post_assistant",
+        "lineage_id": "L2",
+        "message": {
+          "content": [
+            {
+              "text": "Fork: the note lists three colors.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fork: the note lists three colors.\"}]}",
+        "served_through_ordinal": 2,
+        "session": "cc",
+        "step_id": "ccl-e2cfd0f7d17d8dea027d92aa8bf9c9e43eefe58649e064d5594107f41150500c-hook-3",
+        "subject_mid": "ccs-1b444c6adec53761831331c56101584227288c3dae58b6914ff2ac1588a68961",
+        "subject_ordinal": 3
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          57,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "unavailable": "applicator_refused:not_fresh",
+        "served": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fork: the note lists three colors.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Use this alternate summary."
+        ],
+        "descends_from": {
+          "lineage_id": "L",
+          "through_ordinal": 2
+        },
+        "harness": "claude-code",
+        "hook": "pre_user",
+        "lineage_id": "L2",
+        "message": {
+          "content": [
+            {
+              "text": "Use this alternate summary.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Use this alternate summary.\"}]}",
+        "served_through_ordinal": 2,
+        "session": "cc",
+        "subject_mid": "ccs-045dfc496772d31cbd8f4fe03f4d41f2b02352e363d74c422095e0b8553fdd5c",
+        "subject_ordinal": 4,
+        "unserved_subjects": [
+          {
+            "hook": "post_assistant",
+            "subject_mid": "ccs-1b444c6adec53761831331c56101584227288c3dae58b6914ff2ac1588a68961"
+          }
+        ]
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          49,
+          48,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§10§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§10§ Use this alternate summary.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Alternate summary accepted."
+        ],
+        "descends_from": {
+          "lineage_id": "L",
+          "through_ordinal": 2
+        },
+        "harness": "claude-code",
+        "hook": "post_assistant",
+        "lineage_id": "L2",
+        "message": {
+          "content": [
+            {
+              "text": "Alternate summary accepted.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Alternate summary accepted.\"}]}",
+        "served_through_ordinal": 2,
+        "session": "cc",
+        "step_id": "ccl-e2cfd0f7d17d8dea027d92aa8bf9c9e43eefe58649e064d5594107f41150500c-hook-5",
+        "subject_mid": "ccs-80cbc7f9641842ad2c0ddd2ec08d8b6a79080bebc7c5033e0e79c13b6b03a9c4",
+        "subject_ordinal": 5
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          49,
+          49,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "unavailable": "applicator_refused:not_fresh",
+        "served": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Alternate summary accepted.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Acknowledge this retained-prefix branch."
+        ],
+        "descends_from": {
+          "lineage_id": "L",
+          "through_ordinal": 2
+        },
+        "harness": "claude-code",
+        "hook": "pre_user",
+        "lineage_id": "L2",
+        "message": {
+          "content": [
+            {
+              "text": "Acknowledge this retained-prefix branch.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Acknowledge this retained-prefix branch.\"}]}",
+        "served_through_ordinal": 2,
+        "session": "cc",
+        "subject_mid": "ccs-51cf82bf2c7fe2e85f4a60be7e16a15180ac7e9b18defa95212f81e4e7e73d94",
+        "subject_ordinal": 6,
+        "unserved_subjects": [
+          {
+            "hook": "post_assistant",
+            "subject_mid": "ccs-80cbc7f9641842ad2c0ddd2ec08d8b6a79080bebc7c5033e0e79c13b6b03a9c4"
+          }
+        ]
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          49,
+          50,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§12§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§12§ Acknowledge this retained-prefix branch.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Acknowledged."
+        ],
+        "descends_from": {
+          "lineage_id": "L",
+          "through_ordinal": 2
+        },
+        "harness": "claude-code",
+        "hook": "post_assistant",
+        "lineage_id": "L2",
+        "message": {
+          "content": [
+            {
+              "text": "Acknowledged.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Acknowledged.\"}]}",
+        "served_through_ordinal": 6,
+        "session": "cc",
+        "step_id": "ccl-e2cfd0f7d17d8dea027d92aa8bf9c9e43eefe58649e064d5594107f41150500c-hook-7",
+        "subject_mid": "ccs-157eb0f16c10494a3190b862f3c027bd76733d70b7c0ba2e5d979409a5046986",
+        "subject_ordinal": 7
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          49,
+          51,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§13§ "
+          }
+        ],
+        "served": "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"§13§ Acknowledged.\"}]}"
+      }
+    },
+    {
+      "params": {
+        "blocks": [
+          "Reply with only the word done."
+        ],
+        "descends_from": {
+          "lineage_id": "L",
+          "through_ordinal": 2
+        },
+        "harness": "claude-code",
+        "hook": "pre_user",
+        "lineage_id": "L2",
+        "message": {
+          "content": [
+            {
+              "text": "Reply with only the word done.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "params": {
+          "observation": "answer",
+          "serializer_profile": "claude-code-anthropic"
+        },
+        "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Reply with only the word done.\"}]}",
+        "served_through_ordinal": 6,
+        "session": "cc",
+        "subject_mid": "ccs-54adaa2e25e70ed00a42d1cebb014a8141b1bb227577c4abffd03f980479bcd7",
+        "subject_ordinal": 8
+      },
+      "expected": {
+        "answer_bytes": [
+          123,
+          34,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114,
+          34,
+          58,
+          34,
+          111,
+          112,
+          115,
+          34,
+          44,
+          34,
+          111,
+          112,
+          115,
+          34,
+          58,
+          91,
+          123,
+          34,
+          111,
+          112,
+          34,
+          58,
+          34,
+          112,
+          114,
+          101,
+          112,
+          101,
+          110,
+          100,
+          34,
+          44,
+          34,
+          98,
+          108,
+          111,
+          99,
+          107,
+          34,
+          58,
+          48,
+          44,
+          34,
+          116,
+          101,
+          120,
+          116,
+          34,
+          58,
+          34,
+          194,
+          167,
+          49,
+          52,
+          194,
+          167,
+          32,
+          34,
+          125,
+          93,
+          125
+        ],
+        "applied": [
+          {
+            "op": "prepend",
+            "block": 0,
+            "text": "§14§ "
+          }
+        ],
+        "served": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§14§ Reply with only the word done.\"}]}"
+      }
+    }
+  ]
+}
