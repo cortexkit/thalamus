@@ -21,13 +21,13 @@ pub(crate) struct FakeRoute {
 }
 #[async_trait]
 impl mc_relay::Route for FakeRoute {
-    async fn request(&self, bytes: Vec<u8>) -> Result<mc_relay::Reply, mc_relay::Code> {
+    async fn request(&self, bytes: Vec<u8>) -> Result<mc_relay::Reply, mc_relay::Failure> {
         if bytes == b"step" {
             return Ok(mc_relay::Reply::Answer(b"step-complete".to_vec()));
         }
         let request: Request = serde_json::from_slice(&bytes).unwrap();
         if self.unavailable.swap(false, Ordering::SeqCst) {
-            return Err(mc_relay::Code::RelayUnavailable);
+            return Err(mc_relay::Code::RelayUnavailable.into());
         }
         self.requests.lock().unwrap().push(request.clone());
         if self.hold.load(Ordering::SeqCst)
@@ -60,7 +60,7 @@ impl mc_relay::Route for FakeRoute {
                 continue;
             }
             if mutation(request.operation) && self.ambiguous.swap(false, Ordering::SeqCst) {
-                return Err(mc_relay::Code::Deadline);
+                return Err(mc_relay::Code::Deadline.into());
             }
             return Ok(mc_relay::Reply::Answer(
                 serde_json::to_vec(&ResponseEnvelope {
@@ -88,7 +88,7 @@ impl mc_relay::Provider for Provider {
         root: &std::path::Path,
         harness: &str,
         session: &str,
-    ) -> Result<Arc<dyn mc_relay::Route>, mc_relay::Code> {
+    ) -> Result<Arc<dyn mc_relay::Route>, mc_relay::Failure> {
         assert_eq!(scope.epoch, 7);
         assert_eq!(root, std::path::Path::new("/admitted/project"));
         assert_eq!(harness, "opencode");
