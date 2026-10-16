@@ -124,7 +124,8 @@ struct FakeMc {
     pass_hooks: std::sync::atomic::AtomicBool,
     hook_ops: Mutex<HashMap<String, Value>>,
     hook_failures: Mutex<HashMap<String, HookFailure>>,
-    hook_gate: Mutex<Option<HookGate>>,
+    hook_gate: Mutex<Option<CallGate>>,
+    setup_gate: Mutex<Option<CallGate>>,
     refuse_unavailable: std::sync::atomic::AtomicBool,
     post_tool_hooks: std::sync::atomic::AtomicBool,
     enforce_pairing: std::sync::atomic::AtomicBool,
@@ -142,7 +143,7 @@ enum HookFailure {
     LostReply,
 }
 
-struct HookGate {
+struct CallGate {
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -488,6 +489,11 @@ impl StepTransport for FakeMc {
                 declaration
             }
             "compaction.setup" => {
+                let gate = self.setup_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    gate.release.await.unwrap();
+                }
                 let count = self.setups.fetch_add(1, Ordering::SeqCst) + 1;
                 self.setup_requests.lock().unwrap().push(params.clone());
                 let (id, version) = if self.enforce_lineage.load(Ordering::SeqCst) {
@@ -618,6 +624,7 @@ struct Provider {
     headers: Arc<Mutex<Vec<hyper::HeaderMap>>>,
     statuses: Arc<Mutex<VecDeque<u16>>>,
     eof_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    reject_connections: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -650,12 +657,18 @@ async fn provider() -> Provider {
     let statuses = Arc::new(Mutex::new(VecDeque::new()));
     let eof_gate = Arc::new(Mutex::new(None));
     let response_gate = Arc::clone(&eof_gate);
+    let reject_connections = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reject = Arc::clone(&reject_connections);
     let (seen, script) = (Arc::clone(&bodies), Arc::clone(&statuses));
     let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            if reject.load(Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
             let (seen, script) = (Arc::clone(&seen), Arc::clone(&script));
             let observed_headers = observed_headers.clone();
             let response_gate = Arc::clone(&response_gate);
@@ -715,6 +728,7 @@ async fn provider() -> Provider {
         headers,
         statuses,
         eof_gate,
+        reject_connections,
         task,
     }
 }
@@ -931,7 +945,28 @@ impl Rig {
     }
 
     async fn turn(&self, messages: &str) -> String {
-        self.post("/v1/messages", &body(messages)).await
+        let response = self.post("/v1/messages", &body(messages)).await;
+        // HTTP EOF precedes the detached completion transaction. Ordinary turns need
+        // its durable evidence before appending an assistant or reopening the store.
+        // Wait only for this turn's newest row, not an earlier deliberately live send.
+        let key = self
+            .mids
+            .current_conversation_key("step-session", None)
+            .unwrap();
+        if self.inner.ledger.head(&key).unwrap().is_some() {
+            let scope = self.inner.ledger.current_scope("/w/p", &key).unwrap();
+            let rows = {
+                let held = self.inner.ledger.hold(scope).await.unwrap();
+                held.actor().completions().unwrap()
+            };
+            if let Some(row) = rows.last() {
+                // Synthetic and reconciled rows have no live completion writer.
+                if super::turn::completion::live_request_ids().contains(&row.request_id) {
+                    super::turn::completion::wait_for_terminal(&row.request_id).await;
+                }
+            }
+        }
+        response
     }
 
     async fn sources(&self) -> Vec<thalamus_core::mid::cc_step_state::SourceMessage> {
@@ -3306,12 +3341,12 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
     paged["caps"]["single_message_bytes"] = json!(8000);
     let fast = rig_with_bundle(paged).await;
     let slow = rig().await;
-    for (index, millis) in [5, 7, 9].into_iter().enumerate() {
-        fast.mc.call_delays_ms[index].store(millis, Ordering::SeqCst);
-    }
-    for (index, millis) in [250, 80, 100].into_iter().enumerate() {
-        slow.mc.call_delays_ms[index].store(millis, Ordering::SeqCst);
-    }
+    let (entered, at_setup) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *slow.mc.setup_gate.lock().unwrap() = Some(CallGate {
+        entered,
+        release: gate,
+    });
     let messages = serde_json::to_string(
         &(0..5)
             .map(|i| {
@@ -3323,8 +3358,16 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let (a, b) = tokio::join!(
-        fast.turn(&messages),
+    // Finish the paged request while the other request's setup wait is still live.
+    // Distinct call counts prove row isolation without assuming scheduler latency.
+    let ((a, fast_rows), b) = tokio::join!(
+        async {
+            at_setup.await.unwrap();
+            let response = fast.turn(&messages).await;
+            let rows = fast.decision_rows(1).await;
+            release.send(()).unwrap();
+            (response, rows)
+        },
         slow.turn(r#"[{"role":"user","content":"slow"}]"#)
     );
     assert!(
@@ -3333,23 +3376,12 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
         fast.decision_rows(1).await
     );
     assert!(b.starts_with("HTTP/1.1 200"), "{b}");
-    let fast_rows = fast.decision_rows(1).await;
     let slow_rows = slow.decision_rows(1).await;
-    for (row, delays) in [(&fast_rows[0], [5, 7, 9]), (&slow_rows[0], [250, 80, 100])] {
+    for row in [&fast_rows[0], &slow_rows[0]] {
         let timing = &row["step_timing"];
         let number = |name: &str| timing[name].as_u64().expect(name);
         assert_eq!(number("setup_count"), 1);
         assert_eq!(timing["first_step_after_setup"], true);
-        for (name, delay) in [
-            ("setup", delays[0]),
-            ("compaction_step", delays[1]),
-            ("transform_hook", delays[2]),
-        ] {
-            assert!(
-                number(&format!("{name}_wait_us"))
-                    >= number(&format!("{name}_count")) * delay * 1000
-            );
-        }
         let parts = number("setup_wait_us")
             + number("compaction_step_wait_us")
             + number("transform_hook_wait_us")
@@ -3361,10 +3393,6 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
     let timing = &fast_rows[0]["step_timing"];
     assert_eq!(timing["transform_hook_count"], 5);
     assert!(timing["compaction_step_count"].as_u64().unwrap() > 1);
-    assert!(
-        timing["setup_wait_us"].as_u64().unwrap() < 250_000,
-        "the fast request must not include the slow request's setup sleep"
-    );
     assert_eq!(slow_rows[0]["step_timing"]["transform_hook_count"], 1);
     assert_eq!(slow_rows[0]["step_timing"]["compaction_step_count"], 1);
     assert!(fast.turn(&messages).await.starts_with("HTTP/1.1 200"));

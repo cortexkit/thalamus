@@ -50,6 +50,8 @@ fn calls_since(rig: &Rig, hooks: usize, steps: usize, bound: Option<u64>) {
     assert!(rig.mc.statuses.lock().unwrap().len() > steps);
 }
 
+// Unlike Rig::turn, return at headers with the provider EOF and completion still
+// pending so callers can assert in-flight freshness and watermark behavior.
 pub(super) async fn gated_turn(
     rig: &Rig,
     messages: &str,
@@ -118,7 +120,7 @@ async fn watermark_hook_pass_is_stable_and_step_refreshes_after_completion() {
     let steps = rig.mc.statuses.lock().unwrap().len();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_hook, hook_gate) = tokio::sync::oneshot::channel();
-    *rig.mc.hook_gate.lock().unwrap() = Some(HookGate {
+    *rig.mc.hook_gate.lock().unwrap() = Some(CallGate {
         entered: entered_tx,
         release: hook_gate,
     });

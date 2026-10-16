@@ -340,9 +340,12 @@ async fn completion_provider_rejection_is_unclean_but_not_before_headers() {
 
 #[tokio::test]
 async fn completion_send_failure_is_unclean_before_headers() {
-    let mut rig = rig().await;
-    rig.provider.task.abort();
-    let _ = (&mut rig.provider.task).await;
+    let rig = rig().await;
+    // Keep the port reserved so another parallel provider cannot receive this turn.
+    // Closing each accepted connection fails the send before any response headers.
+    rig.provider
+        .reject_connections
+        .store(true, Ordering::SeqCst);
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 502"));
     let rows = completed(&rig).await;
     assert_eq!(rows.len(), 1);
@@ -429,6 +432,7 @@ async fn completion_response_eof_does_not_wait_for_busy_store() {
     let rig = rig().await;
     let (allow_eof, eof_gate) = tokio::sync::oneshot::channel();
     *rig.provider.eof_gate.lock().unwrap() = Some(eof_gate);
+    // Use a raw client rather than Rig::turn, which waits for the completion writer.
     let mut client = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
     let body = body(HELLO);
     client

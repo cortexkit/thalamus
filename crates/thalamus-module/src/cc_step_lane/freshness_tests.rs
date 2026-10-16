@@ -428,7 +428,7 @@ async fn freshness_restart_resumes_exact_fence_parts_and_freezes() {
     clean_turn(&rig, HELLO).await;
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (_release, gate) = tokio::sync::oneshot::channel();
-    *rig.mc.hook_gate.lock().unwrap() = Some(HookGate {
+    *rig.mc.hook_gate.lock().unwrap() = Some(CallGate {
         entered: entered_tx,
         release: gate,
     });
