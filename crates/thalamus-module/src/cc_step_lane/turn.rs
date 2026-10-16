@@ -1479,13 +1479,10 @@ async fn run_hooks(
             // can report all of them as unserved. Discard any partial edits.
             Some(source.ingest.clone())
         } else if matches!(answer.outcome, MessageOutcome::Applied(_)) && !edits.is_empty() {
-            let mut served =
+            let original =
                 RawValue::from_string(raw).map_err(|_| fence("source message is not JSON"))?;
-            edits.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
-            for (index, number) in edits {
-                served = cc_step_codec::splice_admission_tag(&served, index, number)
-                    .map_err(|error| fence(format!("admission splice: {error}")))?;
-            }
+            let served = cc_step_codec::splice_admission_tags(&original, &edits)
+                .map_err(|error| fence(format!("admission splice: {error}")))?;
             Some(served.get().as_bytes().to_vec())
         } else {
             None

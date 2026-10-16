@@ -4170,9 +4170,9 @@ build_timeout_s = 1800
 [[control]]
 id = "cc-step-applicator-freezes-authored-tag"
 guards = "The applicator freezes the exact tag authored by the hook over the original ingest before forwarding."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "cc_step_codec::splice_admission_tag(&served, index, number)"
-new = "cc_step_codec::splice_admission_tag(&served, index, number.saturating_add(1)) /* NON-VACUITY BREAK */"
+file = "crates/thalamus-module/src/cc_step_codec.rs"
+old = "served = splice_admission_tag(&served, index, number)?;"
+new = "served = splice_admission_tag(&served, index, number.saturating_add(1))?; /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"

@@ -186,9 +186,9 @@ pub fn splice_admission_tag(
     )?)?)
 }
 
-/// Insert tags from last native carrier to first, retaining the original JSON
+/// Insert every tag of one message, from the last native carrier to the first so an
+/// insertion never shifts a later carrier's offset, retaining the original JSON
 /// spelling of every string even when a subject contains several text blocks.
-#[cfg(test)]
 pub fn splice_admission_tags(
     message: &RawValue,
     edits: &[(usize, u64)],
