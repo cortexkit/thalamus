@@ -23,6 +23,9 @@ spec = importlib.util.spec_from_file_location("opencode_probe", ROOT / "probes/o
 assert spec is not None and spec.loader is not None
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
+ProcessGroupManager = probe.ProcessGroupManager
+command_points_into_runtime = probe.command_points_into_runtime
+process_identity = probe.process_identity
 MC_SHA = "9cbab426b0626cbecee8c7454ab3e6bed3c9873ba87432a2d6be10fb0ffa85b3"
 FIXTURE_SHA = "7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f"
 
@@ -56,16 +59,6 @@ def until(check, label, seconds=40):
     raise AssertionError("Timed out: " + label)
 
 
-def stop(process):
-    if process and process.poll() is None:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=5)
-
-
 def listener():
     result = subprocess.run(["lsof", "-nP", "-iTCP:9999", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=10)
     assert result.returncode in (0, 1), result.stderr
@@ -79,13 +72,17 @@ class RouteOpenError(RuntimeError):
 
 
 class Flow:
-    def __init__(self, root):
+    def __init__(self, root, guard):
         root = root.resolve(strict=True)
+        self.guard = guard
         self.root = root
         self.processes, self.logs = [], []
         self.server = None
         self.host_runner = required("THALAMUS_MC_HOST_RUNNER")
         self.mc = required("THALAMUS_MC_BIN")
+        # Give the supervised module an argv[0] in this run so its signals can be verified safely.
+        self.mc_runtime = root / "private-mc"
+        self.mc_runtime.symlink_to(self.mc)
         self.opencode = required("THALAMUS_OPENCODE_BIN")
         self.bun = shutil.which("bun")
         assert self.bun, "Bun required for MC fixture/control-plane helpers"
@@ -116,10 +113,15 @@ class Flow:
         self.prepare_daemon()
         log = (root / "daemon.log").open("w+")
         self.logs.append(log)
-        self.daemon = subprocess.Popen([str(required("THALAMUS_SUBC_BIN"))], cwd=self.project, env=self.env, stdout=log, stderr=log, start_new_session=True)
+        launcher = root / "private-subc"
+        # The daemon has no runtime-path argument, so keep its run directory in argv[0].
+        self.daemon = self.guard.start([str(launcher)], runtime_dir=root, executable=str(required("THALAMUS_SUBC_BIN")),
+                                       cwd=self.project, env=self.env, stdout=log, stderr=log)
         self.processes.append(self.daemon)
         until(lambda: self.connection.exists() and (root / "scopes.json").exists(), "private daemon and authorized core scope")
         until(self.registered, "MC catalog registration")
+        until(self.mc_process_ready, "private MC module process identity")
+        self.guard.track_external(self.mc_pid, root)
         opened = self.management("harness.open", {"harness": "opencode", "project_root": str(self.project), "scope": {"owner": "reserved:prefrontal-core", "ref": "carrier", "epoch": 1}, "requires_magic_context": True})
         assert opened["result"]["ok"] is True, opened
         self.session = opened["result"]["session"]
@@ -156,6 +158,17 @@ class Flow:
                 if error.code not in ("module_warming", "target_unavailable"):
                     raise
                 last_error = error
+
+    def mc_process_ready(self):
+        try:
+            pid = int((self.root / "mc.pid").read_text())
+        except (OSError, ValueError):
+            return False
+        identity = process_identity(pid)
+        if identity and command_points_into_runtime(identity, self.mc_runtime):
+            self.mc_pid = pid
+            return True
+        return False
 
     def registered(self):
         assert self.daemon.poll() is None, "private daemon exited"
@@ -211,7 +224,7 @@ export async function createBridgeAdapter(options) {{
         (root / "harness.json").write_text(json.dumps(harness))
         # The restart guard keeps a supervised MC outage real even if the daemon retries it.
         mc_command = f'if test -e "{root}/mc-disable"; then exit 0; fi; echo $$ > "{root}/mc.pid"; exec "$@"'
-        modules = {"prefrontal-core": {"program": str(required("THALAMUS_SCOPE_FIXTURE_BIN")), "reserved": True, "args": [], "env": {"FIXTURE_EVIDENCE": str(root / "scopes.json")}}, "magic-context": {"program": "/bin/sh", "reserved": True, "args": ["-c", mc_command, "mc", str(self.mc)], "env": {"MAGIC_CONTEXT_CONFIG_PATH": str(self.mc_config), "MAGIC_CONTEXT_STORAGE_DIR": str(self.store)}}, "thalamus-harness": {"program": str(required("THALAMUS_HARNESS_BIN")), "reserved": True, "args": [], "env": {"THALAMUS_HARNESS_CONFIG": str(root / "harness.json")}}}
+        modules = {"prefrontal-core": {"program": str(required("THALAMUS_SCOPE_FIXTURE_BIN")), "reserved": True, "args": [], "env": {"FIXTURE_EVIDENCE": str(root / "scopes.json")}}, "magic-context": {"program": "/bin/sh", "reserved": True, "args": ["-c", mc_command, "mc", str(self.mc_runtime)], "env": {"MAGIC_CONTEXT_CONFIG_PATH": str(self.mc_config), "MAGIC_CONTEXT_STORAGE_DIR": str(self.store)}}, "thalamus-harness": {"program": str(required("THALAMUS_HARNESS_BIN")), "reserved": True, "args": [], "env": {"THALAMUS_HARNESS_CONFIG": str(root / "harness.json")}}}
         (root / "config/cortexkit/subc.jsonc").write_text(json.dumps({"version": 1, "scope_authority_owners": ["prefrontal-core"], "storage": {"backend": "sqlite", "data_home": str(root / "data")}, "modules": modules}))
 
     def events(self):
@@ -244,10 +257,9 @@ export async function createBridgeAdapter(options) {{
         _, _, third = self.prompt("MC_RELAY_FROZEN")
         assert len(third) == 1 and third[0]["body"]["messages"][:len(prefix)] == prefix
         assert all(self.frozen().get(key) == value for key, value in frozen.items())
-        pid = int((self.root / "mc.pid").read_text())
         for mode, code in [("deadline", "deadline"), ("abort", "aborted")]:
             before = len(self.events())
-            os.kill(pid, signal.SIGSTOP)
+            self.guard.signal_external(self.mc_pid, signal.SIGSTOP)
             try:
                 (self.root / "mode").write_text(mode)
                 _, result, sent = self.prompt("MC_RELAY_" + mode.upper())
@@ -259,7 +271,7 @@ export async function createBridgeAdapter(options) {{
                     until(lambda: any("cancel" in event for event in self.events()[before:]), "abort cancel endpoint")
                 assert not any("answer" in event and event.get("mode") == mode for event in events), "late result applied"
             finally:
-                os.kill(pid, signal.SIGCONT)
+                self.guard.signal_external(self.mc_pid, signal.SIGCONT)
                 (self.root / "mode").write_text("normal")
             _, result, recovered = self.prompt("MC_RELAY_RECOVER_" + mode.upper())
             assert len(recovered) == 1, result
@@ -267,7 +279,7 @@ export async function createBridgeAdapter(options) {{
             assert all(self.frozen().get(key) == value for key, value in frozen.items()), "late/cancelled reply changed durable outcomes"
             print("MC relay " + mode + ": named " + code + "; failed provider sends=0; late results not applied", flush=True)
         (self.root / "mc-disable").touch()
-        os.kill(pid, signal.SIGKILL)
+        self.guard.signal_external(self.mc_pid, signal.SIGKILL)
         before = len(self.events())
         _, result, sent = self.prompt("MC_RELAY_STOPPED")
         assert not sent and "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
@@ -279,12 +291,13 @@ export async function createBridgeAdapter(options) {{
             return
         self.closed = True
         for process in reversed(self.processes):
-            stop(process)
+            self.guard.stop(process)
         if self.server:
             self.server.shutdown()
             self.server.server_close()
         for log in self.logs:
             log.close()
+        self.guard.cleanup()
 
     def collect_evidence(self, destination):
         destination.mkdir(parents=True, exist_ok=True)
@@ -361,6 +374,7 @@ export async function createBridgeAdapter(options) {{
 
 
 def main():
+    manager = ProcessGroupManager("opencode1-magic-context-live")
     print("Python", sys.version.split()[0], flush=True)
     check_inputs()
     if "--check-inputs" in sys.argv:
@@ -371,10 +385,10 @@ def main():
     evidence.mkdir(parents=True, exist_ok=True)
     flow = Flow.__new__(Flow)
     try:
-        with tempfile.TemporaryDirectory(prefix="thalamus-mc-relay-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="thalamus-mc-relay-", dir=manager.private_dir) as temporary:
             os.chmod(temporary, 0o700)
             try:
-                flow.__init__(Path(temporary))
+                flow.__init__(Path(temporary), manager)
                 flow.prove()
                 (evidence / "provider.json").write_text(json.dumps(probe.Mock.requests, indent=2))
             except Exception:
@@ -393,7 +407,10 @@ def main():
                         for pattern in manifest["absent_patterns"]:
                             print(f"Log {pattern}: exists=false size=0 bytes", flush=True)
     finally:
-        assert listener() == before, "operator OpenCode listener on port 9999 changed"
+        try:
+            manager.cleanup()
+        finally:
+            assert listener() == before, "operator OpenCode listener on port 9999 changed"
     print("OpenCode 1.18.35 port 9999: unchanged before/after", flush=True)
     print("1 real module/MC/OpenCode relay end-to-end flow passed", flush=True)
 

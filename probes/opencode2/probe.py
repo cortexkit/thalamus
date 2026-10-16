@@ -21,9 +21,14 @@ never replaced or stopped that server. No real model provider is ever called.
 """
 import argparse
 import json
+from pathlib import Path
+import sys
 import time
 
-from host import Events, Host, Model, emit, listener_9999, HERE
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "opencode"))
+from process_guard import (ProcessGroupManager, command_points_into_runtime, process_identity)  # type: ignore[reportMissingImports]
+from host import Events, Host, Model, emit, listener_9999
 
 TERMINAL = ("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted")
 
@@ -434,44 +439,69 @@ def run_compaction(binary):
             Model.prompt_tokens = 10
 
 
-def sleepers():
+def sleepers(host):
     import subprocess
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True).stdout
-    rows = []
-    for line in out.splitlines():
-        pid, ppid, pgid, command = line.split(None, 3)
-        if command == "sleep 31.5" or command.endswith("-c sleep 31.5; printf PROBE_SLEPT"):
-            rows.append({"pid": int(pid), "ppid": int(ppid), "pgid": int(pgid), "command": command})
-    return rows
+
+    output = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True).stdout
+    sleep_path = host.root / "sleep"
+    processes = []
+    for value in output.splitlines():
+        try:
+            identity = process_identity(int(value.strip()))
+        except ValueError:
+            continue
+        if identity and command_points_into_runtime(identity, sleep_path):
+            processes.append({"pid": identity["pid"], "pgid": identity["pgid"],
+                              "start_time": identity["start_time"], "runtime_dir": str(host.root),
+                              "command": identity["command"][:160]})
+    return processes
 
 
 def run_tree(binary):
     """Process tree while a built-in shell tool runs, and what TERM or KILL of the server group leaves."""
-    import os
+    import shutil
     import signal
+
     for how in ("TERM", "KILL"):
         host = Host(binary, plugin=str(HERE / "plugin.mjs"))
         try:
+            sleep_binary = shutil.which("sleep")
+            if not sleep_binary:
+                raise RuntimeError("sleep is required for the private process-tree probe")
+            # Give the sleeper a private argv[0] so cleanup can distinguish it from unrelated sleeps.
+            (host.root / "sleep").symlink_to(sleep_binary)
+            setattr(host.model, "runtime_dir", host.root)
             host.start()
+            assert host.process is not None
             Events(host)
-            status, _, value = host.request("POST", "/api/session", {"title": "Probe"})
+            _, _, value = host.request("POST", "/api/session", {"title": "Probe"})
             sid = value["data"]["id"]
             host.request("POST", "/api/session/%s/prompt" % sid, {"text": "SLEEP_TOOL TOOL_TURN"})
             deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and not sleepers():
+            tool_processes = []
+            while time.monotonic() < deadline:
+                tool_processes = sleepers(host)
+                if tool_processes:
+                    for process in tool_processes:
+                        host.guard.track_external(process["pid"], process["runtime_dir"])
+                    break
                 time.sleep(0.1)
-            emit("TREE_DURING_TOOL_" + how, {"server_group": host.tree(), "tool_processes": sleepers(),
+            emit("TREE_DURING_TOOL_" + how, {"server_group": host.tree(), "tool_processes": tool_processes,
                                              "server_pid": host.process.pid})
-            if how == "KILL":
-                os.killpg(host.process.pid, signal.SIGKILL)
+            if how == "KILL" and host.process.poll() is None:
+                host.guard.signal_group(host.process, signal.SIGKILL)
                 host.process.wait()
-            emit("STOP_" + how, host.stop() or {"returncode": host.process.returncode})
             time.sleep(0.5)
-            left = sleepers()
+            left = sleepers(host)
+            for process in left:
+                if process["pid"] not in host.guard.external_processes:
+                    host.guard.track_external(process["pid"], process["runtime_dir"])
             emit("LEFT_AFTER_" + how, left)
-            for row in left:
-                # Only the probe's own marker command, started by this run's server, is cleaned up here.
-                os.kill(row["pid"], signal.SIGKILL)
+            stopped = host.stop()
+            emit("STOP_" + how, stopped or {"returncode": host.process.returncode})
+            for pid in list(host.guard.external_processes):
+                host.guard.stop_external(pid)
+            emit("LEFT_CLEANUP_" + how, sleepers(host))
         finally:
             host.stop()
             host.cleanup()
@@ -483,6 +513,8 @@ def threading_release(model, delay):
 
 
 if __name__ == "__main__":
+    reaper = ProcessGroupManager("opencode2-probe")
+    reaper.cleanup()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True, help="private OpenCode 2 executable (never the operator's)")
     parser.add_argument("mode", choices=["process", "plugins", "scenarios", "compaction", "tree"])

@@ -6,11 +6,9 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -26,6 +24,7 @@ if spec is None or spec.loader is None:
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 Mock, free_port, request = probe.Mock, probe.free_port, probe.request
+ProcessGroupManager, ensure_private_port = probe.ProcessGroupManager, probe.ensure_private_port
 
 
 class ModuleServer(ThreadingHTTPServer):
@@ -62,13 +61,15 @@ class Module(BaseHTTPRequestHandler):
 
 class LiveBridge(unittest.TestCase):
     def setUp(self):
+        self.guard = ProcessGroupManager("opencode-plugin-live-v1")
+        self.addCleanup(self.guard.cleanup)
         binary = shutil.which("opencode")
         if binary is None:
             raise RuntimeError("opencode must be installed for this local-only test")
         version = subprocess.check_output([binary, "--version"], text=True).strip()
         self.assertEqual(version, "1.18.35", "Only this measured v1 host is supported by the live test")
         print("OpenCode", version, flush=True)
-        self.root = Path(tempfile.mkdtemp(prefix="thalamus-bridge-live-"))
+        self.root = self.guard.new_runtime_dir(prefix="thalamus-bridge-live-")
         self.addCleanup(shutil.rmtree, self.root)
         home, work = self.root / "home", self.root / "work"
         home.mkdir()
@@ -128,15 +129,18 @@ class LiveBridge(unittest.TestCase):
         env["THALAMUS_BRIDGE_TOKEN_FD"] = str(token_fd)
         self.password = env["OPENCODE_SERVER_PASSWORD"]
         self.host_port = free_port()
+        ensure_private_port(self.host_port)
         self.assertNotEqual(self.host_port, 9999)
         self.base = "http://127.0.0.1:%s" % self.host_port
         self.log = (self.root / "host.log").open("w+")
         self.addCleanup(self.log.close)
-        self.process = subprocess.Popen(
-            [binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.host_port), "--print-logs"],
-            cwd=work, env=env, stdout=self.log, stderr=self.log, start_new_session=True,
-            pass_fds=(token_fd,))
-        os.close(token_fd)
+        try:
+            self.process = self.guard.start(
+                [binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.host_port),
+                 "--dir", str(self.root / "work"), "--print-logs"],
+                runtime_dir=self.root, cwd=work, env=env, stdout=self.log, stderr=self.log, pass_fds=(token_fd,))
+        finally:
+            os.close(token_fd)
         self.addCleanup(self.stop_host)
         deadline = time.monotonic() + 15
         last_health = None
@@ -162,13 +166,8 @@ class LiveBridge(unittest.TestCase):
         server.server_close()
 
     def stop_host(self):
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGTERM)
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait(timeout=5)
+        if self.process:
+            self.guard.stop(self.process)
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex(("127.0.0.1", self.host_port)), 0, "private host port leaked")
         self.log.seek(0)

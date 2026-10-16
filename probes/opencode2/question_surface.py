@@ -11,9 +11,9 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -23,6 +23,8 @@ from typing import cast
 
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE / ".question-surface-runtime"
+sys.path.insert(0, str(HERE.parent / "opencode"))
+from process_guard import ProcessGroupManager, ensure_private_port  # type: ignore[reportMissingImports]  # noqa: E402
 
 
 def listener():
@@ -37,8 +39,7 @@ def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    if port == 9999:
-        return free_port()
+    ensure_private_port(port)
     return port
 
 
@@ -165,7 +166,9 @@ def evidence(root):
                       "exit": json.loads((root / "exit.json").read_text())}, indent=2))
 
 
-def run(args):
+def run(args, manager=None):
+    manager = manager or ProcessGroupManager("opencode2-question-surface", private_dir=RUNTIME,
+                                              ledger_name="python-host-process-ledger.json")
     root = RUNTIME / args.case
     root.mkdir(parents=True, mode=0o700)
     before = listener()
@@ -207,12 +210,14 @@ def run(args):
     # The plugin's Service.discover reads the registration written by --service.
     # Keep that registration inside private XDG roots, without service start or
     # any other command that manages the person's installed service.
-    command = [binary, "serve", "--service", "--hostname", "127.0.0.1", "--port", str(port), "--print-logs"]
+    ensure_private_port(port)
+    command = [binary, "serve", "--service", "--hostname", "127.0.0.1", "--port", str(port),
+               "--dir", str(root / "work"), "--print-logs"]
     launch = {"version": version, "command": command, "env": env, "cwd": str(root / "work"),
               "port": port, "provider_port": provider.server_port}
     save(root / "launch.json", launch)
     with (root / "server.log").open("w") as log:
-        server = subprocess.Popen(command, cwd=root / "work", env=env, stdout=log, stderr=log, start_new_session=True)
+        server = manager.start(command, runtime_dir=root, cwd=root / "work", env=env, stdout=log, stderr=log)
         save(root / "pids.json", {"server": server.pid, "driver": os.getpid()})
         try:
             for _ in range(100):
@@ -242,14 +247,13 @@ def run(args):
             finally:
                 # Evidence collection must not leave a private server running if
                 # a snapshot fails or the TUI is interrupted.
-                if server.poll() is None:
-                    os.killpg(server.pid, signal.SIGTERM)
+                try:
+                    manager.stop(server)
+                finally:
                     try:
-                        server.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(server.pid, signal.SIGKILL)
-                        server.wait()
-                provider.shutdown()
+                        manager.cleanup()
+                    finally:
+                        provider.shutdown()
                 after = listener()
                 (root / "listener-after.txt").write_text(after)
                 save(root / "exit.json", {"server_returncode": server.returncode, "listener_unchanged": before == after})
@@ -267,20 +271,26 @@ def main():
     parser.add_argument("--snapshot", action="store_true")
     parser.add_argument("--evidence", action="store_true")
     args = parser.parse_args()
-    if not args.case.replace("-", "").replace("_", "").isalnum():
-        parser.error("case must be a simple fresh directory name")
-    if args.evidence:
-        evidence(RUNTIME / args.case)
-    elif args.snapshot:
-        snapshot(RUNTIME / args.case)
-    elif args.request:
-        method, path = args.request
-        status, value = request(RUNTIME / args.case, method, path, json.loads(args.body) if args.body else None)
-        print(json.dumps({"status": status, "body": value}, indent=2))
-    elif not args.binary:
-        parser.error("--binary or THALAMUS_OPENCODE2_BIN is required")
-    else:
-        run(args)
+    manager = ProcessGroupManager("opencode2-question-surface", private_dir=RUNTIME,
+                                  ledger_name="python-host-process-ledger.json",
+                                  allow_busy=bool(args.evidence or args.snapshot or args.request))
+    try:
+        if not args.case.replace("-", "").replace("_", "").isalnum():
+            parser.error("case must be a simple fresh directory name")
+        if args.evidence:
+            evidence(RUNTIME / args.case)
+        elif args.snapshot:
+            snapshot(RUNTIME / args.case)
+        elif args.request:
+            method, path = args.request
+            status, value = request(RUNTIME / args.case, method, path, json.loads(args.body) if args.body else None)
+            print(json.dumps({"status": status, "body": value}, indent=2))
+        elif not args.binary:
+            parser.error("--binary or THALAMUS_OPENCODE2_BIN is required")
+        else:
+            run(args, manager)
+    finally:
+        manager.cleanup()
 
 
 if __name__ == "__main__":

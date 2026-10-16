@@ -13,18 +13,100 @@ const runtime = path.join(here, ".question-surface-runtime");
 const [command = "help", label = "case", ...args] = process.argv.slice(2);
 if (!/^[a-z0-9-]+$/.test(label)) throw new Error("Use an alphanumeric case label");
 const root = path.join(runtime, label);
+const ledgerPath = path.join(runtime, "question-surface-host-ledger.json");
 const json = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2));
 const load = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const listener = () => spawnSync("lsof", ["-nP", "-iTCP:9999", "-sTCP:LISTEN"], { encoding: "utf8" }).stdout;
 const append = (file, data) => fs.appendFileSync(path.join(root, file), JSON.stringify(data) + "\n");
+function readLedger() {
+  try { const entries = JSON.parse(fs.readFileSync(ledgerPath, "utf8")); return Array.isArray(entries) ? entries : []; }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+}
+function writeLedger(entries) {
+  const temporary = `${ledgerPath}.tmp-${process.pid}`;
+  fs.writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
+  fs.renameSync(temporary, ledgerPath);
+  fs.chmodSync(ledgerPath, 0o600);
+}
+function identity(pid) {
+  const start = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" });
+  const command = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  const group = spawnSync("ps", ["-p", String(pid), "-o", "pgid="], { encoding: "utf8" });
+  if (start.status !== 0 || command.status !== 0 || group.status !== 0) return null;
+  const startTime = start.stdout.trim(), commandLine = command.stdout.trim(), pgid = Number(group.stdout.trim());
+  return startTime && commandLine && Number.isInteger(pgid) ? { start_time: startTime, command: commandLine, pgid } : null;
+}
+function commandPointsInto(commandLine, runtimeDir) {
+  const index = commandLine.indexOf(runtimeDir);
+  if (index < 0) return false;
+  const before = commandLine[index - 1] ?? " ", after = commandLine[index + runtimeDir.length] ?? " ";
+  return /[\s"'=]/.test(before) && /[\s"'\\/]/.test(after);
+}
+function recordMatches(record) {
+  const runtimeDir = path.resolve(record.runtime_dir ?? "");
+  const relative = path.relative(runtime, runtimeDir);
+  if (!record.pid || !record.pgid || !record.start_time || !relative || relative === ".."
+      || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+  const current = identity(record.pid);
+  return current && current.pgid === record.pgid && current.start_time === record.start_time
+    && commandPointsInto(current.command, runtimeDir);
+}
+function groupExists(pgid) {
+  try { process.kill(-pgid, 0); return true; }
+  catch (error) { if (error.code === "ESRCH") return false; if (error.code === "EPERM") return true; throw error; }
+}
+async function waitForGroupExit(pgid, milliseconds) {
+  const deadline = Date.now() + milliseconds;
+  while (Date.now() < deadline) {
+    if (!groupExists(pgid)) return true;
+    await delay(50);
+  }
+  return !groupExists(pgid);
+}
+async function terminateGroup(record) {
+  if (!recordMatches(record)) throw new Error("Refusing to signal an unverified private host process");
+  try { process.kill(-record.pgid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+  if (!await waitForGroupExit(record.pgid, 5000)) {
+    try { process.kill(-record.pgid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    if (!await waitForGroupExit(record.pgid, 5000)) throw new Error(`Private host group ${record.pgid} survived SIGKILL`);
+  }
+}
+async function reapPreviousRun() {
+  fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  fs.chmodSync(runtime, 0o700);
+  for (const record of readLedger()) if (recordMatches(record)) await terminateGroup(record);
+  writeLedger([]);
+}
+async function reapOrphanedRun() {
+  fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  fs.chmodSync(runtime, 0o700);
+  const active = [];
+  for (const record of readLedger()) {
+    const driver = identity(record.driver_pid);
+    // Action and attach commands reuse a host while its original start driver is alive.
+    if (driver && driver.start_time === record.driver_start_time) {
+      active.push(record);
+    } else if (recordMatches(record)) {
+      await terminateGroup(record);
+    }
+  }
+  writeLedger(active);
+}
+function removeRecord(pid) {
+  writeLedger(readLedger().filter(record => record.pid !== pid));
+}
 async function request(launch, method, route, body) {
+  if (new URL(launch.base).port === "9999") throw new Error("Refusing to contact operator port 9999");
   const response = await fetch(launch.base + route, { method,
     headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
   const text = await response.text();
   let data; try { data = JSON.parse(text); } catch { data = text; }
   return { status: response.status, data };
 }
+
+if (command === "start") await reapPreviousRun();
+else await reapOrphanedRun();
 
 if (command === "start") {
   fs.mkdirSync(root, { recursive: false, mode: 0o700 });
@@ -80,7 +162,7 @@ if (command === "start") {
   await new Promise(resolve => reservation.listen(0, "127.0.0.1", resolve));
   const port = reservation.address().port;
   await new Promise(resolve => reservation.close(resolve));
-  if (port === 9999) throw new Error("Reserved operator port");
+  if (port === 9999) throw new Error("Refusing to start on operator port 9999");
   fs.copyFileSync(path.join(here, "question_surface_plugin.mjs"), path.join(root, "plugin.mjs"));
   fs.copyFileSync(path.join(here, "question_surface_tui.mjs"), path.join(root, "tui.mjs"));
   fs.mkdirSync(path.join(root, "config/opencode"), { recursive: true });
@@ -92,35 +174,73 @@ if (command === "start") {
     provider: { probe: { npm: "@ai-sdk/openai-compatible", name: "Offline fixture",
       options: { baseURL: `http://127.0.0.1:${provider.address().port}/v1`, apiKey: "question-surface-dummy" },
       models: { probe: { name: "Probe", limit: { context: 32768, output: 1024 } } } } } });
-  const argv = ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"];
+  const argv = ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--dir", path.join(root, "project"), "--print-logs"];
   const launch = { binary, argv, env, cwd: path.join(root, "project"), base: `http://127.0.0.1:${port}`, version };
   const log = fs.openSync(path.join(root, "server.log"), "a");
-  const child = spawn(binary, argv, { env, cwd: launch.cwd, stdio: ["ignore", log, log] });
+  const driverIdentity = identity(process.pid);
+  if (!driverIdentity) throw new Error("Could not verify the question-surface driver identity");
+  const child = spawn(binary, argv, { env, cwd: launch.cwd, stdio: ["ignore", log, log], detached: true });
+  const identityAtStart = identity(child.pid);
+  if (!identityAtStart || identityAtStart.pgid !== child.pid || !commandPointsInto(identityAtStart.command, root)) {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+    throw new Error("Could not verify the private OpenCode process identity");
+  }
+  const record = { pid: child.pid, pgid: identityAtStart.pgid, start_time: identityAtStart.start_time, runtime_dir: root,
+    driver_pid: process.pid, driver_start_time: driverIdentity.start_time };
+  writeLedger([...readLedger(), record]);
   launch.pid = child.pid;
   json(path.join(root, "launch.json"), launch);
-  const stop = () => child.kill("SIGTERM");
-  process.on("SIGTERM", stop); process.on("SIGINT", stop);
+  const stopOnSignal = signum => {
+    void terminateGroup(record).catch(error => console.error("Private host cleanup failed:", error))
+      .finally(() => process.exit(128 + signum));
+  };
+  const onTerm = () => stopOnSignal(15), onInterrupt = () => stopOnSignal(2);
+  process.once("SIGTERM", onTerm); process.once("SIGINT", onInterrupt);
   child.on("exit", (code, signal) => {
     json(path.join(root, "exit.json"), { code, signal });
     json(path.join(root, "operator-after.json"), listener());
+    removeRecord(child.pid);
+    fs.closeSync(log);
     provider.close();
   });
-  for (let attempt = 0; attempt < 200; attempt++) {
-    try { if ((await request(launch, "GET", "/global/health")).status === 200) break; } catch {}
-    if (attempt === 199) throw new Error("Private server did not start");
-    await delay(100);
+  try {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      try { if ((await request(launch, "GET", "/global/health")).status === 200) break; } catch {}
+      if (attempt === 199) throw new Error("Private server did not start");
+      await delay(100);
+    }
+    const session = await request(launch, "POST", "/session", { title: label });
+    if (session.status !== 200 || !session.data.id) throw new Error(JSON.stringify(session));
+    launch.sessionID = session.data.id;
+    json(path.join(root, "launch.json"), launch);
+    const events = await fetch(launch.base + "/event");
+    (async () => { try { for await (const chunk of events.body) fs.appendFileSync(path.join(root, "events.sse"), chunk); } catch {} })();
+    console.log(JSON.stringify({ root, ...launch }));
+  } catch (error) {
+    process.off("SIGTERM", onTerm); process.off("SIGINT", onInterrupt);
+    try {
+      if (recordMatches(record)) await terminateGroup(record);
+      else if (child.exitCode === null && child.signalCode === null) throw new Error("Private host identity changed during startup");
+    } finally { removeRecord(child.pid); }
+    throw error;
   }
-  const session = await request(launch, "POST", "/session", { title: label });
-  if (session.status !== 200 || !session.data.id) throw new Error(JSON.stringify(session));
-  launch.sessionID = session.data.id;
-  json(path.join(root, "launch.json"), launch);
-  const events = await fetch(launch.base + "/event");
-  (async () => { try { for await (const chunk of events.body) fs.appendFileSync(path.join(root, "events.sse"), chunk); } catch {} })();
-  console.log(JSON.stringify({ root, ...launch }));
 } else if (command === "attach") {
   const launch = load(path.join(root, "launch.json"));
+  if (new URL(launch.base).port === "9999") throw new Error("Refusing to attach to operator port 9999");
   const child = spawn(launch.binary, ["attach", launch.base, "--dir", launch.cwd, "--session", launch.sessionID],
-    { env: launch.env, cwd: launch.cwd, stdio: "inherit" });
+    { env: launch.env, cwd: launch.cwd, stdio: "inherit", detached: true });
+  const stopAttach = signum => {
+    const pgid = child.pid;
+    try { process.kill(-pgid, "SIGTERM"); } catch {}
+    void waitForGroupExit(pgid, 5000).then(async stopped => {
+      if (!stopped) {
+        try { process.kill(-pgid, "SIGKILL"); } catch {}
+        await waitForGroupExit(pgid, 5000);
+      }
+    }).finally(() => process.exit(128 + signum));
+  };
+  process.once("SIGTERM", () => stopAttach(15));
+  process.once("SIGINT", () => stopAttach(2));
   child.on("exit", code => process.exit(code ?? 1));
 } else if (command === "action") {
   const launch = load(path.join(root, "launch.json"));
@@ -140,7 +260,13 @@ if (command === "start") {
   else if (action === "reply") {
     const pending = await request(launch, "GET", "/permission");
     result = await request(launch, "POST", `/permission/${pending.data[0].id}/reply`, { reply: value });
-  } else if (action === "stop") { process.kill(launch.pid, "SIGTERM"); result = { stopped: launch.pid }; }
+  } else if (action === "stop") {
+    const record = readLedger().find(entry => entry.pid === launch.pid);
+    if (!record) throw new Error("No recorded private host matches this launch");
+    await terminateGroup(record);
+    removeRecord(record.pid);
+    result = { stopped: record.pid };
+  }
   else if (action === "snapshot") {
     result = {};
     for (const route of ["/permission", "/question", "/session/status", `/session/${launch.sessionID}/message`]) {

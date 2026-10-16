@@ -9,16 +9,15 @@ import pty
 import secrets
 import select
 import shutil
-import signal
 import subprocess
 import struct
 import sys
-import tempfile
 import threading
 import termios
 import time
 import unittest
 import urllib.request
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.dont_write_bytecode = True
@@ -26,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("oc_probe", ROOT / "probes/opencode/probe.py")
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
+ProcessGroupManager, ensure_private_port = probe.ProcessGroupManager, probe.ensure_private_port
 COMMANDS = ["ctx-status", "ctx-recomp", "ctx-rescore", "ctx-wrapup", "ctx-flush", "ctx-dream", "ctx-embed"]
 RPCS = ["sidebar-snapshot", "session-owner", "status-detail", "embed-detail", "compartment-count", "rescore", "recomp", "flush", "wrapup", "embed", "toast-duration", "get-announcement", "mark-announced", "debug.memoryUsage", "debug.heapSnapshot"]
 
@@ -96,10 +96,12 @@ class Module(BaseHTTPRequestHandler):
 
 class NativeUiProof(unittest.TestCase):
     def setUp(self):
+        self.guard = ProcessGroupManager("opencode-plugin-mc-ui-live")
+        self.addCleanup(self.guard.cleanup)
         self.binary = shutil.which("opencode")
         self.assertEqual(subprocess.check_output([self.binary, "--version"], text=True).strip(), "1.18.35")
         print("OpenCode 1.18.35; Python", sys.version.split()[0], flush=True)
-        self.root = Path(tempfile.mkdtemp(prefix="thalamus-ui-live-")).resolve()
+        self.root = self.guard.new_runtime_dir(prefix="thalamus-ui-live-").resolve()
         self.addCleanup(shutil.rmtree, self.root)
         self.work = self.root / "work"
         self.work.mkdir()
@@ -141,13 +143,18 @@ class NativeUiProof(unittest.TestCase):
         os.close(writer)
         self.env["THALAMUS_BRIDGE_TOKEN_FD"] = str(fd)
         self.port = probe.free_port()
+        ensure_private_port(self.port)
         self.assertNotEqual(self.port, 9999)
         self.base = f"http://127.0.0.1:{self.port}"
         self.log = (self.root / "host.log").open("w+")
         self.addCleanup(self.log.close)
-        self.host = subprocess.Popen([self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port), "--print-logs"], cwd=self.work,
-                                     env=self.env, stdout=self.log, stderr=self.log, pass_fds=(fd,), start_new_session=True)
-        os.close(fd)
+        try:
+            self.host = self.guard.start(
+                [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port),
+                 "--dir", str(self.work), "--print-logs"],
+                runtime_dir=self.root, cwd=self.work, env=self.env, stdout=self.log, stderr=self.log, pass_fds=(fd,))
+        finally:
+            os.close(fd)
         self.addCleanup(self.stop_host)
         self.until(lambda: self.call("GET", "/global/health")[0] == 200)
         status, session = self.call("POST", "/session", {"title": "MC UI proof"})
@@ -173,9 +180,7 @@ class NativeUiProof(unittest.TestCase):
         self.module.server_close()
 
     def stop_host(self):
-        if self.host.poll() is None:
-            os.killpg(self.host.pid, signal.SIGTERM)
-            self.host.wait(timeout=10)
+        self.guard.stop(self.host)
         self.log.seek(0)
         evidence = ROOT / ".cortexkit/internal-docs/research/mc-ui-live"
         evidence.mkdir(parents=True, exist_ok=True)
@@ -208,8 +213,9 @@ class NativeUiProof(unittest.TestCase):
         env = dict(self.env, TERM="xterm-256color", COLORTERM="truecolor")
         env.pop("THALAMUS_BRIDGE_TOKEN_FD", None)
         env.pop("OPENCODE_CONFIG", None)
-        tui = subprocess.Popen([self.binary, "attach", self.base, "--dir", str(self.work), "--session", self.session],
-                               cwd=self.work, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        tui = self.guard.start(
+            [self.binary, "attach", self.base, "--dir", str(self.work), "--session", self.session],
+            runtime_dir=self.root, cwd=self.work, env=env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         captured = bytearray()
         done = threading.Event()
@@ -231,9 +237,7 @@ class NativeUiProof(unittest.TestCase):
         threading.Thread(target=read_terminal, daemon=True).start()
 
         def stop_tui():
-            if tui.poll() is None:
-                os.killpg(tui.pid, signal.SIGTERM)
-                tui.wait(timeout=10)
+            self.guard.stop(tui)
             done.set()
             os.close(master)
             evidence = ROOT / ".cortexkit/internal-docs/research/mc-ui-live"
@@ -246,7 +250,9 @@ class NativeUiProof(unittest.TestCase):
         def native_attached():
             for path in (self.root / "state/thalamus/mc-ui").glob("*.json"):
                 endpoint = json.loads(path.read_text())
-                req = urllib.request.Request(endpoint["origin"] + "/rpc", method="POST",
+                origin = endpoint["origin"]
+                ensure_private_port(urlsplit(origin).port)
+                req = urllib.request.Request(origin + "/rpc", method="POST",
                     headers={"Authorization": "Bearer " + endpoint["token"], "Content-Type": "application/json"},
                     data=json.dumps(dict(method="session-owner", params=dict(sessionId=self.session))).encode())
                 with urllib.request.urlopen(req, timeout=2) as response:

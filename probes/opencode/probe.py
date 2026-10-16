@@ -9,30 +9,38 @@ import base64
 import json
 import os
 from pathlib import Path
-import signal
 import secrets
 import shutil
 import socket
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from typing import Any, Tuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from process_guard import ProcessGroupManager, ensure_private_port  # noqa: E402
 
 
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        port = sock.getsockname()[1]
+    ensure_private_port(port)
+    return port
 
 
 DEFAULT_PASSWORD = None
 
 
 def request(base, method, path, body=None, password=None, timeout=20) -> Tuple[int, Any]:
+    if urlsplit(base).port == 9999:
+        raise ValueError("refusing to contact operator port 9999")
     if password is None:
         password = DEFAULT_PASSWORD
     headers = {"Content-Type": "application/json"}
@@ -117,13 +125,16 @@ class Mock(BaseHTTPRequestHandler):
 
 def run(discover=False, v2_plugin=False, process_only=False, auth=False):
     global DEFAULT_PASSWORD
+    manager = ProcessGroupManager("opencode1-probe")
     binary = shutil.which("opencode")
     if binary is None:
         raise RuntimeError("opencode executable is not on PATH")
     before = listener_9999()
     print("OPERATOR_BEFORE", before, flush=True)
     print("VERSION", subprocess.check_output([binary, "--version"], text=True).strip(), flush=True)
-    root = Path(tempfile.mkdtemp(prefix="thalamus-opencode-probe-"))
+    manager = ProcessGroupManager("opencode1-probe")
+    manager = ProcessGroupManager("opencode1-probe")
+    root = manager.new_runtime_dir(prefix="thalamus-opencode-probe-")
     process = None
     port = None
     mock = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
@@ -159,8 +170,9 @@ def run(discover=False, v2_plugin=False, process_only=False, auth=False):
         port = free_port()
         log = (root / "server.log").open("w+")
         started = time.monotonic()
-        process = subprocess.Popen([binary, "serve", "--hostname", "127.0.0.1", "--port", str(port), "--print-logs"],
-                                   env=env, cwd=work, stdout=log, stderr=log, start_new_session=True)
+        command = [binary, "serve", "--hostname", "127.0.0.1", "--port", str(port),
+                   "--dir", str(work), "--print-logs"]
+        process = manager.start(command, runtime_dir=root, env=env, cwd=work, stdout=log, stderr=log)
         base = "http://127.0.0.1:%s" % port
         for _ in range(200):
             if process.poll() is not None:
@@ -213,19 +225,19 @@ def run(discover=False, v2_plugin=False, process_only=False, auth=False):
             print("HOOK_COUNTS", {kind: sum(e["kind"] == kind for e in entries) for kind in sorted({e["kind"] for e in entries})}, flush=True)
             print("HOOK_SURFACES", json.dumps([e for e in entries if "loaded" in e["kind"] or "surface" in e["kind"] or "session" in e["kind"]]), flush=True)
     finally:
-        if process:
-            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            if process:
+                manager.stop(process)
+                print("SHUTDOWN", process.returncode, flush=True)
+                with socket.socket() as sock:
+                    assert port is not None
+                    print("HOST_PORT_CLOSED", sock.connect_ex(("127.0.0.1", port)) != 0, flush=True)
+        finally:
             try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-            print("SHUTDOWN", process.returncode, flush=True)
-            with socket.socket() as sock:
-                assert port is not None
-                print("HOST_PORT_CLOSED", sock.connect_ex(("127.0.0.1", port)) != 0, flush=True)
-        mock.shutdown()
-        mock.server_close()
+                manager.cleanup()
+            finally:
+                mock.shutdown()
+                mock.server_close()
         print("MOCK_STOPPED", True, flush=True)
         if (root / "plugin.log").exists():
             print("PLUGIN_FINAL", (root / "plugin.log").read_text()[:12000], flush=True)

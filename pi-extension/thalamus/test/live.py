@@ -19,11 +19,9 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,8 +31,10 @@ HERE = Path(__file__).resolve().parent
 EXTENSION = HERE.parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "probes" / "pi"))
+sys.path.insert(0, str(ROOT / "probes" / "opencode"))
 from mock_provider import Mock  # noqa: E402
 from probe import Rpc, operator_fingerprint, text_of  # noqa: E402
+from process_guard import ProcessGroupManager, ensure_private_port  # type: ignore[reportMissingImports]  # noqa: E402
 
 PI_VERSION = "1.1.0"
 # A fixed, unusual descriptor number for the token, so the tool shell's view of it is unambiguous.
@@ -179,7 +179,9 @@ def serve(handler):
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        port = sock.getsockname()[1]
+    ensure_private_port(port)
+    return port
 
 
 # ---------------------------------------------------------------------------------------------
@@ -187,8 +189,9 @@ def free_port():
 
 
 class Scratch:
-    def __init__(self, pi_binary, provider_port):
-        self.root = Path(tempfile.mkdtemp(prefix="thalamus-pi-live-"))
+    def __init__(self, pi_binary, provider_port, guard):
+        self.guard = guard
+        self.root = guard.new_runtime_dir(prefix="thalamus-pi-live-")
         self.pi = pi_binary
         self.home = self.root / "home"
         self.agent = self.root / "agent"
@@ -231,6 +234,7 @@ class Pi:
     """One owned Pi process in its own process group, with the bridge token on TOKEN_FD."""
 
     def __init__(self, scratch, label, bridge_url, token, sabotage=False, extra_env=None):
+        self.scratch = scratch
         self.session_id = "thalamus-live-%s-%s" % (label, secrets.token_hex(4))
         self.stderr_path = scratch.root / ("%s.stderr" % label)
         self.stderr = self.stderr_path.open("wb")
@@ -249,9 +253,9 @@ class Pi:
         env = scratch.env(dict({"THALAMUS_BRIDGE_URL": bridge_url, "THALAMUS_BRIDGE_TOKEN_FD": str(TOKEN_FD),
                                 "THALAMUS_PI_VERSION": PI_VERSION}, **(extra_env or {})))
         try:
-            self.process = subprocess.Popen(argv, cwd=scratch.work, env=env, stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True,
-                                            pass_fds=(TOKEN_FD,))
+            self.process = scratch.guard.start(argv, runtime_dir=scratch.root, cwd=scratch.work, env=env,
+                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
+                                                pass_fds=(TOKEN_FD,))
         finally:
             os.close(TOKEN_FD)
         self.rpc = Rpc(self.process, label)
@@ -281,16 +285,7 @@ class Pi:
                 self.process.wait(timeout=10)
             except (BrokenPipeError, subprocess.TimeoutExpired):
                 pass
-        if self.process.poll() is None:
-            try:
-                os.killpg(self.process.pid, signal.SIGTERM)
-                self.process.wait(timeout=5)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self.process.wait()
+        self.scratch.guard.stop(self.process)
         self.stderr.close()
 
     def stderr_text(self):
@@ -474,6 +469,8 @@ def phase_main(scratch, url, token, module_server):
 
 
 def main():
+    startup_reaper = ProcessGroupManager("pi-extension-live")
+    startup_reaper.cleanup()
     pi_binary = os.environ.get("THALAMUS_PI_BIN")
     if not pi_binary or not Path(pi_binary).is_file():
         print("THALAMUS_PI_BIN must name the Pi %s executable" % PI_VERSION, file=sys.stderr)
@@ -485,7 +482,8 @@ def main():
     provider = serve(EnvMock)
     token = secrets.token_hex(24)
     Module.token = token
-    scratch = Scratch(Path(pi_binary), provider.server_port)
+    manager = ProcessGroupManager("pi-extension-live")
+    scratch = Scratch(Path(pi_binary), provider.server_port, manager)
     modules = []
     try:
         version = subprocess.run([pi_binary, "--version"], env=scratch.env({}), cwd=scratch.work,
@@ -508,6 +506,7 @@ def main():
                 server.server_close()
             except OSError:
                 pass
+        manager.cleanup()
         shutil.rmtree(scratch.root, ignore_errors=True)
         print("SCRATCH_REMOVED", not scratch.root.exists(), flush=True)
     check("OPERATOR_CONFIG_UNCHANGED", operator_before == operator_fingerprint())

@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "probes" / "opencode2"))
-from host import Events, Host, Model, listener_9999  # noqa: E402
+from host import Events, Host, Model, ProcessGroupManager, listener_9999  # noqa: E402
 
 BINARY = os.environ.get("THALAMUS_OPENCODE2_BIN")
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -100,7 +100,8 @@ class LiveBridgeV2(unittest.TestCase):
             module_port = absent.getsockname()[1]
         self.assertNotEqual(module_port, 9999)
         Model.requests.clear()
-        self.host = Host(BINARY, plugin=str(PLUGIN), extra_config={"compaction": {"auto": False}, **(extra_config or {})})
+        self.host = Host(BINARY, plugin=str(PLUGIN), extra_config={"compaction": {"auto": False}, **(extra_config or {})},
+                         script_name="opencode-plugin-live-v2")
         base_env = self.host.env
 
         def env():
@@ -219,5 +220,7 @@ class LiveBridgeV2(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    reaper = ProcessGroupManager("opencode-plugin-live-v2")
+    reaper.cleanup()
     print("Python", sys.version.split()[0], flush=True)
     unittest.main(verbosity=2)

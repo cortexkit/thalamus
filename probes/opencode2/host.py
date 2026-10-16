@@ -14,17 +14,20 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "opencode"))
+from process_guard import (ProcessGroupManager, command_points_into_runtime, ensure_private_port,
+                            process_identity)  # type: ignore[reportMissingImports]  # noqa: E402
 USERNAME = "opencode"
 
 
@@ -84,7 +87,9 @@ class Model(BaseHTTPRequestHandler):
         if "TOOL_TURN" in text and not has_tool_result:
             command = "printf PROBE_GATE" if "GATE_DENY" in text else "printf PROBE_TOOL"
             if "SLEEP_TOOL" in text:
-                command = "sleep 31.5; printf PROBE_SLEPT"
+                runtime_dir = getattr(self.server, "runtime_dir", None)
+                executable = str(Path(runtime_dir) / "sleep") if runtime_dir else "sleep"
+                command = executable + " 31.5; printf PROBE_SLEPT" if runtime_dir else "sleep 31.5; printf PROBE_SLEPT"
             name, arguments = "shell", {"command": command, "description": "Print a probe marker"}
             if "ECHO_TURN" in text:
                 name, arguments = "probe_echo", {"text": "ECHO_BYTES"}
@@ -172,9 +177,11 @@ class Events:
 
 class Host:
     def __init__(self, binary, plugin=None, password_env="OPENCODE_PASSWORD", password=True, extra_config=None,
-                 extra_args=(), no_password_env=False, plugin_layout="package", context_limit=32768):
+                 extra_args=(), no_password_env=False, plugin_layout="package", context_limit=32768,
+                 script_name="opencode2-probe"):
         self.binary = str(Path(binary).resolve())
-        self.root = Path(tempfile.mkdtemp(prefix="thalamus-opencode2-probe-"))
+        self.guard = ProcessGroupManager(script_name)
+        self.root = self.guard.new_runtime_dir(prefix="thalamus-opencode2-probe-")
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         self.password = None if no_password_env else secrets.token_hex(16)
@@ -199,6 +206,10 @@ class Host:
         return headers
 
     def request(self, method, path, body=None, password=None, username=USERNAME, timeout=20):
+        if self.base is None:
+            raise RuntimeError("private host has not started")
+        if urlsplit(self.base).port == 9999:
+            raise ValueError("refusing to contact operator port 9999")
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers=self.headers(password, username))
@@ -279,18 +290,19 @@ class Host:
         (self.root / "opencode.json").write_text(json.dumps(self.config()))
         env = self.env()
         self.port = free_port()
-        assert self.port != 9999
+        ensure_private_port(self.port)
         self.base = "http://127.0.0.1:%d" % self.port
         log = self.log_path.open("w+")
         self.started = time.monotonic()
-        self.argv = [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port), "--print-logs"]
+        self.argv = [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(self.port),
+                     "--dir", str(self.root / "work"), "--print-logs"]
         self.argv += self.extra_args
         # Descriptors the caller asked to hand to the server (the bridge token pipe) are
         # inherited by this launch only and closed here once the child holds its copy.
         pass_fds = tuple(getattr(self, "pass_fds", ()))
         try:
-            self.process = subprocess.Popen(self.argv, env=env, cwd=self.root / "work", stdout=log, stderr=log,
-                                            stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=pass_fds)
+            self.process = self.guard.start(self.argv, runtime_dir=self.root, env=env, cwd=self.root / "work",
+                                             stdout=log, stderr=log, stdin=subprocess.DEVNULL, pass_fds=pass_fds)
         finally:
             for fd in pass_fds:
                 os.close(fd)
@@ -309,6 +321,8 @@ class Host:
         raise RuntimeError("readiness deadline exceeded")
 
     def tree(self):
+        if self.process is None:
+            return []
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True).stdout
         rows = []
         for line in out.splitlines():
@@ -320,16 +334,10 @@ class Host:
 
     def stop(self):
         result = {}
-        if self.process and self.process.poll() is None:
+        if self.process:
             began = time.monotonic()
-            os.killpg(self.process.pid, signal.SIGTERM)
-            try:
-                self.process.wait(timeout=5)
-                result["signal"] = "TERM"
-            except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait()
-                result["signal"] = "KILL"
+            self.guard.stop(self.process)
+            result["signal"] = "TERM/KILL"
             result["seconds"] = round(time.monotonic() - began, 3)
             result["returncode"] = self.process.returncode
             time.sleep(0.2)
@@ -346,5 +354,9 @@ class Host:
         return [json.loads(line) for line in self.plugin_log.read_text().splitlines() if line.strip()]
 
     def cleanup(self):
-        shutil.rmtree(self.root, ignore_errors=True)
+        try:
+            self.stop()
+        finally:
+            self.guard.cleanup()
+            shutil.rmtree(self.root, ignore_errors=True)
         return not self.root.exists()
