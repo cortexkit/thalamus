@@ -67,3 +67,83 @@ gate failure (module absent, module dying mid-session, deny, timeout, dropped co
 malformed, oversized and HTTP-error replies, and the bridge's own exception in each fence), the
 tool gate, the token's absence from the model's shell, the notice row's exact bytes and
 `details`, and the compaction veto.
+# Magic Context UI surfaces (default off)
+
+The extension registers `/ctx-status`, `/ctx-recomp`, `/ctx-rescore`,
+`/ctx-wrapup`, `/ctx-flush`, `/ctx-dream`, `/ctx-embed`, and Pi-only `/todos` as
+native commands, never tools or prompts. The production entry leaves `enabled`
+false: every command explains that MC UI is disabled. This does **not** enable Pi's
+production MC admission or change the existing model-step fences.
+
+`../mc-ui/controller.mjs` exports the opt-in, fake-backed controller for integration
+tests. `enabled`, presentation `mode` (`tui`, `rpc`, `headless`), and the independently
+gated `persistEntries` must be explicitly supplied. There is no environment switch
+that quietly enables a real MC lane. The existing launch settings/private-pipe
+credential are reused; all reads, actions, binding lookup, events, and receipts go
+through the authenticated module endpoints. No MC database or private module is
+loaded. The controller revalidates `/bridge/v2/ui/binding` before every read/action;
+a current directory that does not match the canonical admitted root refuses by
+name. Directory/session/epoch/generation changes invalidate previews, rather than
+falling back to the startup project. A different project needs a new module binding.
+
+## Native presentation and release limitations
+
+TUI presentation uses footer components, overlays, notifications, and optional
+`pi.appendEntry("ctx-status", data)` plus `registerEntryRenderer`. These are
+non-message custom entries, not `sendMessage`, `display:false`, or a model-facing
+notice. RPC preserves structured title/text/level, `rpcDisplay` and `details` in
+command output; the native RPC fallback is `ctx.ui.notify`. Headless text goes to
+stderr as a `ctx-status` JSON record, not RPC stdout or model history. `/todos`
+requires UI, labels source/generation, groups known items by state, and reserves
+“no todos” for a known empty snapshot. Unknown, disabled, paused, unavailable and
+stale reads stay visibly distinct. Footer pressure comes only from MC's guarded
+pressure projection; missing pressure is unknown, not a calculated healthy zero.
+
+Entry persistence remains off until Pi 1.1.0 native TUI/RPC conformance captures
+the next serialized provider request and verifies title/user-input accounting.
+The JS tests exercise the native API boundary with separate TUI and RPC fakes;
+they do not claim those real-host measurements. The pinned Pi executable is not
+included in this repository. The safe fallback is native notification/text, never
+a chat message or a model turn.
+
+Push uses bounded NDJSON, deduplicates event IDs, and resumes after the last
+acknowledged sequence. A receipt follows display or durable append, not receipt of
+bytes. Failed presentation remains unacknowledged. Old targets/withdrawals are
+suppressed; the module owns sender-currentness validation. A gap announces a
+canonical read/job resync; disconnect marks reads stale and reconnects without
+inventing completion. Durable event IDs live in the same native result entry as
+the result, so a restarted controller can deduplicate them. Interactive dream
+detaches after admission; RPC/headless waits on terminal push while model hooks
+remain independent. MC must advertise dream, full/partial recomp and wrapup
+support explicitly; otherwise they refuse by name.
+
+Flush's synchronous reply is **pending**: `{pending:{count,tag_ids},job_id,
+obligations:["materialize","history_refresh","system_refresh"]}`. The named
+`applyFlushObligationsToAdapter` function relays `{job_id,obligations}` through
+`mc.flush_handoff`, then the controller reads the job until `drained {count}` or
+`superseded`. It never changes a host provider request, reports a synchronous reply
+as “flushed”, or claims that Pi already rebuilt history. These binding/flush seams
+require the companion module implementation; tests stub their exact wire shapes
+until it is merged.
+
+## MC UI checks
+
+Run the existing CI gates, then the new tests:
+
+```sh
+node pi-extension/thalamus/check.mjs
+node --test pi-extension/thalamus/test/unit.test.mjs
+node --test pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
+ckdev-mutate check
+```
+
+CI currently lists only `unit.test.mjs`. At `.github/workflows/ci.yml:149`, replace
+`node --test pi-extension/thalamus/test/unit.test.mjs` with
+`node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs`.
+The workflow is intentionally unchanged by this slice. The new suite also loads
+the staged extension, so missing imports and syntax errors in the UI modules fail.
+
+Stage **both** `pi-extension/thalamus/` and its sibling `pi-extension/mc-ui/`.
+The packaged `mc-ui/grammar.mjs` is byte-identical to the shared OpenCode grammar;
+a test enforces this and loads the extension from a temporary standalone layout
+without OpenCode files. Staging only `thalamus/` no longer suffices.

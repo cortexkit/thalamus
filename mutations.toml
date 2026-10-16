@@ -7525,3 +7525,68 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["gap commands refuse by name without reporting started"]
 timeout_s = 60
+
+[[control]]
+id = "pi-mc-ui-ack-after-presentation"
+guards = "Pi acknowledges push only after native display or durable result persistence, never on receipt."
+file = "pi-extension/mc-ui/controller.mjs"
+old = 'outcome = await view.show(ctx, event, { persist: event.kind === "terminal" });'
+new = '''await transport.ack(session, { event_id: event.event_id, sequence: event.sequence, outcome: "shown" }); // NON-VACUITY BREAK
+        outcome = await view.show(ctx, event, { persist: event.kind === "terminal" });'''
+test_file = "pi-extension/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Pi push acknowledges only after native presentation completes"]
+
+[[control]]
+id = "pi-mc-ui-no-model-history"
+guards = "Pi uses non-message custom entries; command results must not enter model history."
+file = "pi-extension/mc-ui/presentation.mjs"
+old = 'await pi.appendEntry("ctx-status", value);'
+new = 'await pi.sendMessage({ customType: "ctx-status", content: value.text, display: false }); // NON-VACUITY BREAK'
+test_file = "pi-extension/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Pi TUI commands and ctx-status results never reach model history"]
+
+[[control]]
+id = "pi-mc-ui-cd-invalidates-binding"
+guards = "Pi current directory wins over the previously admitted project and invalidates old confirmation tokens."
+file = "pi-extension/mc-ui/controller.mjs"
+old = '''      observeContext(current);
+      const parsed = parse("pi", name, args);'''
+new = '''      if (cwd) current = { ...current, cwd }; // NON-VACUITY BREAK: keep routing to the old project after /cd.
+      observeContext(current);
+      const parsed = parse("pi", name, args);'''
+test_file = "pi-extension/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Pi cd invalidates confirmation and refuses the old binding"]
+
+[[control]]
+id = "pi-mc-ui-todos-unavailable-not-empty"
+guards = "Pi todos reserves the empty label for a known empty MC snapshot."
+file = "pi-extension/mc-ui/presentation.mjs"
+old = 'if (read.state !== "available") {'
+new = '''if (read.state !== "available") {
+    if (model === "todos") return `${heading}\nno todos`; // NON-VACUITY BREAK'''
+test_file = "pi-extension/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Pi todos unavailable is never a known empty snapshot"]
+
+[[control]]
+id = "pi-mc-ui-flush-pending-not-done"
+guards = "Pi never reports a synchronous flush queue reply as drained work."
+file = "pi-extension/mc-ui/controller.mjs"
+old = 'await show(name, `flush queued: ${queued.pending.count} pending · target tags ${queued.pending.tag_ids.join(", ")}`);'
+new = 'await show(name, `flush drained: ${queued.pending.count}`); // NON-VACUITY BREAK'
+test_file = "pi-extension/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Pi flush reports pending then drained only after adapter handoff and job read"]

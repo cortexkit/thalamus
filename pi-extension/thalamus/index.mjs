@@ -1,5 +1,6 @@
 import { createBridge } from "./bridge.mjs";
 import { takeLaunchSettings } from "./launch.mjs";
+import { createMcUi } from "../mc-ui/index.mjs";
 
 // Pi calls the default export once when it loads the extension. Launch settings are taken (and
 // removed from the environment) here, before any tool can run. Invalid settings do not stop the
@@ -11,4 +12,5 @@ export default function thalamus(pi) {
     process.stderr.write(JSON.stringify({ code: "THALAMUS_LAUNCH_SETTINGS_INVALID" }) + "\n");
   }
   bridge.register(pi);
+  createMcUi({ settings }).register(pi);
 }
