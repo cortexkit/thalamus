@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_step_check as check
 import drop_check as drop
+import failure_evidence as evidence
 from privacy_relay import PrivacyRelay, RequestScrubber
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME
 
@@ -529,8 +530,10 @@ class DropCheck(unittest.TestCase):
                 marker = []
 
                 def start(*unused):
-                    for name in ('project', 'gateway-captures', 'state'):
+                    for name in ('project', 'gateway-captures', 'state', 'runtime'):
                         (private / name).mkdir()
+                    (private / 'daemon.log').write_text('Private daemon diagnostic.\nOpaque value runtime-credential-value.\n')
+                    (private / 'runtime/subc-connection.json').write_text(json.dumps({'token': 'runtime-credential-value'}))
                     bundle = private / 'bundle.json'
                     bundle.write_bytes(b'{}')
                     advertised = Mock()
@@ -561,13 +564,16 @@ class DropCheck(unittest.TestCase):
                         'pending_drop_count': 1 if count[0] in (2, 3) or (not applied and count[0] >= 2) else 0,
                         'tag_count': 20}}
 
+                def stop(*unused):
+                    (private / 'runtime/subc-connection.json').unlink()
+
                 with patch.object(check, 'private_root', return_value=private), \
                      patch.object(check, 'start_fake', return_value='127.0.0.1:1'), \
                      patch.object(check, 'start_private_daemon', side_effect=start), \
                      patch.object(check.subprocess, 'Popen', side_effect=spawn), \
                      patch.object(check.subprocess, 'check_output', return_value=json.dumps({
                          'ctx_reduce': self.report()['drop_check']['counter_delta']}).encode()), \
-                     patch.object(check, 'wait_for_claude'), patch.object(check, 'stop_private_processes'), \
+                     patch.object(check, 'wait_for_claude'), patch.object(check, 'stop_private_processes', side_effect=stop), \
                      patch.object(check, 'measure_exchange', side_effect=measure), \
                      patch.object(check, 'decision_rows', side_effect=decisions), \
                      patch.object(check, 'active_lineage', return_value={'lineage': 'secret', 'current': {}}), \
@@ -580,6 +586,17 @@ class DropCheck(unittest.TestCase):
                 self.assertTrue(report['private_root_removed'])
                 self.assertNotIn(marker[0], output.read_text())
                 self.assertTrue(all(marker[0] not in prompt for prompt in sent))
+                if applied:
+                    self.assertNotIn('failure_evidence', report)
+                    self.assertEqual(list(root.glob('cc-drop-failure-*')), [])
+                else:
+                    folder = root / report['failure_evidence']['folder']
+                    self.assertTrue(folder.is_dir())
+                    self.assertIn('daemon_dated_logs', report['failure_evidence']['sources'])
+                    self.assertTrue(report['failure_evidence']['sources']['daemon_stdout']['exists'])
+                    row = report['failure_evidence']['sources']['daemon_stdout']['files'][0]
+                    self.assertEqual((folder / row['file']).read_text(), 'Private daemon diagnostic.\nOpaque value [redacted].\n')
+                    self.assertIsNone(report['reduce_enqueue_failure'])
 
     def test_fake_provider_finds_marker_tag_and_request_wire_name(self):
         program = '''
@@ -700,6 +717,152 @@ console.log(JSON.stringify({checked}));
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {'checked': 2})
+
+
+class FailureEvidence(unittest.TestCase):
+    def test_collection_copies_requested_logs_redacted_and_owner_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / 'private'
+            private.mkdir()
+            session, tool_use = 'private-session-identifier', 'toolu_private_identifier'
+            marker, token = 'private-marker-0123456789', 'private-runtime-token'
+            connection = private / 'runtime/subc-connection.json'
+            connection.parent.mkdir()
+            connection.write_text(json.dumps({'token': token}))
+            warning = '\x1b[33mWARN reduce\x1b[0m: enqueue failed (session=%s, tool_use_id=%s): binding refused %s %s\n' % (session, tool_use, session, tool_use)
+            files = {
+                'logs/thalamus.2026-10-16.log': warning + 'Authorization: Bearer unknown-header-credential\n',
+                'daemon.log': 'opaque environment credential: known-environment-secret\n',
+                'data/cortexkit/run/logs/subc.2026-10-16.log': 'opaque daemon credential: ' + token + '\n',
+                'data/cortexkit/run/logs/thalamus.stderr.log': 'password="unknown password with spaces" trailing-value\n',
+                'data/cortexkit/run/logs/magic-context.stderr.log': 'nested/{"api_key":"unknown-json-credential"}\n',
+                'data/cortexkit/magic-context/logs/detail.jsonl': 'marker ' + marker + '\n',
+            }
+            for name, text in files.items():
+                path = private / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            (private / 'gateway-captures').mkdir()
+            (private / 'gateway-captures/req-body').write_text('CONVERSATION_MUST_NOT_BE_COPIED')
+            (private / 'turn-1.log').write_text('CLAUDE_TRANSCRIPT_MUST_NOT_BE_COPIED')
+            report, refusal = evidence.retain_failure_logs(private, root / 'report.json', marker,
+                {'ANTHROPIC_API_KEY': 'known-environment-secret'})
+            folder = root / report['folder']
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(len(list(folder.iterdir())), len(files))
+            retained = ''
+            for path in folder.iterdir():
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                retained += path.read_text()
+            for secret in (marker, token, 'known-environment-secret', 'unknown-header-credential',
+                           'unknown password with spaces', 'unknown-json-credential',
+                           'CONVERSATION_MUST_NOT_BE_COPIED', 'CLAUDE_TRANSCRIPT_MUST_NOT_BE_COPIED'):
+                self.assertNotIn(secret, retained)
+                self.assertNotIn(secret, json.dumps(report))
+            self.assertTrue(report['complete'])
+            self.assertEqual(report['sources']['module_stderr']['bytes'], sum(len(text.encode())
+                for name, text in files.items() if name.endswith('.stderr.log')))
+            self.assertEqual(sum(group['bytes'] for group in report['sources'].values()),
+                             sum(len(text.encode()) for text in files.values()))
+            self.assertTrue(all(group['exists'] for group in report['sources'].values()))
+            self.assertEqual(refusal['session_sha256'], check.sha(session.encode()))
+            self.assertEqual(refusal['error'], 'binding refused [redacted session] [redacted tool use]')
+            self.assertNotIn(session, json.dumps(refusal))
+            self.assertNotIn(tool_use, json.dumps(refusal))
+            self.assertTrue(private.exists())
+
+    def test_missing_sources_have_existence_and_size_without_invented_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory) / 'private'
+            private.mkdir()
+            report, warning = evidence.retain_failure_logs(private, Path(directory) / 'report.json', environ={})
+            self.assertIsNone(warning)
+            self.assertEqual(len(report['sources']), 5)
+            self.assertTrue(all(s['exists'] is False and s['bytes'] == 0 and s['files'] == []
+                                for s in report['sources'].values()))
+
+    def test_warning_reports_only_reduce_error_with_credentials_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            redact = evidence.log_redactor(Path(directory), environ={})
+            warning = evidence.reduce_warning(
+                'WARN other: enqueue failed (session=wrong, tool_use_id=wrong): not reduce\n'
+                'WARN reduce: enqueue failed (session=correct-session, tool_use_id=toolu_1): refused; token="sensitive token"\n', redact)
+            self.assertEqual(warning['session_sha256'], check.sha(b'correct-session'))
+            self.assertEqual(warning['error'], 'refused; token=[redacted]')
+            self.assertNotIn('sensitive', json.dumps(warning))
+
+    def test_log_redactor_covers_escaped_keys_bearers_and_unlabelled_token_formats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            redact = evidence.log_redactor(Path(directory), environ={})
+            text = '\n'.join([
+                r'{\"access_token\":\"escaped-secret\"}',
+                'Bearer unlabelled-header-secret', 'sk-ant-unlabelled-secret-value',
+                'github_pat_unlabelledsecret', 'eyJhbGciOiJIUzI1NiJ9.cGF5bG9hZA.c2lnbmF0dXJl',
+                'ANTHROPIC_API_KEY=prefixed-unknown-api-credential',
+                'AWS_SECRET_ACCESS_KEY=unknown-access-key', '{"accessToken":"camel-case-secret"}',
+                'safe diagnostic: unknown session',
+            ])
+            result = redact(text)
+            for secret in ('escaped-secret', 'unlabelled-header-secret', 'sk-ant-unlabelled-secret-value',
+                           'github_pat_unlabelledsecret', 'eyJhbGciOiJIUzI1NiJ9',
+                           'prefixed-unknown-api-credential', 'unknown-access-key', 'camel-case-secret'):
+                self.assertNotIn(secret, result)
+            self.assertIn('safe diagnostic: unknown session', result)
+
+    def test_symlinks_are_not_followed_or_copied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / 'private'
+            (private / 'logs').mkdir(parents=True)
+            outside = root / 'outside'
+            outside.write_text('OUTSIDE_SECRET')
+            (private / 'logs/thalamus.log').symlink_to(outside)
+            report, warning = evidence.retain_failure_logs(private, root / 'report.json', environ={})
+            row = report['sources']['gateway_logs']['files'][0]
+            self.assertEqual(row['error'], 'non_regular_or_symlink_source')
+            self.assertFalse(report['complete'])
+            self.assertEqual(list((root / report['folder']).iterdir()), [])
+            self.assertIsNone(warning)
+
+    def test_bounded_log_tail_records_truncation_and_omits_partial_first_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / 'private'
+            (private / 'logs').mkdir(parents=True)
+            raw = b'partial-secret-prefix-without-label\nsafe final diagnostic\n'
+            (private / 'logs/thalamus.log').write_bytes(raw)
+            with patch.object(evidence, 'MAX_LOG_BYTES', 32):
+                report, _ = evidence.retain_failure_logs(private, root / 'report.json', environ={})
+            row = report['sources']['gateway_logs']['files'][0]
+            self.assertEqual(row['bytes'], len(raw))
+            self.assertTrue(row['truncated'])
+            self.assertFalse(report['complete'])
+            retained = (root / report['folder'] / row['file']).read_text()
+            self.assertEqual(retained, 'safe final diagnostic\n')
+
+    def test_evidence_destination_must_survive_private_root_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, 'failure_evidence_destination_inside_private_root'):
+                evidence.retain_failure_logs(private, private / 'report.json', environ={})
+
+    def test_unreadable_log_keeps_source_size_and_fixed_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / 'private'
+            (private / 'logs').mkdir(parents=True)
+            raw = b'private unreadable log\n'
+            (private / 'logs/thalamus.log').write_bytes(raw)
+            with patch('failure_evidence.Path.open', side_effect=PermissionError('PRIVATE_ERROR_SECRET')):
+                report, warning = evidence.retain_failure_logs(private, root / 'report.json', environ={})
+            row = report['sources']['gateway_logs']['files'][0]
+            self.assertTrue(row['exists'])
+            self.assertEqual(row['bytes'], len(raw))
+            self.assertEqual(row['error'], 'PermissionError')
+            self.assertFalse(report['complete'])
+            self.assertNotIn('PRIVATE_ERROR_SECRET', json.dumps(report))
+            self.assertIsNone(warning)
 
 
 if __name__ == '__main__':

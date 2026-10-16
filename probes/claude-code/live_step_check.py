@@ -28,6 +28,7 @@ from g8 import finish_run, ObservationRelay, Violation  # noqa: E402
 from privacy_relay import PrivacyRelay  # noqa: E402
 from drop_check import (assess_drop, FILLER_TURNS, MAX_EXTRA_TURNS,
                         gateway_step_snapshot, mc_summary, measure_drop_exchange, scenario_prompts)  # noqa: E402
+from failure_evidence import log_redactor, retain_failure_logs  # noqa: E402
 
 BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
@@ -355,6 +356,7 @@ def run(args):
         report['drop_check'] = {'marker_sha256': sha(marker.encode()), 'marker_bytes': len(marker),
                                'max_extra_turns': MAX_EXTRA_TURNS, 'filler_turns': FILLER_TURNS,
                                'core_proven': False, 'counter_delta': {}}
+        report['reduce_enqueue_failure'] = None
     processes = []
     relay = None
     privacy = None
@@ -533,6 +535,15 @@ def run(args):
         if isinstance(exc, Violation):
             report['g8_error'] = str(exc)
     finally:
+        evidence_redactor = None
+        evidence_redaction_error = None
+        if drop_check and private is not None:
+            try:
+                # The daemon may remove its connection file on shutdown. Learn its
+                # credentials before stopping it, but collect flushed logs afterwards.
+                evidence_redactor = log_redactor(private, marker)
+            except Exception as exc:
+                evidence_redaction_error = type(exc).__name__
         try:
             stop_private_processes(processes)
             if privacy:
@@ -544,6 +555,24 @@ def run(args):
         except Exception:
             report['measurement_error'] = 'process_or_transcript_cleanup_failed'
             report['exit_code'] = 2 if report['exit_code'] != 1 else 1
+        report['chrome_native_host_unchanged'] = before == fingerprint(chrome)
+        if not report['chrome_native_host_unchanged']:
+            report['measurement_error'] = 'chrome_native_host_changed'
+            if report['exit_code'] != 1:
+                report['exit_code'] = 2
+        if drop_check and report['exit_code'] != 0:
+            try:
+                if private is None:
+                    report['failure_evidence'] = {'error': 'private_root_not_created', 'sources': {}}
+                elif evidence_redaction_error:
+                    report['failure_evidence'] = {'error': evidence_redaction_error, 'sources': {}}
+                else:
+                    report['failure_evidence'], report['reduce_enqueue_failure'] = retain_failure_logs(
+                        private, args.output, marker, redact=evidence_redactor)
+            except Exception as exc:
+                # Do not replace the original measurement failure with a collection
+                # failure, or export exception text that might contain credentials.
+                report['failure_evidence'] = {'error': type(exc).__name__, 'sources': {}}
         try:
             if private is not None:
                 shutil.rmtree(private)
@@ -551,11 +580,6 @@ def run(args):
             report['measurement_error'] = 'private_root_cleanup_failed'
             report['exit_code'] = 2 if report['exit_code'] != 1 else 1
         report['private_root_removed'] = private is None or not private.exists()
-        report['chrome_native_host_unchanged'] = before == fingerprint(chrome)
-        if not report['chrome_native_host_unchanged']:
-            report['measurement_error'] = 'chrome_native_host_changed'
-            if report['exit_code'] != 1:
-                report['exit_code'] = 2
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as out:
         json.dump(report, out, indent=2)

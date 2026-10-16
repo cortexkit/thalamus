@@ -3,7 +3,8 @@
 `live_step_check.py` runs the installed Claude Code against private copies of the
 daemon, Magic Context (MC), gateway, bundle and SQLite fixture. It does not attach
 to a running daemon. The scratch root is owner-only under `$TMPDIR` (or `/tmp`),
-and is deleted after shutdown; only the JSON report is retained.
+and is deleted after shutdown. Failed `--drop-check` runs additionally retain an
+owner-only folder of redacted diagnostic logs beside the JSON report.
 
 ## Build and run
 
@@ -259,13 +260,16 @@ Success requires all of the following:
   that turn. MC exposes neither tag ids nor an applied-drop counter in this build;
   the pending transition plus marker absence is the application evidence.
 
-The report contains counts, booleans, numeric tag expressions and checksums only,
-plus fixed structural labels, never the marker, conversation text, signatures,
-provider-session identifiers, or raw MC status. `gateway_step_snapshot` contains
+The report contains counts, booleans, numeric tag expressions, checksums and fixed
+structural labels, plus a redacted enqueue-refusal error on failure. It never copies
+the marker, signatures, clear session identifiers, or raw MC status.
+`gateway_step_snapshot` contains
 only the **last stored** applied range and numeric geometry/estimate for that turn;
-it is not a per-exchange range history. `step_answer_counts`,
-`every_measured_step_rewrites_prefix`, `last_mc_step_answer` and
-`last_prefix_rebuilding` describe the gateway's recorded step lane behavior.
+it is not a per-exchange range history. `step_answer_counts` counts gateway
+decisions by `noop` or `compaction_message`; `every_measured_step_rewrites_prefix`
+is true only when all recorded decisions answered `compaction_message`.
+`last_mc_step_answer` is the last recorded nonempty answer kind, and
+`last_prefix_rebuilding` is the final decision's cache/model rebuild reason.
 MC's old `pass_trace.scheduler_history` is not populated on this lane and is not
 read. Execute/force band names are not exposed, so `last_mc_pass_band` explicitly
 says so rather than inferring a band from the answer. The resolved protected floor
@@ -280,6 +284,48 @@ means required evidence is unavailable, for example missing MC status, disabled
 tagging, or no observed pending transition; a vanished marker alone cannot pass.
 No live result is claimed until the operator runs both commands above.
 
+### Failure diagnostics
+
+A failed `--drop-check` stops the private processes, collects diagnostic logs, then
+deletes the private root as before. Successful runs retain no log folder. The
+failure report's `failure_evidence.folder` names a new `cc-drop-failure-*` directory
+**relative to the report's parent directory**. It is mode **0700**, with mode
+**0600** files; existing evidence is never overwritten.
+
+The allowlisted sources are:
+
+* Gateway log segments in `<private>/logs/*.log`. The shared harness sets
+  `AIPROXY_STATE_DIR=<private>/state`, and the gateway derives its log directory
+  from that state's parent.
+* `<private>/daemon.log`, the daemon launcher stdout/stderr capture.
+* Dated daemon logs in
+  `<private>/data/cortexkit/run/logs/subc.<date>.log`.
+* `<module_id>.stderr.log` captures found under the private root.
+* Regular files under `<private>/data/cortexkit/magic-context/logs`.
+
+Each `failure_evidence.sources` entry records existence and total source bytes,
+including an explicit false/zero entry when no matching file exists. Its `files`
+list records each source's existence and original size, a hash of its private-root
+relative path, the retained filename/size/checksum, and any fixed collection error.
+Source filenames are hashed because MC filenames can identify sessions. Symlinks
+are not followed. Only the last **8 MiB per file**, starting at a complete line,
+are eligible for retention; `truncated` and `complete` disclose any loss.
+
+Redaction removes the run marker, credential values learned from environment
+variables and the private daemon connection, bearer credentials, recognizable
+token formats, and credential-assignment lines (including escaped JSON). It does
+not copy raw gateway captures, Claude debug/turn transcripts, stores, or personal
+OAuth configuration. Diagnostic logs can still contain other sensitive context:
+keep this owner-only folder private and review it before sharing.
+
+The fixed report field `reduce_enqueue_failure` is null when no matching warning
+was captured. Otherwise it contains the last collected `reduce`-target
+`enqueue failed (session=..., tool_use_id=...): ...` error text after redaction,
+`session_sha256`, and an error-truncation boolean. Neither the original session id
+nor tool-use id is exported in that field. Errors are capped at 4096 characters.
+Evidence collection errors do not overwrite the original measurement failure;
+they appear as fixed exception names under `failure_evidence` instead.
+
 ### Offline gates and mutation controls
 
 Run the same Python discovery gates used by the probe READMEs, then the CI
@@ -293,8 +339,10 @@ python3 -m unittest discover -s probes/cc_step_replay -p 'test_*.py' -v
 ckdev-mutate check
 ```
 
-Expected at this revision: discovery ends with `Ran 40 tests` / `OK` and
-`Ran 113 tests` / `OK`, respectively. `ckdev-mutate check` exits 0 with
+The Claude Code discovery command should collect 48 unit tests and finish with
+`Ran 48 tests` / `OK`; replay discovery should collect 113 and finish with
+`Ran 113 tests` / `OK`. These counts confirm offline test collection, not live
+drop measurements. `ckdev-mutate check` exits 0 with
 `Catalogue anchors checked; verified 432 rows; 50 rows not verified`. The latter
 are platform-specific rows or command rows without a `list_command`, including
 these two new Python rows; their test names are exercised by the manual proofs.
