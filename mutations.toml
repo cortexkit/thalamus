@@ -7329,3 +7329,29 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["MC relay fail-closed refusals cannot reopen an otherwise admissible fallback"]
+
+[[control]]
+id = "harness-mc-relay-warning-recorded-once"
+guards = "A refused route logs its safe reason and upstream code exactly once without changing the wire refusal."
+file = "crates/thalamus-harness-module/src/mc_relay/diagnostics.rs"
+old = '(self.warning)(failure.warning());'
+new = 'let _ = failure.warning(); // NON-VACUITY BREAK: discard the warning.'
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::route_open_refusal_records_one_safe_warning_and_session_health_without_changing_wire"]
+select = "expected"
+
+[[control]]
+id = "harness-mc-relay-health-failure-count"
+guards = "Per-session relay health must count the same failure whose safe reason and timestamp are exposed."
+file = "crates/thalamus-harness-module/src/mc_relay/diagnostics.rs"
+old = 'state.failure_count = state.failure_count.saturating_add(1);'
+new = 'state.failure_count = state.failure_count.saturating_add(0); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::route_open_refusal_records_one_safe_warning_and_session_health_without_changing_wire"]
+select = "expected"

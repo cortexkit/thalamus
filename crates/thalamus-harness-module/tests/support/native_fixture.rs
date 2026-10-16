@@ -4,6 +4,26 @@ use std::{io::Write, path::PathBuf};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
+fn core_scope_sync() -> Value {
+    json!({"op":"scope.sync","generation":1,"scopes":[
+        {"ref":"not-carrier","scope_epoch":1,"kind":"head"},
+        {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft","magic-context"]}]}]})
+}
+
+#[test]
+fn core_carrier_scope_includes_magic_context_for_reserved_harness() {
+    let sync = core_scope_sync();
+    let carrier = &sync["scopes"][1]["carriers"][0];
+    assert_eq!(
+        carrier["principal"],
+        json!({"kind":"reserved","module_id":"thalamus-harness"})
+    );
+    assert!(carrier["targets"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("magic-context")));
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.expect("fixture must be supervised");
@@ -43,9 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let evidence = PathBuf::from(std::env::var("FIXTURE_EVIDENCE")?);
     if id == "prefrontal-core" {
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[
-            {"ref":"not-carrier","scope_epoch":1,"kind":"head"},
-            {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft","magic-context"]}]}]});
+        let sync = core_scope_sync();
         write_frame(
             &mut stream,
             &Frame::build(

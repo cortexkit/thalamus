@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    RwLock,
+    RwLock, Weak,
 };
 use subc_protocol::session::HealthStatus;
 
@@ -25,6 +25,7 @@ struct Readiness {
     native_tools_configured: bool,
     native_sessions: std::collections::BTreeMap<String, Value>,
     sessions: std::collections::BTreeMap<String, Value>,
+    mc_relays: std::collections::BTreeMap<String, Weak<crate::mc_relay::Diagnostics>>,
 }
 
 pub struct Health {
@@ -57,6 +58,7 @@ impl Default for Health {
                 native_tools_configured: false,
                 native_sessions: Default::default(),
                 sessions: Default::default(),
+                mc_relays: Default::default(),
             }),
         }
     }
@@ -71,11 +73,20 @@ impl Health {
             .insert(caller.into(), facts);
     }
     pub fn session_closed(&self, caller: &str) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        r.sessions.remove(caller);
+        r.mc_relays.remove(caller);
+    }
+    pub fn mc_relay_for(
+        &self,
+        caller: &str,
+        diagnostics: &std::sync::Arc<crate::mc_relay::Diagnostics>,
+    ) {
         self.readiness
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .sessions
-            .remove(caller);
+            .mc_relays
+            .insert(caller.into(), std::sync::Arc::downgrade(diagnostics));
     }
     pub fn native_tools_configured(&self, configured: bool) {
         self.readiness
@@ -241,6 +252,16 @@ impl Health {
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
+        }
+        let relays: std::collections::BTreeMap<_, _> = r
+            .mc_relays
+            .iter()
+            .filter_map(|(caller, diagnostics)| {
+                diagnostics.upgrade().map(|d| (caller, d.snapshot()))
+            })
+            .collect();
+        if !relays.is_empty() {
+            metrics["components"]["mc_relay"] = json!({"sessions":relays});
         }
         (status, detail, metrics)
     }

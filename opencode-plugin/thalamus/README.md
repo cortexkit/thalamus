@@ -262,3 +262,60 @@ The local proof needs permission to publish development-named binary copies unde
 `/tmp` through `ckdev_binary`, process signaling and `lsof`. It is not
 part of the Linux gate. Its scratch-setup controls can run without those services:
 `python3 -m unittest probes/opencode/test_mc_relay_live.py`.
+
+### Relay failure diagnostics and retained logs
+
+The HTTP wire contract is unchanged: transport failures still report the agreed
+relay code, and MC Error frames retain their original bytes. Internally the
+module assigns a static reason at the failing stage, such as `nonce_missing`,
+`root_mismatch` or `route_open_refused`, and preserves the upstream error's
+sanitized `code` rather than discarding a route refusal as an unexplained outage.
+Each failed request writes one stderr record containing only these fields:
+
+```json
+{"level":"warn","reason":"route_open_refused","code":"scope_not_carrier"}
+```
+
+No request/answer payload, error message, credential or path enters that record.
+Nonce, connection-file, endpoint, connect/authentication, route-open and frame
+failures have distinct fixed labels. Missing/mismatched project-root headers
+are `root_header_missing`/`root_mismatch`. An MC Error frame is recorded as
+`module_error` with its code, without rewriting the response for the adapter.
+
+Module health metrics expose `components.mc_relay.sessions`, keyed like the
+existing caller/session health entries. Each live session has `failure_count`
+and `last_failure: {reason, upstream_code, timestamp_ms}` (Unix milliseconds).
+These are cumulative diagnostics, not a cached assertion that a route is healthy.
+Successful calls do not erase a previous failure; closed sessions leave the map.
+
+The probe normalizes its scratch root before constructing project paths. The
+module also recognizes two absolute path spellings resolving to the same project
+directory (for example `/var/...` and `/private/var/...`); a different project is
+still refused before route reuse. The fake core scope already lists reserved
+`thalamus-harness` as carrier for both `aft` and `magic-context`; a fixture test
+pins this. MC still requires the daemon-stamped reserved harness principal and
+an owner-authorized scope owned by reserved `prefrontal-core`. The real-daemon
+relay fixture now explicitly asserts those scope fields as well.
+
+On failure, component logs are collected **after child shutdown and before
+scratch cleanup**. Redaction removes launch nonces, connection authentication
+secrets and host passwords found in the scratch scope/connection/host files,
+plus Bearer token strings. The evidence directory has:
+
+- `daemon.log`: the daemon's dated log segments, not its normally empty stdout.
+- `daemon-stdio.log`: captured daemon stdout/stderr, including bootstrap failures.
+- `module.log`: the harness module's combined stdout/stderr capture, including
+  the safe relay warning records.
+- `mc.log`: ck-mc's dated fleet logs and captured stdout/stderr.
+- `logs/`: retained individual log files; `log-manifest.json` lists source paths,
+  copies, existence/byte counts, missing patterns and unreadable files.
+- `relay.jsonl`: request-method/result-code evidence, without MC error messages.
+
+The pinned daemon's real destinations are
+`$XDG_DATA_HOME/cortexkit/run/logs/subc.<date>.log`,
+`.../thalamus-harness.stderr.log` and `.../magic-context.stderr.log`; both child
+streams use the `.stderr.log` file. ck-mc's own logger writes under
+`$XDG_DATA_HOME/cortexkit/magic-context/logs/`. The collector also checks the
+runtime-derived log directory and a test-private `TMPDIR` for plugin logs.
+Each source's existence and byte count is printed before scratch removal, so
+an empty daemon stdout capture cannot hide a missing or unread component log.

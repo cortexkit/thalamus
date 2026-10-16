@@ -1,5 +1,5 @@
 //! A bounded raw-frame actor; request drop sends Cancel with the original correlation.
-use super::{Code, Reply, Route, SESSION_LIMIT};
+use super::{Code, Failure, Reply, Route, SESSION_LIMIT};
 use async_trait::async_trait;
 use serde_json::json;
 use std::{
@@ -43,18 +43,22 @@ impl super::Provider for Provider {
         root: &Path,
         harness: &str,
         session: &str,
-    ) -> Result<Arc<dyn Route>, Code> {
+    ) -> Result<Arc<dyn Route>, Failure> {
         let nonce = subc_os::launch_nonce()
-            .map_err(|_| Code::RelayUnavailable)?
-            .ok_or(Code::RelayUnavailable)?;
-        let config = connection_file::read(&self.connection).map_err(|_| Code::RelayUnavailable)?;
-        let endpoint = config.endpoints.first().ok_or(Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("nonce_read"))?
+            .ok_or_else(|| Failure::new("nonce_missing"))?;
+        let config =
+            connection_file::read(&self.connection).map_err(|_| Failure::new("connection_file"))?;
+        let endpoint = config
+            .endpoints
+            .first()
+            .ok_or_else(|| Failure::new("connection_endpoint_missing"))?;
         let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
             .await
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("connect"))?;
         authenticate_client(&mut stream, &config, Duration::from_secs(2))
             .await
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("authenticate"))?;
         bind(
             stream,
             open_body(scope, root, harness, session, nonce.value()),
@@ -69,7 +73,7 @@ fn frame(
     epoch: u32,
     corr: u64,
     bytes: Vec<u8>,
-) -> Result<Frame, Code> {
+) -> Result<Frame, Failure> {
     Frame::build(
         ty,
         Flags::new(false, Priority::Interactive, false),
@@ -78,23 +82,23 @@ fn frame(
         corr,
         bytes,
     )
-    .map_err(|_| Code::RelayUnavailable)
+    .map_err(|_| Failure::new("frame_build"))
 }
 pub(super) async fn bind(
     mut stream: TcpStream,
     body: serde_json::Value,
-) -> Result<Arc<dyn Route>, Code> {
+) -> Result<Arc<dyn Route>, Failure> {
     write_frame(
         &mut stream,
         &frame(FrameType::Request, 0, 0, 1, body.to_string().into_bytes())?,
     )
     .await
-    .map_err(|_| Code::RelayUnavailable)?;
+    .map_err(|_| Failure::new("route_open_write"))?;
     loop {
         let incoming = read_frame(&mut stream)
             .await
-            .map_err(|_| Code::RelayUnavailable)?
-            .ok_or(Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("route_open_read"))?
+            .ok_or_else(|| Failure::new("route_open_eof"))?;
         if incoming.header.ty == FrameType::Ping {
             write_frame(
                 &mut stream,
@@ -107,26 +111,29 @@ pub(super) async fn bind(
                 )?,
             )
             .await
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("route_open_pong_write"))?;
             continue;
         }
         if incoming.header.channel != 0 || incoming.header.corr != 1 {
             continue;
         }
-        if incoming.header.ty != FrameType::Response {
-            return Err(Code::RelayUnavailable);
+        if incoming.header.ty == FrameType::Error {
+            return Err(Failure::upstream("route_open_refused", &incoming.body));
         }
-        let body: serde_json::Value =
-            serde_json::from_slice(&incoming.body).map_err(|_| Code::RelayUnavailable)?;
+        if incoming.header.ty != FrameType::Response {
+            return Err(Failure::new("route_open_frame_type"));
+        }
+        let body: serde_json::Value = serde_json::from_slice(&incoming.body)
+            .map_err(|_| Failure::new("route_open_invalid_json"))?;
         let channel = body["route_channel"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
             .filter(|n| *n != 0)
-            .ok_or(Code::RelayUnavailable)?;
+            .ok_or_else(|| Failure::new("route_open_invalid_channel"))?;
         let epoch = body["route_epoch"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or(Code::RelayUnavailable)?;
+            .ok_or_else(|| Failure::new("route_open_invalid_epoch"))?;
         return Ok(start(stream, channel, epoch));
     }
 }
@@ -134,7 +141,7 @@ pub(super) async fn bind(
 struct Request {
     corr: u64,
     bytes: Vec<u8>,
-    reply: oneshot::Sender<Result<Reply, Code>>,
+    reply: oneshot::Sender<Result<Reply, Failure>>,
 }
 enum Control {
     Cancel(u64),
@@ -144,6 +151,7 @@ struct Transport {
     requests: mpsc::Sender<Request>,
     control: mpsc::UnboundedSender<Control>,
     next: AtomicU64,
+    failure: Arc<std::sync::Mutex<Option<Failure>>>,
 }
 struct Cancel {
     control: mpsc::UnboundedSender<Control>,
@@ -159,21 +167,27 @@ impl Drop for Cancel {
 }
 #[async_trait]
 impl Route for Transport {
-    async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Code> {
+    async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Failure> {
         let corr = self
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("correlation_exhausted"))?;
         let (reply, rx) = oneshot::channel();
         self.requests
             .try_send(Request { corr, bytes, reply })
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| {
+                self.failure
+                    .lock()
+                    .expect("relay failure")
+                    .clone()
+                    .unwrap_or_else(|| Failure::new("request_queue_full_or_closed"))
+            })?;
         let mut guard = Cancel {
             control: self.control.clone(),
             corr,
             armed: true,
         };
-        let result = rx.await.map_err(|_| Code::RelayUnavailable)?;
+        let result = rx.await.map_err(|_| Failure::new("actor_reply_closed"))?;
         guard.armed = false;
         result
     }
@@ -188,14 +202,23 @@ pub(super) fn start(stream: TcpStream, channel: u16, epoch: u32) -> Arc<dyn Rout
     let (incoming, mut frames) = mpsc::channel(1);
     let (mut reader, mut writer) = stream.into_split();
     let reader = tokio::spawn(async move {
-        while let Ok(Some(frame)) = read_frame(&mut reader).await {
-            if incoming.send(frame).await.is_err() {
+        loop {
+            let frame = match read_frame(&mut reader).await {
+                Ok(Some(frame)) => Ok(frame),
+                Ok(None) => Err(Failure::new("frame_eof")),
+                Err(_) => Err(Failure::new("frame_read")),
+            };
+            let failed = frame.is_err();
+            if incoming.send(frame).await.is_err() || failed {
                 break;
             }
         }
     });
+    let failure = Arc::new(std::sync::Mutex::new(None));
+    let terminal_failure = failure.clone();
     tokio::spawn(async move {
-        let mut pending = HashMap::<u64, oneshot::Sender<Result<Reply, Code>>>::new();
+        let mut pending = HashMap::<u64, oneshot::Sender<Result<Reply, Failure>>>::new();
+        let mut failure = Failure::new("route_closed");
         loop {
             let outgoing = tokio::select! {
                 biased;
@@ -207,21 +230,20 @@ pub(super) fn start(stream: TcpStream, channel: u16, epoch: u32) -> Arc<dyn Rout
                     Some(Control::Close) | None => break,
                 },
                 incoming = frames.recv() => match incoming {
-                    Some(incoming) if incoming.header.ty == FrameType::Ping => frame(FrameType::Pong, incoming.header.channel, incoming.header.epoch, incoming.header.corr, vec![]),
-                    Some(incoming) if incoming.header.channel == channel && incoming.header.epoch == epoch => {
-                        if matches!(incoming.header.ty, FrameType::Response | FrameType::Error) {
-                            if let Some(reply) = pending.remove(&incoming.header.corr) { let _ = reply.send(terminal(incoming)); }
-                        }
+                    Some(Err(error)) => { failure = error; break; },
+                    Some(Ok(incoming)) if incoming.header.ty == FrameType::Ping => frame(FrameType::Pong, incoming.header.channel, incoming.header.epoch, incoming.header.corr, vec![]),
+                    Some(Ok(incoming)) if incoming.header.channel == channel && incoming.header.epoch == epoch => {
+                        if let Some(reply) = pending.remove(&incoming.header.corr) { let _ = reply.send(terminal(incoming).map_err(|_| Failure::new("reply_frame_type"))); }
                         continue;
                     },
-                    Some(incoming) if incoming.header.channel == 0 && incoming.header.ty == FrameType::Push => {
+                    Some(Ok(incoming)) if incoming.header.channel == 0 && incoming.header.ty == FrameType::Push => {
                         if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&incoming.body) {
-                            if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) { break; }
+                            if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) { failure = Failure::upstream("route_closed", &incoming.body); break; }
                         }
                         continue;
                     },
                     Some(_) => continue,
-                    None => break,
+                    None => { failure = Failure::new("frame_reader_closed"); break; },
                 },
                 request = rx.recv() => match request {
                     Some(request) if !request.reply.is_closed() => {
@@ -233,26 +255,42 @@ pub(super) fn start(stream: TcpStream, channel: u16, epoch: u32) -> Arc<dyn Rout
                     None => break,
                 },
             };
-            let Ok(outgoing) = outgoing else {
-                break;
+            let outgoing = match outgoing {
+                Ok(frame) => frame,
+                Err(error) => {
+                    failure = error;
+                    break;
+                }
             };
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), write_frame(&mut writer, &outgoing))
-                    .await,
-                Ok(Ok(()))
-            ) {
-                break;
+            match tokio::time::timeout(Duration::from_secs(2), write_frame(&mut writer, &outgoing))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    failure = Failure::new("frame_write");
+                    break;
+                }
+                Err(_) => {
+                    failure = Failure::new("frame_write_timeout");
+                    break;
+                }
             }
         }
+        *terminal_failure.lock().expect("relay failure") = Some(failure.clone());
         reader.abort();
         for (_, reply) in pending {
-            let _ = reply.send(Err(Code::RelayUnavailable));
+            let _ = reply.send(Err(failure.clone()));
+        }
+        rx.close();
+        while let Some(request) = rx.recv().await {
+            let _ = request.reply.send(Err(failure.clone()));
         }
     });
     Arc::new(Transport {
         requests,
         control,
         next: AtomicU64::new(2),
+        failure,
     })
 }
 

@@ -192,6 +192,11 @@ mod mc_relay_daemon {
         assert_eq!(bindings.len(), 1, "session must reuse its route");
         assert_eq!(bindings[0]["scope"]["ref"], "carrier");
         assert_eq!(bindings[0]["scope"]["scope_epoch"], 1);
+        assert_eq!(bindings[0]["scope"]["owner_authorized"], true);
+        assert_eq!(
+            bindings[0]["scope"]["owner"],
+            json!({"kind":"reserved","module_id":"prefrontal-core"})
+        );
         assert_eq!(
             bindings[0]["principal"],
             json!({"kind":"reserved","module_id":"thalamus-harness"})

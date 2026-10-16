@@ -559,16 +559,16 @@ impl Manager {
             .map_err(|_| Refusal::HostUnavailable)?;
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         if self.config.mc_relay.enabled {
-            launch.relay_scope(
-                self.bridge.mc_relay_session(
-                    scope.cloned(),
-                    project_root
-                        .or_else(|| magic_context.as_ref().map(|mc| mc.project_root.as_path()))
-                        .unwrap_or(&self.root)
-                        .to_path_buf(),
-                    if pi { "pi" } else { "opencode" }.into(),
-                ),
+            let relay = self.bridge.mc_relay_session(
+                scope.cloned(),
+                project_root
+                    .or_else(|| magic_context.as_ref().map(|mc| mc.project_root.as_path()))
+                    .unwrap_or(&self.root)
+                    .to_path_buf(),
+                if pi { "pi" } else { "opencode" }.into(),
             );
+            self.health.mc_relay_for(caller, &relay.diagnostics());
+            launch.relay_scope(relay);
         }
         if pi {
             launch.select(Lane::Pi, self.ledger.clone());

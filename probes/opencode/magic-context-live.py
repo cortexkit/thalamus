@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -79,6 +80,7 @@ class RouteOpenError(RuntimeError):
 
 class Flow:
     def __init__(self, root):
+        root = root.resolve(strict=True)
         self.root = root
         self.processes, self.logs = [], []
         self.server = None
@@ -88,10 +90,10 @@ class Flow:
         self.bun = shutil.which("bun")
         assert self.bun, "Bun required for MC fixture/control-plane helpers"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("OPENCODE_", "SUBC_", "MAGIC_CONTEXT_", "THALAMUS_")) and k not in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")}
-        for directory in ("project", "home", "config/cortexkit", "runtime", "data", "cache", "state", "mc", "mc-config", "plugin"):
+        for directory in ("project", "home", "config/cortexkit", "runtime", "data", "cache", "state", "mc", "mc-config", "plugin", "tmp"):
             (root / directory).mkdir(parents=True, exist_ok=True)
             (root / directory).chmod(0o700)
-        self.env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_RUNTIME_DIR=str(root / "runtime"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"), SUBC_PORT="0", NO_COLOR="1")
+        self.env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_RUNTIME_DIR=str(root / "runtime"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"), TMPDIR=str(root / "tmp"), CK_LOG="info", SUBC_PORT="0", NO_COLOR="1")
         assert subprocess.check_output([str(self.opencode), "--version"], env=self.env, text=True).strip() == "1.18.35"
         assert "9833a2a4" in subprocess.check_output([str(self.mc), "--version"], env=self.env, text=True)
         self.project = root / "project"
@@ -273,6 +275,9 @@ export async function createBridgeAdapter(options) {{
         print("MC stopped: relay_unavailable; provider sends=0; no direct fallback", flush=True)
 
     def close(self):
+        if getattr(self, "closed", False):
+            return
+        self.closed = True
         for process in reversed(self.processes):
             stop(process)
         if self.server:
@@ -280,6 +285,79 @@ export async function createBridgeAdapter(options) {{
             self.server.server_close()
         for log in self.logs:
             log.close()
+
+    def collect_evidence(self, destination):
+        destination.mkdir(parents=True, exist_ok=True)
+        destination.chmod(0o700)
+        secrets_to_redact = set()
+
+        def credentials(value, private=False):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    credentials(child, private or any(word in key.lower() for word in ("nonce", "token", "secret", "password", "auth", "key")))
+            elif isinstance(value, list):
+                for child in value:
+                    credentials(child, private)
+            elif private and isinstance(value, str) and value:
+                secrets_to_redact.add(value)
+
+        for name in ("host.json", "scopes.json", "runtime/subc-connection.json", "data/cortexkit/run/subc-connection.json"):
+            try:
+                credentials(json.loads((self.root / name).read_text()))
+            except (OSError, ValueError):
+                pass
+
+        def redact(text):
+            for secret in sorted(secrets_to_redact, key=len, reverse=True):
+                text = text.replace(secret, "[redacted]")
+            return re.sub(r"Bearer [A-Za-z0-9._~+/=-]+", "Bearer [redacted]", text)
+
+        # The daemon logger and supervised child streams do not normally go to daemon stdout.
+        patterns = {
+            "daemon": ("data/cortexkit/run/logs/subc.*.log", "runtime/logs/subc.*.log"),
+            "module": ("data/cortexkit/run/logs/thalamus-harness.stderr.log*", "runtime/logs/thalamus-harness.stderr.log*"),
+            "mc": ("data/cortexkit/magic-context/logs/magic-context.*.log*", "data/cortexkit/run/logs/magic-context.stderr.log*", "runtime/logs/magic-context.stderr.log*", "tmp/opencode/magic-context/*.log*"),
+        }
+        manifest = {"logs": [], "missing": [], "unreadable": [], "absent_patterns": []}
+        for component, globs in patterns.items():
+            chunks = []
+            paths = sorted({path for pattern in globs for path in self.root.glob(pattern)})
+            manifest["absent_patterns"].extend(pattern for pattern in globs if not any(self.root.glob(pattern)))
+            for path in paths:
+                if not path.is_file() or not path.resolve().is_relative_to(self.root):
+                    continue
+                relative = path.relative_to(self.root)
+                try:
+                    text = redact(path.read_text(errors="replace"))
+                except OSError:
+                    manifest["unreadable"].append(str(relative))
+                    continue
+                copy = destination / "logs" / relative
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_text(text)
+                chunks.append(f"=== {relative} ===\n{text}\n")
+                manifest["logs"].append({"component": component, "source": str(relative), "copy": str(copy.relative_to(destination)), "exists": True, "size_bytes": path.stat().st_size})
+            (destination / (component + ".log")).write_text("".join(chunks))
+            if not chunks:
+                manifest["missing"].append(component)
+        stdio = self.root / "daemon.log"
+        if stdio.exists():
+            (destination / "daemon-stdio.log").write_text(redact(stdio.read_text(errors="replace")))
+        relay = self.root / "relay.jsonl"
+        if relay.exists():
+            entries = []
+            for line in relay.read_text().splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel") if key in event}
+                if isinstance(event.get("error"), dict):
+                    safe["error"] = {key: event["error"][key] for key in ("source", "code") if key in event["error"]}
+                entries.append(redact(json.dumps(safe)))
+            (destination / "relay.jsonl").write_text("\n".join(entries) + "\n")
+        (destination / "log-manifest.json").write_text(json.dumps(manifest, indent=2))
+        return manifest
 
 
 def main():
@@ -298,22 +376,22 @@ def main():
             try:
                 flow.__init__(Path(temporary))
                 flow.prove()
-                (evidence / "relay.jsonl").write_text((flow.root / "relay.jsonl").read_text())
                 (evidence / "provider.json").write_text(json.dumps(probe.Mock.requests, indent=2))
             except Exception:
-                if hasattr(flow, "root"):
-                    for name in ("daemon.log", "relay.jsonl"):
-                        path = flow.root / name
-                        if path.exists():
-                            text = path.read_text(errors="replace")
-                            if getattr(flow, "password", None):
-                                text = text.replace(flow.password, "[redacted]")
-                            (evidence / name).write_text(text)
-                            print(name + ":\n" + text[-6000:], file=sys.stderr)
+                print("Failure evidence will be retained in " + str(evidence), file=sys.stderr)
                 raise
             finally:
-                if hasattr(flow, "processes"):
-                    flow.close()
+                try:
+                    if hasattr(flow, "processes"):
+                        flow.close()
+                finally:
+                    if hasattr(flow, "root"):
+                        manifest = flow.collect_evidence(evidence)
+                        print("Retained log components: " + str(sorted({entry["component"] for entry in manifest["logs"]})) + "; missing: " + str(manifest["missing"]), flush=True)
+                        for entry in manifest["logs"]:
+                            print(f'Log {entry["source"]}: exists=true size={entry["size_bytes"]} bytes', flush=True)
+                        for pattern in manifest["absent_patterns"]:
+                            print(f"Log {pattern}: exists=false size=0 bytes", flush=True)
     finally:
         assert listener() == before, "operator OpenCode listener on port 9999 changed"
     print("OpenCode 1.18.35 port 9999: unchanged before/after", flush=True)

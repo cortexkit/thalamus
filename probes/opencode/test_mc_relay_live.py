@@ -1,6 +1,8 @@
 """Preparation controls for the local-only MC relay proof; no daemon or operator state."""
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,6 +17,70 @@ spec.loader.exec_module(live)
 
 
 class RelayProbePreparation(unittest.TestCase):
+    def test_failure_keeps_module_daemon_and_mc_logs_after_cleanup(self):
+        collect = live.Flow.collect_evidence
+        roots = []
+
+        class FailedFlow:
+            collect_evidence = collect
+
+            def __init__(self, root):
+                self.root = root.resolve()
+                roots.append(self.root)
+                self.processes = []
+                (self.root / "daemon.log").write_text("")
+                (self.root / "host.json").write_text('{"password":"private-password"}')
+                (self.root / "scopes.json").write_text('{"consumer_identity":{"launch_nonce":"private-nonce"}}')
+                (self.root / "context.db").write_text("PRIVATE_DATABASE")
+                (self.root / "relay.jsonl").write_text('{"error":{"source":"relay","code":"relay_unavailable","message":"PRIVATE_PAYLOAD"}}\n')
+
+            def prove(self):
+                raise RuntimeError("intentional relay refusal")
+
+            def close(self):
+                logs = self.root / "data/cortexkit/run/logs"
+                logs.mkdir(parents=True)
+                (logs / "subc.2026-01-01.log").write_text("DAEMON_FLEET_LOG")
+                (logs / "thalamus-harness.stderr.log").write_text('MODULE_WARN private-nonce private-password Bearer unknown-token')
+                (logs / "magic-context.stderr.log").write_text("MC_STDERR_LOG")
+                mc = self.root / "data/cortexkit/magic-context/logs"
+                mc.mkdir(parents=True)
+                (mc / "magic-context.2026-01-01.log").write_text("MC_FLEET_LOG")
+
+        with tempfile.TemporaryDirectory() as evidence:
+            with patch.dict(os.environ, {"THALAMUS_MC_RELAY_EVIDENCE": evidence}), patch.object(live, "Flow", FailedFlow), patch.object(live, "check_inputs"), patch.object(live, "listener", return_value="same-operator-pid") as listener, patch.object(live.sys, "argv", ["probe"]), patch.object(live.sys, "stdout", new_callable=io.StringIO) as stdout:
+                with self.assertRaisesRegex(RuntimeError, "intentional relay refusal"):
+                    live.main()
+            self.assertEqual(listener.call_count, 2)
+            self.assertIn("Log data/cortexkit/run/logs/thalamus-harness.stderr.log: exists=true size=63 bytes", stdout.getvalue())
+            self.assertFalse(roots[0].exists())
+            destination = Path(evidence)
+            self.assertIn("DAEMON_FLEET_LOG", (destination / "daemon.log").read_text())
+            self.assertEqual((destination / "daemon-stdio.log").read_text(), "")
+            self.assertIn("MODULE_WARN", (destination / "module.log").read_text())
+            self.assertIn("MC_FLEET_LOG", (destination / "mc.log").read_text())
+            self.assertIn("MC_STDERR_LOG", (destination / "mc.log").read_text())
+            manifest = json.loads((destination / "log-manifest.json").read_text())
+            self.assertEqual(manifest["missing"], [])
+            self.assertEqual({entry["component"] for entry in manifest["logs"]}, {"daemon", "module", "mc"})
+            self.assertTrue(all(entry["exists"] and entry["size_bytes"] > 0 for entry in manifest["logs"]))
+            retained = "".join(path.read_text() for path in destination.rglob("*") if path.is_file())
+            for secret in ("private-nonce", "private-password", "unknown-token", "PRIVATE_DATABASE", "PRIVATE_PAYLOAD"):
+                self.assertNotIn(secret, retained)
+
+    def test_probe_normalizes_scratch_alias_before_constructing_project_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            alias = root / "alias"
+            real = root / "real"
+            real.mkdir()
+            alias.symlink_to(real, target_is_directory=True)
+            flow = live.Flow.__new__(live.Flow)
+            with patch.object(live, "required", side_effect=RuntimeError("stop before starting components")):
+                with self.assertRaisesRegex(RuntimeError, "stop before starting components"):
+                    flow.__init__(alias)
+            self.assertEqual(flow.root, real)
+
     def management_flow(self, peer):
         flow = live.Flow.__new__(live.Flow)
         flow.root = Path("/scratch")

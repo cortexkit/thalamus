@@ -9,6 +9,8 @@ use tokio::time::Instant;
 
 #[cfg(test)]
 mod conformance;
+mod diagnostics;
+pub use diagnostics::{Diagnostics, Failure};
 mod subc;
 #[cfg(test)]
 mod tests;
@@ -45,7 +47,7 @@ pub enum Reply {
 
 #[async_trait]
 pub trait Route: Send + Sync {
-    async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Code>;
+    async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Failure>;
     fn close(&self);
 }
 
@@ -57,7 +59,7 @@ pub trait Provider: Send + Sync {
         root: &std::path::Path,
         harness: &str,
         session: &str,
-    ) -> Result<Arc<dyn Route>, Code>;
+    ) -> Result<Arc<dyn Route>, Failure>;
 }
 
 pub struct Relay {
@@ -101,6 +103,7 @@ impl Relay {
             permits: Semaphore::new(SESSION_LIMIT),
             calls: std::sync::Mutex::new(HashMap::new()),
             closed: watch::channel(false).0,
+            diagnostics: Arc::new(Diagnostics::default()),
         })
     }
 }
@@ -114,11 +117,24 @@ pub struct Session {
     permits: Semaphore,
     calls: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
     closed: watch::Sender<bool>,
+    diagnostics: Arc<Diagnostics>,
 }
 
 struct Call<'a> {
     session: &'a Session,
     id: &'a str,
+}
+struct RequestDiagnostic<'a> {
+    diagnostics: &'a Diagnostics,
+    completed: bool,
+}
+impl Drop for RequestDiagnostic<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.diagnostics
+                .record(Failure::local("request_dropped", Code::Aborted));
+        }
+    }
 }
 impl Drop for Call<'_> {
     fn drop(&mut self) {
@@ -130,8 +146,25 @@ impl Drop for Call<'_> {
     }
 }
 impl Session {
+    pub fn diagnostics(&self) -> Arc<Diagnostics> {
+        self.diagnostics.clone()
+    }
+    pub(super) fn failure(&self, reason: &'static str) -> Code {
+        self.diagnostics.record(Failure::new(reason))
+    }
+    pub(super) fn local_failure(&self, reason: &'static str, code: Code) -> Code {
+        self.diagnostics.record(Failure::local(reason, code))
+    }
     pub fn accepts_root(&self, root: &str) -> bool {
-        self.root.as_os_str() == std::ffi::OsStr::new(root)
+        let root = std::path::Path::new(root);
+        root.is_absolute()
+            && (self.root == root
+                || self
+                    .root
+                    .canonicalize()
+                    .ok()
+                    .zip(root.canonicalize().ok())
+                    .is_some_and(|(admitted, requested)| admitted == requested))
     }
     pub fn cancel(&self, id: &str) {
         if let Some(call) = self.calls.lock().expect("relay calls").get(id) {
@@ -153,29 +186,56 @@ impl Session {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Reply, Code> {
-        let provider = self.relay.provider.as_ref().ok_or(Code::RelayUnavailable)?;
+        let mut diagnostic = RequestDiagnostic {
+            diagnostics: &self.diagnostics,
+            completed: false,
+        };
+        let result = self.request_inner(session, id, bytes, deadline).await;
+        diagnostic.completed = true;
+        match result {
+            Ok(Reply::Module(bytes)) => {
+                self.diagnostics
+                    .record(Failure::upstream("module_error", &bytes));
+                Ok(Reply::Module(bytes))
+            }
+            Ok(reply) => Ok(reply),
+            Err(failure) => Err(self.diagnostics.record(failure)),
+        }
+    }
+    async fn request_inner(
+        &self,
+        session: &str,
+        id: &str,
+        bytes: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
+        let provider = self
+            .relay
+            .provider
+            .as_ref()
+            .ok_or_else(|| Failure::new("relay_disabled"))?;
         let scope = self.scope.as_ref().ok_or(Code::SessionScopeMissing)?;
         if bytes.len() > MAX_BYTES {
-            return Err(Code::RelayUnavailable);
+            return Err(Failure::new("request_too_large"));
         }
         let _global = self
             .relay
             .permits
             .try_acquire()
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("global_capacity"))?;
         let _local = self
             .permits
             .try_acquire()
-            .map_err(|_| Code::RelayUnavailable)?;
+            .map_err(|_| Failure::new("session_capacity"))?;
         let mut closed = self.closed.subscribe();
         if *closed.borrow() {
-            return Err(Code::Aborted);
+            return Err(Failure::local("session_closed", Code::Aborted));
         }
         let (cancel, mut cancelled) = watch::channel(false);
         {
             let mut calls = self.calls.lock().expect("relay calls");
             if calls.contains_key(id) {
-                return Err(Code::RelayUnavailable);
+                return Err(Failure::new("duplicate_request"));
             }
             calls.insert(id.into(), cancel);
         }
@@ -195,7 +255,11 @@ impl Session {
                 route.as_ref().expect("opened route").clone()
             };
             let result = route.request(bytes).await;
-            if result == Err(Code::RelayUnavailable) {
+            if result
+                .as_ref()
+                .err()
+                .is_some_and(|failure| failure.wire == Code::RelayUnavailable)
+            {
                 let mut cached = self.route.lock().await;
                 if cached
                     .as_ref()
@@ -208,18 +272,18 @@ impl Session {
             // Recheck the caller's deadline and cancellation flags after receiving
             // bytes; a simultaneously expired or cancelled call must not return them.
             if Instant::now() >= deadline {
-                return Err(Code::Deadline);
+                return Err(Failure::local("request_deadline", Code::Deadline));
             }
             if *cancel_flag.borrow() || *close_flag.borrow() {
-                return Err(Code::Aborted);
+                return Err(Failure::local("request_aborted", Code::Aborted));
             }
             Ok(reply)
         };
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline) => Err(Code::Deadline),
-            _ = cancelled.changed() => Err(Code::Aborted),
-            _ = closed.changed() => Err(Code::Aborted),
+            _ = tokio::time::sleep_until(deadline) => Err(Failure::local("request_deadline", Code::Deadline)),
+            _ = cancelled.changed() => Err(Failure::local("request_aborted", Code::Aborted)),
+            _ = closed.changed() => Err(Failure::local("session_closed", Code::Aborted)),
             reply = work => reply,
         }
     }

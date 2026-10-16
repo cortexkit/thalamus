@@ -59,7 +59,7 @@ impl Provider for FakeProvider {
         root: &std::path::Path,
         harness: &str,
         session: &str,
-    ) -> Result<Arc<dyn Route>, Code> {
+    ) -> Result<Arc<dyn Route>, Failure> {
         assert_eq!(scoped, &scope());
         assert_eq!(root, std::path::Path::new("/relay-test"));
         assert_eq!(harness, "pi");
@@ -305,7 +305,7 @@ async fn deadline_includes_lazy_open_and_missing_route_is_unavailable() {
             _: &std::path::Path,
             _: &str,
             _: &str,
-        ) -> Result<Arc<dyn Route>, Code> {
+        ) -> Result<Arc<dyn Route>, Failure> {
             std::future::pending().await
         }
     }
@@ -341,6 +341,11 @@ async fn cached_route_is_reopened_after_unavailable_and_closed_on_revocation() {
         call(&session, "lost", vec![]).await,
         Err(Code::RelayUnavailable)
     );
+    assert_eq!(session.diagnostics().snapshot()["failure_count"], 1);
+    assert_eq!(
+        session.diagnostics().snapshot()["last_failure"]["reason"],
+        "frame_eof"
+    );
     assert!(
         session.route.lock().await.is_none(),
         "failed route handle was retained"
@@ -350,6 +355,7 @@ async fn cached_route_is_reopened_after_unavailable_and_closed_on_revocation() {
         Ok(Reply::Answer(b"fresh".to_vec()))
     );
     assert_eq!(fake.opens.load(Ordering::SeqCst), 2);
+    assert_eq!(session.diagnostics().snapshot()["failure_count"], 1);
     session.close();
     tokio::time::timeout(Duration::from_secs(1), async {
         while fake.closed.load(Ordering::SeqCst) != 2 {
@@ -448,7 +454,8 @@ async fn http_endpoint_preserves_bytes_errors_and_fences_session() {
     ]);
     let bridge = crate::bridge::Bridge::start(Arc::new(crate::health::Health::default())).unwrap();
     let launch = bridge.launch().unwrap();
-    launch.relay_scope(session(&fake.relay(GLOBAL_LIMIT), true));
+    let relay_session = session(&fake.relay(GLOBAL_LIMIT), true);
+    launch.relay_scope(relay_session.clone());
     let id = "00000000-0000-4000-8000-000000000001";
     let (head, _) = http_reply(
         http_socket(
@@ -477,6 +484,25 @@ async fn http_endpoint_preserves_bytes_errors_and_fences_session() {
     .await;
     assert!(head.contains("x-thalamus-mc-source: answer"));
     assert_eq!(actual, bytes);
+    let (_, missing_root) = http_reply(
+        http_socket(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/mc/request",
+            &mc_headers("session", id).replace("x-thalamus-project-root: /relay-test\r\n", ""),
+            &bytes,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&missing_root).unwrap(),
+        serde_json::json!({"source":"relay","code":"relay_unavailable"})
+    );
+    assert_eq!(
+        relay_session.diagnostics().snapshot()["last_failure"]["reason"],
+        "root_header_missing"
+    );
     let (_, refused) = http_reply(
         http_socket(
             &bridge.url,
@@ -494,6 +520,10 @@ async fn http_endpoint_preserves_bytes_errors_and_fences_session() {
     );
     assert_eq!(fake.opens.load(Ordering::SeqCst), 1);
     assert_eq!(fake.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        relay_session.diagnostics().snapshot()["last_failure"]["reason"],
+        "root_mismatch"
+    );
     let (head, actual) = http_reply(
         http_socket(
             &bridge.url,
@@ -575,4 +605,153 @@ async fn http_disconnect_cancels_inflight_and_cancel_endpoint_returns_aborted() 
     tokio::time::timeout(Duration::from_secs(1), fake.cancelled.notified())
         .await
         .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn relay_root_accepts_same_directory_alias_but_not_another_project() {
+    let root = std::env::temp_dir().join(format!("mc-relay-root-{}", uuid::Uuid::new_v4()));
+    let project = root.join("project");
+    let alias = root.join("alias");
+    let other = root.join("other");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let relay = Relay::new(None, GLOBAL_LIMIT);
+    let session = relay.session(None, project, "opencode".into());
+    assert!(session.accepts_root(alias.to_str().unwrap()));
+    assert!(!session.accepts_root(other.to_str().unwrap()));
+    assert!(!session.accepts_root("project"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+struct RefusingProvider;
+#[async_trait]
+impl Provider for RefusingProvider {
+    async fn open(
+        &self,
+        scope: &SessionScope,
+        root: &std::path::Path,
+        harness: &str,
+        session: &str,
+    ) -> Result<Arc<dyn Route>, Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let request = read_frame(&mut server).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["op"],
+                "route.open"
+            );
+            let frame = Frame::build(FrameType::Error, Flags::new(false, Priority::Interactive, false), 0, 0, request.header.corr,
+                br#"{"code":"scope_not_carrier","message":"PRIVATE_PAYLOAD /private/root secret-nonce"}"#.to_vec()).unwrap();
+            write_frame(&mut server, &frame).await.unwrap();
+        });
+        subc::bind(
+            client,
+            subc::open_body(scope, root, harness, session, "secret-nonce"),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn route_open_refusal_records_one_safe_warning_and_session_health_without_changing_wire() {
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let relay = Relay::new(Some(Arc::new(RefusingProvider)), GLOBAL_LIMIT);
+    let mut session = session(&relay, true);
+    Arc::get_mut(&mut session).unwrap().diagnostics =
+        Arc::new(Diagnostics::with_warning(move |event| {
+            sink.lock().unwrap().push(event)
+        }));
+    let health = Arc::new(crate::health::Health::default());
+    health.mc_relay_for("caller", &session.diagnostics());
+    let other = Diagnostics::default();
+    let other = Arc::new(other);
+    health.mc_relay_for("other", &other);
+    let bridge = crate::bridge::Bridge::start(health.clone()).unwrap();
+    let launch = bridge.launch().unwrap();
+    launch.relay_scope(session);
+    admit(&bridge, &launch).await;
+    let (_, answer) = http_reply(
+        http_socket(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/mc/request",
+            &mc_headers("session", "00000000-0000-4000-8000-000000000001"),
+            b"PRIVATE_REQUEST",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
+        serde_json::json!({"source":"relay","code":"relay_unavailable"})
+    );
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        vec![
+            serde_json::json!({"level":"warn","reason":"route_open_refused","code":"scope_not_carrier"})
+        ]
+    );
+    let report = health.report().2;
+    let status = &report["components"]["mc_relay"]["sessions"]["caller"];
+    assert_eq!(status["failure_count"], 1);
+    assert_eq!(status["last_failure"]["reason"], "route_open_refused");
+    assert_eq!(status["last_failure"]["upstream_code"], "scope_not_carrier");
+    assert!(status["last_failure"]["timestamp_ms"].as_u64().unwrap() > 0);
+    assert_eq!(
+        report["components"]["mc_relay"]["sessions"]["other"]["failure_count"],
+        0
+    );
+    assert!(!report.to_string().contains("PRIVATE"));
+    assert!(!report.to_string().contains("secret-nonce"));
+    health.session_closed("caller");
+    assert!(health.report().2["components"]["mc_relay"]["sessions"]["caller"].is_null());
+}
+
+#[tokio::test]
+async fn module_refusal_records_safe_code_once_and_keeps_original_bytes() {
+    let original = br#"{ "code":"host_lane_scope_missing", "message":"PRIVATE_PAYLOAD secret-nonce /private/path" }"#.to_vec();
+    let fake = Fake::new([Delivery::Module(original.clone())]);
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let mut session = session(&fake.relay(GLOBAL_LIMIT), true);
+    Arc::get_mut(&mut session).unwrap().diagnostics =
+        Arc::new(Diagnostics::with_warning(move |event| {
+            sink.lock().unwrap().push(event)
+        }));
+    assert_eq!(
+        call(&session, "one", vec![]).await,
+        Ok(Reply::Module(original))
+    );
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        vec![
+            serde_json::json!({"level":"warn","reason":"module_error","code":"host_lane_scope_missing"})
+        ]
+    );
+    assert_eq!(session.diagnostics().snapshot()["failure_count"], 1);
+}
+
+#[test]
+fn diagnostic_warning_sanitizes_upstream_code_and_never_logs_the_message() {
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let diagnostics = Diagnostics::with_warning(move |event| sink.lock().unwrap().push(event));
+    diagnostics.record(Failure::upstream(
+        "route_open_refused",
+        br#"{"code":"unsafe\nsecret/path","message":"PRIVATE_PAYLOAD"}"#,
+    ));
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        vec![
+            serde_json::json!({"level":"warn","reason":"route_open_refused","code":"invalid_upstream_code"})
+        ]
+    );
+    assert!(!diagnostics.snapshot().to_string().contains("PRIVATE"));
 }
