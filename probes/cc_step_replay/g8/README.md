@@ -1,8 +1,10 @@
 # G8 admission-tag recordings
 
-Magic Context is the step-transform provider. These tools record its actual
-RPC exchanges and the gateway's committed hook interpretation, for MC's
-G8 replay test. No MC executable, MC database, real account data, or generated
+Magic Context (MC) is the context-management module the Claude Code gateway calls on every
+turn: it compacts history and assigns the `§N§` admission tags the model uses with
+`ctx_reduce`. These tools record the exact calls the gateway made to MC and what the gateway
+then committed and sent, so MC's acceptance test G8 can replay them call by call and check
+that MC answers and numbers tags the same way. No MC executable, MC database, real account data, or generated
 hook recording is supplied here.
 
 - `synthetic/`: eight harmless Claude Code request capture pairs, checked in.
@@ -74,7 +76,8 @@ fixture is written. G8 mode does not perform the older check's 330-second cache
 expiry wait. Without `--g8-output`, the original three-turn expiry check remains
 unchanged.
 
-The live driver creates a mode-0700 root with `mkdtemp(prefix='g8-live-', dir='/tmp')`,
+The live driver creates its private root with `mkdtemp(prefix='g8-live-', dir='/tmp')`,
+readable only by the current user because it holds the conversation while it runs,
 then resolves it before starting Claude Code in its real `project` subdirectory.
 On macOS that can be `/private/tmp/g8-live-<random>/project`. It never uses the
 personal `$TMPDIR` path or substitutes a nonexistent project folder.
@@ -103,8 +106,9 @@ upstream acceptance remain required for live recording.
 
 After the privacy relay, a separate loopback observation relay passes request
 and response body bytes intact, but buffers each response until it has read the
-gateway's terminal completion. This prevents Claude Code's next
-tool request from pruning that completion before it can be checked. This is
+gateway's terminal completion. Buffering the response until that completion row
+has been read prevents Claude Code's next tool request, which the gateway admits as
+soon as the response ends, from pruning the row before it can be checked. This is
 functional recording, **not latency measurement**. The synthetic driver reads
 the same evidence after each synchronous request. Neither adds gateway lane
 recording or changes gateway allocation/service behavior.
@@ -148,7 +152,7 @@ path for each run, owned by one gateway process. A reopened recording continues
 after the greatest existing sequence. Malformed prior JSONL is refused. Recording
 errors are diagnostic only: they cannot change a request, answer, or decision.
 
-After every attempted MC RPC returns, one JSON line contains:
+After every call the gateway makes to Magic Context returns, the tee appends one JSON line:
 
 ```json
 {"sequence":1,"method":"transform.hook","params":{"session":"provider-session","harness":"claude-code","lineage_id":"real-lineage"},"answer_bytes":[123,125],"provider_session":"provider-session","lineage_id":"real-lineage","request_id":"gateway-hook-fence-id","error_code":null,"recorded_at_unix_ms":1000}

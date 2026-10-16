@@ -7031,7 +7031,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-replay-hook-fault-is-not-production"
-guards = "A no-feature gateway ignores THALAMUS_REPLAY_HOOK_FAULT. The stub stands in for accidentally compiling the feature-only lost-answer switch."
+guards = "A normal build, without the test-only replay-harness feature, must ignore THALAMUS_REPLAY_HOOK_FAULT. The mutant compiles a copy of that fault switch into the normal build, standing in for the switch leaking out of the feature gate; the no-effect test must fail."
 file = "crates/thalamus-module/src/step_contract.rs"
 old = '''drop(profile);
         let reply_was_late = Instant::now() >= deadline;'''
@@ -7054,7 +7054,7 @@ filter = "cc_step_lane::tests::replay_retry_tests"
 
 [[control]]
 id = "cc-replay-hook-retry-resumes-saved-fence"
-guards = "A lost hook resumes its saved fence even after a truncated-prefix step changes the applied view; constructing a fresh offer must fail the retry test."
+guards = "When a hook's answer is lost before it is saved, the next request must resend the same hook call (the record the gateway saved before calling, with the same message parts and request id), even after an intervening request ran a compaction step. Building a fresh call instead must fail the retry test."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
 old = '''// A fence begun before a restart is resumed unchanged, so Magic Context returns
         // its committed answer instead of allocating tags again.
@@ -7077,7 +7077,7 @@ filter = "cc_step_lane::tests::replay_retry_tests"
 
 [[control]]
 id = "cc-replay-forced-retry-selects-extended-tail"
-guards = "The after-step retry offers a new pre_user subject while its intervening truncated request contains only the already-served prefix."
+guards = "The forced retry after a compaction step needs a new user message (a pre_user hook subject) whose hook is lost, then a shorter request holding only already-sent messages, which runs the step without that hook, then the full request again."
 file = "probes/cc_step_replay/g8_record.py"
 old = "extended['messages'].append(tail)"
 new = "extended['messages'].extend([]) # NON-VACUITY BREAK: no new tail"
@@ -7090,7 +7090,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-replay-failed-hook-attempts-stay-out-of-commits"
-guards = "A failed hook attempt stays in calls but only its successful resend supplies the committed hook expectation and sequence."
+guards = "A hook attempt whose answer was lost appears only in the fixture's calls list; the entry in hooks, with the expected answer and outcome, comes from the resend that the gateway actually committed, and carries that resend's sequence number."
 file = "probes/cc_step_replay/g8.py"
 old = "and not row.get('error_code')]"
 new = "and True] # NON-VACUITY BREAK: export failed attempts as committed hooks"
@@ -7103,7 +7103,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-replay-lost-hook-still-checks-reuse"
-guards = "Discarded provider answer evidence must still reach invariant (c), which refuses a resent hook that allocates a different number or splice."
+guards = "A lost hook attempt's answer must still be checked against its resend: an exact retry has to reuse the same tag number and the same tagged bytes, and the fixture is refused if it does not."
 file = "probes/cc_step_replay/g8.py"
 old = "rows = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook']"
 new = "rows = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook' and not row.get('error_code')] # NON-VACUITY BREAK: hide lost allocation"
