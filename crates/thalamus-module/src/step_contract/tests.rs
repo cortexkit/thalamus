@@ -467,8 +467,12 @@ fn hook_tee_records_the_rpc_boundary_without_changing_hooks() {
         .collect();
     std::fs::remove_file(path).unwrap();
     let cases = vector("hooks");
-    assert_eq!(rows.len(), cases["hooks"].as_array().unwrap().len());
-    for (ordinal, row) in rows.iter().enumerate() {
+    assert_eq!(rows.len(), cases["hooks"].as_array().unwrap().len() + 3);
+    assert_eq!(rows[0]["method"], "role.describe");
+    assert_eq!(rows[1]["method"], "transform.declare");
+    assert_eq!(rows[2]["method"], "compaction.setup");
+    for (ordinal, row) in rows[3..].iter().enumerate() {
+        assert_eq!(row["method"], "transform.hook");
         assert_eq!(
             row["params"]["raw_message"],
             cases["hooks"][ordinal]["request"]["raw_message"]
@@ -477,11 +481,121 @@ fn hook_tee_records_the_rpc_boundary_without_changing_hooks() {
             row["answer_bytes"],
             serde_json::json!(br#"{"answer":"pass"}"#)
         );
-        assert_eq!(row["sequence"], ordinal + 1);
+        assert_eq!(row["sequence"], ordinal + 4);
         assert_eq!(row["lineage_id"], "l1");
         assert_eq!(row["provider_session"], "s");
         assert_eq!(row["request_id"], format!("hook-{ordinal}"));
     }
+}
+
+#[cfg(feature = "replay-harness")]
+#[tokio::test]
+async fn tee_all_rpc_exchanges_are_unchanged() {
+    hook_tee::init();
+    let fake = Arc::new(FakeMc::new());
+    let client = ready(fake.clone()).await;
+    for method in ["compaction.step", "compaction.step", "compaction.view.read"] {
+        let params = serde_json::json!({"session":"s", "lineage_id":"l1", "page":0});
+        let answer = serde_json::json!({"answer":"recorded", "method":method});
+        fake.push(method, answer.clone());
+        let (actual, wire): (Value, _) = client
+            .rpc(
+                method,
+                &params,
+                usize::MAX,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actual, answer);
+        assert_eq!(wire, serde_json::to_vec(&answer).unwrap());
+        assert_eq!(fake.calls.lock().unwrap().last().unwrap()["params"], params);
+    }
+    fake.push("session.status", serde_json::json!({"status":"ready"}));
+    let (session, wire) = client.replay_session_status().await.unwrap();
+    assert_eq!(session, "s");
+    assert_eq!(wire, br#"{"status":"ready"}"#);
+    let status_call = fake.calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        status_call,
+        serde_json::json!({"method":"session.status", "v":1, "session_id":"s"})
+    );
+    fake.replies
+        .lock()
+        .unwrap()
+        .push_back(("session.status", Err(("unavailable", "not ready".into()))));
+    assert!(client
+        .rpc::<_, Value>(
+            "session.status",
+            &serde_json::json!({}),
+            usize::MAX,
+            Instant::now() + Duration::from_secs(2)
+        )
+        .await
+        .is_err());
+}
+
+#[cfg(feature = "replay-harness")]
+#[test]
+fn tee_records_compaction_steps_and_every_rpc_in_one_sequence() {
+    let path = std::env::temp_dir().join(format!(
+        "thalamus-all-rpc-tee-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "step_contract::tests::tee_all_rpc_exchanges_are_unchanged",
+        ])
+        .env("THALAMUS_HOOK_TEE", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let rows: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    std::fs::remove_file(path).unwrap();
+    assert!(rows.iter().any(|row| row["method"] == "compaction.step"));
+    let methods: Vec<_> = rows
+        .iter()
+        .map(|row| row["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "role.describe",
+            "transform.declare",
+            "compaction.setup",
+            "compaction.step",
+            "compaction.step",
+            "compaction.view.read",
+            "session.status",
+            "session.status"
+        ]
+    );
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["sequence"], index + 1);
+    }
+    assert_eq!(rows[3]["params"], rows[4]["params"]);
+    assert_eq!(rows[3]["answer_bytes"], rows[4]["answer_bytes"]);
+    assert_eq!(
+        rows[6]["params"],
+        serde_json::json!({"v":1, "session_id":"s"})
+    );
+    assert_eq!(rows[6]["provider_session"], "s");
+    assert_eq!(rows[7]["error_code"], "unavailable");
+    assert!(rows[7]["answer_bytes"].is_null());
 }
 
 #[cfg(not(feature = "replay-harness"))]

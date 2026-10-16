@@ -21,7 +21,7 @@ def hook(sequence, mid, number, ordinal, **extra):
               'raw_message': raw(mid), 'message': json.loads(raw(mid)), 'blocks': [mid]}
     params.update(extra)
     answer = {'answer': 'ops', 'ops': [{'op': 'prepend', 'block': 0, 'text': '§%d§ ' % number}]}
-    return {'sequence': sequence, 'params': params, 'answer_bytes': list(json.dumps(answer).encode()),
+    return {'sequence': sequence, 'method': 'transform.hook', 'params': params, 'answer_bytes': list(json.dumps(answer).encode()),
             'provider_session': params['session'], 'lineage_id': params['lineage_id'],
             'request_id': 'request-' + mid, 'recorded_at_unix_ms': sequence * 100}
 
@@ -160,6 +160,138 @@ class InvariantTests(unittest.TestCase):
         rows[1]['sequence'] = 1
         with self.assertRaisesRegex(Violation, 'strictly monotonic'):
             build_fixture(rows, store, events)
+
+
+class CallTests(unittest.TestCase):
+    def test_all_methods_retries_errors_and_reports_in_tee_order(self):
+        rows, store, events = passing()
+        reports = {'served_through_ordinal': 12, 'unserved_subjects': [
+            {'subject_mid': 'not-offered', 'hook': 'post_tool', 'subject_part': 'tool-1'}]}
+        prefix = []
+        for method in ('role.describe', 'transform.declare', 'compaction.setup',
+                       'compaction.step', 'compaction.step'):
+            prefix.append({'sequence': len(prefix) + 1, 'method': method,
+                           'params': {'session': 'provider-real', 'harness': 'native',
+                                      'lineage_id': 'lineage-real',
+                                      'descends_from': {'lineage_id': 'parent'}, **reports},
+                           'answer_bytes': list(b' {"answer":"ready"}\n')})
+        for row in rows:
+            row['sequence'] += len(prefix)
+            row['params']['descends_from'] = {'lineage_id': 'parent'}
+            row['params']['served_through_ordinal'] = 12
+        for event in events:
+            event['through_sequence'] += len(prefix)
+        suffix = [
+            {'sequence': 11, 'method': 'session.status', 'params': {'v': 1, 'session_id': 'provider-real'},
+             'answer_bytes': list(b' {"status":"ok"}\n')},
+            {'sequence': 12, 'method': 'compaction.view.read', 'params': {'lineage_id': 'third'},
+             'answer_bytes': None, 'error_code': 'view_missing'}]
+        fixture = build_fixture(prefix + rows + suffix, store, events)
+        calls = fixture['calls']
+        self.assertEqual([c['sequence'] for c in calls], list(range(1, 13)))
+        self.assertEqual([c['method'] for c in calls],
+                         [r['method'] for r in prefix + rows + suffix])
+        for call, row in zip(calls, prefix + rows + suffix):
+            if row.get('error_code'):
+                self.assertEqual(call['expected_error'], row['error_code'])
+                self.assertNotIn('expected_answer_bytes', call)
+            else:
+                self.assertEqual(call['expected_answer_bytes'], row['answer_bytes'])
+                self.assertNotIn('expected_error', call)
+        self.assertEqual(calls[3]['params'], calls[4]['params'])
+        self.assertEqual(calls[3]['expected_answer_bytes'], calls[4]['expected_answer_bytes'])
+        self.assertEqual(calls[3]['params']['unserved_subjects'], reports['unserved_subjects'])
+        self.assertEqual(calls[3]['params']['served_through_ordinal'], 12)
+        self.assertEqual(calls[9]['params']['unserved_subjects'], rows[-1]['params']['unserved_subjects'])
+        self.assertEqual(calls[9]['params']['served_through_ordinal'], 12)
+        for call in calls[:10]:
+            self.assertEqual(call['params']['session'], 'cc')
+            self.assertEqual(call['params']['harness'], 'claude-code')
+            self.assertEqual(call['params']['lineage_id'], 'L')
+            self.assertEqual(call['params']['descends_from']['lineage_id'], 'L2')
+        self.assertEqual(calls[10]['params'], {'v': 1, 'session_id': 'cc'})
+        self.assertEqual(calls[11]['params']['lineage_id'], 'L3')
+        self.assertEqual([h['sequence'] for h in fixture['hooks']], list(range(6, 11)))
+        for hook_entry, call in zip(fixture['hooks'], calls[5:10]):
+            self.assertEqual(hook_entry['params'], call['params'])
+
+    def test_cross_reference_rejects_missing_wrong_method_or_params(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'fixture.json'
+            output.write_text('keep me')
+            for broken in ('missing', 'method', 'params'):
+                with self.subTest(broken=broken):
+                    fixture = build_fixture(*passing())
+                    if broken == 'missing':
+                        fixture['calls'].pop(0)
+                    elif broken == 'method':
+                        fixture['calls'][0]['method'] = 'compaction.step'
+                    else:
+                        fixture['calls'][0]['params']['session'] = 'wrong'
+                    with self.assertRaisesRegex(Violation, 'hook/call cross-reference mismatch'):
+                        write_fixture(output, fixture)
+                    self.assertEqual(output.read_text(), 'keep me')
+
+
+class PrivacyTests(unittest.TestCase):
+    @patch('g8.pwd.getpwuid')
+    def test_live_scrub_removes_private_data_uniformly(self, getpwuid):
+        getpwuid.return_value.pw_name = 'alice'
+        private = '/var/folders/ab/cd/T/cc-live-123'
+        text = ('<system-reminder>\n# userEmail\nalice@personal.org\n</system-reminder> '
+                + private + '/project /private' + private + '/tool alice alice-extra malice '
+                'support@anthropic.com second@elsewhere.net')
+        expected = ('<system-reminder>\n# userEmail\nuser@example.com\n</system-reminder> '
+                    '/tmp/g8-live/project /tmp/g8-live/tool user user-extra malice '
+                    'support@anthropic.com user@example.com')
+        fixture = build_fixture(*passing())
+        fixture['hooks'][0]['params']['raw_message'] = text
+        fixture['calls'][0]['params']['raw_message'] = text
+        fixture['hooks'][0]['expected']['served'] = text
+        answer = (' {"text":' + json.dumps(text) + '}\n').encode()
+        fixture['hooks'][0]['expected']['answer_bytes'] = list(answer)
+        fixture['calls'][0]['expected_answer_bytes'] = list(answer)
+        with tempfile.TemporaryDirectory() as root, patch('g8.os.path.realpath', return_value='/private' + private):
+            output = Path(root) / 'fixture.json'
+            write_fixture(output, fixture, private_root=private)
+            result = json.loads(output.read_text())
+        self.assertEqual(result['hooks'][0]['params']['raw_message'], expected)
+        self.assertEqual(result['calls'][0]['params']['raw_message'], expected)
+        self.assertEqual(result['hooks'][0]['expected']['served'], expected)
+        expected_answer = (' {"text":' + json.dumps(expected) + '}\n').encode()
+        self.assertEqual(bytes(result['calls'][0]['expected_answer_bytes']), expected_answer)
+        self.assertEqual(bytes(result['hooks'][0]['expected']['answer_bytes']), expected_answer)
+        self.assertEqual(fixture['hooks'][0]['expected']['served'], text)
+
+    @patch('g8.pwd.getpwuid')
+    def test_live_scrub_refuses_residual_home_path_without_replacing_output(self, getpwuid):
+        getpwuid.return_value.pw_name = 'alice'
+        fixture = build_fixture(*passing())
+        fixture['hooks'][0]['expected']['served'] = '/Users/someone-else/private.txt'
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'fixture.json'
+            output.write_text('keep me')
+            with self.assertRaisesRegex(Violation, 'privacy check: home_path'):
+                write_fixture(output, fixture, private_root='/var/folders/run')
+            self.assertEqual(output.read_text(), 'keep me')
+
+    @patch('g8.pwd.getpwuid')
+    def test_synthetic_output_has_the_same_final_privacy_checks(self, getpwuid):
+        getpwuid.return_value.pw_name = 'alice'
+        for text, category in [('/Users/other/home', 'home_path'),
+                               ('/private/var/folders/other', 'private_temp_path'),
+                               ('hello alice!', 'username'), ('other@elsewhere.org', 'email')]:
+            for encoded in (False, True):
+                with self.subTest(category=category, encoded=encoded), tempfile.TemporaryDirectory() as root:
+                    fixture = build_fixture(*passing())
+                    if encoded:
+                        fixture['calls'][0]['expected_answer_bytes'] = list(text.encode())
+                    else:
+                        fixture['hooks'][0]['expected']['served'] = text
+                    output = Path(root) / 'fixture.json'
+                    with self.assertRaisesRegex(Violation, 'privacy check: ' + category):
+                        write_fixture(output, fixture)
+                    self.assertFalse(output.exists())
 
 
 class StoreTests(unittest.TestCase):

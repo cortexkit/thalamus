@@ -179,6 +179,7 @@ impl StepClient {
             "method": "session.status", "v": 1, "session_id": self.session,
         }))
         .expect("session status request is serializable");
+        let tee_request = body.clone();
         let reply = self
             .transport
             .call(
@@ -187,7 +188,18 @@ impl StepClient {
                 body,
                 CallOptions::default(),
             )
-            .await?;
+            .await;
+        hook_tee::record(
+            &tee_request,
+            reply.as_ref().ok().map(Vec::as_slice),
+            None,
+            match &reply {
+                Err(CallError::Module(error)) => Some(error.code.as_str()),
+                Err(_) => Some("transport"),
+                Ok(_) => None,
+            },
+        );
+        let reply = reply?;
         Ok((self.session.clone(), reply))
     }
 
@@ -234,7 +246,7 @@ impl StepClient {
         let wait = thalamus_core::decision_log::timing::wait(method, first_step);
         let profile = crate::cc_step_lane::profile::phase(crate::cc_step_lane::profile::MC_WAIT);
         #[cfg(feature = "replay-harness")]
-        let tee_request = (method == "transform.hook").then(|| body.clone());
+        let tee_request = body.clone();
         let result = tokio::time::timeout(
             remaining,
             self.transport
@@ -245,7 +257,7 @@ impl StepClient {
         drop(profile);
         let reply_was_late = Instant::now() >= deadline;
         #[cfg(feature = "replay-harness")]
-        if let Some(request) = tee_request {
+        {
             let error_code = match &result {
                 Ok(Err(CallError::Module(error))) => Some(error.code.as_str()),
                 Ok(Err(_)) => Some("transport"),
@@ -253,7 +265,7 @@ impl StepClient {
                 Ok(Ok(_)) => None,
             };
             hook_tee::record(
-                &request,
+                &tee_request,
                 result
                     .as_ref()
                     .ok()

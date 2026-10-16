@@ -462,7 +462,7 @@ def run(args):
                 if not all(report['g8_coverage'].values()):
                     raise RuntimeError('g8_required_request_shapes_not_observed')
                 assert relay is not None
-                report['g8_hooks'] = finish_run(private, args.control, args.g8_output, relay.events)
+                report['g8_hooks'] = finish_run(private, args.control, args.g8_output, relay.events, scrub_live=True)
                 report['exit_code'] = 0
             else:
                 report['exit_code'], report['measurement_error'] = assess_rebuild(report)

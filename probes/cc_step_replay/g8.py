@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Magic Context replay fixtures from recorded hook RPCs and gateway commits.
+"""Build Magic Context replay fixtures from recorded MC RPCs and gateway commits.
 
 The tee supplies exact provider requests/answers; SQLite records and captured
 forwarded messages supply the operations and bytes actually used by the gateway.
@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import sqlite3
 import sys
@@ -23,6 +24,8 @@ import time
 from replay import stripped_messages
 
 TAG = re.compile(r'§(0|[1-9][0-9]*)§ ')
+# Do not consume the `n` in a JSON-escaped newline immediately before an email.
+EMAIL = re.compile(r"(?<!\\)[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 
 
 class Violation(ValueError):
@@ -100,7 +103,7 @@ def normalize(params, lineages):
     def visit(value):
         if isinstance(value, dict):
             for key, item in value.items():
-                if key == 'session':
+                if key in ('session', 'session_id'):
                     value[key] = 'cc'
                 elif key == 'harness':
                     value[key] = 'claude-code'
@@ -166,6 +169,7 @@ def check_invariants(rows, store, events):
     for row in rows:
         require(row['sequence'] > previous_sequence, 'tee sequence is not strictly monotonic')
         previous_sequence = row['sequence']
+    rows = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook']
     for event in events:
         session = event['provider_session']
         through = event['through_sequence']
@@ -246,23 +250,102 @@ def check_invariants(rows, store, events):
 
 
 def build_fixture(rows, store, events):
-    require(rows, 'no transform.hook calls recorded')
+    hooks = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook']
+    require(hooks, 'no transform.hook calls recorded')
     require(events, 'no forwarded request evidence')
     check_invariants(rows, store, events)
     lineages = {}
-    return {'hooks': [{'params': normalize(row['params'], lineages),
-                       'expected': expected_for(row, store, events)} for row in rows]}
+    calls = []
+    for row in rows:
+        call = {'sequence': row['sequence'], 'method': row.get('method', 'transform.hook'),
+                'params': normalize(row['params'], lineages)}
+        if row.get('error_code'):
+            call['expected_error'] = row['error_code']
+        else:
+            call['expected_answer_bytes'] = row['answer_bytes']
+        calls.append(call)
+    by_sequence = {call['sequence']: call for call in calls}
+    fixture = {'calls': calls, 'hooks': [
+        {'sequence': row['sequence'], 'params': copy.deepcopy(by_sequence[row['sequence']]['params']),
+         'expected': expected_for(row, store, events)} for row in hooks]}
+    check_cross_references(fixture)
+    return fixture
 
 
-def write_fixture(path, fixture):
+def check_cross_references(fixture):
+    calls = {call['sequence']: call for call in fixture['calls']}
+    for hook in fixture['hooks']:
+        call = calls.get(hook['sequence'])
+        require(call is not None and call['method'] == 'transform.hook' and call['params'] == hook['params'],
+                'hook/call cross-reference mismatch at sequence %s' % hook['sequence'])
+
+
+def private_email(address):
+    # The replacement address is public fixture data, not an account identifier.
+    return address.lower() != 'user@example.com' and not address.lower().endswith('@anthropic.com')
+
+
+def fixture_text(fixture, private_root=None):
+    """Scrub live output, including UTF-8 stored as byte arrays, then fail closed."""
+    username = pwd.getpwuid(os.getuid()).pw_name
+    user_pattern = re.compile(r'\b' + re.escape(username) + r'\b')
+    roots = set()
+    if private_root is not None:
+        for root in (str(private_root), os.path.realpath(private_root)):
+            roots.add(root)
+            if root.startswith('/private/var/'):
+                roots.add(root.removeprefix('/private'))
+            elif root.startswith('/var/'):
+                roots.add('/private' + root)
+
+    def scrub(text):
+        if private_root is not None:
+            for root in sorted(roots, key=len, reverse=True):
+                text = text.replace(root, '/tmp/g8-live')
+            text = user_pattern.sub('user', text)
+            text = EMAIL.sub(lambda match: 'user@example.com' if private_email(match.group()) else match.group(), text)
+        return text
+
+    def check(text):
+        for category, present in (
+                ('home_path', '/Users/' in text),
+                ('private_temp_path', '/var/folders' in text),
+                ('username', username != 'user' and user_pattern.search(text)),
+                ('email', any(private_email(match.group()) for match in EMAIL.finditer(text)))):
+            require(not present, 'fixture privacy check: ' + category)
+
+    def visit(value, key=None):
+        if key in ('answer_bytes', 'expected_answer_bytes') and isinstance(value, list):
+            text = scrub(bytes(value).decode('utf-8', errors='surrogateescape'))
+            check(text)
+            return list(text.encode('utf-8', errors='surrogateescape'))
+        if isinstance(value, dict):
+            return {name: visit(item, name) for name, item in value.items()}
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if isinstance(value, str):
+            text = scrub(value)
+            check(text)
+            return text
+        return value
+
+    cleaned = visit(fixture)
+    check_cross_references(cleaned)
+    text = scrub(json.dumps(cleaned, ensure_ascii=False, indent=2)) + '\n'
+    check(text)
+    return text
+
+
+def write_fixture(path, fixture, private_root=None):
     """Only replace an existing fixture after every check has passed."""
+    check_cross_references(fixture)
+    text = fixture_text(fixture, private_root)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as out:
-            json.dump(fixture, out, ensure_ascii=False, indent=2)
-            out.write('\n')
+            out.write(text)
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -309,7 +392,8 @@ def observe(private, control, seen=None):
         sources[source['lineage_id']].append(source)
     for _, stem, path in captures:
         messages = [raw.decode() for raw in stripped_messages(control, path.read_bytes())]
-        hooks = [r for r in rows if r['sequence'] > previous_through]
+        hooks = [r for r in rows if r['sequence'] > previous_through
+                 and r.get('method', 'transform.hook') == 'transform.hook']
         through = max((r['sequence'] for r in rows), default=0)
         hook_lineages = {r['lineage_id'] for r in hooks}
         require(len(hook_lineages) <= 1, 'overlapping hook lineages in capture ' + stem)
@@ -412,7 +496,7 @@ class ObservationRelay:
         self.thread.join()
 
 
-def finish_run(private, control, output, observations=None):
+def finish_run(private, control, output, observations=None, *, scrub_live=False):
     private = Path(private)
     events = observations if observations is not None else observe(private, control)
     with os.fdopen(os.open(private / 'g8-observations.jsonl', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as out:
@@ -420,8 +504,9 @@ def finish_run(private, control, output, observations=None):
             out.write(json.dumps(event) + '\n')
     rows = json_lines(private / 'hooks.jsonl')
     fixture = build_fixture(rows, read_store(private / 'data/cortexkit/thalamus/store.db'), events)
-    require(any(allocated(decode_answer(row)) for row in rows), 'no admission-tag allocations observed')
-    write_fixture(output, fixture)
+    require(any(allocated(decode_answer(row)) for row in rows
+                if row.get('method', 'transform.hook') == 'transform.hook'), 'no admission-tag allocations observed')
+    write_fixture(output, fixture, private_root=private if scrub_live else None)
     return len(fixture['hooks'])
 
 

@@ -1,7 +1,7 @@
 # G8 admission-tag recordings
 
 Magic Context is the step-transform provider. These tools record its actual
-`transform.hook` exchanges and the gateway's committed interpretation, for MC's
+RPC exchanges and the gateway's committed hook interpretation, for MC's
 G8 replay test. No MC executable, MC database, real account data, or generated
 hook recording is supplied here.
 
@@ -121,22 +121,29 @@ path for each run, owned by one gateway process. A reopened recording continues
 after the greatest existing sequence. Malformed prior JSONL is refused. Recording
 errors are diagnostic only: they cannot change a request, answer, or decision.
 
-After every attempted hook RPC returns, one JSON line contains:
+After every attempted MC RPC returns, one JSON line contains:
 
 ```json
-{"sequence":1,"params":{"session":"provider-session","harness":"claude-code","lineage_id":"real-lineage"},"answer_bytes":[123,125],"provider_session":"provider-session","lineage_id":"real-lineage","request_id":"gateway-hook-fence-id","error_code":null,"recorded_at_unix_ms":1000}
+{"sequence":1,"method":"transform.hook","params":{"session":"provider-session","harness":"claude-code","lineage_id":"real-lineage"},"answer_bytes":[123,125],"provider_session":"provider-session","lineage_id":"real-lineage","request_id":"gateway-hook-fence-id","error_code":null,"recorded_at_unix_ms":1000}
 ```
 
 `params` is a **JSON value parsed from the very envelope bytes sent**, not a
 reconstruction from the hook object; JSON envelope whitespace is not retained.
+The flat `session.status` envelope has no `params` member: its non-method fields
+(`v` and `session_id`) are recorded as `params`, without changing the wire request.
 `raw_message`, itself a string, retains its exact native message spelling.
 `answer_bytes` is a JSON **array of byte integers**, not base64 and not reencoded
 JSON. Whitespace, escapes, and even invalid UTF-8 in an answer are preserved by
 the tee. No-answer transport/module failures use null and record the available
 error code; the StepTransport API does not expose an ERROR frame's raw encoding.
 The request ID is the gateway's persisted hook fence ID (several subjects of one
-message share it). Sequence order is serialized across the process; wall-clock
+message share it), or null for non-hook calls. Sequence order is serialized across the process; wall-clock
 timestamps are diagnostic, not used for ordering/correlation.
+`role.describe`, `transform.declare`, `compaction.setup`, every `compaction.step`
+page, `transform.hook`, `compaction.view.read`, `session.status`, and any other RPC
+through the step client share this numbering. Byte-identical retries each get a
+row; nothing is deduplicated. Declare and setup already use the common RPC
+boundary; the replay status helper tees its separate flat-envelope transport call.
 
 A normal build ignores `THALAMUS_HOOK_TEE`, tested by
 `step_contract::tests::hook_tee_env_has_no_effect_without_replay_feature`.
@@ -147,30 +154,51 @@ exactly that no-feature test fail, proving the feature fence is actually tested.
 ## Fixture format and normalizations
 
 ```json
-{"hooks":[{"params":{"session":"cc","harness":"claude-code","lineage_id":"L"},"expected":{"answer_bytes":[123,125],"applied":[],"served":"{\"role\":\"user\",\"content\":\"example\"}"}}]}
+{"calls":[{"sequence":1,"method":"compaction.step","params":{"session":"cc","lineage_id":"L"},"expected_answer_bytes":[123,125]},{"sequence":2,"method":"transform.hook","params":{"session":"cc","harness":"claude-code","lineage_id":"L"},"expected_answer_bytes":[123,125]}],"hooks":[{"sequence":2,"params":{"session":"cc","harness":"claude-code","lineage_id":"L"},"expected":{"answer_bytes":[123,125],"applied":[],"served":"{\"role\":\"user\",\"content\":\"example\"}"}}]}
 ```
 
-There is **one entry per hook call actually made**, in tee sequence order. Subjects
-not offered to MC have no entry; there is no invented omission reason.
+`calls` contains **every recorded MC call**, in tee order, including startup,
+setup, step pages, status reads, errors, and identical retries. A successful call
+has exact `expected_answer_bytes`; a failed call has `expected_error` instead.
+MC can replay the gateway's actual calls without reconstructing missing ones.
+Served-watermark and `unserved_subjects` reports remain verbatim in step and hook
+params. No report is inferred from store state or added to a call.
+
+The compatible `hooks` list still contains **one entry per hook call actually
+made**, with the same `params` and `expected` contract, plus its tee `sequence`.
+Subjects not offered to MC have no hook entry; there is no invented omission
+reason. Each hook must cross-reference a call at the same sequence, with method
+`transform.hook` and identical normalized params.
 
 The only parameter normalizations are protocol session IDs → `"cc"`, harness →
 `"claude-code"`, and lineage IDs → `"L"`, `"L2"`, etc., in first-seen order across
-the recording (the hook's own lineage is visited before its ancestry fields).
+all calls in the recording (a call's own lineage is visited before its ancestry fields).
 Normalization reaches `descends_from.lineage_id` and other
-structured protocol identity fields. Opaque user payloads (`message`,
+structured protocol identity fields on setup, steps and hooks, as well as the
+flat status request's `session_id`. Opaque user payloads (`message`,
 `raw_message`, `blocks`, preset `params`), subject MIDs/parts/ordinals, request
 IDs, signatures, operations, and answer bytes are otherwise unchanged. The second
 lineage need not be the child: first-seen order, not ancestry, defines the mapping.
 
-`live-hooks.json` has one further, uniform text substitution, applied after the
-fixture was written: the run's private temporary folder
-(`/private/var/folders/<…>/T/cc-live-<random>`) became `/tmp/g8-live`, and the
-machine's user name became `user`, and the signed-in account's email address,
-which Claude Code puts in a `# userEmail` system-reminder block, became
-`user@example.com`, so no local path, account name or email is committed.
-It was applied to the whole file, so `params` and `served` still agree byte for
-byte. Tags are prepended by block index, never by offset, so answer bytes are
-unaffected.
+Before writing `live-hooks.json`, the live driver automatically scrubs the entire
+fixture, including raw JSON strings, served bytes, and UTF-8 answer byte arrays:
+
+- The run's private root, its realpath, and both `/private/var/...` and `/var/...`
+  spellings become `/tmp/g8-live`.
+- The current account name from `pwd.getpwuid(os.getuid()).pw_name`, as a whole
+  word, becomes `user`.
+- Email addresses become `user@example.com`, except addresses ending in
+  `@anthropic.com` (case-insensitive). This includes Claude Code's injected
+  `# userEmail` system-reminder block.
+
+These substitutions are uniform, so matching params and served bytes continue to
+agree. Answer bytes otherwise keep their exact spelling; they are not parsed and
+reserialized. Both live and synthetic writers finally refuse output containing
+`/Users/`, `/var/folders`, the original whole-word user name, or any non-Anthropic
+email other than the public `user@example.com` replacement. The public `user`
+replacement is also allowed when it is the account name. A failure names the
+privacy category and leaves an existing fixture untouched. Synthetic recordings
+are checked but are not scrubbed.
 
 `expected` holds exact `answer_bytes`, plus exactly one committed result:
 
@@ -208,14 +236,14 @@ kinds and result parts remain the same rather than becoming new subjects.
   clean completion advances the saved highest-served source ordinal to cover all
   carried subjects (the service watermark).
 
-The checker consumes a read-only SQLite snapshot, the tee's hook request/answer
+The checker consumes a read-only SQLite snapshot, the tee's MC request/answer
 rows, and per-send private observations of forwarded messages and completion/service
 rows. Saved
 splices alone are not proof of successful service. No next request is admitted
 until its predecessor's observation is captured; completion pruning therefore
 does not erase evidence. Missing ordering, correlation, allocation, or byte
 evidence prevents output. Output is written atomically with mode 0600 only after
-all checks succeed.
+all checks succeed, including hook/call cross-references and the final privacy check.
 
 The standalone builder accepts already retained private evidence:
 

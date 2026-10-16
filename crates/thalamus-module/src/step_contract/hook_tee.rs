@@ -1,4 +1,4 @@
-//! Record exact hook RPC params and answer bytes for private replay tests.
+//! Record exact MC RPC params and answer bytes for private replay tests.
 //! Production builds omit this module entirely.
 
 use std::fs::{File, OpenOptions};
@@ -40,16 +40,23 @@ impl Recorder {
         error_code: Option<&str>,
     ) -> std::io::Result<()> {
         let envelope: serde_json::Value = serde_json::from_slice(request)?;
+        // session.status uses a flat envelope; retain all its non-method fields.
+        let params = envelope.get("params").cloned().unwrap_or_else(|| {
+            let mut fields = envelope.as_object().cloned().unwrap_or_default();
+            fields.remove("method");
+            serde_json::Value::Object(fields)
+        });
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("hook tee sequence exhausted"))?;
         let mut line = serde_json::to_vec(&serde_json::json!({
             "sequence": self.sequence,
-            "params": envelope["params"],
+            "method": envelope["method"],
+            "params": params,
             "answer_bytes": answer,
-            "provider_session": envelope["params"]["session"],
-            "lineage_id": envelope["params"]["lineage_id"],
+            "provider_session": params.get("session").or_else(|| params.get("session_id")),
+            "lineage_id": params["lineage_id"],
             "request_id": request_id,
             "error_code": error_code,
             "recorded_at_unix_ms": std::time::SystemTime::now()
@@ -134,6 +141,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["method"], "transform.hook");
         assert_eq!(
             rows[0]["params"],
             serde_json::from_slice::<serde_json::Value>(request).unwrap()["params"]
