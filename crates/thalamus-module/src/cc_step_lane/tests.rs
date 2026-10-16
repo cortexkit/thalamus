@@ -91,6 +91,11 @@ enum StepScript {
         end: u64,
         part: u64,
     },
+    HeadThrough {
+        end: u64,
+        part: u64,
+        head: String,
+    },
     EndpointRangeMismatch,
     HeadWithSource(String),
     Identity,
@@ -266,12 +271,15 @@ impl FakeMc {
             StepScript::Stale
             | StepScript::Fold
             | StepScript::FoldThrough { .. }
+            | StepScript::HeadThrough { .. }
             | StepScript::EndpointRangeMismatch
             | StepScript::HeadWithSource(_) => {
                 let stale = matches!(script, StepScript::Stale);
                 let mismatch = matches!(script, StepScript::EndpointRangeMismatch);
                 let ordinal = match script {
-                    StepScript::FoldThrough { end, .. } => end,
+                    StepScript::FoldThrough { end, .. } | StepScript::HeadThrough { end, .. } => {
+                        end
+                    }
                     _ if mismatch => 8,
                     _ => 0,
                 };
@@ -289,6 +297,7 @@ impl FakeMc {
                     StepScript::FoldThrough { part, .. } => {
                         (r#"[{"role":"user","content":"folded"}]"#.to_string(), *part)
                     }
+                    StepScript::HeadThrough { head, part, .. } => (head.clone(), *part),
                     _ => (r#"[{"role":"user","content":"folded"}]"#.to_string(), 0),
                 };
                 let version = if matches!(script, StepScript::HeadWithSource(_)) {

@@ -662,6 +662,251 @@ async fn burns_compaction_view_reports_covered_unserved_messages_without_bytes()
         .is_none());
 }
 
+const FIRST_MESSAGE: &str = r#"{"role":"user","content":[{"type":"text","text":"read notes.txt"},{"type":"text","text":"reminder"}]}"#;
+const TAGGED_FIRST_MESSAGE: &str = r#"{"role":"user","content":[{"type":"text","text":"§1§ read notes.txt"},{"type":"text","text":"§2§ reminder"}]}"#;
+const HISTORY_HEAD: &str = r#"{"role":"user","content":"<session-history>head</session-history>"}"#;
+
+fn script_first_message(rig: &Rig, head: String) {
+    rig.mc.hook_ops.lock().unwrap().insert(
+        "pre_user".into(),
+        json!([
+            {"op":"prepend","block":0,"text":"§1§ "},
+            {"op":"prepend","block":1,"text":"§2§ "}
+        ]),
+    );
+    rig.mc.push(StepScript::HeadThrough {
+        end: 0,
+        part: 1,
+        head,
+    });
+}
+
+async fn served_watermark(rig: &Rig) -> Option<u64> {
+    hold_lane(rig)
+        .await
+        .actor()
+        .service()
+        .unwrap()
+        .served_through_ordinal
+}
+
+#[tokio::test]
+async fn burns_head_insertion_reemits_tagged_message_without_burning() {
+    let rig = rig().await;
+    let messages = format!("[{FIRST_MESSAGE}]");
+    script_first_message(&rig, format!("[{HISTORY_HEAD},{TAGGED_FIRST_MESSAGE}]"));
+    let (client, release) = super::watermark_tests::gated_turn(&rig, &messages).await;
+    let opened = hold_lane(&rig)
+        .await
+        .actor()
+        .completions()
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(opened.state, CompletionState::Opened);
+    assert_eq!(served_watermark(&rig).await, None);
+    assert_eq!(
+        forwarded_messages(&rig),
+        [HISTORY_HEAD, TAGGED_FIRST_MESSAGE]
+    );
+    let records = rig.hook_records().await;
+    assert_eq!(
+        records[0].served.as_ref().unwrap().bytes,
+        TAGGED_FIRST_MESSAGE
+    );
+    assert!(
+        !records[0].reported,
+        "the head still carries both admission tags"
+    );
+    assert_eq!(pending(&rig).await, json!([]));
+    super::watermark_tests::release_turn(client, release, &opened.request_id).await;
+    assert_eq!(served_watermark(&rig).await, Some(0));
+
+    let next = format!("[{FIRST_MESSAGE},{{\"role\":\"assistant\",\"content\":\"done\"}},{{\"role\":\"user\",\"content\":\"next\"}}]");
+    rig.mc.hook_ops.lock().unwrap().clear();
+    assert!(rig.turn(&next).await.starts_with("HTTP/1.1 200"));
+    settled(&rig).await;
+    assert_eq!(
+        &forwarded_messages(&rig)[..2],
+        [HISTORY_HEAD, TAGGED_FIRST_MESSAGE]
+    );
+    assert_no_reports(&rig);
+    assert!(rig.mc.hooks.lock().unwrap().last().unwrap()["served_through_ordinal"] == json!(0));
+}
+
+#[tokio::test]
+async fn burns_reemitted_tagged_head_survives_restart_before_clean_completion() {
+    let rig = rig().await;
+    let messages = format!("[{FIRST_MESSAGE}]");
+    script_first_message(&rig, format!("[{HISTORY_HEAD},{TAGGED_FIRST_MESSAGE}]"));
+    // An incomplete response leaves the view installed without confirming its tags.
+    rig.provider.statuses.lock().unwrap().push_back(0);
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    settled(&rig).await;
+    assert_eq!(served_watermark(&rig).await, None);
+    assert_eq!(pending(&rig).await, json!([]));
+    assert!(!rig.hook_records().await[0].reported);
+    let rig = restart(rig).await;
+    assert_eq!(served_watermark(&rig).await, None);
+    assert_eq!(pending(&rig).await, json!([]));
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    settled(&rig).await;
+    assert_eq!(
+        forwarded_messages(&rig),
+        [HISTORY_HEAD, TAGGED_FIRST_MESSAGE]
+    );
+    assert_eq!(served_watermark(&rig).await, Some(0));
+    assert!(!rig.hook_records().await[0].reported);
+    assert_no_reports(&rig);
+}
+
+#[tokio::test]
+async fn burns_later_same_range_view_drops_previously_reemitted_tags() {
+    let rig = rig().await;
+    let messages = format!("[{FIRST_MESSAGE}]");
+    script_first_message(&rig, format!("[{HISTORY_HEAD},{TAGGED_FIRST_MESSAGE}]"));
+    rig.provider.statuses.lock().unwrap().push_back(0);
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    settled(&rig).await;
+    assert_eq!(pending(&rig).await, json!([]));
+    assert_eq!(served_watermark(&rig).await, None);
+    let before = hold_lane(&rig)
+        .await
+        .actor()
+        .lane()
+        .unwrap()
+        .applied
+        .unwrap();
+    rig.mc.push(StepScript::HeadThrough {
+        end: 0,
+        part: 1,
+        head: r#"[{"role":"user","content":"summary"}]"#.into(),
+    });
+    let (client, release) = super::watermark_tests::gated_turn(&rig, &messages).await;
+    let held = hold_lane(&rig).await;
+    let after = held.actor().lane().unwrap().applied.unwrap();
+    assert_eq!(after.range_to, before.range_to);
+    assert!(after.version > before.version);
+    let opened = held.actor().completions().unwrap().pop().unwrap();
+    drop(held);
+    assert_eq!(
+        forwarded_messages(&rig),
+        [r#"{"role":"user","content":"summary"}"#]
+    );
+    assert_eq!(
+        pending(&rig).await,
+        expected(&rig.sources().await[0].mid, "pre_user", &[])
+    );
+    assert!(rig.hook_records().await[0].reported);
+    super::watermark_tests::release_turn(client, release, &opened.request_id).await;
+}
+
+async fn assert_first_message_burns(head: String) {
+    let rig = rig().await;
+    let messages = format!("[{FIRST_MESSAGE}]");
+    script_first_message(&rig, head);
+    let (client, release) = super::watermark_tests::gated_turn(&rig, &messages).await;
+    let opened = hold_lane(&rig)
+        .await
+        .actor()
+        .completions()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let expected = expected(&rig.sources().await[0].mid, "pre_user", &[]);
+    assert_eq!(served_watermark(&rig).await, None);
+    assert_eq!(
+        rig.hook_records().await[0].served.as_ref().unwrap().bytes,
+        TAGGED_FIRST_MESSAGE
+    );
+    assert!(rig.hook_records().await[0].reported);
+    assert_eq!(pending(&rig).await, expected);
+    assert!(!forwarded_messages(&rig)
+        .iter()
+        .any(|message| message == TAGGED_FIRST_MESSAGE));
+    super::watermark_tests::release_turn(client, release, &opened.request_id).await;
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    settled(&rig).await;
+    assert_eq!(
+        rig.mc.statuses.lock().unwrap().last().unwrap()["unserved_subjects"],
+        expected
+    );
+    assert_eq!(pending(&rig).await, json!([]));
+}
+
+#[tokio::test]
+async fn burns_summary_replacement_still_burns_tagged_message() {
+    assert_first_message_burns(r#"[{"role":"user","content":"summary"}]"#.into()).await;
+}
+
+#[tokio::test]
+async fn burns_untagged_reemission_still_burns_tagged_message() {
+    assert_first_message_burns(format!("[{HISTORY_HEAD},{FIRST_MESSAGE}]")).await;
+}
+
+#[tokio::test]
+async fn burns_reformatted_reemission_requires_exact_served_bytes() {
+    let reformatted = TAGGED_FIRST_MESSAGE.replacen("\"role\":", "\"role\": ", 1);
+    assert_first_message_burns(format!("[{HISTORY_HEAD},{reformatted}]")).await;
+}
+
+#[tokio::test]
+async fn burns_mixed_view_reports_only_dropped_covered_messages() {
+    let rig = rig().await;
+    let messages = r#"[{"role":"user","content":"hello"},{"role":"user","content":"middle"},{"role":"user","content":"next"}]"#;
+    let tagged_first = r#"{"role":"user","content":"§1§ hello"}"#;
+    let tagged_last = r#"{"role":"user","content":"§3§ next"}"#;
+    rig.mc.push(StepScript::HeadThrough {
+        end: 2,
+        part: 0,
+        head: format!("[{HISTORY_HEAD},{tagged_first},{tagged_last}]"),
+    });
+    let (client, release) = super::watermark_tests::gated_turn(&rig, messages).await;
+    let opened = hold_lane(&rig)
+        .await
+        .actor()
+        .completions()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let sources = rig.sources().await;
+    let expected = expected(&sources[1].mid, "pre_user", &[]);
+    assert_eq!(served_watermark(&rig).await, None);
+    assert_eq!(
+        forwarded_messages(&rig),
+        [HISTORY_HEAD, tagged_first, tagged_last]
+    );
+    let records = rig.hook_records().await;
+    for source in &sources {
+        let record = records
+            .iter()
+            .find(|record| record.fence.source_mid == source.mid)
+            .unwrap();
+        assert!(record
+            .served
+            .as_ref()
+            .unwrap()
+            .bytes
+            .contains(&format!("§{}§ ", source.ordinal + 1)));
+        assert_eq!(record.reported, source.ordinal == 1);
+    }
+    assert_eq!(pending(&rig).await, expected);
+    super::watermark_tests::release_turn(client, release, &opened.request_id).await;
+    let rig = restart(rig).await;
+    assert_eq!(pending(&rig).await, expected);
+    assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+    settled(&rig).await;
+    assert_eq!(
+        rig.mc.statuses.lock().unwrap().last().unwrap()["unserved_subjects"],
+        expected
+    );
+    assert_eq!(pending(&rig).await, json!([]));
+    assert_eq!(
+        forwarded_messages(&rig),
+        [HISTORY_HEAD, tagged_first, tagged_last]
+    );
+}
+
 #[tokio::test]
 async fn burns_freeze_and_report_clear_roll_back_with_the_answer() {
     let rig = raw_before_report().await;

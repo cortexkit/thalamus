@@ -263,8 +263,7 @@ impl LineageActor<'_> {
             let result = action(&mut state.lane);
             if result.is_ok() {
                 let range_to = state.lane.applied.as_ref().map_or(0, |view| view.range_to);
-                let previous = before.applied.as_ref().map_or(0, |view| view.range_to);
-                if range_to > previous {
+                if range_to > 0 && state.lane.applied != before.applied {
                     report_served(tx, state, range_to - 1)?;
                 }
             }
@@ -888,9 +887,19 @@ fn inherit_retained(
 
 /// Queue unserved hook subjects for messages that a compaction replacement removes
 /// from history: their saved admission-tagged bytes will never be sent again.
+/// A head message identical to the frozen served bytes still carries those tags.
 /// Exclude messages confirmed by a clean provider response.
 /// The per-message report marks and the queued identities commit together.
 fn report_served(tx: &Tx<'_>, state: &mut LineageState, through: u64) -> rusqlite::Result<()> {
+    let head: Vec<Box<serde_json::value::RawValue>> = state
+        .lane
+        .applied
+        .as_ref()
+        .map(|view| serde_json::from_str(&view.bytes))
+        .transpose()
+        .map_err(json_error)?
+        .unwrap_or_default();
+    let head_bytes: HashSet<_> = head.iter().map(|message| message.get()).collect();
     let watermark = load_service(tx)?.served_through_ordinal;
     let mut statement = tx.conn.prepare(
         "SELECT r.record_json FROM cc_step_record r JOIN cc_step_source s
@@ -904,7 +913,11 @@ fn report_served(tx: &Tx<'_>, state: &mut LineageState, through: u64) -> rusqlit
         })?;
     for record in records {
         let mut step: StepRecord = serde_json::from_str(&record?).map_err(json_error)?;
-        if step.served.is_some() && !step.reported {
+        let reemitted = step
+            .served
+            .as_ref()
+            .is_some_and(|served| head_bytes.contains(served.bytes.as_str()));
+        if step.served.is_some() && !step.reported && !reemitted {
             report_record(tx, &mut state.lane, &mut step)?;
             save_record(tx, &step, false)?;
         }

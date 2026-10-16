@@ -6944,3 +6944,18 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_replay.ServedReplayKeys.test_tagged_bytes_are_compared_within_one_provider_session_only"]
 timeout_s = 30
+
+[[control]]
+id = "cc-burn-compaction-preserves-exact-served-reemissions"
+guards = "A covered message re-emitted byte-for-byte in the applied view still sends its admission tags and must not be reported unserved."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "if step.served.is_some() && !step.reported && !reemitted {"
+new = "if step.served.is_some() && !step.reported { let _ = reemitted; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::burns_tests::burns_head_insertion_reemits_tagged_message_without_burning"]
+timeout_s = 30
+build_timeout_s = 1800
