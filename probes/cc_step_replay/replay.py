@@ -956,6 +956,17 @@ def context_evidence(status):
             'through_ordinal': descent.get('through_ordinal') if descent else None}
 
 
+def served_replay_key(agent, provider):
+    """Compare a message's tagged bytes only within one Magic Context conversation.
+
+    A fork that keeps no prefix starts a fresh provider session, which is a new
+    conversation for Magic Context: it tags the reused messages anew, so their
+    bytes legitimately differ from the parent session's. Within one provider
+    session a message id must always carry the same tagged bytes.
+    """
+    return agent, (provider or {}).get('session_sha256')
+
+
 def provider_context(data_home, lineage):
     if lineage is None:
         return {'provider_context': 'absent'}
@@ -1433,7 +1444,8 @@ def replay(args):
                 assert len(records) <= 1, 'gateway retried or sent duplicate upstream bodies'
                 assert bool(records) == (200 <= status_code < 300), 'missing forwarded session correlation'
                 wire = stripped_messages(args.control, records[0][0].read_bytes()) if records else []
-                turn_report.update(served_replays.setdefault(agent, ServedReplay()).observe(
+                turn_report.update(served_replays.setdefault(
+                    served_replay_key(agent, provider), ServedReplay()).observe(
                     observed.get('served_records', []), wire))
                 if records:
                     forwarded_path, sent_headers, upstream_trace = records[0]

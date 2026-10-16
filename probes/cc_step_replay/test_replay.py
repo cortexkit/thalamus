@@ -9,7 +9,7 @@ import io
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
 from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, decision_rows, phase_profiles
-from replay import active_lineage, MidContinuity, digest, hook_failure_report
+from replay import active_lineage, MidContinuity, digest, hook_failure_report, served_replay_key
 from replay import build_parser, write_discovered_bundle, read_admission_tags, admission_tag_reason_counts, expect_tagging_failures, write_report
 
 
@@ -241,6 +241,27 @@ class FunctionalReports(unittest.TestCase):
             'latency': 'not_measured',
             'latency_reason': '--no-latency selects functional replay, not performance measurement',
         })
+
+
+class ServedReplayKeys(unittest.TestCase):
+    def test_tagged_bytes_are_compared_within_one_provider_session_only(self):
+        from measurements import ServedReplay
+        replays = {}
+
+        def observe(session, served):
+            key = served_replay_key('main', {'session_sha256': session})
+            record = {'mid': 'ccs-1', 'served': served, 'parts': [], 'wire_index': None}
+            return replays.setdefault(key, ServedReplay()).observe([record], [])
+
+        self.assertEqual(observe('session-a', '§1§ text')['served_messages_changed'], 0)
+        # A fresh provider session after a fork retags the reused message: not a change.
+        self.assertEqual(observe('session-b', '§9§ text')['served_messages_changed'], 0)
+        # The same session serving different bytes for the message is a change.
+        self.assertEqual(observe('session-a', '§2§ text')['served_messages_changed'], 1)
+        self.assertNotEqual(served_replay_key('main', {'session_sha256': 'a'}),
+                            served_replay_key('main', {'session_sha256': 'b'}))
+        self.assertNotEqual(served_replay_key('main', {'session_sha256': 'a'}),
+                            served_replay_key('agent-1', {'session_sha256': 'a'}))
 
 
 class HookFailureReports(unittest.TestCase):

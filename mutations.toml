@@ -6908,3 +6908,16 @@ expect_red = ["cc_step_lane::tests::descent_tests::fork_reused_tail_keeps_tagged
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-replay-served-bytes-compared-per-provider-session"
+guards = "The replay compares a message's tagged bytes only within one Magic Context provider session, so a fresh session after a fork may retag reused messages while a change inside one session still fails the run."
+file = "probes/cc_step_replay/replay.py"
+old = "    return agent, (provider or {}).get('session_sha256')"
+new = "    return agent, None # NON-VACUITY BREAK"
+test_file = "probes/cc_step_replay/test_replay.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_replay.ServedReplayKeys.test_tagged_bytes_are_compared_within_one_provider_session_only"]
+timeout_s = 30
