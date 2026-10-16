@@ -74,9 +74,36 @@ fixture is written. G8 mode does not perform the older check's 330-second cache
 expiry wait. Without `--g8-output`, the original three-turn expiry check remains
 unchanged.
 
-The live driver uses a loopback observation relay in front of the gateway. It
-passes the JSON and response body bytes intact, but buffers each response until
-it has read the gateway's terminal completion. This prevents Claude Code's next
+The live driver creates a mode-0700 root with `mkdtemp(prefix='g8-live-', dir='/tmp')`,
+then resolves it before starting Claude Code in its real `project` subdirectory.
+On macOS that can be `/private/tmp/g8-live-<random>/project`. It never uses the
+personal `$TMPDIR` path or substitutes a nonexistent project folder.
+
+Claude Code's `ANTHROPIC_BASE_URL` points to an inbound loopback relay that removes
+personal information from the first request and every later request **before
+the gateway**:
+
+- It discovers the account email from `The user's email address is <addr>.` in
+  Claude Code's `# userEmail` reminder, not from login/config files, and replaces
+  every occurrence of that address in that request and later requests with
+  `user@example.com`.
+- It also replaces other email addresses, except those ending in `@anthropic.com`
+  (case-insensitive), the whole-word account name from `pwd.getpwuid(os.getuid()).pw_name`
+  with `user`, and the home directory with `/home/user`.
+- It substitutes exact raw body byte spans, without JSON reserialization, and
+  updates `Content-Length`. Other request bytes/headers and response content are
+  preserved; responses can stream through the privacy relay. Unsupported request
+  compression or transfer encoding is refused, not forwarded unsanitized.
+
+The gateway, MC and Anthropic therefore see scrubbed history from the start.
+Anthropic returns thinking blocks with a `signature` that authenticates their
+content when Claude Code resends them as history. The relay does not edit these
+blocks after they have been signed. Captured signed thinking and successful
+upstream acceptance remain required for live recording.
+
+After the privacy relay, a separate loopback observation relay passes request
+and response body bytes intact, but buffers each response until it has read the
+gateway's terminal completion. This prevents Claude Code's next
 tool request from pruning that completion before it can be checked. This is
 functional recording, **not latency measurement**. The synthetic driver reads
 the same evidence after each synchronous request. Neither adds gateway lane
@@ -180,25 +207,25 @@ flat status request's `session_id`. Opaque user payloads (`message`,
 IDs, signatures, operations, and answer bytes are otherwise unchanged. The second
 lineage need not be the child: first-seen order, not ancestry, defines the mapping.
 
-Before writing `live-hooks.json`, the live driver automatically scrubs the entire
-fixture, including raw JSON strings, served bytes, and UTF-8 answer byte arrays:
-
-- The run's private root, its realpath, and both `/private/var/...` and `/var/...`
-  spellings become `/tmp/g8-live`.
-- The current account name from `pwd.getpwuid(os.getuid()).pw_name`, as a whole
-  word, becomes `user`.
-- Email addresses become `user@example.com`, except addresses ending in
-  `@anthropic.com` (case-insensitive). This includes Claude Code's injected
-  `# userEmail` system-reminder block.
-
-These substitutions are uniform, so matching params and served bytes continue to
-agree. Answer bytes otherwise keep their exact spelling; they are not parsed and
-reserialized. Both live and synthetic writers finally refuse output containing
+There is **no post-capture scrub**. Payloads, served strings and MC answer byte
+arrays keep their exact recorded bytes, including JSON whitespace and escapes.
+Both live and synthetic writers finally refuse output containing
 `/Users/`, `/var/folders`, the original whole-word user name, or any non-Anthropic
 email other than the public `user@example.com` replacement. The public `user`
 replacement is also allowed when it is the account name. A failure names the
-privacy category and leaves an existing fixture untouched. Synthetic recordings
-are checked but are not scrubbed.
+privacy category and leaves an existing fixture untouched. A privacy failure
+means the inbound relay missed something; fix capture, not this fail-closed guard.
+
+Before replacing output, the writer also checks recorded MC answers for payload
+metadata: `byte_length` is the exact UTF-8 byte count and `sha256` is the digest of
+those same bytes, not of parsed/reserialized JSON. This covers inline
+`raw_view.payload.bytes`, direct view-read `bytes`, and matching view references.
+With an empty `retained_tail`, `cut_replacement_ref` describes the same complete
+raw payload; with a retained tail, a recorded head view supplies its own bytes.
+Metadata-only objects without a recorded payload cannot be checked against bytes.
+A mismatch names the sequence and full field path and leaves existing output
+untouched. The older checked-in live fixture was scrubbed after capture and must
+be re-recorded with the exact command above; do not repair its digests by hand.
 
 `expected` holds exact `answer_bytes`, plus exactly one committed result:
 

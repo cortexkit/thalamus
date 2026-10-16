@@ -8,6 +8,7 @@ forwarded messages supply the operations and bytes actually used by the gateway.
 import argparse
 from collections import defaultdict
 import copy
+import hashlib
 import http.client
 import http.server
 import json
@@ -280,31 +281,72 @@ def check_cross_references(fixture):
                 'hook/call cross-reference mismatch at sequence %s' % hook['sequence'])
 
 
+def check_answer_payloads(fixture):
+    """Validate metadata against UTF-8 payload bytes, never JSON reserialization."""
+    objects = []
+
+    def visit(value, sequence, path):
+        if isinstance(value, dict):
+            objects.append((sequence, path, value))
+            for key, item in value.items():
+                visit(item, sequence, path + '.' + key)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, sequence, path + '[%d]' % index)
+
+    for group, key in (('calls', 'expected_answer_bytes'), ('hooks', 'answer_bytes')):
+        for entry in fixture[group]:
+            raw = (entry if group == 'calls' else entry['expected']).get(key)
+            if raw is not None:
+                try:
+                    answer = json.loads(bytes(raw))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                visit(answer, entry['sequence'], group + '.' + key)
+
+    def payload_bytes(value):
+        payload = value.get('payload', value.get('bytes'))
+        if isinstance(payload, dict):
+            payload = payload.get('bytes') if payload.get('kind') == 'inline' else None
+        if isinstance(payload, str):
+            return payload.encode('utf-8')
+        if isinstance(payload, list) and all(type(n) is int and 0 <= n <= 255 for n in payload):
+            return bytes(payload)
+        return None
+
+    views = {}
+    for _, _, value in objects:
+        payload = payload_bytes(value)
+        if payload is not None and 'view_id' in value:
+            views[(value['view_id'], value.get('version'))] = payload
+
+    for sequence, path, value in objects:
+        payload = payload_bytes(value)
+        if payload is None and 'view_id' in value:
+            payload = views.get((value['view_id'], value.get('version')))
+        if payload is None:
+            continue
+        checks = [(path, value)]
+        # With no retained tail, the hook replacement head is the entire raw view.
+        # A nonempty tail has its own head bytes, checked through a recorded view read.
+        if value.get('retained_tail') == [] and isinstance(value.get('cut_replacement_ref'), dict):
+            checks.append((path + '.cut_replacement_ref', value['cut_replacement_ref']))
+        for field_path, metadata in checks:
+            for field, actual in (('byte_length', len(payload)), ('sha256', hashlib.sha256(payload).hexdigest())):
+                if field in metadata:
+                    require(metadata[field] == actual,
+                            'answer payload mismatch at sequence %s: %s.%s' % (sequence, field_path, field))
+
+
 def private_email(address):
     # The replacement address is public fixture data, not an account identifier.
     return address.lower() != 'user@example.com' and not address.lower().endswith('@anthropic.com')
 
 
 def fixture_text(fixture, private_root=None):
-    """Scrub live output, including UTF-8 stored as byte arrays, then fail closed."""
+    """Check privacy without changing recorded bytes, even for a live private root."""
     username = pwd.getpwuid(os.getuid()).pw_name
     user_pattern = re.compile(r'\b' + re.escape(username) + r'\b')
-    roots = set()
-    if private_root is not None:
-        for root in (str(private_root), os.path.realpath(private_root)):
-            roots.add(root)
-            if root.startswith('/private/var/'):
-                roots.add(root.removeprefix('/private'))
-            elif root.startswith('/var/'):
-                roots.add('/private' + root)
-
-    def scrub(text):
-        if private_root is not None:
-            for root in sorted(roots, key=len, reverse=True):
-                text = text.replace(root, '/tmp/g8-live')
-            text = user_pattern.sub('user', text)
-            text = EMAIL.sub(lambda match: 'user@example.com' if private_email(match.group()) else match.group(), text)
-        return text
 
     def check(text):
         for category, present in (
@@ -316,22 +358,25 @@ def fixture_text(fixture, private_root=None):
 
     def visit(value, key=None):
         if key in ('answer_bytes', 'expected_answer_bytes') and isinstance(value, list):
-            text = scrub(bytes(value).decode('utf-8', errors='surrogateescape'))
+            text = bytes(value).decode('utf-8', errors='surrogateescape')
             check(text)
-            return list(text.encode('utf-8', errors='surrogateescape'))
+            try:
+                visit(json.loads(text))
+            except json.JSONDecodeError:
+                pass
         if isinstance(value, dict):
-            return {name: visit(item, name) for name, item in value.items()}
-        if isinstance(value, list):
-            return [visit(item) for item in value]
-        if isinstance(value, str):
-            text = scrub(value)
-            check(text)
-            return text
-        return value
+            for name, item in value.items():
+                visit(item, name)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, str):
+            check(value)
 
-    cleaned = visit(fixture)
-    check_cross_references(cleaned)
-    text = scrub(json.dumps(cleaned, ensure_ascii=False, indent=2)) + '\n'
+    visit(fixture)
+    check_cross_references(fixture)
+    check_answer_payloads(fixture)
+    text = json.dumps(fixture, ensure_ascii=False, indent=2) + '\n'
     check(text)
     return text
 
@@ -496,7 +541,7 @@ class ObservationRelay:
         self.thread.join()
 
 
-def finish_run(private, control, output, observations=None, *, scrub_live=False):
+def finish_run(private, control, output, observations=None):
     private = Path(private)
     events = observations if observations is not None else observe(private, control)
     with os.fdopen(os.open(private / 'g8-observations.jsonl', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as out:
@@ -506,7 +551,7 @@ def finish_run(private, control, output, observations=None, *, scrub_live=False)
     fixture = build_fixture(rows, read_store(private / 'data/cortexkit/thalamus/store.db'), events)
     require(any(allocated(decode_answer(row)) for row in rows
                 if row.get('method', 'transform.hook') == 'transform.hook'), 'no admission-tag allocations observed')
-    write_fixture(output, fixture, private_root=private if scrub_live else None)
+    write_fixture(output, fixture)
     return len(fixture['hooks'])
 
 

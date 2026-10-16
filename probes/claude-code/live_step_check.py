@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO / 'probes/cc_step_replay'))
 from replay import decision_rows, start_private_daemon, stop_private_processes  # noqa: E402
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME  # noqa: E402
 from g8 import finish_run, ObservationRelay, Violation  # noqa: E402
+from privacy_relay import PrivacyRelay  # noqa: E402
 
 BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
@@ -304,6 +305,13 @@ def read_provider_records(private):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def private_root(g8):
+    # Resolve /tmp's macOS alias before using this path as the real MC project.
+    root = Path(tempfile.mkdtemp(prefix='g8-live-' if g8 else 'cc-live-', dir='/tmp')).resolve()
+    root.chmod(0o700)
+    return root
+
+
 def g8_coverage(captures):
     bodies = [load(path) for path in captures.glob('*-req-body')]
     reminder = any(message.get('role') == 'user' and isinstance(message.get('content'), list)
@@ -328,6 +336,7 @@ def run(args):
               'exit_code': 2, 'measurement_error': None}
     processes = []
     relay = None
+    privacy = None
     private = None
     transcript_dir = None
     chrome = Path.home() / '.claude/chrome/chrome-native-host'
@@ -341,8 +350,7 @@ def run(args):
             raise RuntimeError('negative_wait')
         if args.context_limit_tokens is not None and args.context_limit_tokens <= 0:
             raise RuntimeError('invalid_context_limit')
-        private = Path(tempfile.mkdtemp(prefix='cc-live-', dir=os.environ.get('TMPDIR', '/tmp'))).resolve()
-        private.chmod(0o700)
+        private = private_root(g8)
         upstream = start_fake(private, processes, args.with_drop) if args.fake_upstream else None
         _, connection, status, _, advertised, bundle, fixture = start_private_daemon(
             private, args, upstream, processes)
@@ -356,7 +364,8 @@ def run(args):
         report['store_fixture'] = fixture
         if g8:
             relay = ObservationRelay(private, args.control, bound)
-        env = claude_environment(private, relay.bound if relay else bound, args.fake_upstream)
+        privacy = PrivacyRelay(relay.bound if relay else bound)
+        env = claude_environment(private, privacy.bound, args.fake_upstream)
         project = private / 'project'
         (project / 'tiny.txt').write_text('A small private context reduction fixture.\n' * 64)
         if g8:
@@ -415,6 +424,8 @@ def run(args):
                 wait_for_claude(child, private / 'gateway-captures')
             if relay and relay.errors:
                 raise relay.errors[0]
+            if privacy.errors:
+                raise privacy.errors[0]
             records = read_provider_records(private)
             seen = {e['exchange_id'] for t in report['turns'] for e in t['exchanges']}
             exchanges = [measure_exchange(path, records) for path in sorted(
@@ -462,7 +473,7 @@ def run(args):
                 if not all(report['g8_coverage'].values()):
                     raise RuntimeError('g8_required_request_shapes_not_observed')
                 assert relay is not None
-                report['g8_hooks'] = finish_run(private, args.control, args.g8_output, relay.events, scrub_live=True)
+                report['g8_hooks'] = finish_run(private, args.control, args.g8_output, relay.events)
                 report['exit_code'] = 0
             else:
                 report['exit_code'], report['measurement_error'] = assess_rebuild(report)
@@ -476,6 +487,8 @@ def run(args):
     finally:
         try:
             stop_private_processes(processes)
+            if privacy:
+                privacy.close()
             if relay:
                 relay.close()
             if transcript_dir is not None and transcript_dir.exists():

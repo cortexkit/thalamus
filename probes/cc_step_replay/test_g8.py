@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -235,14 +236,23 @@ class CallTests(unittest.TestCase):
 
 class PrivacyTests(unittest.TestCase):
     @patch('g8.pwd.getpwuid')
-    def test_live_scrub_removes_private_data_uniformly(self, getpwuid):
+    def test_live_output_rejects_private_email_in_answers(self, getpwuid):
         getpwuid.return_value.pw_name = 'alice'
-        private = '/var/folders/ab/cd/T/cc-live-123'
-        text = ('<system-reminder>\n# userEmail\nalice@personal.org\n</system-reminder> '
-                + private + '/project /private' + private + '/tool alice alice-extra malice '
-                'support@anthropic.com second@elsewhere.net')
-        expected = ('<system-reminder>\n# userEmail\nuser@example.com\n</system-reminder> '
-                    '/tmp/g8-live/project /tmp/g8-live/tool user user-extra malice '
+        fixture = build_fixture(*passing())
+        fixture['calls'][0]['expected_answer_bytes'] = list(b'{"text":"other@elsewhere.org"}')
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'fixture.json'
+            output.write_text('keep me')
+            with self.assertRaisesRegex(Violation, 'privacy check: email'):
+                write_fixture(output, fixture, private_root='/private/tmp/g8-live-run')
+            self.assertEqual(output.read_text(), 'keep me')
+
+    @patch('g8.pwd.getpwuid')
+    def test_live_output_preserves_public_payload_and_answer_bytes(self, getpwuid):
+        getpwuid.return_value.pw_name = 'alice'
+        private = '/private/tmp/g8-live-random'
+        text = ('<system-reminder>\n# userEmail\nuser@example.com\n</system-reminder> '
+                    + private + '/project /tmp/g8-live-random/tool user user-extra malice '
                     'support@anthropic.com user@example.com')
         fixture = build_fixture(*passing())
         fixture['hooks'][0]['params']['raw_message'] = text
@@ -251,20 +261,19 @@ class PrivacyTests(unittest.TestCase):
         answer = (' {"text":' + json.dumps(text) + '}\n').encode()
         fixture['hooks'][0]['expected']['answer_bytes'] = list(answer)
         fixture['calls'][0]['expected_answer_bytes'] = list(answer)
-        with tempfile.TemporaryDirectory() as root, patch('g8.os.path.realpath', return_value='/private' + private):
+        with tempfile.TemporaryDirectory() as root:
             output = Path(root) / 'fixture.json'
             write_fixture(output, fixture, private_root=private)
             result = json.loads(output.read_text())
-        self.assertEqual(result['hooks'][0]['params']['raw_message'], expected)
-        self.assertEqual(result['calls'][0]['params']['raw_message'], expected)
-        self.assertEqual(result['hooks'][0]['expected']['served'], expected)
-        expected_answer = (' {"text":' + json.dumps(expected) + '}\n').encode()
-        self.assertEqual(bytes(result['calls'][0]['expected_answer_bytes']), expected_answer)
-        self.assertEqual(bytes(result['hooks'][0]['expected']['answer_bytes']), expected_answer)
+        self.assertEqual(result['hooks'][0]['params']['raw_message'], text)
+        self.assertEqual(result['calls'][0]['params']['raw_message'], text)
+        self.assertEqual(result['hooks'][0]['expected']['served'], text)
+        self.assertEqual(bytes(result['calls'][0]['expected_answer_bytes']), answer)
+        self.assertEqual(bytes(result['hooks'][0]['expected']['answer_bytes']), answer)
         self.assertEqual(fixture['hooks'][0]['expected']['served'], text)
 
     @patch('g8.pwd.getpwuid')
-    def test_live_scrub_refuses_residual_home_path_without_replacing_output(self, getpwuid):
+    def test_live_output_refuses_residual_home_path_without_replacing_output(self, getpwuid):
         getpwuid.return_value.pw_name = 'alice'
         fixture = build_fixture(*passing())
         fixture['hooks'][0]['expected']['served'] = '/Users/someone-else/private.txt'
@@ -282,16 +291,84 @@ class PrivacyTests(unittest.TestCase):
                                ('/private/var/folders/other', 'private_temp_path'),
                                ('hello alice!', 'username'), ('other@elsewhere.org', 'email')]:
             for encoded in (False, True):
-                with self.subTest(category=category, encoded=encoded), tempfile.TemporaryDirectory() as root:
-                    fixture = build_fixture(*passing())
-                    if encoded:
-                        fixture['calls'][0]['expected_answer_bytes'] = list(text.encode())
+                for live in (False, True):
+                    with self.subTest(category=category, encoded=encoded, live=live), tempfile.TemporaryDirectory() as root:
+                        fixture = build_fixture(*passing())
+                        if encoded:
+                            fixture['calls'][0]['expected_answer_bytes'] = list(json.dumps({'text': text}).encode())
+                        else:
+                            fixture['hooks'][0]['expected']['served'] = text
+                        output = Path(root) / 'fixture.json'
+                        with self.assertRaisesRegex(Violation, 'privacy check: ' + category):
+                            write_fixture(output, fixture, private_root='/private/tmp/g8-live-run' if live else None)
+                        self.assertFalse(output.exists())
+
+
+class PayloadTests(unittest.TestCase):
+    def fixture(self):
+        payload = '[ {"text":"café\\n\\\"quoted\\\"", "n":1.00} ]'
+        metadata = {'byte_length': len(payload.encode()), 'sha256': hashlib.sha256(payload.encode()).hexdigest()}
+        view = {'view_id': 'raw', 'version': 1, **metadata,
+                'payload': {'kind': 'inline', 'bytes': payload}, 'retained_tail': [],
+                'cut_replacement_ref': {'view_id': 'head', 'version': 1, **metadata}}
+        fixture = build_fixture(*passing())
+        fixture['calls'].append({'sequence': 99, 'method': 'compaction.step', 'params': {},
+                                'expected_answer_bytes': list(json.dumps({'compaction': {'raw_view': view}}).encode())})
+        return fixture
+
+    def test_payload_metadata_preserves_utf8_and_exact_json_spelling(self):
+        fixture = self.fixture()
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'fixture.json'
+            write_fixture(output, fixture)
+            self.assertEqual(json.loads(output.read_text()), fixture)
+
+    def test_payload_invariant_rejects_tampered_bytes_and_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'fixture.json'
+            output.write_text('keep me')
+            for broken in ('payload', 'sha256', 'byte_length', 'head_sha256', 'head_byte_length'):
+                with self.subTest(broken=broken):
+                    fixture = self.fixture()
+                    answer = json.loads(bytes(fixture['calls'][-1]['expected_answer_bytes']))
+                    view = answer['compaction']['raw_view']
+                    if broken == 'payload':
+                        view['payload']['bytes'] += ' '
+                        field = 'raw_view.byte_length'
+                    elif broken.startswith('head_'):
+                        key = broken.removeprefix('head_')
+                        view['cut_replacement_ref'][key] = 0 if key == 'byte_length' else '0' * 64
+                        field = 'raw_view.cut_replacement_ref.' + key
                     else:
-                        fixture['hooks'][0]['expected']['served'] = text
-                    output = Path(root) / 'fixture.json'
-                    with self.assertRaisesRegex(Violation, 'privacy check: ' + category):
+                        view[broken] = 0 if broken == 'byte_length' else '0' * 64
+                        field = 'raw_view.' + broken
+                    fixture['calls'][-1]['expected_answer_bytes'] = list(json.dumps(answer).encode())
+                    with self.assertRaisesRegex(Violation, 'sequence 99: .*' + field.replace('.', r'\.')):
                         write_fixture(output, fixture)
-                    self.assertFalse(output.exists())
+                    self.assertEqual(output.read_text(), 'keep me')
+
+    def test_hook_answer_payload_and_recorded_view_references_are_checked(self):
+        fixture = self.fixture()
+        head = {'view_id': 'different-head', 'version': 1, 'bytes': 'head', 'byte_length': 4,
+                'sha256': hashlib.sha256(b'head').hexdigest()}
+        answer = json.loads(bytes(fixture['calls'][-1]['expected_answer_bytes']))
+        view = answer['compaction']['raw_view']
+        view['retained_tail'] = [{'endpoint': {'message_id': 'kept', 'part_index': 0}}]
+        view['cut_replacement_ref'] = {k: v for k, v in head.items() if k != 'bytes'}
+        fixture['calls'][-1]['expected_answer_bytes'] = list(json.dumps(answer).encode())
+        fixture['calls'].append({'sequence': 100, 'method': 'compaction.view.read', 'params': {},
+                                'expected_answer_bytes': list(json.dumps(head).encode())})
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'fixture.json'
+            write_fixture(output, fixture)
+            view['cut_replacement_ref']['byte_length'] = 10
+            fixture['calls'][-2]['expected_answer_bytes'] = list(json.dumps(answer).encode())
+            with self.assertRaisesRegex(Violation, 'sequence 99: .*cut_replacement_ref.byte_length'):
+                write_fixture(output, fixture)
+            fixture = self.fixture()
+            fixture['hooks'][0]['expected']['answer_bytes'] = list(b'{"payload":{"kind":"inline","bytes":"x"},"byte_length":2}')
+            with self.assertRaisesRegex(Violation, 'sequence 1: hooks.answer_bytes.byte_length'):
+                write_fixture(output, fixture)
 
 
 class StoreTests(unittest.TestCase):

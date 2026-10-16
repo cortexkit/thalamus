@@ -1,5 +1,7 @@
 import argparse
 import gzip
+import http.client
+import http.server
 import json
 import os
 from pathlib import Path
@@ -7,15 +9,105 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_step_check as check
+from privacy_relay import PrivacyRelay, RequestScrubber
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME
 
 
 class LiveStepCheck(unittest.TestCase):
+    def test_private_root_ignores_personal_tmpdir_and_is_real_and_private(self):
+        with patch.dict(os.environ, {'TMPDIR': '/var/folders/personal/run'}):
+            root = check.private_root(True)
+        try:
+            self.assertTrue(root.is_dir())
+            self.assertEqual(root.parent, Path('/tmp').resolve())
+            self.assertEqual(root, root.resolve())
+            self.assertTrue(root.name.startswith('g8-live-'))
+            self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+            (root / 'project').mkdir()
+            (root / 'project' / 'cwd.txt').write_bytes(subprocess.check_output(
+                [sys.executable, '-c', 'import os;print(os.getcwd(),end="")'], cwd=root / 'project'))
+            reported = (root / 'project' / 'cwd.txt').read_bytes()
+            with patch('privacy_relay.pwd.getpwuid') as user, patch('privacy_relay.Path.home', return_value=Path('/Users/alice')):
+                user.return_value.pw_name = 'alice'
+                self.assertEqual(RequestScrubber().rewrite(reported), reported)
+            self.assertEqual(Path(reported.decode()), root / 'project')
+        finally:
+            check.shutil.rmtree(root)
+
+    def test_relay_rewrites_private_bytes_and_preserves_stream(self):
+        body = (b'{ "text" : "The user\'s email address is alice@personal.org.\\n'
+                b'alice /Users/alice/docs \\/Users\\/alice\\/file alice-extra malice \\\"quoted\\\" \\u2603 '
+                b'other@elsewhere.net support@anthropic.com SUPPORT@ANTHROPIC.COM", "n":1.00 }')
+        expected = (b'{ "text" : "The user\'s email address is user@example.com.\\n'
+                    b'user /home/user/docs /home/user\\/file user-extra malice \\\"quoted\\\" \\u2603 '
+                    b'user@example.com support@anthropic.com SUPPORT@ANTHROPIC.COM", "n":1.00 }')
+        received, released = [], threading.Event()
+
+        class Gateway(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                received.append((self.path, dict(self.headers), self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.send_header('X-Gateway', 'unchanged')
+                self.end_headers()
+                self.wfile.write(b'7\r\ndata: 1\r\n')
+                self.wfile.flush()
+                if released.wait(5):
+                    self.wfile.write(b'7\r\ndata: 2\r\n0\r\n\r\n')
+
+        gateway = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Gateway)
+        thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        thread.start()
+        relay = None
+        try:
+            with patch('privacy_relay.pwd.getpwuid') as user, patch('privacy_relay.Path.home', return_value=Path('/Users/alice')):
+                user.return_value.pw_name = 'alice'
+                relay = PrivacyRelay('%s:%d' % gateway.server_address)
+            client = http.client.HTTPConnection(relay.bound, timeout=5)
+            self.addCleanup(client.close)
+            client.request('POST', '/v1/messages?beta=true', body, {'X-Custom': 'keep', 'Host': 'original-host'})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader('X-Gateway'), 'unchanged')
+            self.assertEqual(response.read(7), b'data: 1')
+            released.set()
+            self.assertEqual(response.read(), b'data: 2')
+            path, headers, forwarded = received[0]
+            self.assertEqual(path, '/v1/messages?beta=true')
+            self.assertEqual(forwarded, expected)
+            self.assertEqual(int(headers['Content-Length']), len(expected))
+            self.assertNotEqual(len(body), len(expected))
+            self.assertEqual(headers['Host'], 'original-host')
+            self.assertEqual(headers['X-Custom'], 'keep')
+            self.assertFalse(relay.errors)
+        finally:
+            released.set()
+            if relay:
+                relay.close()
+            gateway.shutdown()
+            gateway.server_close()
+            thread.join()
+
+    def test_user_email_discovery_applies_to_every_occurrence_and_later_requests(self):
+        with patch('privacy_relay.pwd.getpwuid') as user, patch('privacy_relay.Path.home', return_value=Path('/Users/alice')):
+            user.return_value.pw_name = 'alice'
+            scrubber = RequestScrubber()
+        # Discovery also scrubs an employee's account, but not other Anthropic addresses.
+        self.assertEqual(scrubber.rewrite(b'{"text":"# userEmail\\nThe user\'s email address is signed@anthropic.com. signed@anthropic.com"}'),
+                         b'{"text":"# userEmail\\nThe user\'s email address is user@example.com. user@example.com"}')
+        self.assertEqual(scrubber.rewrite(b'{"text":"signed@anthropic.com support@anthropic.com"}'),
+                         b'{"text":"user@example.com support@anthropic.com"}')
+
     def test_defaults_do_not_enable_drop_or_short_circuit_cache_lifetime(self):
         args = check.build_parser().parse_args([
             '--daemon', 'd', '--mc', 'm', '--mc-store', 's', '--gateway', 'g',
