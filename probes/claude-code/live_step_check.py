@@ -339,13 +339,49 @@ def g8_coverage(captures):
             'tool_results': any(block.get('type') == 'tool_result' for body in bodies for block in blocks(body))}
 
 
+def export_step_envelopes(tee, output):
+    """Write each compaction.step's params without message bodies, for diagnosis.
+
+    The gateway's test-only tee records every Magic Context call exactly. Message and
+    source entries are replaced by their byte length and SHA-256, so the file keeps the
+    status envelope (estimate, previous usage, geometry, context window, served marks)
+    and none of the conversation text.
+    """
+    def strip(value):
+        if isinstance(value, dict):
+            out = {}
+            for key, item in value.items():
+                if key in ('messages', 'raw_message', 'source', 'sources', 'text', 'content') and item is not None:
+                    raw = json.dumps(item, separators=(',', ':')).encode()
+                    out[key] = {'omitted_bytes': len(raw), 'sha256': sha(raw),
+                                'count': len(item) if isinstance(item, list) else None}
+                else:
+                    out[key] = strip(item)
+            return out
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        return value
+    rows = []
+    for line in tee.read_text().splitlines():
+        row = json.loads(line)
+        if row.get('method') in ('compaction.step', 'compaction.setup'):
+            rows.append({'sequence': row['sequence'], 'method': row['method'],
+                         'request_id': row.get('request_id'), 'error_code': row.get('error_code'),
+                         'params': strip(row.get('params'))})
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as out:
+        json.dump(rows, out, indent=1)
+    return {'rows': len(rows), 'path_sha256': sha(str(output).encode())}
+
+
 def run(args):
     g8 = getattr(args, 'g8_output', None) is not None
     drop_check = getattr(args, 'drop_check', False)
     marker = os.urandom(12).hex() if drop_check else None
     if drop_check and args.context_limit_tokens is None:
         args.context_limit_tokens = 24000
-    args.hook_tee = g8
+    args.hook_tee = g8 or (drop_check and getattr(args, 'step_envelopes', None) is not None)
     report = {'format': 1, 'fake_upstream': args.fake_upstream, 'turns': [],
               'with_drop': args.with_drop,
               'context_limit_tokens': args.context_limit_tokens,
@@ -439,6 +475,13 @@ def run(args):
             prompts = load(HERE / 'g8_conversation.json')
         session = None
         for number, prompt in enumerate(prompts, 1):
+            # In the drop check, `--drop-expiry-wait` pauses after the drop turn until the
+            # prompt cache has expired, so the next turn crosses an `expired_cache` rebuild:
+            # one of the passes that, by Magic Context's rule, apply queued drops.
+            if drop_check and args.drop_expiry_wait and number == 3:
+                started = time.monotonic()
+                time.sleep(args.wait_seconds)
+                report['actual_wait_seconds'] = round(time.monotonic() - started, 3)
             if number == 3 and not g8 and not drop_check:
                 # The CLI has already exited after consuming turn two's final response:
                 # this wait starts no earlier than the gateway's clean completion.
@@ -573,6 +616,11 @@ def run(args):
                 # Do not replace the original measurement failure with a collection
                 # failure, or export exception text that might contain credentials.
                 report['failure_evidence'] = {'error': type(exc).__name__, 'sources': {}}
+        if drop_check and getattr(args, 'step_envelopes', None) is not None and private is not None:
+            try:
+                report['step_envelopes'] = export_step_envelopes(private / 'hooks.jsonl', args.step_envelopes)
+            except Exception as exc:
+                report['step_envelopes'] = {'error': type(exc).__name__}
         try:
             if private is not None:
                 shutil.rmtree(private)
@@ -594,6 +642,12 @@ def build_parser():
     parser.add_argument('--claude', type=lambda p: Path(p).resolve(), default=Path('/opt/homebrew/bin/claude'))
     parser.add_argument('--model', default='claude-sonnet-5-5')
     parser.add_argument('--wait-seconds', type=float, default=330)
+    parser.add_argument('--step-envelopes', type=Path,
+                        help='drop check: write each compaction step and setup envelope, without '
+                             'message bodies, to this 0600 file (needs a replay-harness gateway)')
+    parser.add_argument('--drop-expiry-wait', action='store_true',
+                        help='drop check: wait --wait-seconds after the drop turn, so the next '
+                             'turn crosses a prompt-cache expiry')
     parser.add_argument('--context-limit-tokens', type=int,
                         help='Override the gateway usable_soft; the real usable_hard is unchanged')
     parser.add_argument('--output', type=lambda p: Path(p).resolve(), required=True)

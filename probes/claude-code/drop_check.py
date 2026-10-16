@@ -89,8 +89,18 @@ def measure_drop_exchange(original_raw, forwarded_raw, response_raw, marker):
             'source_marker_present': any(marker in text for text in strings(original)),
             'marker_tags': marker_tags(forwarded, marker),
             'model_drops': response_drops(response_raw, names),
-            'signed_thinking_byte_identical': before == after,
-            'signed_thinking_measured': sum(len(v) for v in before.values())}
+            # A compaction view may replace earlier messages, which removes their thinking
+            # blocks; that's allowed. Every block the forwarded request still carries must
+            # be one Claude Code sent, byte for byte, and in the same order.
+            'signed_thinking_byte_identical': all(retained_in_order(after[k], before[k]) for k in before),
+            'signed_thinking_measured': sum(len(v) for v in after.values()),
+            'signed_thinking_removed': sum(len(before[k]) - len(after[k]) for k in before)}
+
+
+def retained_in_order(kept, original):
+    """True when `kept` is a subsequence of `original`, compared as raw bytes."""
+    position = iter(original)
+    return all(any(block == candidate for candidate in position) for block in kept)
 
 
 def future_step_lane_status(status):
@@ -104,6 +114,10 @@ def mc_summary(envelope):
     status = envelope.get('mc')
     if not isinstance(status, dict) or not isinstance(envelope.get('provider_session'), str):
         status = {}
+    # Magic Context reports the step lane's queue under `step_lane`; its top-level
+    # pending and tag counts read another store and stay 0 for step-lane conversations.
+    lane = status.get('step_lane') if isinstance(status.get('step_lane'), dict) else {}
+    queued = lane.get('queued_drops') if isinstance(lane.get('queued_drops'), dict) else {}
     admission = status.get('admission_tags', {})
     enabled = admission.get('enabled', UNAVAILABLE) if isinstance(admission, dict) else UNAVAILABLE
     return {'admission_tags': enabled if type(enabled) is bool else UNAVAILABLE,
@@ -111,6 +125,9 @@ def mc_summary(envelope):
                 and status['pending_drop_count'] >= 0 else UNAVAILABLE,
             'tag_count': status['tag_count'] if type(status.get('tag_count')) is int
                 and status['tag_count'] >= 0 else UNAVAILABLE,
+            'step_lane_queued_drops': queued['total_count'] if type(queued.get('total_count')) is int
+                and queued['total_count'] >= 0 else UNAVAILABLE,
+            'step_lane_applied_drops_last_step': lane.get('applied_drops_last_step', UNAVAILABLE),
             'protected_floor_and_provenance': future_step_lane_status(status)}
 
 

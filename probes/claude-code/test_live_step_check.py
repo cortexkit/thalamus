@@ -491,6 +491,20 @@ class DropCheck(unittest.TestCase):
         self.assertEqual(json.loads(raw), json.loads(changed))
         self.assertFalse(drop.measure_drop_exchange(raw, changed, b'{"content":[]}', self.marker)['signed_thinking_byte_identical'])
 
+    def test_compaction_may_remove_thinking_but_never_alter_or_reorder_it(self):
+        def body(*signatures):
+            return json.dumps({'messages': [
+                {'role': 'assistant', 'content': [
+                    {'type': 'thinking', 'thinking': 't', 'signature': s}]} for s in signatures]}).encode()
+        original = body('one', 'two', 'three')
+        measure = lambda forwarded: drop.measure_drop_exchange(
+            original, forwarded, b'{"content":[]}', self.marker)
+        kept = measure(body('two', 'three'))
+        self.assertTrue(kept['signed_thinking_byte_identical'])
+        self.assertEqual((kept['signed_thinking_measured'], kept['signed_thinking_removed']), (2, 1))
+        self.assertFalse(measure(body('three', 'two'))['signed_thinking_byte_identical'])
+        self.assertFalse(measure(body('two', 'changed'))['signed_thinking_byte_identical'])
+
     def test_streamed_model_drop_input_is_reassembled_and_privacy_checked(self):
         events = [{'type': 'content_block_start', 'index': 1, 'content_block': {
                       'type': 'tool_use', 'name': WIRE_NAME, 'input': {}}},
