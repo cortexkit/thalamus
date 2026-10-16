@@ -44,8 +44,43 @@ fn assistants(rig: &Rig) -> Vec<Value> {
         .collect()
 }
 
-fn no_assistant(rig: &Rig) {
-    assert!(assistants(rig).is_empty(), "{:?}", assistants(rig));
+// Even tests named "not_offered" must observe an assistant hook: freshness controls
+// whether returned tags can be applied, not whether Magic Context receives the reply.
+async fn no_assistant_tags(rig: &Rig) {
+    let sources = rig.sources().await;
+    let assistant_sources: Vec<_> = sources
+        .iter()
+        .filter(|source| {
+            serde_json::from_slice::<Value>(&source.ingest).unwrap()["role"] == "assistant"
+        })
+        .collect();
+    let offered = assistants(rig);
+    assert_eq!(
+        offered
+            .iter()
+            .filter(|hook| assistant_sources
+                .iter()
+                .any(|source| hook["subject_mid"] == source.mid))
+            .count(),
+        assistant_sources.len()
+    );
+    let records = rig.hook_records().await;
+    for source in assistant_sources {
+        let record = records
+            .iter()
+            .find(|record| record.fence.source_mid == source.mid)
+            .unwrap();
+        assert_eq!(
+            record.answer.as_ref().unwrap().outcome,
+            thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable {
+                reason: "applicator_refused:not_fresh".into()
+            }
+        );
+        assert_eq!(
+            record.served.as_ref().unwrap().bytes.as_bytes(),
+            source.ingest
+        );
+    }
 }
 
 async fn add_attempt(
@@ -121,7 +156,7 @@ async fn freshness_mid_must_be_newly_admitted() {
     );
     clean_turn(&rig, HELLO_NEXT).await;
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
 }
 
 #[tokio::test]
@@ -154,7 +189,7 @@ async fn freshness_unclean_producer_is_not_offered() {
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 500"));
     assert_eq!(terminal(&rig).await.state, CompletionState::Unclean);
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     assert_eq!(rig.forwarded()[1]["messages"][1]["content"], "hi");
 }
 
@@ -166,7 +201,7 @@ async fn freshness_inflight_producer_is_not_offered() {
     assert_eq!(pending.state, CompletionState::Opened);
     assert!(completion::live_request_ids().contains(&pending.request_id));
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     watermark_tests::release_turn(client, release, &pending.request_id).await;
 }
 
@@ -179,7 +214,7 @@ async fn freshness_inflight_newer_attempt_blocks_older_clean() {
     assert_eq!(pending.carried_through, 0);
     assert_eq!(rows(&rig).await[0].state, CompletionState::Clean);
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     watermark_tests::release_turn(client, release, &pending.request_id).await;
 }
 
@@ -201,7 +236,7 @@ async fn freshness_live_terminal_row_is_not_evidence() {
         .unwrap());
     assert!(completion::live_request_ids().contains(&pending.request_id));
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     drop(sink);
     completion::wait_for_terminal(&pending.request_id).await;
 }
@@ -228,7 +263,7 @@ async fn freshness_live_preheader_row_blocks_fallback() {
         .unwrap());
     assert!(completion::live_request_ids().contains(&pending.request_id));
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     drop(sink);
     completion::wait_for_terminal(&pending.request_id).await;
 }
@@ -239,7 +274,7 @@ async fn freshness_earlier_boot_unfinished_is_not_offered() {
     clean_turn(&rig, HELLO).await;
     add_attempt(&rig, "unfinished", "earlier-boot", 0, None).await;
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     let abandoned = rows(&rig)
         .await
         .into_iter()
@@ -254,7 +289,7 @@ async fn freshness_earlier_boot_unfinished_is_not_offered() {
 async fn freshness_bootstrap_without_matching_row_is_not_offered() {
     let rig = rig().await;
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
     assert_eq!(rig.forwarded()[0]["messages"][1]["content"], "hi");
 }
 
@@ -268,7 +303,7 @@ async fn freshness_child_bootstrap_does_not_inherit_evidence() {
     let child = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"child reply"},{"role":"user","content":"changed"}]"#;
     clean_turn(&rig, child).await;
     assert_ne!(held(&rig).await.actor().lineage_id(), parent);
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
 }
 
 #[tokio::test]
@@ -295,7 +330,7 @@ async fn freshness_batch_assistants_are_not_offered() {
     );
     clean_turn(&rig, HELLO).await;
     clean_turn(&rig, LATER).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
 }
 
 #[tokio::test]
@@ -314,7 +349,7 @@ async fn freshness_clean_side_request_cannot_stand_in_for_unclean_producer() {
         .ok()
         .expect("completion rows are readable"));
     clean_turn(&rig, LATER).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
 }
 
 #[tokio::test]
@@ -334,7 +369,7 @@ async fn freshness_preheader_failure_does_not_hide_unclean_attempt() {
         .await;
     }
     clean_turn(&rig, HELLO_NEXT).await;
-    no_assistant(&rig);
+    no_assistant_tags(&rig).await;
 }
 
 #[tokio::test]
@@ -354,6 +389,10 @@ async fn freshness_clean_before_preheader_failure_is_offered() {
     clean_turn(&rig, HELLO_NEXT).await;
     assert_eq!(assistants(&rig).len(), 1);
     assert_eq!(assistants(&rig)[0]["subject_ordinal"], 1);
+    assert!(rig.forwarded().last().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with('§'));
 }
 
 #[tokio::test]
@@ -369,6 +408,14 @@ async fn freshness_without_request_stamp_is_offered() {
     terminal(&rig).await;
     let second = turn::apply(&rig.inner, &input(HELLO_NEXT)).await;
     assert!(matches!(second.outcome, TransformOutcome::Rewritten(_)));
+    let TransformOutcome::Rewritten(ref bytes) = second.outcome else {
+        unreachable!()
+    };
+    let forwarded: Value = serde_json::from_slice(bytes).unwrap();
+    assert!(forwarded["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with('§'));
     assert_eq!(assistants(&rig).len(), 1);
     assert_eq!(assistants(&rig)[0]["subject_ordinal"], 1);
     drop(second);
@@ -400,7 +447,7 @@ async fn freshness_restart_resumes_exact_fence_parts_and_freezes() {
         .find(|record| record.answer.is_none())
         .unwrap();
     assert_eq!(begun.fence.parts, ["assistant"]);
-    no_assistant(&rig);
+    assert!(assistants(&rig).is_empty());
     let rig = restart(rig).await;
     clean_turn(&rig, HELLO_NEXT).await;
     let frozen = rig
@@ -409,18 +456,27 @@ async fn freshness_restart_resumes_exact_fence_parts_and_freezes() {
         .into_iter()
         .find(|record| record.fence == begun.fence)
         .unwrap();
-    let thalamus_core::mid::cc_step_state::MessageOutcome::Applied(outcomes) =
-        frozen.answer.unwrap().outcome
-    else {
-        panic!("resumed fence did not freeze Applied")
-    };
+    assert_eq!(frozen.fence.parts, begun.fence.parts);
     assert_eq!(
-        outcomes
-            .iter()
-            .map(|outcome| outcome.part.clone())
-            .collect::<Vec<_>>(),
-        begun.fence.parts
+        frozen.answer.as_ref().unwrap().outcome,
+        thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable {
+            reason: "applicator_refused:not_fresh".into()
+        }
     );
+    let sources = rig.sources().await;
+    assert_eq!(
+        frozen.served.as_ref().unwrap().bytes.as_bytes(),
+        sources[1].ingest
+    );
+    assert_eq!(rig.forwarded()[0]["messages"][1]["content"], "hi");
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    assert_eq!(
+        hooks.last().unwrap()["unserved_subjects"],
+        json!([
+            {"subject_mid": sources[1].mid, "hook": "post_assistant"}
+        ])
+    );
+    assert!(frozen.reported);
     assert_eq!(assistants(&rig).len(), 1);
     let calls = rig.mc.hooks.lock().unwrap().len();
     clean_turn(&rig, HELLO_NEXT).await;

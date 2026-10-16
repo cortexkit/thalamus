@@ -116,6 +116,7 @@ struct FakeMc {
     /// Every role call fails as an outage (`store_unavailable`) while set.
     down: std::sync::atomic::AtomicBool,
     empty_hooks: std::sync::atomic::AtomicBool,
+    pass_hooks: std::sync::atomic::AtomicBool,
     hook_ops: Mutex<HashMap<String, Value>>,
     hook_failures: Mutex<HashMap<String, HookFailure>>,
     hook_gate: Mutex<Option<HookGate>>,
@@ -569,7 +570,9 @@ impl StepTransport for FakeMc {
                     None => {}
                 }
                 let scripted = self.hook_ops.lock().unwrap().get(key).cloned();
-                if let Some(ops) = scripted {
+                if self.pass_hooks.load(Ordering::SeqCst) {
+                    json!({"answer": "pass"})
+                } else if let Some(ops) = scripted {
                     json!({"answer": "ops", "ops": ops})
                 } else if self.empty_hooks.load(Ordering::SeqCst)
                     || params["blocks"].as_array().is_some_and(Vec::is_empty)
@@ -1011,8 +1014,8 @@ fn texts(body: &Value) -> Vec<String> {
 
 const ASSISTANT_TOOL_TURN: &str = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"text","text":"reading"},{"type":"tool_use","id":"call-1","name":"Read","input":{"file_path":"source.rs"}},{"type":"text","text":"now"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"source bytes"}]}]"#;
 
-// A media-only prompt produces no hook subject, but its clean completion proves
-// that the next single assistant reply can be offered without a bootstrap exception.
+// A media-only prompt has no text for a pre_user hook to tag. Completing its response
+// cleanly provides the evidence needed to tag the next single newly admitted reply.
 async fn prime_assistant(rig: &Rig, messages: &str) -> String {
     const PROMPT: &str = r#"[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]"#;
     assert!(rig.turn(PROMPT).await.starts_with("HTTP/1.1 200"));
@@ -1151,6 +1154,87 @@ async fn applicator_refuses_replace() {
         &["user"],
     )
     .await;
+}
+
+#[tokio::test]
+async fn applicator_refuses_non_fresh_assistant_and_reports_unserved() {
+    let rig = rig().await;
+    let message = r#"{ "role" : "assistant", "content" : [{"type":"thinking","thinking":"private","signature":"signed"},{"type":"text","text":"old reply"}] }"#;
+    let messages = format!(r#"[{message},{{"role":"user","content":"next"}}]"#);
+    let response = rig.turn(&messages).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let sources = rig.sources().await;
+    let records = rig.hook_records().await;
+    let record = records
+        .iter()
+        .find(|record| record.fence.source_mid == sources[0].mid)
+        .expect("non-fresh assistant was offered");
+    assert_eq!(record.fence.parts, ["assistant"]);
+    assert_eq!(
+        record.answer.as_ref().unwrap().outcome,
+        thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable {
+            reason: "applicator_refused:not_fresh".into()
+        }
+    );
+    assert_eq!(
+        record.served.as_ref().unwrap().bytes.as_bytes(),
+        message.as_bytes()
+    );
+    assert_eq!(sources[0].ingest, message.as_bytes());
+    let forwarded =
+        crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+    assert_eq!(forwarded[0].raw().get(), message);
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0]["hook"], "post_assistant");
+    assert_eq!(hooks[1]["hook"], "pre_user");
+    assert_eq!(
+        hooks[1]["unserved_subjects"],
+        json!([
+            {"subject_mid": sources[0].mid, "hook": "post_assistant"}
+        ])
+    );
+    assert!(record.reported);
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(*rig.mc.hooks.lock().unwrap(), hooks);
+    assert_eq!(rig.hook_records().await, records);
+}
+
+#[tokio::test]
+async fn non_fresh_assistant_empty_or_pass_is_applied_untagged() {
+    for pass in [false, true] {
+        let rig = rig().await;
+        rig.mc.empty_hooks.store(!pass, Ordering::SeqCst);
+        rig.mc.pass_hooks.store(pass, Ordering::SeqCst);
+        let messages = r#"[{"role":"assistant","content":"old reply"}]"#;
+        assert!(rig.turn(messages).await.starts_with("HTTP/1.1 200"));
+        let hooks = rig.mc.hooks.lock().unwrap().clone();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0]["hook"], "post_assistant");
+        let records = rig.hook_records().await;
+        assert_eq!(records.len(), 1);
+        let thalamus_core::mid::cc_step_state::MessageOutcome::Applied(outcomes) =
+            &records[0].answer.as_ref().unwrap().outcome
+        else {
+            panic!("empty or pass must not be refused")
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].part, "assistant");
+        assert_eq!(outcomes[0].operations, b"[]");
+        let forwarded =
+            crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+        assert_eq!(
+            forwarded[0].raw().get(),
+            r#"{"role":"assistant","content":"old reply"}"#
+        );
+        assert!(rig
+            .mc
+            .statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|status| status.get("unserved_subjects").is_none()));
+    }
 }
 
 #[tokio::test]
@@ -1565,6 +1649,81 @@ async fn post_assistant_order_is_per_message() {
         outcome,
         thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
     )));
+}
+
+const BULK_TOOL_TURNS: &str = r#"[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"},{"type":"text","text":"first"},{"type":"tool_use","id":"bulk-1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"bulk-1","content":"one"}]},{"role":"assistant","content":[{"type":"tool_use","id":"bulk-2","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"bulk-2","content":"two"}]},{"role":"assistant","content":[{"type":"text","text":"third"},{"type":"tool_use","id":"bulk-3","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"bulk-3","content":"three"}]}]"#;
+
+async fn assert_bulk_assistant_pairing(rig: &Rig, messages: &str, first_ordinal: u64) {
+    rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
+    rig.mc.enforce_pairing.store(true, Ordering::SeqCst);
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    let response = rig.turn(messages).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let hooks = rig.mc.hooks.lock().unwrap().clone();
+    let order: Vec<_> = hooks
+        .iter()
+        .map(|hook| (hook["hook"].clone(), hook["subject_ordinal"].clone()))
+        .collect();
+    assert_eq!(
+        order,
+        (0..6)
+            .map(|index| (
+                json!(if index % 2 == 0 {
+                    "post_assistant"
+                } else {
+                    "post_tool"
+                }),
+                json!(first_ordinal + index)
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        hooks[2]["blocks"],
+        json!([]),
+        "tool-only assistant is offered"
+    );
+    for (index, hook) in hooks.iter().enumerate().filter(|(index, _)| index % 2 == 1) {
+        assert_eq!(hook["tool_call_id"], format!("bulk-{}", index / 2 + 1));
+    }
+    let outcomes = rig.hook_outcomes().await;
+    assert!(outcomes.len() >= 6);
+    assert!(
+        outcomes.iter().all(|outcome| matches!(
+            outcome,
+            thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
+        )),
+        "pairing must not refuse any tool result: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn first_managed_turn_offers_every_assistant_before_tool_results() {
+    let rig = rig().await;
+    assert_bulk_assistant_pairing(&rig, BULK_TOOL_TURNS, 0).await;
+}
+
+#[tokio::test]
+async fn retained_prefix_fork_offers_every_tail_assistant_before_tool_results() {
+    let rig = rig().await;
+    rig.mc.empty_hooks.store(true, Ordering::SeqCst);
+    assert!(rig
+        .turn(r#"[{"role":"user","content":"retained"},{"role":"user","content":"old tail"}]"#)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let parent_lineage = rig.mc.statuses.lock().unwrap()[0]["lineage_id"].clone();
+    rig.mc.hooks.lock().unwrap().clear();
+    let messages = format!(
+        r#"[{{"role":"user","content":"retained"}},{}"#,
+        BULK_TOOL_TURNS.trim_start_matches('[')
+    );
+    assert_bulk_assistant_pairing(&rig, &messages, 1).await;
+    let statuses = rig.mc.statuses.lock().unwrap();
+    let fork = statuses.last().unwrap();
+    assert_ne!(fork["lineage_id"], parent_lineage);
+    assert_eq!(
+        fork["descends_from"],
+        json!({"lineage_id": parent_lineage, "through_ordinal": 0})
+    );
 }
 
 #[tokio::test]
@@ -2168,10 +2327,11 @@ async fn retained_prefix_fork_hooks_declare_the_steps_descent() {
         .iter()
         .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
         .collect();
-    assert_eq!(fork_hooks.len(), 2);
+    assert_eq!(fork_hooks.len(), 3);
     assert_eq!(fork_hooks[0]["hook"], "post_tool");
     assert_eq!(fork_hooks[0]["tool_call_id"], "inherited-call");
-    assert_eq!(fork_hooks[1]["hook"], "pre_user");
+    assert_eq!(fork_hooks[1]["hook"], "post_assistant");
+    assert_eq!(fork_hooks[2]["hook"], "pre_user");
     for hook in fork_hooks {
         assert_eq!(hook["descends_from"], expected, "{}", hook["hook"]);
         assert_eq!(hook["session"], statuses[1]["session"]);
@@ -2206,7 +2366,7 @@ async fn no_retained_prefix_fork_hooks_omit_descent() {
         .iter()
         .filter(|hook| hook["lineage_id"] == statuses[1]["lineage_id"])
         .collect();
-    assert_eq!(fresh_hooks.len(), 2);
+    assert_eq!(fresh_hooks.len(), 3);
     for hook in fresh_hooks {
         assert!(hook.get("descends_from").is_none());
         assert_eq!(hook["session"], statuses[1]["session"]);
@@ -2691,7 +2851,7 @@ async fn a_compaction_replacement_is_applied_through_the_hook() {
     let forwarded = rig.forwarded();
     assert_eq!(
         texts(&forwarded[1]),
-        vec!["summary", "§2§ c", "§3§ d", "§4§ e"],
+        vec!["summary", "§3§ c", "§4§ d", "§5§ e"],
         "the provider must see the frozen view, then the surviving tail"
     );
     let raw = &rig.forwarded_raw()[1];
@@ -2844,7 +3004,7 @@ async fn endpoint_range_mismatch_records_structural_and_serves_prior_view() {
         "never serve the refused or unmanaged head"
     );
     assert!(sent[8].contains("m8-first") && sent[8].contains("m8-last"));
-    assert_eq!(sent[10], "§6§ m10");
+    assert_eq!(sent[10], "§11§ m10");
 
     let rows = rig.decision_rows(2).await;
     assert_eq!(
@@ -3037,14 +3197,14 @@ async fn a_side_request_is_served_without_forking_the_lineage() {
         vec!["§1§ a", "b", "side question"],
         "the side request is served against the main lineage, its swap untouched"
     );
-    assert_eq!(texts(&forwarded[2]), vec!["§1§ a", "b", "§2§ c", "§3§ d"]);
+    assert_eq!(texts(&forwarded[2]), vec!["§1§ a", "b", "§3§ c", "§4§ d"]);
     let statuses = rig.mc.statuses.lock().unwrap().clone();
     assert_eq!(statuses.len(), 2, "a side request makes no compaction step");
     assert_eq!(statuses[0]["lineage_id"], statuses[1]["lineage_id"]);
     assert_eq!(rig.mc.setups.load(Ordering::SeqCst), 1, "no re-bootstrap");
     assert_eq!(
         rig.mc.hooks.lock().unwrap().len(),
-        3,
+        4,
         "the swap is never hooked"
     );
 }
@@ -3109,7 +3269,7 @@ async fn concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages() {
         assert_eq!(number("total_us"), parts + number("gateway_local_us"));
     }
     let timing = &fast_rows[0]["step_timing"];
-    assert_eq!(timing["transform_hook_count"], 3);
+    assert_eq!(timing["transform_hook_count"], 5);
     assert!(timing["compaction_step_count"].as_u64().unwrap() > 1);
     assert!(
         timing["setup_wait_us"].as_u64().unwrap() < 250_000,

@@ -143,9 +143,10 @@ fn tool_subject(
 }
 
 /// Reasons to reject a hook answer that passed the general hook contract but
-/// cannot be applied as one admission tag without disturbing signed bytes.
+/// cannot be applied as one fresh admission tag without disturbing signed bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ApplicatorRefusal {
+    NotFresh,
     Append,
     Replace,
     SecondOp,
@@ -157,6 +158,7 @@ pub(super) enum ApplicatorRefusal {
 impl ApplicatorRefusal {
     pub(super) fn reason(self) -> &'static str {
         match self {
+            Self::NotFresh => "applicator_refused:not_fresh",
             Self::Append => "applicator_refused:append",
             Self::Replace => "applicator_refused:replace",
             Self::SecondOp => "applicator_refused:second_op",

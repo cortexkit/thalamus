@@ -6844,3 +6844,33 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_replay.HookFailureReports.test_unavailable_reasons_are_grouped_by_source_hook_kind"]
 timeout_s = 30
+
+[[control]]
+id = "cc-step-bulk-assistant-hooks-ignore-freshness"
+guards = "Every newly ingested assistant is offered before its tool results, even when none is fresh."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = ".filter(|spec| subscription_for(&plan, spec).is_some())"
+new = ".filter(|spec| subscription_for(&plan, spec).is_some()).filter(|spec| spec.hook != transform::subscription::Hook::PostAssistant || fresh_for_tag) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::first_managed_turn_offers_every_assistant_before_tool_results"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-non-fresh-assistant-ops-refused"
+guards = "Operations on a non-fresh assistant freeze its original bytes and report the subject unserved."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = "&& !fresh_for_tag"
+new = "&& !fresh_for_tag && false /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::applicator_refuses_non_fresh_assistant_and_reports_unserved"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

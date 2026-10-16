@@ -125,8 +125,8 @@ async fn tagged_replay_survives_retry_restart_descent_and_wrapper_flip() {
         let child_hooks = rig.mc.hooks.lock().unwrap().len();
         assert_eq!(
             child_hooks,
-            hooks + 1,
-            "only the new user message is hooked"
+            hooks + 3,
+            "the changed assistant, new user, and continued assistant are hooked"
         );
         assert!(rig.turn(FLIPPED).await.starts_with("HTTP/1.1 200"));
         assert_forwarded(&rig, &served);
@@ -248,6 +248,15 @@ async fn fork_copies_only_answered_retained_state_and_bounded_watermark() {
             unavailable.served = None;
             unavailable.answer.as_mut().unwrap().outcome = MessageOutcome::Unavailable { reason: "no text carrier".into() };
             replace_step_record(&rig, unavailable);
+            // The initial turn records both assistant messages. Remove those answers
+            // to model an unanswered hook (not inherited) and an old-format answered
+            // hook (inherited) in their place.
+            rig.mids.shared_store().with_conn(|conn| {
+                for index in [1, 3] {
+                    conn.execute("DELETE FROM cc_step_record WHERE lineage_id = ?1 AND source_mid = ?2", (parent.lineage_id(), &sources[index].mid))?;
+                }
+                Ok(())
+            }).unwrap();
             let actor = rig.inner.ledger.actor(&parent).await.unwrap();
             let pending = StepFence {
                 request_id: "pending-answer".into(),

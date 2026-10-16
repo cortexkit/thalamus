@@ -122,8 +122,9 @@ async fn watermark_hook_pass_is_stable_and_step_refreshes_after_completion() {
         entered: entered_tx,
         release: hook_gate,
     });
-    // An in-flight producing request withholds post_assistant, so use two new user
-    // messages to force two eligible hooks on opposite sides of the completion.
+    // Hold the first request's response open while the next request sends its assistant
+    // hook. Finishing that response before the hook answers must not retroactively
+    // permit an assistant tag or change the delivery watermark reported by this pass.
     let next = rig.turn(r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"},{"role":"user","content":"another"}]"#);
     tokio::pin!(next);
     tokio::select! {
@@ -136,13 +137,32 @@ async fn watermark_hook_pass_is_stable_and_step_refreshes_after_completion() {
     release_hook.send(()).unwrap();
     assert!(next.await.starts_with("HTTP/1.1 200"));
     assert_eq!(latest_terminal(&rig).await.state, CompletionState::Clean);
-    let calls = rig.mc.hooks.lock().unwrap();
-    assert_eq!(calls.len() - hooks, 2);
-    assert!(calls[hooks..].iter().all(|call| call["hook"] == "pre_user"));
+    let calls = rig.mc.hooks.lock().unwrap().clone();
+    assert_eq!(calls.len() - hooks, 3);
+    assert_eq!(calls[hooks]["hook"], "post_assistant");
+    assert!(calls[hooks + 1..]
+        .iter()
+        .all(|call| call["hook"] == "pre_user"));
     for call in &calls[hooks..] {
         assert!(call.get("served_through_ordinal").is_none(), "{call}");
     }
     drop(calls);
+    let sources = rig.sources().await;
+    let records = rig.hook_records().await;
+    let assistant = records
+        .iter()
+        .find(|record| record.fence.source_mid == sources[1].mid)
+        .unwrap();
+    assert_eq!(
+        assistant.answer.as_ref().unwrap().outcome,
+        thalamus_core::mid::cc_step_state::MessageOutcome::Unavailable {
+            reason: "applicator_refused:not_fresh".into()
+        }
+    );
+    assert_eq!(
+        assistant.served.as_ref().unwrap().bytes.as_bytes(),
+        sources[1].ingest
+    );
     let calls = rig.mc.statuses.lock().unwrap();
     assert!(calls.len() > steps);
     for call in &calls[steps..] {

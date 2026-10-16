@@ -1300,6 +1300,12 @@ async fn run_hooks(
             .map_err(|error| fence(format!("source message: {error}")))?;
         let message = &parsed.value;
         let subjects = render::subjects(message, |id| tool_names.get(id).cloned());
+        // Capture tag eligibility before the hook can wait for a completion to finish.
+        // Retrying a saved unanswered hook after gateway restart requires current
+        // admission and clean-completion evidence again: losing a tag is safer than
+        // tagging a reply that is no longer provably fresh.
+        let fresh_for_tag = fresh_assistant == Some(source.mid.as_str())
+            && freshness::produced_clean(&actor, source.ordinal)?;
         let specs: Vec<_> = if let Some(step) = existing {
             // The saved fence lists the subjects already offered to the provider.
             // Reuse that list after restart: rechecking admission or completion now
@@ -1316,14 +1322,9 @@ async fn run_hooks(
                 })
                 .collect::<Result<_, _>>()?
         } else {
-            let offer_assistant = fresh_assistant == Some(source.mid.as_str())
-                && freshness::produced_clean(&actor, source.ordinal)?;
             subjects
                 .into_iter()
                 .filter(|spec| subscription_for(&plan, spec).is_some())
-                .filter(|spec| {
-                    spec.hook != transform::subscription::Hook::PostAssistant || offer_assistant
-                })
                 .collect()
         };
         if specs.is_empty() {
@@ -1415,7 +1416,15 @@ async fn run_hooks(
                         transform::answer::HookAnswer::Ops { ops } => ops.clone(),
                         _ => Vec::new(),
                     };
-                    match render::admission_op(message, spec, &ops) {
+                    let admission = if spec.hook == transform::subscription::Hook::PostAssistant
+                        && !ops.is_empty()
+                        && !fresh_for_tag
+                    {
+                        Err(render::ApplicatorRefusal::NotFresh)
+                    } else {
+                        render::admission_op(message, spec, &ops)
+                    };
+                    match admission {
                         Ok(Some(edit)) => edits.push(edit),
                         Ok(None) => {}
                         Err(reason) => {
