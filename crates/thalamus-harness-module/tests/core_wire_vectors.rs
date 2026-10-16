@@ -307,6 +307,10 @@ async fn open_refusal_vectors_are_the_module_reply_bytes() {
     let mut config = fake_config(&root.0);
     config.magic_context.enabled = true;
     config.magic_context.project_root = Some("/configured/project".into());
+    // The MC lane only runs through the relay, so the config must enable it. The open is
+    // refused before any launch, so the relay never connects to this file.
+    config.mc_relay.enabled = true;
+    config.mc_relay.connection_file = Some(root.0.join("unused-connection.json"));
     let shared = ledger("vectors-live");
     let live = Stopping(manager(&root.0, config, shared.clone()));
     let mut connection = Connection::start(shared, Some(live.0.clone()));
