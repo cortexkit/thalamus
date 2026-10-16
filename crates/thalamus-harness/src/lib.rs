@@ -3,6 +3,7 @@
 pub mod contract;
 pub mod ledger;
 pub mod liveness;
+pub mod mc_ui;
 pub mod process_identity;
 
 pub use contract::*;

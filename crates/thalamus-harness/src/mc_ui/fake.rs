@@ -1,0 +1,249 @@
+//! Test-only MC stand-in. Fixture state is not a transport or an MC implementation.
+use super::*;
+use std::sync::Mutex;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Reply {
+    Capabilities(Capabilities),
+    Read(ReadModel),
+    Admission(Admission),
+    Job(Option<Job>),
+    Cancel(CancelResult),
+    Events(EventBatch),
+    Currentness(NoticeCurrentness),
+}
+
+#[derive(Default)]
+struct State {
+    commands: BTreeMap<(String, String), (Operation, Value, Job)>,
+    next_job: u64,
+}
+
+pub(super) struct FakeMc {
+    fixtures: Value,
+    state: Mutex<State>,
+}
+
+impl Default for FakeMc {
+    fn default() -> Self {
+        Self {
+            fixtures: serde_json::from_str(include_str!("fixtures.json")).unwrap(),
+            state: Mutex::new(State::default()),
+        }
+    }
+}
+
+impl FakeMc {
+    pub fn request(&self, request: &Request) -> Reply {
+        use Operation::*;
+        match request.operation {
+            UiCapabilities => Reply::Capabilities(self.capabilities()),
+            ReadSidebar | ReadStatus | ReadEmbed | ReadCompartmentCount | ReadTodos => {
+                Reply::Read(self.read(request))
+            }
+            Dream => self.refusal("dream"),
+            RecompPreview | RecompStart => self.refusal("recomp"),
+            Wrapup => self.refusal("wrapup"),
+            Flush => Reply::Admission(
+                serde_json::from_value(
+                    self.fixtures[if request.params["compaction_off"] == true {
+                        "flush_off"
+                    } else {
+                        "flush"
+                    }]
+                    .clone(),
+                )
+                .unwrap(),
+            ),
+            Embed | Rescore => self.admit(request),
+            JobRead => {
+                let state = self.state.lock().unwrap();
+                Reply::Job(Self::find_job(&state, request).cloned())
+            }
+            JobCancel => {
+                let mut state = self.state.lock().unwrap();
+                let Some(job) = Self::find_job(&state, request).cloned() else {
+                    return Reply::Cancel(CancelResult::NotFound);
+                };
+                let terminal = matches!(
+                    job.state,
+                    JobState::Completed { .. } | JobState::Failed { .. } | JobState::Cancelled
+                );
+                if terminal {
+                    return Reply::Cancel(CancelResult::TooLate);
+                }
+                state
+                    .commands
+                    .get_mut(&(job.session, job.command_id))
+                    .unwrap()
+                    .2
+                    .state = JobState::CancelRequested;
+                Reply::Cancel(CancelResult::Pending)
+            }
+            UiEvents => {
+                let after = request.params["after_sequence"].as_u64().unwrap_or(0);
+                let events: Vec<Event> =
+                    serde_json::from_value(self.fixtures["events"].clone()).unwrap();
+                let events: Vec<_> = events
+                    .into_iter()
+                    .filter(|e| e.target == request.target && e.sequence > after)
+                    .collect();
+                let mut previous = after;
+                let gap = events.iter().any(|e| {
+                    let missing = e.sequence != previous + 1;
+                    previous = e.sequence;
+                    missing
+                });
+                Reply::Events(EventBatch {
+                    after_sequence: after,
+                    gap,
+                    events,
+                })
+            }
+            NoticeCurrentness => Reply::Currentness(match request.params["notice_id"].as_str() {
+                Some("notice-1") => super::NoticeCurrentness::Current,
+                Some("withdrawn") => super::NoticeCurrentness::Withdrawn,
+                Some("superseded") => super::NoticeCurrentness::Superseded,
+                _ => super::NoticeCurrentness::Unknown,
+            }),
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut caps: Capabilities =
+            serde_json::from_value(self.fixtures["capabilities"].clone()).unwrap();
+        for name in inventory::SHARED_COMMANDS
+            .iter()
+            .chain(inventory::PI_COMMANDS)
+        {
+            let support = match *name {
+                "ctx-dream" => Support::Unsupported {
+                    reason: "dream: Rust dreamer runner unavailable".into(),
+                },
+                "ctx-recomp" | "ctx-wrapup" => Support::Unsupported {
+                    reason: "Rust historian runner unavailable".into(),
+                },
+                _ => Support::Supported,
+            };
+            caps.ui_capabilities
+                .insert(format!("command/{name}"), support);
+        }
+        for name in inventory::OPENCODE_RPCS
+            .iter()
+            .chain(inventory::UNREGISTERED_CLIENT_CALLS)
+        {
+            let support = match inventory::rpc_mapping(name).unwrap() {
+                inventory::Mapping::Unsupported(reason) => Support::Unsupported {
+                    reason: reason.into(),
+                },
+                _ if matches!(*name, "recomp" | "wrapup") => Support::Unsupported {
+                    reason: "Rust historian runner unavailable".into(),
+                },
+                _ => Support::Supported,
+            };
+            caps.ui_capabilities
+                .insert(format!("opencode.rpc/{name}"), support);
+        }
+        caps
+    }
+
+    fn read(&self, request: &Request) -> ReadModel {
+        let variant = request.params["variant"].as_str().unwrap_or("available");
+        let mut state = self.fixtures["states"][variant].clone();
+        assert!(!state.is_null(), "unknown fixture variant");
+        if variant == "available" {
+            let field = match request.operation {
+                Operation::ReadSidebar => "sidebar",
+                Operation::ReadStatus => "status",
+                Operation::ReadEmbed => "embed",
+                Operation::ReadTodos => "todos",
+                _ => "",
+            };
+            if !field.is_empty() {
+                state["value"] = self.fixtures[field].clone();
+            }
+        }
+        let object = state.as_object_mut().unwrap();
+        object.insert("schema_version".into(), serde_json::json!("1"));
+        object.insert("provenance".into(), self.fixtures["provenance"].clone());
+        object.insert("generation".into(), 1.into());
+        object.insert("as_of_ms".into(), 1000.into());
+        let model = match request.operation {
+            Operation::ReadSidebar => "sidebar",
+            Operation::ReadStatus => "status",
+            Operation::ReadEmbed => "embed",
+            Operation::ReadTodos => "todos",
+            _ => "compartment_count",
+        };
+        serde_json::from_value(serde_json::json!({"model":model,"read":state})).unwrap()
+    }
+
+    fn refusal(&self, name: &str) -> Reply {
+        Reply::Admission(Admission::Refusal {
+            error: serde_json::from_value(self.fixtures["refusals"][name].clone()).unwrap(),
+        })
+    }
+
+    fn admit(&self, request: &Request) -> Reply {
+        let command_id = request
+            .command_id
+            .as_ref()
+            .expect("mutations need a stable command ID");
+        // Deduplication and command-ID lookup share one lock: no accepted job can
+        // be visible without its stable (session, command_id) index entry.
+        let mut state = self.state.lock().unwrap();
+        let key = (request.target.session.clone(), command_id.clone());
+        if let Some((operation, params, job)) = state.commands.get(&key) {
+            if operation != &request.operation || params != &request.params {
+                return self.refusal("mismatch");
+            }
+            return Reply::Admission(Admission::Accepted {
+                command_id: command_id.clone(),
+                job_id: job.job_id.clone(),
+            });
+        }
+        state.next_job += 1;
+        let job = Job {
+            schema_version: Version::V1,
+            session: request.target.session.clone(),
+            command_id: command_id.clone(),
+            job_id: format!("job-{}", state.next_job),
+            operation: request.operation,
+            state: JobState::Queued,
+        };
+        let reply = Reply::Admission(Admission::Accepted {
+            command_id: command_id.clone(),
+            job_id: job.job_id.clone(),
+        });
+        state
+            .commands
+            .insert(key, (request.operation, request.params.clone(), job));
+        reply
+    }
+
+    fn find_job<'a>(state: &'a State, request: &Request) -> Option<&'a Job> {
+        if let Some(command_id) = request.params["command_id"].as_str() {
+            return state
+                .commands
+                .get(&(request.target.session.clone(), command_id.into()))
+                .map(|(_, _, job)| job);
+        }
+        state.commands.values().map(|(_, _, job)| job).find(|job| {
+            job.session == request.target.session
+                && Some(job.job_id.as_str()) == request.params["job_id"].as_str()
+        })
+    }
+
+    pub fn complete(&self, session: &str, command_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .commands
+            .get_mut(&(session.into(), command_id.into()))
+            .unwrap()
+            .2
+            .state = JobState::Completed {
+            value: serde_json::json!({"coverage":1}),
+        };
+    }
+}

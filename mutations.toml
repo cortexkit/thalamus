@@ -7133,3 +7133,67 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_g8.ForcedRetryFixtureTests.test_lost_attempt_still_checks_retry_number_and_splice"]
 timeout_s = 30
+
+[[control]]
+id = "mc-ui-relay-error-origin"
+guards = "A harness relay refusal retains source relay instead of becoming an MC module refusal."
+file = "crates/thalamus-harness/src/mc_ui/mod.rs"
+old = 'origin: ErrorOrigin::Relay { code },'
+new = 'origin: ErrorOrigin::Module { code: serde_json::to_value(code).unwrap().as_str().unwrap().into() }, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::relay_error_preserves_origin"]
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "mc-ui-command-id-dedup"
+guards = "Duplicate session and command_id admission returns the original job handle, including concurrent retries."
+file = "crates/thalamus-harness/src/mc_ui/fake.rs"
+old = '''return Reply::Admission(Admission::Accepted {
+                command_id: command_id.clone(),
+                job_id: job.job_id.clone(),
+            });'''
+new = '''return Reply::Admission(Admission::Accepted {
+                command_id: command_id.clone(),
+                job_id: format!("duplicate-{}", job.job_id), // NON-VACUITY BREAK
+            });'''
+test_file = "crates/thalamus-harness/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::fake_duplicate_command_returns_same_job"]
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "mc-ui-js-wrapup-positive-count"
+guards = "The shared host grammar refuses zero retained messages rather than admitting wrapup."
+file = "opencode-plugin/thalamus/mc-ui/grammar.mjs"
+old = 'const count = args === "" ? 20 : positiveSafeInteger(args);'
+new = 'const count = args === "0" ? 0 : args === "" ? 20 : positiveSafeInteger(args); // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/mc-ui/grammar.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/mc-ui/grammar.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["wrapup rejects zero"]
+timeout_s = 60
+
+[[control]]
+id = "mc-ui-inventory-mapping-complete"
+guards = "Every inventoried command and host RPC has an explicit supported, local, or unsupported mapping."
+file = "crates/thalamus-harness/src/mc_ui/inventory.rs"
+old = '"ctx-status" => Mapping::Mc(&[ReadSidebar, ReadStatus]),'
+new = '"ctx-status" => return None, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::full_inventory_has_explicit_mapping"]
+timeout_s = 60
+build_timeout_s = 1800

@@ -1,0 +1,36 @@
+{
+  "capabilities": {
+    "schema_version":"1",
+    "ui_capabilities":{},
+    "manual_tasks":[],
+    "full_recomp":{"support":"unsupported","reason":"recomp: Rust historian runner unavailable"},
+    "partial_recomp":{"support":"unsupported","reason":"recomp: Rust historian runner unavailable"},
+    "wrapup":{"support":"unsupported","reason":"wrapup: Rust historian runner unavailable"},
+    "release":{"version":"fake-1","features":["reads","flush","events"],"footer":"Test fixtures only"}
+  },
+  "provenance":{"authority":"mc","source":"fixture","model_generation":null,"config_generation":1,"project_generation":1},
+  "states": {
+    "available":{"state":"available","value":{"count":0}},
+    "disabled":{"state":"disabled","reason":"feature disabled"},
+    "paused":{"state":"paused","reason":"pause acknowledged","last_known":null},
+    "unknown":{"state":"unknown","reason":"facts not supplied","last_known":null},
+    "error":{"state":"error","error":{"source":"module","code":"fixture/store-unavailable","retryable":true,"message":"Store unavailable"},"last_known":null}
+  },
+  "sidebar":{"native_context_percent":null,"tail_hygiene":{"evaluable":false},"ttl_ms":-1},
+  "status":{"cacheRemainingMs":0,"cacheTtlMs":-1,"schema_version":null,"tag_authority":"host_mirror"},
+  "embed":{"enabled":false,"drain":"paused","session_coverage":null,"memory_coverage":0,"commit_coverage":null},
+  "todos":{"items":[]},
+  "flush":{"result":"completed","value":{"queued_drops_processed":3,"refresh_armed":{"history":true,"materialization":true,"system":true}}},
+  "flush_off":{"result":"no_op","reason":"compaction is off; no refresh armed"},
+  "refusals": {
+    "dream":{"source":"module","code":"dream_unsupported","retryable":false,"message":"dream: Rust dreamer runner unavailable"},
+    "recomp":{"source":"module","code":"recomp_unsupported","retryable":false,"message":"recomp: Rust historian runner unavailable"},
+    "wrapup":{"source":"module","code":"wrapup_unsupported","retryable":false,"message":"wrapup: Rust historian runner unavailable"},
+    "mismatch":{"source":"module","code":"command_parameter_mismatch","retryable":false,"message":"command_id already admitted with different operation or parameters"}
+  },
+  "events":[
+    {"schema_version":"1","event_id":"event-1","sequence":1,"command_id":"command-1","job_id":"job-1","target":{"session":"session-1","scope_epoch":1,"project_generation":1,"lineage_generation":1},"kind":"progress","title":"Embedding","text":"Started","level":"info","read_model_generation":1,"currentness":{"policy":"check_sender","notice_id":"notice-1"}},
+    {"schema_version":"1","event_id":"event-3","sequence":3,"command_id":null,"job_id":null,"target":{"session":"session-1","scope_epoch":1,"project_generation":1,"lineage_generation":1},"kind":"read_invalidated","title":"","text":"","level":"info","read_model_generation":2,"currentness":{"policy":"current_until_withdrawn","notice_id":"notice-3"}},
+    {"schema_version":"1","event_id":"event-4","sequence":4,"command_id":"command-1","job_id":"job-1","target":{"session":"session-1","scope_epoch":1,"project_generation":1,"lineage_generation":1},"kind":"terminal","title":"Embedding","text":"Completed","level":"info","rpcDisplay":{"format":"text"},"details":{"coverage":1},"read_model_generation":3,"currentness":{"policy":"superseded_by_rebuild","generation":3}}
+  ]
+}
