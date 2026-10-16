@@ -7028,3 +7028,88 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_g8.PayloadTests.test_payload_invariant_rejects_tampered_bytes_and_metadata"]
 timeout_s = 30
+
+[[control]]
+id = "cc-replay-hook-fault-is-not-production"
+guards = "A no-feature gateway ignores THALAMUS_REPLAY_HOOK_FAULT. The stub stands in for accidentally compiling the feature-only lost-answer switch."
+file = "crates/thalamus-module/src/step_contract.rs"
+old = '''drop(profile);
+        let reply_was_late = Instant::now() >= deadline;'''
+new = '''drop(profile);
+        if method == "transform.hook" && std::env::var_os("THALAMUS_REPLAY_HOOK_FAULT").is_some() {
+            return Err(Failure::local("replay_hook_crash")); // NON-VACUITY BREAK: production fault stub
+        }
+        let reply_was_late = Instant::now() >= deadline;'''
+test_file = "crates/thalamus-module/src/cc_step_lane/replay_retry_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::replay_retry_tests::hook_fault_env_has_no_effect_without_replay_feature"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane::tests::replay_retry_tests"
+
+[[control]]
+id = "cc-replay-hook-retry-resumes-saved-fence"
+guards = "A lost hook resumes its saved fence even after a truncated-prefix step changes the applied view; constructing a fresh offer must fail the retry test."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''// A fence begun before a restart is resumed unchanged, so Magic Context returns
+        // its committed answer instead of allocating tags again.
+        let step_fence = match existing {'''
+new = '''// A fence begun before a restart is resumed unchanged, so Magic Context returns
+        // its committed answer instead of allocating tags again.
+        let step_fence = match existing.filter(|_| false /* NON-VACUITY BREAK: always offer fresh */) {'''
+test_file = "crates/thalamus-module/src/cc_step_lane/replay_retry_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+features = ["replay-harness"]
+expect_red = ["cc_step_lane::tests::replay_retry_tests::lost_hook_resumes_identically_after_truncated_step"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "cc_step_lane::tests::replay_retry_tests"
+
+[[control]]
+id = "cc-replay-forced-retry-selects-extended-tail"
+guards = "The after-step retry offers a new pre_user subject while its intervening truncated request contains only the already-served prefix."
+file = "probes/cc_step_replay/g8_record.py"
+old = "extended['messages'].append(tail)"
+new = "extended['messages'].extend([]) # NON-VACUITY BREAK: no new tail"
+test_file = "probes/cc_step_replay/test_g8_record.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_g8_record.RetryScenarioSelectionTests.test_corpus_selects_plain_and_truncated_prefix_retries"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-failed-hook-attempts-stay-out-of-commits"
+guards = "A failed hook attempt stays in calls but only its successful resend supplies the committed hook expectation and sequence."
+file = "probes/cc_step_replay/g8.py"
+old = "and not row.get('error_code')]"
+new = "and True] # NON-VACUITY BREAK: export failed attempts as committed hooks"
+test_file = "probes/cc_step_replay/test_g8.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_g8.ForcedRetryFixtureTests.test_lost_attempt_stays_in_calls_and_committing_resend_supplies_hook"]
+timeout_s = 30
+
+[[control]]
+id = "cc-replay-lost-hook-still-checks-reuse"
+guards = "Discarded provider answer evidence must still reach invariant (c), which refuses a resent hook that allocates a different number or splice."
+file = "probes/cc_step_replay/g8.py"
+old = "rows = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook']"
+new = "rows = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook' and not row.get('error_code')] # NON-VACUITY BREAK: hide lost allocation"
+test_file = "probes/cc_step_replay/test_g8.py"
+runner = "command"
+command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.TemporaryDirectory(prefix='cc-replay-mutate-');sys.pycache_prefix=cache.name;sys.path.insert(0,'probes/cc_step_replay');unittest.main(module=None,argv=['unittest',sys.argv[1]])", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["test_g8.ForcedRetryFixtureTests.test_lost_attempt_still_checks_retry_number_and_splice"]
+timeout_s = 30

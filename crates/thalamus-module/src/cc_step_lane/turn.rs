@@ -1444,6 +1444,14 @@ async fn run_hooks(
                     );
                 }
                 Err(failure) => {
+                    // Crash stand-in: discard a received answer before saving it. The
+                    // next request reuses the saved hook parts and request id, as after
+                    // a process crash. A normal pass-policy outage freezes Unavailable.
+                    #[cfg(feature = "replay-harness")]
+                    if matches!(&failure, Failure::Refused { code, .. } if code == "replay_hook_crash")
+                    {
+                        return Err(Stop(failure_outcome("hook", failure), LastView::Never));
+                    }
                     if matches!(&failure, Failure::Refused { code, .. } if code == "late") {
                         lane.deadline_stats.record();
                     }

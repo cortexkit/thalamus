@@ -17,5 +17,7 @@
       "00000000-0000-4000-8000-000000000008"
     ]
   ],
-  "replay_upstream_status": 200
+  "replay_upstream_status": 200,
+  "replay_hook_retries": ["plain", "after_truncated_step"],
+  "replay_hook_retry_tail": {"role": "user", "content": [{"type": "text", "text": "Acknowledge this harmless retry check."}]}
 }

@@ -287,3 +287,39 @@ the frozen record has no served payload, and live request-shape guards. Run them
 python3 -m unittest discover -s probes/cc_step_replay -p 'test_*.py'
 python3 -m unittest discover -s probes/claude-code -p 'test_*.py'
 ```
+
+## forced retries
+
+The synthetic recorder deliberately loses two received hook answers with the
+`replay-harness`-only `THALAMUS_REPLAY_HOOK_FAULT=1,3` switch. These are one-based
+**hook attempt** ordinals, not overall RPC/tee sequence numbers; comma-separated
+ordinals select multiple faults, and reopening the tee continues counting them.
+The provider is called normally and the tee records each attempt. At the selected
+boundary, the gateway discards the received answer and returns before freezing the
+message. This is a **crash stand-in**, not a new retry policy: ordinary nonterminal
+failures under MC's declared `on_unavailable: pass` subscriptions freeze
+Unavailable and cannot exercise exact retry reuse. All three recorded MC hooks
+(`pre_user`, `post_assistant`, `post_tool`) declare `pass`. A genuine process loss
+between send and freeze, a terminal refusal, or a failure under a `refuse`
+subscription leaves an unanswered fence that can resume.
+
+The first selected attempt is followed immediately by the identical request. For
+the second, a **truncated request is inserted to force a step between the loss and
+the resend**. It contains only the already-served prefix, so it excludes the lost
+tail subject, stays on the same lineage, and runs `compaction.step` without a new
+setup. The full request is then resent. Hooks precede steps within an ordinary
+turn; this scenario does not change that ordering. The driver and Rust lane tests
+require identical hook params, including `served_through_ordinal` and
+`unserved_subjects`, and require the resend's answer to be the answer committed.
+The driver also requires byte-identical provider answer bytes on both attempts.
+
+Both resends use the gateway's real saved-fence resume path: no synthetic hook RPC
+or retry implementation is introduced. The eight native captures stay intact;
+the first capture's metadata selects the harmless pre_user-only prelude and its
+extra user message. `{{G8_PROJECT}}` is still replaced only with the private
+working directory. Each lost attempt appears in `calls` as `expected_error:
+replay_hook_crash`; its successful resend has answer bytes. Only the successful
+row supplies the subject's `hooks` entry, using that row's sequence. The private
+tee retains the discarded answer bytes so invariant (c) can check the allocation
+and splice against the resend even though the lost attempt never dispatched
+upstream. Production builds omit both the tee and the fault switch entirely.

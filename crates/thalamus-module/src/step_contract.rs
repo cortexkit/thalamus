@@ -264,7 +264,7 @@ impl StepClient {
                 Err(_) => Some("late"),
                 Ok(Ok(_)) => None,
             };
-            hook_tee::record(
+            let lost = hook_tee::record(
                 &tee_request,
                 result
                     .as_ref()
@@ -274,6 +274,9 @@ impl StepClient {
                 _hook_request_id,
                 error_code,
             );
+            if lost {
+                return Err(Failure::local("replay_hook_crash"));
+            }
         }
         let wire = match result {
             Ok(Ok(wire)) => wire,

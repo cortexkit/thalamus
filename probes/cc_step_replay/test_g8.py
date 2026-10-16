@@ -58,6 +58,28 @@ def passing():
     return rows, store, events
 
 
+class ForcedRetryFixtureTests(unittest.TestCase):
+    def test_lost_attempt_stays_in_calls_and_committing_resend_supplies_hook(self):
+        rows, store, events = passing()
+        rows[0]['error_code'] = 'replay_hook_crash'
+        # The gateway never sent this attempt upstream; the tee retained the
+        # discarded provider bytes to check that the resend reuses its tag number.
+        events = events[1:]
+        fixture = build_fixture(rows, store, events)
+        self.assertEqual(fixture['calls'][0]['expected_error'], 'replay_hook_crash')
+        self.assertNotIn('expected_answer_bytes', fixture['calls'][0])
+        self.assertEqual(fixture['calls'][0]['params'], fixture['calls'][1]['params'])
+        self.assertEqual([h['sequence'] for h in fixture['hooks']], [2, 3, 4, 5])
+        self.assertEqual(fixture['hooks'][0]['expected']['answer_bytes'], rows[1]['answer_bytes'])
+
+    def test_lost_attempt_still_checks_retry_number_and_splice(self):
+        rows, store, events = passing()
+        rows[0]['error_code'] = 'replay_hook_crash'
+        rows[1] = hook(2, 'm1', 9, 0)
+        with self.assertRaisesRegex(Violation, r'invariant \(c\)'):
+            build_fixture(rows, store, events[1:])
+
+
 class InvariantTests(unittest.TestCase):
     def test_passing_allocations_retry_burn_and_refused_then_clean(self):
         rows, store, events = passing()

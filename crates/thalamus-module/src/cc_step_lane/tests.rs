@@ -602,6 +602,9 @@ impl StepTransport for FakeMc {
 #[path = "replay_status_tests.rs"]
 mod replay_status_tests;
 
+#[path = "replay_retry_tests.rs"]
+mod replay_retry_tests;
+
 struct Wake;
 impl thalamus_core::CommandWakeSink for Wake {
     fn wake(&self, _command_id: &str) {}

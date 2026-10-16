@@ -251,7 +251,10 @@ def check_invariants(rows, store, events):
 
 
 def build_fixture(rows, store, events):
-    hooks = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook']
+    # Keep failed attempts in calls and check_invariants so discarded allocations
+    # are still checked for reuse. Only answered attempts supply hook expectations.
+    hooks = [row for row in rows if row.get('method', 'transform.hook') == 'transform.hook'
+             and not row.get('error_code')]
     require(hooks, 'no transform.hook calls recorded')
     require(events, 'no forwarded request evidence')
     check_invariants(rows, store, events)
