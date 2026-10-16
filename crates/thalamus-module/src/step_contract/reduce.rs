@@ -1,6 +1,8 @@
-//! Deliver ctx_reduce as a Magic Context tool call on the same daemon route as
-//! setup, hooks and step. A separate binding has no frozen provider generation and
-//! cannot identify the same tagged blocks.
+//! Deliver ctx_reduce as a Magic Context tool call on the same daemon route as the
+//! conversation's setup, hooks and step. Magic Context keys a step-contract
+//! conversation, and the tags it assigned to that conversation's messages, by the
+//! route the plan was admitted on; a call on any other binding finds no such
+//! conversation and can't resolve the tag numbers.
 
 use super::{StepClient, StepTransport};
 use crate::reduce_client::{retry_delay, retryable, ATTEMPT_TIMEOUT, MAX_ATTEMPTS};

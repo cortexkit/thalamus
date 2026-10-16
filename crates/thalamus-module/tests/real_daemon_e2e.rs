@@ -1500,7 +1500,8 @@ async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() 
 
 /// Replacing history within one Claude Code session creates a new provider conversation.
 /// Each response must send its reduction on the daemon channel that served its step:
-/// a separate binding has neither that channel's frozen generation nor its tag table.
+/// Magic Context keys the conversation and its tag numbers by that channel, so a
+/// separate binding can't resolve the tags.
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn response_tee_delivers_ctx_reduce_on_its_step_channel() {

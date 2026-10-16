@@ -43,8 +43,10 @@ pub const REDUCE_DROP_ARG: &str = "drop";
 /// diagnostics/correlation) and the raw drop-range string exactly as the model emitted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReduceCall {
-    /// The `tool_use` block id (e.g. `toolu_01...`): a durable full-array command id,
-    /// or a process-local deduplication id on the step route that served the response.
+    /// The `tool_use` block id (e.g. `toolu_01...`). On the full-array path it is sent to
+    /// Magic Context as the durable command id. On the step-contract path, which sends the
+    /// drop over the daemon channel that served the response, it only lets this process
+    /// skip a call it already delivered on that channel.
     pub tool_use_id: String,
     /// The raw value of the `drop` argument, verbatim (e.g. `"3-5,9"`). Empty when the
     /// model emitted the tool with no/empty `drop` — the caller may skip enqueuing those.
@@ -137,14 +139,17 @@ pub struct ReduceStatsSnapshot {
     /// Tag numbers Magic Context did not recognize after a transport retry; an
     /// earlier attempt may already have applied their drops.
     pub server_unknown_after_retry: u64,
-    /// Sum of the step provider's "N tags stamped" counts, including already-pending
-    /// tags. These are acknowledgements, not newly queued drops; `server_queued`
-    /// remains exclusive to full-array append receipts.
+    /// Sum of N from Magic Context's "N tags stamped" replies on the step-contract path.
+    /// Magic Context counts tags that were already waiting to be dropped too, so this is
+    /// the number of tags it acknowledged, not the number newly queued. `server_queued`
+    /// counts only the full-array path's append receipts.
     pub step_tags_acknowledged: u64,
-    /// Facade calls with a wire reply, including unknown-only or rejected replies.
-    /// Transport/module errors and locally suppressed duplicates do not count.
+    /// Step-contract drop calls (`ctx_reduce` sent as a Magic Context tool call) that got
+    /// a reply, including replies naming only unknown tags or refusing the call. Transport
+    /// or module errors, and calls this process skipped as duplicates, don't count.
     pub step_delivered: u64,
-    /// Calls suppressed locally because this route already answered that tool-use ID.
+    /// Step-contract drop calls skipped because the same daemon channel had already
+    /// answered a call with that `tool_use` id.
     pub step_duplicate: u64,
     pub enqueue_failed: u64,
     /// Queued calls whose delivery reached a verdict, successful or not.

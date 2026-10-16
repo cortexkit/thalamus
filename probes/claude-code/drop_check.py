@@ -1,4 +1,8 @@
-"""Content-free evidence for the live reduction scenario; raw captures stay private."""
+"""Checks for the Claude Code drop scenario: a model's ctx_reduce removes a marked message.
+
+It reads the gateway's private captures and reports only counts, hashes and pass or
+fail reasons, never conversation text.
+"""
 
 import json
 from pathlib import Path
@@ -104,9 +108,8 @@ def retained_in_order(kept, original):
 
 
 def future_step_lane_status(status):
-    # The Magic Context candidate built from commit 800946a1 does not report a
-    # step_lane block, resolved protected floor, or provenance. A later build can
-    # add those fields here without guessing a floor.
+    # Magic Context's status doesn't report the protected window or where it came from.
+    # When it does, read it here; until then report it as unavailable, never guessed.
     return 'not reported by MC at this build'
 
 
