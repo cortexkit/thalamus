@@ -57,7 +57,10 @@ def run(args):
             before = len(server.records)
             before_decisions = len(decision_rows(private / 'state'))
             server.response_statuses[before] = expected_status
-            code, _, _ = http_post(status['bound_addr'], '/v1/messages', request['body'].read_bytes(),
+            # The corpus names its project as a placeholder; the gateway scopes a turn only
+            # from Claude Code's working-directory line, which must name a real folder.
+            body = request['body'].read_bytes().replace(b'{{G8_PROJECT}}', str(private / 'project').encode())
+            code, _, _ = http_post(status['bound_addr'], '/v1/messages', body,
                                     safe_headers(meta))
             if len(server.records) != before + 1:
                 raise Violation('synthetic turn %d did not dispatch exactly once' % turn)
