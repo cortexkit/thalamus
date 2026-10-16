@@ -57,7 +57,11 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
     // Revalidate every read/action, including after /cd. No startup-directory fallback exists.
     const next = resolveBinding ? await resolveBinding({ session, cwd: root }) : await transport.binding(session);
     if (version !== generation || current.cwd !== cwd) throw refusal("scope_stale");
-    if (!next || next.root !== root || next.target?.session !== session ||
+    // The module reports the root as it was admitted, which can be another spelling of
+    // the same directory (macOS writes /var/... and /private/var/... for one folder), so
+    // compare resolved paths. A root that no longer resolves is not this project.
+    const admitted = typeof next?.root === "string" ? await realpath(next.root).catch(() => null) : null;
+    if (!next || admitted !== root || next.target?.session !== session ||
         !["scope_epoch", "project_generation", "lineage_generation"].every((f) =>
           Number.isSafeInteger(next.target[f]) && next.target[f] > 0)) {
       invalidate();

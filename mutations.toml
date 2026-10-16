@@ -7619,3 +7619,15 @@ target = "--lib"
 platforms = ["macos"]
 expect_red = ["bridge::upload::tests::refused_upload_preserves_response_without_reset"]
 expect_message = "Connection reset by peer"
+
+[[control]]
+id = "pi-mc-ui-binding-accepts-same-directory-spelling"
+guards = "Pi compares the admitted project root by resolved path, so another spelling of the same directory (macOS /var versus /private/var) still binds while a different directory is refused."
+file = "pi-extension/mc-ui/controller.mjs"
+old = 'const admitted = typeof next?.root === "string" ? await realpath(next.root).catch(() => null) : null;'
+new = 'const admitted = next?.root; // NON-VACUITY BREAK: compare the unresolved spelling'
+test_file = "pi-extension/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Pi binding accepts another spelling of the admitted project directory"]

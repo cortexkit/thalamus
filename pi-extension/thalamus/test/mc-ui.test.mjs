@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, cp, rm, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, cp, rm, mkdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -246,6 +246,19 @@ test("Pi cd invalidates confirmation and refuses the old binding", async (t) => 
   await h.command("ctx-recomp");
   assert.equal(previews, 2, "old confirmation survived a directory change");
   assert(!h.requests.some((r) => r.operation === "mc.recomp_start"));
+});
+
+test("Pi binding accepts another spelling of the admitted project directory", async (t) => {
+  // macOS names one temporary folder both /var/... and /private/var/...; the module may
+  // report either. A symlink reproduces that on every platform.
+  const h = await setup(t);
+  const real = join(h.root, "real"); await mkdir(real);
+  const alias = join(h.root, "alias"); await symlink(real, alias);
+  h.binding({ root: alias, target });
+  h.context.cwd = real;
+  await h.command("ctx-status");
+  assert.doesNotMatch(h.text(), /not connected to the current project/);
+  assert(h.requests.some((r) => r.operation.startsWith("mc.read_")), "the same directory was refused");
 });
 
 test("Pi repeat confirmation expires and never expands a partial operation", async (t) => {
