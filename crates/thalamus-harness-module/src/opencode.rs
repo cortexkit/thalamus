@@ -300,7 +300,20 @@ impl Manager {
         core: Arc<dyn CoreClient>,
         health: Arc<Health>,
     ) -> Result<Self, Error> {
+        Self::new_with_store(config, root, ledger, core, health, None)
+    }
+    pub(crate) fn new_with_store(
+        config: Config,
+        root: PathBuf,
+        ledger: SharedLedger,
+        core: Arc<dyn CoreClient>,
+        health: Arc<Health>,
+        store: Option<Arc<cortexkit_store::SqliteStore>>,
+    ) -> Result<Self, Error> {
         config.check()?;
+        if config.mc_ui.enabled && store.is_none() {
+            return Err("mc_ui_store_unavailable".into());
+        }
         let native_provider = if config.opencode2.is_some()
             || config.claude_code.is_some()
             || !config.executable.as_os_str().is_empty()
@@ -333,12 +346,7 @@ impl Manager {
                 )
             })
             .transpose()?;
-        let bridge = Bridge::with_mc_ui(
-            health.clone(),
-            &config.mc_relay,
-            &config.mc_ui,
-            root.clone(),
-        )?;
+        let bridge = Bridge::with_mc_ui(health.clone(), &config.mc_relay, &config.mc_ui, store)?;
         Ok(Self {
             claude,
             config,

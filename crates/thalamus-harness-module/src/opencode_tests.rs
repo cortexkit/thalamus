@@ -103,11 +103,90 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         mc_ui: Default::default(),
     }
 }
+
+#[tokio::test]
+async fn ui_uses_existing_leased_store_without_creating_another_database() {
+    let root = Scratch(scratch::scratch("ui-leased-store"));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
+    let mut config = fake_config(&root.0, true);
+    config.mc_ui.enabled = true;
+    config.mc_relay.enabled = true;
+    config.mc_relay.connection_file = Some(root.0.join("subc.json"));
+    let data_files = || {
+        fs::read_dir(&root.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = data_files();
+    let _manager = Managed(Some(
+        crate::wire::configure_opencode(
+            Ok(config),
+            root.0.clone(),
+            ledger,
+            store.clone(),
+            Arc::new(Core(std::sync::Mutex::new(vec![]))),
+            Arc::new(Health::default()),
+        )
+        .expect("UI did not initialize on the existing leased store"),
+    ));
+    let namespaces = store
+        .with_conn(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace ORDER BY namespace",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .unwrap();
+    assert_eq!(
+        namespaces,
+        vec![("harness_ledger".into(), 5), ("harness_ui".into(), 1)],
+        "UI migrations were not applied to the existing module store"
+    );
+    assert_eq!(
+        data_files(),
+        before,
+        "UI startup created another database or file"
+    );
+}
+
+#[test]
+fn ui_startup_without_existing_store_is_refused_by_name() {
+    let root = Scratch(scratch::scratch("ui-missing-store"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let mut config = fake_config(&root.0, true);
+    config.mc_ui.enabled = true;
+    config.mc_relay.enabled = true;
+    config.mc_relay.connection_file = Some(root.0.join("subc.json"));
+    let bridge_error = Bridge::with_mc_ui(
+        Arc::new(Health::default()),
+        &config.mc_relay,
+        &config.mc_ui,
+        None,
+    )
+    .err()
+    .expect("UI bridge initialized without the existing store");
+    assert_eq!(bridge_error.to_string(), "mc_ui_store_unavailable");
+    let manager_error = Manager::new(
+        config,
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .err()
+    .expect("UI manager initialized without the existing store");
+    assert_eq!(manager_error.to_string(), "mc_ui_store_unavailable");
+}
+
 #[tokio::test]
 async fn configured_module_without_sessions_reports_healthy() {
     use subc_protocol::session::HealthStatus;
     let root = Scratch(scratch::scratch("idle-opencode-health"));
-    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
     health.connected(true);
     health.storage(None);
@@ -126,6 +205,7 @@ async fn configured_module_without_sessions_reports_healthy() {
             Config::from_path(path),
             root.0.clone(),
             ledger,
+            store,
             core.clone(),
             health.clone(),
         )
@@ -153,7 +233,7 @@ async fn configured_module_without_sessions_reports_healthy() {
 async fn missing_opencode_configuration_degrades_host_not_handshake() {
     use subc_protocol::session::HealthStatus;
     let root = Scratch(scratch::scratch("missing-opencode-config-health"));
-    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
     health.connected(true);
     health.storage(None);
@@ -162,6 +242,7 @@ async fn missing_opencode_configuration_degrades_host_not_handshake() {
         Config::from_path(root.0.join("absent-harness.json")),
         root.0.clone(),
         ledger,
+        store,
         core.clone(),
         health.clone(),
     )

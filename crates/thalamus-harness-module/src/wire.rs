@@ -177,11 +177,19 @@ pub(crate) fn configure_opencode(
     config: Result<crate::opencode::Config, Error>,
     root: PathBuf,
     ledger: SharedLedger,
+    store: Arc<SqliteStore>,
     client: Arc<dyn crate::core_client::CoreClient>,
     health: Arc<Health>,
 ) -> Option<Arc<crate::opencode::Manager>> {
     match config.and_then(|config| {
-        crate::opencode::Manager::new(config, root, ledger, client, health.clone())
+        crate::opencode::Manager::new_with_store(
+            config,
+            root,
+            ledger,
+            client,
+            health.clone(),
+            Some(store),
+        )
     }) {
         Ok(manager) => Some(Arc::new(manager)),
         Err(_) => {
@@ -227,6 +235,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                 crate::opencode::Config::from_env(),
                 root,
                 ledger.clone(),
+                store.clone(),
                 client.clone(),
                 health.clone(),
             );

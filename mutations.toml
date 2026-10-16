@@ -7435,3 +7435,26 @@ target = "--lib"
 select = "expected"
 expect_red = ["mc_ui::tests::normal_build_excludes_test_support_fake"]
 expect_message = "test-support fake compiled into a normal build"
+
+[[control]]
+id = "mc-ui-uses-module-leased-store"
+guards = "UI migrations use the module's existing leased store rather than a second SQLite file"
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''            let store = store.ok_or("mc_ui_store_unavailable")?;'''
+new = '''            let store = store.ok_or("mc_ui_store_unavailable")?;
+            // NON-VACUITY BREAK: put UI tables outside the leased module store.
+            let path = store.with_conn(|connection| Ok(std::path::Path::new(connection.path().expect("SQLite store path")).with_file_name("unleased-ui.sqlite")))?;
+            let descriptor = cortexkit_store_types::StorageDescriptor {
+                module_id: crate::MODULE_ID.into(),
+                storage_namespace: "mc-ui-mutant".into(),
+                isolation: cortexkit_store_types::Isolation::Module,
+                backend: cortexkit_store_types::StorageBackend::Sqlite { path: path.to_string_lossy().into_owned() },
+            };
+            let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::ui_uses_existing_leased_store_without_creating_another_database"]
+expect_message = "UI migrations were not applied to the existing module store"

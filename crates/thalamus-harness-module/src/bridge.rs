@@ -153,21 +153,13 @@ impl Bridge {
         health: Arc<Health>,
         relay: &crate::mc_relay::Config,
         ui: &crate::mc_ui::Config,
-        root: std::path::PathBuf,
+        store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
         let workers = if ui.enabled {
             if !relay.enabled {
                 return Err("mc_ui_requires_relay".into());
             }
-            let descriptor = cortexkit_store_types::StorageDescriptor {
-                module_id: crate::MODULE_ID.into(),
-                storage_namespace: crate::MODULE_ID.into(),
-                isolation: cortexkit_store_types::Isolation::Module,
-                backend: cortexkit_store_types::StorageBackend::Sqlite {
-                    path: root.join("mc-ui.sqlite").to_string_lossy().into_owned(),
-                },
-            };
-            let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);
+            let store = store.ok_or("mc_ui_store_unavailable")?;
             Some(crate::mc_ui::Workers::new(Arc::new(
                 crate::ledger_ui::Outbox::open(store)?,
             )))
