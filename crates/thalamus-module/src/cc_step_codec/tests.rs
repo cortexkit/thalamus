@@ -3,13 +3,85 @@ use serde_json::json;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AdmissionTagVector {
-    name: String,
-    raw_message: String,
+pub(crate) struct AdmissionTagVector {
+    pub(crate) name: String,
+    pub(crate) raw_message: String,
+    #[serde(default, deserialize_with = "present_edit_field")]
+    part_index: Option<usize>,
+    #[serde(default, deserialize_with = "present_edit_field")]
+    number: Option<u64>,
+    #[serde(default, deserialize_with = "present_edit_field")]
+    edits: Option<Vec<AdmissionTagEdit>>,
+    pub(crate) expected: String,
+    raw_input: Option<String>,
+}
+
+fn present_edit_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionTagEdit {
     part_index: usize,
     number: u64,
-    expected: String,
-    raw_input: Option<String>,
+}
+
+impl AdmissionTagVector {
+    pub(crate) fn edits(&self) -> Result<Vec<(usize, u64)>, String> {
+        match (self.part_index, self.number, &self.edits) {
+            (Some(index), Some(number), None) => Ok(vec![(index, number)]),
+            (None, None, Some(edits)) => {
+                if edits.is_empty()
+                    || !edits
+                        .windows(2)
+                        .all(|pair| pair[0].part_index < pair[1].part_index)
+                {
+                    return Err(format!(
+                        "{}: edits must have ascending distinct indices and not be empty",
+                        self.name
+                    ));
+                }
+                Ok(edits
+                    .iter()
+                    .map(|edit| (edit.part_index, edit.number))
+                    .collect())
+            }
+            _ => Err(format!(
+                "{}: expected exactly one of part_index/number or edits",
+                self.name
+            )),
+        }
+    }
+}
+
+#[test]
+fn admission_vector_reader_refuses_ambiguous_unordered_and_duplicate_edits() {
+    for fields in [
+        json!({"edits":[{"part_index":1,"number":1},{"part_index":0,"number":2}]}),
+        json!({"edits":[{"part_index":0,"number":1},{"part_index":0,"number":2}]}),
+        json!({"edits":[]}),
+        json!({"edits":[{"part_index":0,"number":1}],"part_index":0,"number":1}),
+        json!({}),
+        json!({"part_index":0}),
+        json!({"part_index":0,"number":1,"edits":null}),
+        json!({"part_index":null,"number":null,"edits":[{"part_index":0,"number":1}]}),
+    ] {
+        let mut entry = json!({"name":"invalid","raw_message":"{}","expected":"{}"});
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let result = serde_json::from_value::<AdmissionTagVector>(entry);
+        assert!(
+            result.is_err() || result.unwrap().edits().is_err(),
+            "invalid vector accepted"
+        );
+    }
 }
 
 fn contains_cache_control(value: &Value) -> bool {
@@ -41,7 +113,7 @@ fn admission_tag_vectors_preserve_exact_json_bytes() {
             vector.name
         );
         let raw = RawValue::from_string(vector.raw_message.clone()).unwrap();
-        let spliced = splice_admission_tag(&raw, vector.part_index, vector.number)
+        let spliced = splice_admission_tags(&raw, &vector.edits().unwrap())
             .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
         assert_eq!(
             spliced.get().as_bytes(),

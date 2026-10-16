@@ -176,42 +176,44 @@ pub(super) fn admission_op(
     message: &Value,
     spec: &SubjectSpec,
     ops: &[Operation],
-) -> Result<Option<(usize, u64)>, ApplicatorRefusal> {
-    if ops.len() > 1 {
-        return Err(ApplicatorRefusal::SecondOp);
-    }
-    let Some(op) = ops.first() else {
-        return Ok(None);
-    };
-    let text = match op {
-        Operation::Prepend { text, .. } => text,
-        Operation::Append { .. } => return Err(ApplicatorRefusal::Append),
-        Operation::Replace { .. } => return Err(ApplicatorRefusal::Replace),
-    };
-    if spec.hook == Hook::PostTool && op.block() != 0 {
-        return Err(ApplicatorRefusal::LaterToolResultText);
-    }
-    let path = &spec.paths[op.block() as usize];
-    let native_index = match path.get(1) {
-        Some(Step::Index(index)) => *index,
-        _ => 0,
-    };
-    if message["role"] == "assistant"
-        && message["content"].as_array().is_some_and(|blocks| {
-            blocks.iter().skip(native_index + 1).any(|block| {
-                matches!(
-                    block["type"].as_str(),
-                    Some("thinking" | "redacted_thinking")
-                )
+) -> Result<Vec<(usize, u64)>, ApplicatorRefusal> {
+    let mut blocks = std::collections::HashSet::new();
+    let mut edits = Vec::new();
+    for op in ops {
+        if !blocks.insert(op.block()) {
+            return Err(ApplicatorRefusal::SecondOp);
+        }
+        let text = match op {
+            Operation::Prepend { text, .. } => text,
+            Operation::Append { .. } => return Err(ApplicatorRefusal::Append),
+            Operation::Replace { .. } => return Err(ApplicatorRefusal::Replace),
+        };
+        if spec.hook == Hook::PostTool && op.block() != 0 {
+            return Err(ApplicatorRefusal::LaterToolResultText);
+        }
+        let path = &spec.paths[op.block() as usize];
+        let native_index = match path.get(1) {
+            Some(Step::Index(index)) => *index,
+            _ => 0,
+        };
+        if message["role"] == "assistant"
+            && message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().skip(native_index + 1).any(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
             })
-        })
-    {
-        return Err(ApplicatorRefusal::BeforeSignature);
+        {
+            return Err(ApplicatorRefusal::BeforeSignature);
+        }
+        let Some(number) = tag_number(text) else {
+            return Err(ApplicatorRefusal::InvalidTag);
+        };
+        edits.push((native_index, number));
     }
-    let Some(number) = tag_number(text) else {
-        return Err(ApplicatorRefusal::InvalidTag);
-    };
-    Ok(Some((native_index, number)))
+    Ok(edits)
 }
 
 fn tag_number(text: &str) -> Option<u64> {

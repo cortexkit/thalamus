@@ -186,6 +186,22 @@ pub fn splice_admission_tag(
     )?)?)
 }
 
+/// Insert tags from last native carrier to first, retaining the original JSON
+/// spelling of every string even when a subject contains several text blocks.
+#[cfg(test)]
+pub fn splice_admission_tags(
+    message: &RawValue,
+    edits: &[(usize, u64)],
+) -> Result<Box<RawValue>, CodecError> {
+    let mut edits = edits.to_vec();
+    edits.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
+    let mut served = message.to_owned();
+    for (index, number) in edits {
+        served = splice_admission_tag(&served, index, number)?;
+    }
+    Ok(served)
+}
+
 pub struct CacheRequest<'a> {
     /// Cache directives on system blocks and tool definitions, counted by the
     /// gateway before rendering; they consume the same four-marker provider budget.
@@ -285,4 +301,4 @@ fn render_using(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

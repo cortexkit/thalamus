@@ -99,5 +99,17 @@
     "part_index": 0,
     "number": 14,
     "expected": "{\"role\":\"user\",\"content\":\"§14§ §14§ already looks tagged\"}"
+  },
+  {
+    "name": "two-text-blocks",
+    "raw_message": "{ \"role\":\"user\", \"content\":[{\"type\":\"text\",\"text\":\"first\"}, {\"type\":\"text\",\"text\":\"second\"}] }",
+    "edits": [{"part_index": 0, "number": 15}, {"part_index": 1, "number": 16}],
+    "expected": "{ \"role\":\"user\", \"content\":[{\"type\":\"text\",\"text\":\"§15§ first\"}, {\"type\":\"text\",\"text\":\"§16§ second\"}] }"
+  },
+  {
+    "name": "three-text-blocks-escaped-middle",
+    "raw_message": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"é first\"},{\"type\":\"text\",\"text\":\"quote\\\" slash\\\\ line\\n\\u0041\"},{\"type\":\"text\",\"text\":\"last\"}]}",
+    "edits": [{"part_index": 0, "number": 17}, {"part_index": 1, "number": 18}, {"part_index": 2, "number": 19}],
+    "expected": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§17§ é first\"},{\"type\":\"text\",\"text\":\"§18§ quote\\\" slash\\\\ line\\n\\u0041\"},{\"type\":\"text\",\"text\":\"§19§ last\"}]}"
   }
 ]

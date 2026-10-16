@@ -4094,10 +4094,10 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-step-applicator-one-op-per-subject"
-guards = "A second operation refuses the subject even when it addresses a different text block."
+guards = "A second operation on the same block index is refused as second_op."
 file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "if ops.len() > 1 {"
-new = "if ops.len() > 2 { // NON-VACUITY BREAK"
+old = "if !blocks.insert(op.block()) {"
+new = "if !blocks.insert(op.block()) && false { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -6016,10 +6016,14 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-step-freshness-resume-fence"
-guards = "An interrupted hook resumes its offered parts rather than reevaluating current freshness."
+guards = "An interrupted hook reuses all saved fence parts so its answer freezes after restart."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "let specs: Vec<_> = if let Some(step) = existing {"
-new = "let specs: Vec<_> = if let Some(step) = existing.filter(|_| false) { /* NON-VACUITY BREAK */"
+old = '''step.fence
+                .parts
+                .iter()'''
+new = '''step.fence
+                .parts
+                .iter().take(0) /* NON-VACUITY BREAK */'''
 test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -6871,6 +6875,21 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["cc_step_lane::tests::applicator_refuses_non_fresh_assistant_and_reports_unserved"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-multi-block-repeated-index-refused"
+guards = "A subject may tag distinct text blocks, but repeating an index refuses the entire message."
+file = "crates/thalamus-module/src/cc_step_lane/render.rs"
+old = "if !blocks.insert(op.block()) {"
+new = "if !blocks.insert(op.block()) && false { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::applicator_refuses_second_op_on_one_subject"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

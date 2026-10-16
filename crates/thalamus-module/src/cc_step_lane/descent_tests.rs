@@ -76,6 +76,38 @@ fn poison_operations(rig: &Rig, record: &mut StepRecord) {
 }
 
 #[tokio::test]
+async fn multi_block_tags_replay_byte_identically_after_restart() {
+    let rig = rig().await;
+    let message = r#"{ "role":"user", "content":[{"type":"text","text":"first"},{"type":"text","text":"quote\" \\ \u0041"}] }"#;
+    let messages = format!("[{message}]");
+    rig.mc.hook_ops.lock().unwrap().insert(
+        "pre_user".into(),
+        json!([
+            {"op":"prepend","block":0,"text":"§101§ "},
+            {"op":"prepend","block":1,"text":"§102§ "}
+        ]),
+    );
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    settle(&rig).await;
+    let records = rig.hook_records().await;
+    let served = records[0].served.as_ref().unwrap().bytes.clone();
+    assert_eq!(
+        served,
+        message
+            .replace("first", "§101§ first")
+            .replace("quote", "§102§ quote")
+    );
+    assert_forwarded(&rig, &served);
+    let hooks = rig.mc.hooks.lock().unwrap().len();
+    let (dir, mc) = shutdown(rig).await;
+    let rig = rig_in_dir(dir, bundle(), mc).await;
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    assert_forwarded(&rig, &served);
+    assert_eq!(rig.hook_records().await, records);
+    assert_eq!(rig.mc.hooks.lock().unwrap().len(), hooks);
+}
+
+#[tokio::test]
 async fn tagged_replay_survives_retry_restart_descent_and_wrapper_flip() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let rig = rig().await;

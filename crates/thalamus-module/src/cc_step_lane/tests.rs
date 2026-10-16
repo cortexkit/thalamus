@@ -1242,11 +1242,22 @@ async fn applicator_refuses_second_op_on_one_subject() {
     assert_applicator_refusal(
         r#"{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#,
         "pre_user",
-        json!([{"op":"prepend","block":0,"text":"§1§ "},{"op":"prepend","block":1,"text":"§2§ "}]),
+        json!([{"op":"prepend","block":0,"text":"§1§ "},{"op":"prepend","block":0,"text":"§2§ "}]),
         super::render::ApplicatorRefusal::SecondOp,
         &["user"],
     )
     .await;
+}
+
+#[tokio::test]
+async fn applicator_bad_second_op_discards_all_edits_and_burns_all_subjects() {
+    assert_applicator_refusal(
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"one"},{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"first"},{"type":"text","text":"later"}]}]}"#,
+        "t2",
+        json!([{"op":"prepend","block":0,"text":"§2§ "},{"op":"append","block":1,"text":"§3§ "}]),
+        super::render::ApplicatorRefusal::Append,
+        &["t1", "t2"],
+    ).await;
 }
 
 #[tokio::test]
@@ -1268,6 +1279,14 @@ async fn applicator_refuses_text_before_later_signature() {
             &message,
             "post_assistant",
             json!([{"op":"prepend","block":0,"text":"§1§ "}]),
+            super::render::ApplicatorRefusal::BeforeSignature,
+            &["assistant"],
+        )
+        .await;
+        assert_applicator_refusal(
+            &message,
+            "post_assistant",
+            json!([{"op":"prepend","block":1,"text":"§2§ "},{"op":"prepend","block":0,"text":"§1§ "}]),
             super::render::ApplicatorRefusal::BeforeSignature,
             &["assistant"],
         )
@@ -1339,37 +1358,87 @@ async fn out_of_range_hook_index_is_contract_failure_not_applicator_refusal() {
 #[tokio::test]
 async fn applicator_freezes_vector_splices_before_forwarding() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let vectors: Vec<Value> = serde_json::from_str(include_str!("../cc_step_codec/vectors/admission-tags.json")).unwrap();
+        let vectors: Vec<crate::cc_step_codec::tests::AdmissionTagVector> =
+            serde_json::from_str(include_str!("../cc_step_codec/vectors/admission-tags.json"))
+                .unwrap();
         for vector in vectors {
-            let message = vector["raw_message"].as_str().unwrap();
+            let message = vector.raw_message.as_str();
             let value: Value = serde_json::from_str(message).unwrap();
             let specs = super::render::subjects(&value, |_| Some("Read".into()));
-            let native = vector["part_index"].as_u64().unwrap() as usize;
-            let (spec, block) = specs.iter().find_map(|spec| spec.paths.iter().enumerate().find_map(|(block, path)| {
-                let index = match path.get(1) { Some(super::render::Step::Index(index)) => *index, _ => 0 };
-                (index == native).then_some((spec, block))
-            })).unwrap();
+            let mut hooks: HashMap<String, Vec<Value>> = HashMap::new();
+            for (native, number) in vector.edits().unwrap() {
+                let (spec, block) = specs
+                    .iter()
+                    .find_map(|spec| {
+                        spec.paths.iter().enumerate().find_map(|(block, path)| {
+                            let index = match path.get(1) {
+                                Some(super::render::Step::Index(index)) => *index,
+                                _ => 0,
+                            };
+                            (index == native).then_some((spec, block))
+                        })
+                    })
+                    .unwrap();
+                let key = if spec.tool.is_some() {
+                    spec.part.as_str()
+                } else if spec.part == "user" {
+                    "pre_user"
+                } else {
+                    "post_assistant"
+                };
+                hooks
+                    .entry(key.into())
+                    .or_default()
+                    .push(json!({"op":"prepend","block":block,"text":format!("§{number}§ ")}));
+            }
             let rig = rig().await;
             rig.mc.empty_hooks.store(true, Ordering::SeqCst);
             rig.mc.post_tool_hooks.store(true, Ordering::SeqCst);
-            let key = if spec.tool.is_some() { spec.part.as_str() } else if spec.part == "user" { "pre_user" } else { "post_assistant" };
-            rig.mc.hook_ops.lock().unwrap().insert(key.into(), json!([{"op":"prepend","block":block,"text":format!("§{}§ ", vector["number"].as_u64().unwrap())}]));
+            rig.mc
+                .hook_ops
+                .lock()
+                .unwrap()
+                .extend(hooks.into_iter().map(|(key, ops)| (key, json!(ops))));
             let (messages, index) = admission_messages(&rig, message).await;
             let response = rig.turn(&messages).await;
-            assert!(response.starts_with("HTTP/1.1 200"), "{}: {response}", vector["name"]);
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "{}: {response}",
+                vector.name
+            );
             let sources = rig.sources().await;
             let records = rig.hook_records().await;
-            let record = records.iter().find(|record| record.fence.source_mid == sources[index].mid).unwrap();
+            let record = records
+                .iter()
+                .find(|record| record.fence.source_mid == sources[index].mid)
+                .unwrap();
             assert_eq!(record.format, 2);
-            assert!(matches!(record.answer.as_ref().unwrap().outcome, thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)));
+            assert!(matches!(
+                record.answer.as_ref().unwrap().outcome,
+                thalamus_core::mid::cc_step_state::MessageOutcome::Applied(_)
+            ));
             let served = record.served.as_ref().unwrap();
-            assert_eq!(served.bytes, vector["expected"].as_str().unwrap(), "{}", vector["name"]);
-            assert_eq!(served.digest, thalamus_core::mid::cc_step_state::ServedMessage::digest_for(&sources[index].mid, served.bytes.as_bytes()));
+            assert_eq!(served.bytes, vector.expected, "{}", vector.name);
+            assert_eq!(
+                served.digest,
+                thalamus_core::mid::cc_step_state::ServedMessage::digest_for(
+                    &sources[index].mid,
+                    served.bytes.as_bytes()
+                )
+            );
             assert_eq!(sources[index].ingest, message.as_bytes());
-            let forwarded = crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
-            assert_eq!(forwarded[index].raw().get(), served.bytes, "{}", vector["name"]);
+            let forwarded =
+                crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+            assert_eq!(
+                forwarded[index].raw().get(),
+                served.bytes,
+                "{}",
+                vector.name
+            );
         }
-    }).await.expect("vector applicator turns completed");
+    })
+    .await
+    .expect("vector applicator turns completed");
 }
 
 #[tokio::test]
