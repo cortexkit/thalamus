@@ -6966,7 +6966,7 @@ guards = "The MC tee records non-hook calls, including each compaction.step, in 
 file = "crates/thalamus-module/src/step_contract/hook_tee.rs"
 old = "let envelope: serde_json::Value = serde_json::from_slice(request)?;"
 new = '''let envelope: serde_json::Value = serde_json::from_slice(request)?;
-        if envelope["method"] != "transform.hook" { return Ok(()); } // NON-VACUITY BREAK'''
+        if envelope["method"] != "transform.hook" { return Ok(false); } // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-module/src/step_contract/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
