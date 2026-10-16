@@ -10,6 +10,7 @@ import { moduleUiTransport } from "../../mc-ui/transport.mjs";
 import { formatRead, footerText } from "../../mc-ui/presentation.mjs";
 import { parse } from "../../mc-ui/grammar.mjs";
 import { createBridge } from "../bridge.mjs";
+import thalamus from "../index.mjs";
 import { fakeModule, settingsFor, fakePi, SESSION } from "./helpers.mjs";
 
 const target = { session: SESSION, scope_epoch: 4, project_generation: 1, lineage_generation: 1 };
@@ -90,14 +91,44 @@ test("Pi grammar staged copy is byte-identical and standalone import works", asy
   assert.equal(typeof extension.default, "function");
 });
 
-test("Pi UI is default off with all eight commands discoverable and no subscription", async (t) => {
+test("Pi UI off preserves exactly the pre-existing command set and registers no surfaces", async (t) => {
   const h = await setup(t, { enabled: false });
-  for (const name of COMMANDS) await h.command(name);
-  assert.equal(h.commands.size, 8);
+  assert.equal(h.commands.size, 0);
+  assert.equal(h.pi.renderer, undefined);
+  assert.equal(h.entries.length, 0);
+  assert.equal(h.footers.length, 0);
+  assert.equal(h.overlays.length, 0);
+  assert.equal(h.output.length, 0);
   assert.equal(h.requests.length, 0);
   assert.equal(h.streams.length, 0);
   assert.equal(h.handlers.size, 0);
-  assert.match(h.text(), /disabled/);
+  const previous = fakePi(), current = fakePi();
+  createBridge().register(previous.api);
+  thalamus(current.api);
+  assert.deepEqual([...current.commands.keys()].sort(), [...previous.commands.keys()].sort());
+  assert.deepEqual([...current.commands.keys()], ["thalamus-notice"]);
+  assert.deepEqual([...current.handlers].map(([name, handlers]) => [name, handlers.length]),
+    [...previous.handlers].map(([name, handlers]) => [name, handlers.length]));
+});
+
+test("Pi enabled unsupported commands explain the refusal without internal terms", async (t) => {
+  const h = await setup(t, { mode: "rpc", respond(operation) {
+    if (operation === "mc.read_embed") throw Object.assign(new Error("unsupported_ui_capability"),
+      { source: "relay", code: "unsupported_ui_capability" });
+  } });
+  const caps = capabilities();
+  caps.ui_capabilities["command/ctx-dream"] = { support: "unsupported", reason: "capability not declared" };
+  h.caps(caps);
+  for (const [name, args] of [["ctx-dream", ""], ["ctx-recomp", ""], ["ctx-recomp", "1-2"], ["ctx-wrapup", ""], ["ctx-embed", ""]]) {
+    await h.command(name, args);
+  }
+  assert.equal(h.output.length, 5);
+  for (const notice of h.output) {
+    assert.match(notice.text, /not supported by .*Magic Context/);
+    assert.doesNotMatch(notice.text, /capabilit|production|admission|relay\/|unsupported_ui/);
+    assert.equal(notice.details.code, "unsupported_ui_capability");
+  }
+  assert.equal(h.output[0].details.reason, "capability not declared");
 });
 
 test("Pi TUI commands and ctx-status results never reach model history", async (t) => {
@@ -188,7 +219,7 @@ test("Pi headless todos refuses UI requirement and named runners never start uns
   const h = await setup(t, { mode: "headless" });
   const caps = capabilities(); caps.ui_capabilities["command/ctx-dream"] = unsupported; h.caps(caps);
   for (const [name, args] of [["todos", ""], ["ctx-dream", ""], ["ctx-recomp", ""], ["ctx-recomp", "1-2"], ["ctx-wrapup", ""]]) await h.command(name, args);
-  assert.match(h.text(), /todos: UI required/);
+  assert.match(h.text(), /todos: an interactive interface is required/);
   for (const name of ["dream", "recomp full", "recomp range", "wrapup"]) assert(h.text().includes(name));
   assert.doesNotMatch(h.text(), /started/);
   assert(!h.requests.some((r) => ["mc.dream", "mc.recomp_preview", "mc.recomp_start", "mc.wrapup", "mc.read_todos"].includes(r.operation)));
@@ -209,7 +240,7 @@ test("Pi cd invalidates confirmation and refuses the old binding", async (t) => 
   h.context.cwd = other;
   const before = h.requests.length;
   await h.command("ctx-recomp");
-  assert.match(h.text(), /scope_missing/);
+  assert.match(h.text(), /Magic Context is not connected to the current project/);
   assert.equal(h.requests.length, before, "old project binding remained usable after cd");
   h.binding({ root: other, target: { ...target, project_generation: 2 } });
   await h.command("ctx-recomp");
@@ -268,7 +299,7 @@ test("Pi flush supersession and legacy reply do not fabricate completion", async
   } });
   await h.command("ctx-flush"); assert.match(h.text(), /flush superseded/);
   legacy = true;
-  await h.command("ctx-flush"); assert.match(h.text(), /synchronous reply is not completion/);
+  await h.command("ctx-flush"); assert.match(h.text(), /initial reply does not confirm completion/);
   assert.doesNotMatch(h.text(), /flush drained|flushed/);
 });
 

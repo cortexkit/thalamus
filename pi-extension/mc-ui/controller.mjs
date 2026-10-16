@@ -30,7 +30,7 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
     binding = capabilities = undefined;
     confirmed.clear();
     reads.clear();
-    for (const job of jobs.values()) job.reject(refusal("scope_stale", "MC UI binding changed; job detached"));
+    for (const job of jobs.values()) job.reject(refusal("scope_stale", "The project or session changed. This view is no longer following the job."));
     jobs.clear();
     streamController?.abort();
     stale = true;
@@ -49,11 +49,11 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
   }
   async function bind(current) {
     observeContext(current);
-    if (!enabled) throw refusal("unsupported_ui_capability", "MC UI disabled; Pi production MC admission remains off");
+    if (!enabled) throw refusal("unsupported_ui_capability", "Magic Context commands are turned off.");
     const version = generation;
     let root;
     try { root = await realpath(current.cwd); }
-    catch { throw refusal("scope_missing", "MC UI current directory missing or unresolved"); }
+    catch { throw refusal("scope_missing", "The current directory could not be found."); }
     // Revalidate every read/action, including after /cd. No startup-directory fallback exists.
     const next = resolveBinding ? await resolveBinding({ session, cwd: root }) : await transport.binding(session);
     if (version !== generation || current.cwd !== cwd) throw refusal("scope_stale");
@@ -61,7 +61,7 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
         !["scope_epoch", "project_generation", "lineage_generation"].every((f) =>
           Number.isSafeInteger(next.target[f]) && next.target[f] > 0)) {
       invalidate();
-      throw refusal("scope_missing", "MC UI project binding missing or unresolved");
+      throw refusal("scope_missing", "Magic Context is not connected to the current project.");
     }
     if (binding && (!sameTarget(binding.target, next.target) || binding.root !== next.root)) {
       invalidate(); acknowledged = 0; receipts.clear();
@@ -106,8 +106,8 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
   async function negotiate(name) {
     capabilities = expect(await request("mc.ui_capabilities"), "capabilities");
     const support = capabilities.ui_capabilities?.[`command/${name}`];
-    if (support?.support !== "supported") throw refusal("unsupported_ui_capability",
-      `${name}: ${support?.reason ?? "unsupported by MC"}`);
+    if (support?.support !== "supported") throw Object.assign(refusal("unsupported_ui_capability",
+      `${name}: not supported by this version of Magic Context.`), { reason: support?.reason });
   }
   async function resync(announcement = "MC UI cursor gap: resynchronizing canonical reads and jobs") {
     await show("MC UI resync", announcement);
@@ -215,7 +215,7 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
     const commandId = randomUUID();
     // Save the command identity outside model history before sending it, so an ambiguous reply
     // can be reconciled by the same ID instead of accidentally starting a second job.
-    if (typeof pi.appendEntry !== "function") throw refusal("ui_notice_unsupported", "MC UI command intent persistence unavailable");
+    if (typeof pi.appendEntry !== "function") throw refusal("ui_notice_unsupported", "Pi cannot save this command safely, so nothing was started.");
     await pi.appendEntry("ctx-command-intent", { command_id: commandId, target: binding.target, operation, params });
     let response;
     try { response = await request(operation, params, commandId); }
@@ -232,7 +232,7 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
       const queued = value.value;
       if (!Number.isSafeInteger(queued?.pending?.count) || queued.pending.count < 0 ||
           !Array.isArray(queued.pending.tag_ids) || !queued.job_id || !Array.isArray(queued.obligations)) {
-        throw refusal("malformed_reply", "flush: pending obligations unavailable; synchronous reply is not completion");
+        throw refusal("malformed_reply", "flush: queued work unavailable; the initial reply does not confirm completion.");
       }
       await show(name, `flush queued: ${queued.pending.count} pending · target tags ${queued.pending.tag_ids.join(", ")}`);
       const handoff = expect(await handoffFlushObligations(request, queued), "admission");
@@ -267,14 +267,15 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
       const action = parsed.ok;
       if (action.command === "status") { await read("sidebar", false); return await read("status"); }
       if (action.command === "todos") {
-        if (!current.hasUI) throw refusal("ui_notice_unsupported", "todos: UI required; snapshot not read");
+        if (!current.hasUI) throw refusal("ui_notice_unsupported", "todos: an interactive interface is required to view this list.");
         return await read("todos");
       }
       if (action.command === "embed" && action.action === "status") return await read("embed");
       if (action.command === "recomp") {
         if (action.plan.mode === "upgrade_guidance") return await show(name, "--upgrade is deprecated; no migration started");
         const support = action.plan.mode === "range" ? capabilities.partial_recomp : capabilities.full_recomp;
-        if (support?.support !== "supported") throw refusal("unsupported_ui_capability", `recomp ${action.plan.mode}: ${support?.reason ?? "unsupported"}`);
+        if (support?.support !== "supported") throw Object.assign(refusal("unsupported_ui_capability",
+          `recomp ${action.plan.mode}: not supported by this version of Magic Context.`), { reason: support?.reason });
         const previous = confirmed.get(key(action));
         if (previous && previous.expires_at_ms > now() && sameTarget(previous.target, binding.target)) {
           confirmed.delete(key(action));
@@ -285,23 +286,24 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
         const token = preview.value?.confirmation;
         if (!token || !sameTarget(token.target, binding.target) || token.expires_at_ms <= now()) throw refusal("malformed_reply");
         if (action.plan.mode === "range" && !token.effective_range) {
-          throw refusal("unsupported_ui_capability", "recomp range: MC offered full instead; no full consent given");
+          throw refusal("unsupported_ui_capability", "recomp range: Magic Context only offered a full rebuild. Confirm a full rebuild separately.");
         }
         confirmed.set(key(action), { ...token, expires_at_ms: Math.min(token.expires_at_ms, now() + 60_000) });
         return await show(name, `Effective range: ${JSON.stringify(token.effective_range)}. Repeat identical arguments within 60 s to confirm.`, { overlay: true }, token);
       }
       if (action.command === "wrapup" && capabilities.wrapup?.support !== "supported") {
-        throw refusal("unsupported_ui_capability", `wrapup: ${capabilities.wrapup?.reason ?? "unsupported"}`);
+        throw Object.assign(refusal("unsupported_ui_capability", "wrapup: not supported by this version of Magic Context."),
+          { reason: capabilities.wrapup?.reason });
       }
       if (action.command === "dream" && action.task && !capabilities.manual_tasks?.includes(action.task)) {
-        throw refusal("unsupported_ui_capability", `dream task ${action.task}: unavailable or disabled`);
+        throw refusal("unsupported_ui_capability", `dream task ${action.task}: unavailable or turned off.`);
       }
       if (action.command === "rescore") {
         const control = action.control;
         if (control.action === "confirm") {
           const preview = confirmed.get(`rescore/${control.snapshot_id}`);
           if (!preview || preview.expires_at_ms <= now() || !sameTarget(preview.target, binding.target)) {
-            throw refusal("scope_stale", "rescore: snapshot confirmation missing, expired or invalidated; preview again");
+            throw refusal("scope_stale", "rescore: preview this snapshot again before confirming it.");
           }
           confirmed.delete(`rescore/${control.snapshot_id}`);
         }
@@ -313,17 +315,22 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
       }
       return await admission(`mc.${action.command}`, action, name);
     } catch (error) {
-      await show(name, `${error.source ?? "relay"}/${error.code ?? "provider_unavailable"}: ${error.message}`, {},
-        { source: error.source ?? "relay", code: error.code ?? "provider_unavailable" });
+      const fallback = {
+        unsupported_ui_capability: "This command is not supported by Magic Context.",
+        ui_notice_unsupported: "Pi cannot display the result of this command.",
+        scope_stale: "The current project or session changed. Please run the command again.",
+      }[error.code] ?? "Magic Context could not complete this command. Please try again.";
+      await show(name, error.message && error.message !== error.code ? error.message : fallback, {},
+        { source: error.source ?? "relay", code: error.code ?? "provider_unavailable", reason: error.reason ?? error.message });
     }
   }
   return {
     register(host) {
+      if (!enabled) return;
       pi = host;
       view = nativePresentation(pi, { mode, persistEntries, output });
       for (const name of COMMANDS) pi.registerCommand(name, { description: `MC UI: ${name} (default off)`,
         handler: (args, current) => command(name, args, current) });
-      if (!enabled) return;
       for (const event of ["session_start", "agent_end", "session_compact", "tool_execution_end", "message_end"]) {
         pi.on(event, (_event, current) => {
           observeContext(current);

@@ -19,7 +19,7 @@ export function formatRead(model, read, stale = false) {
   }
   if (model === "todos") {
     const items = read.value?.items;
-    if (!Array.isArray(items)) throw refusal("malformed_reply", "todos: snapshot unavailable");
+    if (!Array.isArray(items)) throw refusal("malformed_reply", "todos: the saved list is unavailable.");
     if (items.length === 0) return `${heading}\nno todos (known empty snapshot)`;
     const groups = new Map();
     for (const item of items) {

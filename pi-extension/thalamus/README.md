@@ -69,11 +69,12 @@ tool gate, the token's absence from the model's shell, the notice row's exact by
 `details`, and the compaction veto.
 # Magic Context UI surfaces (default off)
 
-The extension registers `/ctx-status`, `/ctx-recomp`, `/ctx-rescore`,
+When explicitly enabled, the UI controller registers `/ctx-status`, `/ctx-recomp`, `/ctx-rescore`,
 `/ctx-wrapup`, `/ctx-flush`, `/ctx-dream`, `/ctx-embed`, and Pi-only `/todos` as
 native commands, never tools or prompts. The production entry leaves `enabled`
-false: every command explains that MC UI is disabled. This does **not** enable Pi's
-production MC admission or change the existing model-step fences.
+false: the UI controller registers nothing, leaving Pi's existing command list and
+presentation unchanged. This does **not** enable Pi's production MC admission or
+change the existing model-step fences.
 
 `../mc-ui/controller.mjs` exports the opt-in, fake-backed controller for integration
 tests. `enabled`, presentation `mode` (`tui`, `rpc`, `headless`), and the independently

@@ -7,7 +7,7 @@ export const refusal = (code, message = code) => Object.assign(new Error(message
 
 export function moduleUiTransport(settings, { fetchImpl = fetch, now = Date.now } = {}) {
   function headers(session) {
-    if (!settings) throw refusal("not_admitted", "MC UI: launch credential unavailable");
+    if (!settings) throw refusal("not_admitted", "Magic Context is not connected to this session.");
     return { Authorization: `Bearer ${settings.token}`, "X-Thalamus-Session": session,
       "Content-Type": "application/json" };
   }
@@ -28,7 +28,7 @@ export function moduleUiTransport(settings, { fetchImpl = fetch, now = Date.now 
     catch { throw refusal("malformed_reply"); }
     if (response.status !== 200) {
       if (value?.error?.source && value.error.code) throw Object.assign(new Error(value.error.message), value.error);
-      throw refusal("provider_unavailable", `MC UI endpoint unavailable (${response.status})`);
+      throw refusal("provider_unavailable", "Magic Context is unavailable. Please try again.");
     }
     return value;
   }
@@ -49,7 +49,7 @@ export function moduleUiTransport(settings, { fetchImpl = fetch, now = Date.now 
       catch { throw refusal("malformed_reply"); }
       if (response.status !== 200) {
         if (value?.error?.source && value.error.code) throw Object.assign(new Error(value.error.message), value.error);
-        throw refusal("scope_missing", "MC UI project binding unavailable");
+        throw refusal("scope_missing", "Magic Context is not connected to the current project.");
       }
       if (value.harness !== "pi" || value.target?.session !== session) throw refusal("correlation_mismatch");
       return { root: value.project_root, target: value.target };
@@ -64,7 +64,8 @@ export function moduleUiTransport(settings, { fetchImpl = fetch, now = Date.now 
       } catch (error) {
         if (error.source) throw error;
         throw refusal(commandId ? "outcome_unknown" : "provider_unavailable",
-          commandId ? `Admission unknown; reconcile command ${commandId}` : "MC UI unavailable");
+          commandId ? `Magic Context could not confirm whether this command started. Check its status before trying again. Command: ${commandId}` :
+            "Magic Context is unavailable. Please try again.");
       }
       if (reply.schema_version !== "1" || reply.request_id !== request.request_id ||
           reply.command_id !== commandId) throw refusal("correlation_mismatch");
