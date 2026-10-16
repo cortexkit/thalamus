@@ -36,6 +36,7 @@ struct LaunchState {
     magic_context: Option<MagicContextLaunch>,
     native_tools: Option<Arc<crate::native_tools::Lane>>,
     scope_missing: bool,
+    mc_relay: Option<Arc<crate::mc_relay::Session>>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -56,6 +57,9 @@ impl thalamus_harness_pi::runner::Admission for Launch {
     }
 }
 impl Launch {
+    pub fn relay_scope(&self, relay: Arc<crate::mc_relay::Session>) {
+        self.state.lock().expect("bridge state").mc_relay = Some(relay);
+    }
     pub fn select(&self, lane: Lane, ledger: crate::management::SharedLedger) {
         if let Ok(mut state) = self.state.lock() {
             state.lane = lane;
@@ -80,6 +84,9 @@ impl Launch {
     }
     pub fn revoke(&self) {
         if let Ok(mut state) = self.state.lock() {
+            if let Some(relay) = &state.mc_relay {
+                relay.close();
+            }
             if let Some(lane) = state.native_tools.clone() {
                 // Let pending executions settle to typed cancellation before their
                 // owner route is closed; never abort the HTTP execution task here.
@@ -97,6 +104,7 @@ struct State {
     launches: Mutex<BTreeMap<String, Arc<Mutex<LaunchState>>>>,
     health: Arc<Health>,
     observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
+    mc_relay: Arc<crate::mc_relay::Relay>,
 }
 pub struct Bridge {
     pub url: String,
@@ -106,6 +114,13 @@ pub struct Bridge {
 }
 impl Bridge {
     pub fn start(health: Arc<Health>) -> Result<Self, Error> {
+        Self::with_mc_relay(health, &crate::mc_relay::Config::default())
+    }
+    pub fn with_mc_relay(
+        health: Arc<Health>,
+        config: &crate::mc_relay::Config,
+    ) -> Result<Self, Error> {
+        let mc_relay = crate::mc_relay::Relay::configured(config)?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -114,6 +129,7 @@ impl Bridge {
             launches: Mutex::new(BTreeMap::new()),
             health,
             observations,
+            mc_relay,
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -141,7 +157,7 @@ impl Bridge {
                          accepted = listener.accept(), if connections.len() < 64 => {
                              let Ok((stream, _)) = accepted else { break; };
                              let state = shared.clone();
-                             let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some())));
+                              let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.mc_relay.is_some())));
                              connections.spawn(async move {
                                 let service = service_fn(move |request| exchange(state.clone(), request));
                                  let mut builder = hyper::server::conn::http1::Builder::new();
@@ -172,6 +188,14 @@ impl Bridge {
     }
     pub fn launch(&self) -> Result<Launch, Error> {
         self.launch_with_magic_context(None)
+    }
+    pub fn mc_relay_session(
+        &self,
+        scope: Option<crate::management::SessionScope>,
+        root: std::path::PathBuf,
+        harness: String,
+    ) -> Arc<crate::mc_relay::Session> {
+        self.state.mc_relay.session(scope, root, harness)
     }
     pub fn launch_with_magic_context(
         &self,
@@ -275,6 +299,9 @@ async fn exchange(
     let Some(launch) = launch else {
         return Ok(denied());
     };
+    if request.uri().path().starts_with("/bridge/v2/mc/") {
+        return Ok(mc_exchange(&launch, request).await);
+    }
     if request.method() != "POST"
         || request
             .headers()
@@ -315,6 +342,10 @@ async fn exchange(
     }
     Ok(handle(&state, &launch, &path, value))
 }
+
+#[path = "bridge/mc.rs"]
+mod mc;
+use mc::exchange as mc_exchange;
 
 async fn native_exchange(
     launch: &Mutex<LaunchState>,

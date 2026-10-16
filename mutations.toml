@@ -7197,3 +7197,69 @@ select = "expected"
 expect_red = ["mc_ui::tests::full_inventory_has_explicit_mapping"]
 timeout_s = 60
 build_timeout_s = 1800
+
+
+[[control]]
+id = "harness-mc-relay-byte-identity"
+guards = "MC request envelopes, including params key order and numeric spelling, cross the scoped relay without JSON reserialization."
+file = "crates/thalamus-harness-module/src/mc_relay.rs"
+old = "let result = route.request(bytes).await;"
+new = "let bytes = serde_json::from_slice::<serde_json::Value>(&bytes).ok().map(|value| serde_json::to_vec(&value).unwrap()).unwrap_or(bytes); /* NON-VACUITY BREAK */ let result = route.request(bytes).await;"
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::byte_identity_including_non_utf8_and_near_cap"]
+select = "expected"
+
+[[control]]
+id = "harness-mc-relay-no-late-reply"
+guards = "The caller's deadline is a hard cap, without a grace period in which an MC reply can be delivered late."
+file = "crates/thalamus-harness-module/src/mc_relay.rs"
+old = "let _call = Call { session: self, id };"
+new = "let _call = Call { session: self, id }; let deadline = deadline + std::time::Duration::from_secs(1); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::deadline_drops_late_reply_and_cancels_original_correlation"]
+select = "expected"
+
+[[control]]
+id = "harness-mc-relay-no-invented-scope"
+guards = "A launch without a session scope must refuse before opening any MC route, never inventing authority."
+file = "crates/thalamus-harness-module/src/mc_relay.rs"
+old = "let scope = self.scope.as_ref().ok_or(Code::SessionScopeMissing)?;"
+new = "let fallback = crate::mc_relay::tests::scope(); let scope = self.scope.as_ref().unwrap_or(&fallback); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::no_scope_never_opens_a_route"]
+select = "expected"
+
+[[control]]
+id = "harness-mc-relay-module-error-source"
+guards = "MC Error bytes retain module provenance and their original code/message, including codes also used by the relay."
+file = "crates/thalamus-harness-module/src/mc_relay/subc.rs"
+old = "FrameType::Error => Ok(Reply::Module(frame.body)),"
+new = "FrameType::Error => Err(Code::RelayUnavailable), /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::module_error_source_code_and_message_are_unchanged"]
+select = "expected"
+
+[[control]]
+id = "harness-mc-relay-conformance-no-unhandled-action"
+guards = "The relay conformance runner refuses an unhandled step instead of silently treating it as a no-op."
+file = "crates/thalamus-harness-module/src/mc_relay/conformance.rs"
+old = '_ => Err("unhandled conformance action"),'
+new = '_ => Ok("silently skipped"), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/mc_relay/conformance.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::conformance::conformance_rejects_unhandled_steps"]
+select = "expected"

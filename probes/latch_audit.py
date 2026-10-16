@@ -60,6 +60,9 @@ LIVE_STATES = {
     "state: set true on connect and false on disconnect, never held after it changes",
     ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "
     "reopened after disconnect and cleared on close, never a verdict that the owner is healthy",
+    ("crates/thalamus-harness-module/src/mc_relay.rs", "route"): "cached MC route handle: "
+    "cleared on relay_unavailable and closed on revocation; a later call reopens it, "
+    "not a verdict that MC is healthy",
     ("crates/thalamus-module/src/upstream_credential/vault.rs", "roster"): "refreshable roster "
     "snapshot: reused for less than 60 seconds and replaced on successful listing; "
     "background renewal forces a refresh every 55 seconds; failed refreshes return an "
@@ -272,6 +275,8 @@ CONTROL_LIVE = [
     ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
     ("crates/other/src/native_tools.rs", "route", "UNCLASSIFIED"),
+    ("crates/thalamus-harness-module/src/mc_relay.rs", "route", "live"),
+    ("crates/other/src/mc_relay.rs", "route", "UNCLASSIFIED"),
     ("crates/thalamus-module/src/main.rs", "replay_lane", "publication"),
     ("crates/other/src/main.rs", "replay_lane", "UNCLASSIFIED"),
 ]

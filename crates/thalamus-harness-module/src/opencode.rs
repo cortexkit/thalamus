@@ -42,6 +42,8 @@ pub struct Config {
     pub magic_context: MagicContextConfig,
     #[serde(default)]
     pub native_tools: crate::native_tools::Config,
+    #[serde(default)]
+    pub mc_relay: crate::mc_relay::Config,
 }
 
 #[derive(Clone, Deserialize)]
@@ -302,11 +304,12 @@ impl Manager {
                 )
             })
             .transpose()?;
+        let bridge = Bridge::with_mc_relay(health.clone(), &config.mc_relay)?;
         Ok(Self {
             claude,
             config,
             root,
-            bridge: Bridge::start(health.clone())?,
+            bridge,
             ledger,
             core,
             clock: Arc::new(Clock),
@@ -531,6 +534,13 @@ impl Manager {
             .launch_with_lanes(magic_context.clone(), native_tools)
             .map_err(|_| Refusal::HostUnavailable)?;
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
+        if self.config.mc_relay.enabled {
+            launch.relay_scope(self.bridge.mc_relay_session(
+                scope.cloned(),
+                project_root.unwrap_or(&self.root).to_path_buf(),
+                if pi { "pi" } else { "opencode" }.into(),
+            ));
+        }
         if pi {
             launch.select(Lane::Pi, self.ledger.clone());
         }

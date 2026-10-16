@@ -12,6 +12,7 @@ pub mod gateway_client;
 pub mod health;
 mod lanes;
 pub mod management;
+pub mod mc_relay;
 pub mod native_tools;
 pub mod opencode;
 mod pi;

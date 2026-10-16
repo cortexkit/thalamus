@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if id == "prefrontal-core" {
         let sync = json!({"op":"scope.sync","generation":1,"scopes":[
             {"ref":"not-carrier","scope_epoch":1,"kind":"head"},
-            {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft"]}]}]});
+            {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft","magic-context"]}]}]});
         write_frame(
             &mut stream,
             &Frame::build(
@@ -98,7 +98,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if request.header.ty != FrameType::Request {
             continue;
         }
-        let body: Value = serde_json::from_slice(&request.body)?;
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if id == "magic-context" && body["op"] != "route.bind" && body["op"] != "health.check" {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(evidence.with_extension("bytes"))?;
+            file.write_all(&request.body)?;
+            write_frame(
+                &mut stream,
+                &Frame::build(
+                    FrameType::Response,
+                    flags,
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    request.body,
+                )?,
+            )
+            .await?;
+            continue;
+        }
         let response = if body["op"] == "route.bind" {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)

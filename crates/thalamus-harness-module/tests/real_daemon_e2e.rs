@@ -22,6 +22,186 @@ mod scratch;
 mod process;
 use process::set_test_child_umask;
 
+mod mc_relay_daemon {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned daemon; supervised harness and fake MC"]
+    async fn real_daemon_mc_relay_opens_lazy_scoped_route_and_preserves_bytes() {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+        let rig = scratch::scratch("mc-relay-daemon");
+        let fixture = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
+        let harness = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+        let source = pinned_daemon::build_ck_subc();
+        let daemon = ckdev_binary(&source);
+        for name in [
+            "config/cortexkit",
+            "runtime",
+            "data",
+            "home",
+            "cache",
+            "state",
+        ] {
+            scratch::create_private_dir_all(&rig.join(name)).unwrap();
+        }
+        let runtime = rig.join("runtime");
+        let scopes = rig.join("scopes.json");
+        let binds = rig.join("mc-binds.jsonl");
+        let launch = rig.join("launch.json");
+        let executable = rig.join("opencode");
+        std::fs::write(&executable, include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(r#"result = {"id": "ses_fake"}"#, r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#)).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            rig.join("options.json"),
+            json!({"bridge":true,"launch_evidence":launch}).to_string(),
+        )
+        .unwrap();
+        let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../opencode-plugin/thalamus/index.mjs");
+        let config = rig.join("harness.json");
+        std::fs::write(&config, json!({"executable":executable,"plugin":plugin,"mc_relay":{"enabled":true,"connection_file":runtime.join("subc-connection.json")}}).to_string()).unwrap();
+        std::fs::write(rig.join("config/cortexkit/subc.jsonc"), json!({"version":1,"scope_authority_owners":["prefrontal-core"],"storage":{"backend":"sqlite","data_home":rig.join("data")},"modules":{
+            "prefrontal-core":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":scopes}},
+            "magic-context":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":binds}},
+            MODULE_ID:{"program":harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":config}}
+        }}).to_string()).unwrap();
+        let mut command = Command::new(daemon);
+        command
+            .process_group(0)
+            .current_dir(&rig)
+            .env("HOME", rig.join("home"))
+            .env("XDG_CONFIG_HOME", rig.join("config"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_DATA_HOME", rig.join("data"))
+            .env("XDG_CACHE_HOME", rig.join("cache"))
+            .env("XDG_STATE_HOME", rig.join("state"))
+            .env("SUBC_PORT", "0")
+            .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
+            .stderr(Stdio::inherit());
+        set_test_child_umask(&mut command);
+        let child = command.spawn().unwrap();
+        let group = child.id();
+        let _daemon = Daemon { child, group };
+        let connection_path = runtime.join("subc-connection.json");
+        wait_for_file(&connection_path).await;
+        wait_for_file(&scopes).await;
+        let connection = connection_file::read(&connection_path).unwrap();
+        let endpoint = &connection.endpoints[0];
+        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .unwrap();
+        authenticate_client(&mut stream, &connection, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let scope_owner: Value = serde_json::from_slice(&std::fs::read(&scopes).unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut corr = 10;
+        loop {
+            let catalog = rpc(&mut stream, 0, 0, corr, json!({"op":"catalog.list"})).await;
+            corr += 1;
+            if ["magic-context", MODULE_ID].iter().all(|id| {
+                catalog["modules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["module_id"] == *id)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "modules did not register");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let route = route_open(&mut stream, &mut corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface {module_id:MODULE_ID.into()},"identity":BindIdentity::new(rig.clone(), "harness-e2e", "mc-test"),"consumer_identity":scope_owner["consumer_identity"]}), deadline).await.unwrap();
+        corr += 1;
+        let channel = route["route_channel"].as_u64().unwrap() as u16;
+        let epoch = route["route_epoch"].as_u64().unwrap() as u32;
+        let opened = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+        assert_eq!(opened["result"]["ok"], true, "{opened}");
+        assert!(!binds.exists(), "MC route opened eagerly");
+        wait_for_file(&launch).await;
+        let launch: Value = serde_json::from_slice(&std::fs::read(&launch).unwrap()).unwrap();
+        let address = launch["THALAMUS_BRIDGE_URL"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap();
+        let bytes =
+            b"{ \"method\":\"transform.hook\", \"params\":{\"z\":1e0,\"a\":\"\\u0061\"}}\r\n";
+        for index in 0..2 {
+            let socket = TcpStream::connect(address).await.unwrap();
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+                    .await
+                    .unwrap();
+            let task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let deadline = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+                + 5000;
+            let response = sender
+                .send_request(
+                    hyper::Request::builder()
+                        .method("POST")
+                        .uri("/bridge/v2/mc/request")
+                        .header("host", address)
+                        .header(
+                            "authorization",
+                            format!(
+                                "Bearer {}",
+                                launch["THALAMUS_BRIDGE_TOKEN"].as_str().unwrap()
+                            ),
+                        )
+                        .header("content-type", "application/octet-stream")
+                        .header(
+                            "x-thalamus-session",
+                            opened["result"]["session"]["native_id"].as_str().unwrap(),
+                        )
+                        .header(
+                            "x-thalamus-request-id",
+                            format!("00000000-0000-4000-8000-{index:012}"),
+                        )
+                        .header("x-thalamus-deadline-ms", deadline.to_string())
+                        .body(http_body_util::Full::new(bytes::Bytes::from_static(bytes)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["x-thalamus-mc-source"], "answer");
+            use http_body_util::BodyExt;
+            assert_eq!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                bytes
+            );
+            task.abort();
+        }
+        let bindings: Vec<Value> = std::fs::read_to_string(&binds)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(bindings.len(), 1, "session must reuse its route");
+        assert_eq!(bindings[0]["scope"]["ref"], "carrier");
+        assert_eq!(bindings[0]["scope"]["scope_epoch"], 1);
+        assert_eq!(
+            bindings[0]["principal"],
+            json!({"kind":"reserved","module_id":"thalamus-harness"})
+        );
+        assert_eq!(
+            std::fs::read(binds.with_extension("bytes")).unwrap(),
+            bytes.repeat(2)
+        );
+    }
+}
+
 struct Daemon {
     child: std::process::Child,
     group: u32,

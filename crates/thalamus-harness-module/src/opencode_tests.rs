@@ -99,6 +99,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         providers: json!({}),
         magic_context: Default::default(),
         native_tools: Default::default(),
+        mc_relay: Default::default(),
     }
 }
 #[tokio::test]
@@ -560,6 +561,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         magic_context: Default::default(),
         native_tools: Default::default(),
+        mc_relay: Default::default(),
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);
