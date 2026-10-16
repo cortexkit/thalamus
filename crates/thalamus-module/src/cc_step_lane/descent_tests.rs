@@ -418,3 +418,84 @@ async fn fork_storage_failure_rolls_back_head_records_and_context() {
         assert_eq!(rig.forwarded_raw().len(), 1, "a failed fork sends nothing new");
     }).await.expect("fork rollback check completed");
 }
+
+#[tokio::test]
+async fn fork_reused_tail_keeps_tagged_bytes_without_hooks_after_restart() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for restart_before_admission in [false, true] {
+            let rig = rig().await;
+            let first = r#"[{"role":"user","content":"keep"},{"role":"assistant","content":"old"},{"role":"user","content":[{"type":"text","text":"tail \u0041"}]},{"role":"assistant","content":"pending"},{"role":"user","content":"second tail"}]"#;
+            let changed = first.replace("\"old\"", "\"changed\"");
+            let changed = format!("{},{{\"role\":\"user\",\"content\":\"new message\"}}]", changed.strip_suffix(']').unwrap());
+            let flipped = changed.replace(r#"[{"type":"text","text":"tail \u0041"}]"#, r#""tail \u0041""#);
+            assert!(rig.turn(first).await.starts_with("HTTP/1.1 200"));
+            settle(&rig).await;
+            let parent = scope(&rig);
+            let sources = rig.sources().await;
+            let mut records = rig.hook_records().await;
+            for index in [2, 4] {
+                let record = records.iter_mut().find(|record| record.fence.source_mid == sources[index].mid).unwrap();
+                assert!(record.served.as_ref().unwrap().bytes.contains('§'));
+                poison_operations(&rig, record);
+            }
+            // Model a provider call that never completed in the original conversation.
+            // The fork must ask again rather than replaying an unfinished answer.
+            let pending = records.iter_mut().find(|record| record.fence.source_mid == sources[3].mid).unwrap();
+            pending.answer = None;
+            pending.served = None;
+            replace_step_record(&rig, pending);
+            let hooks = rig.mc.hooks.lock().unwrap().len();
+            let rig = if restart_before_admission {
+                // Reject the first child message insert after the fork and its
+                // provider-parent link commit. Reopening the store must still let
+                // admission find the original conversation's completed answers.
+                rig.mids.shared_store().with_conn(|conn| conn.execute_batch(&format!(
+                    "CREATE TRIGGER fail_child_admission BEFORE INSERT ON cc_step_source
+                     WHEN NEW.lineage_id != '{}' BEGIN SELECT RAISE(ABORT, 'interrupted admission'); END;",
+                    parent.lineage_id()
+                ))).unwrap();
+                let response = rig.turn(&changed).await;
+                assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                assert!(rig.sources().await.is_empty());
+                rig.mids.shared_store().with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_child_admission")).unwrap();
+                let (dir, mc) = shutdown(rig).await;
+                rig_in_dir(dir, bundle(), mc).await
+            } else { rig };
+            let response = rig.turn(if restart_before_admission { &changed } else { &flipped }).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            settle(&rig).await;
+            assert_ne!(scope(&rig), parent);
+            assert_eq!(rig.inner.provider_contexts.load(&scope(&rig).lineage_id()).unwrap().unwrap().descends_from,
+                Some(Descent { lineage_id: parent.lineage_id(), through_ordinal: 0 }),
+                "restart_before_admission={restart_before_admission}");
+            let child_sources = rig.sources().await;
+            let child_records = rig.hook_records().await;
+            for index in [2, 4] {
+                assert_eq!(child_sources[index].mid, sources[index].mid);
+                let parent_record = records.iter().find(|record| record.fence.source_mid == sources[index].mid).unwrap();
+                let child_record = child_records.iter().find(|record| record.fence.source_mid == sources[index].mid).unwrap();
+                assert_eq!(child_record, parent_record);
+                for body in rig.forwarded_raw() {
+                    let forwarded = crate::cc_step_codec::ingest_request(body.as_bytes()).unwrap();
+                    assert_eq!(forwarded[index].raw().get(), parent_record.served.as_ref().unwrap().bytes);
+                }
+            }
+            let child_hooks = rig.mc.hooks.lock().unwrap()[hooks..].to_vec();
+            assert_eq!(child_hooks.len(), 3, "only changed, unanswered and new messages are hooked");
+            for index in [1, 3, 5] {
+                assert_eq!(child_hooks.iter().filter(|hook| hook["subject_mid"] == child_sources[index].mid).count(), 1);
+            }
+            let calls = rig.mc.hooks.lock().unwrap().len();
+            let (dir, mc) = shutdown(rig).await;
+            let rig = rig_in_dir(dir, bundle(), mc).await;
+            assert!(rig.turn(&flipped).await.starts_with("HTTP/1.1 200"));
+            assert_eq!(rig.mc.hooks.lock().unwrap().len(), calls);
+            assert_eq!(rig.hook_records().await, child_records);
+            let forwarded = crate::cc_step_codec::ingest_request(rig.forwarded_raw()[0].as_bytes()).unwrap();
+            for index in [2, 4] {
+                let record = records.iter().find(|record| record.fence.source_mid == sources[index].mid).unwrap();
+                assert_eq!(forwarded[index].raw().get(), record.served.as_ref().unwrap().bytes);
+            }
+        }
+    }).await.expect("reused tail fork and restart completed");
+}

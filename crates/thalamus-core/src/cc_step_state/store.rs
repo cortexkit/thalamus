@@ -427,6 +427,7 @@ impl LineageActor<'_> {
                 return Ok(Err(Refusal::ExhaustedOrdinal));
             };
             insert_source(tx, &source)?;
+            inherit_reused(tx, state, &source)?;
             state.next_ordinal = next;
             save_state(tx, state)?;
             Ok(Ok(Admission {
@@ -744,6 +745,79 @@ impl LineageActor<'_> {
 pub(super) struct Tx<'c> {
     pub(super) conn: &'c rusqlite::Transaction<'c>,
     pub(super) lineage: String,
+}
+
+/// A fork may reuse a message ID after an earlier message was edited. Save the
+/// parent's completed answer with that message's original bytes in one transaction:
+/// a crash must not leave the message saved without its answer, since asking the
+/// provider again could assign a different tag to the same ID. Skip unfinished calls.
+fn inherit_reused(
+    tx: &Tx<'_>,
+    state: &mut LineageState,
+    source: &SourceMessage,
+) -> rusqlite::Result<()> {
+    if record_by_mid(tx, &source.mid)?.is_some() {
+        return Ok(());
+    }
+    // Standalone ledgers need not have provider sessions. Fork creation installs
+    // this table before saving the parent link that authorizes inheritance.
+    let has_contexts: bool = tx.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cc_step_provider_context')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_contexts {
+        return Ok(());
+    }
+    let context = ProviderContexts::load_on(tx.conn, &tx.lineage)?;
+    let Some(descent) = context.and_then(|context| context.descends_from) else {
+        return Ok(());
+    };
+    let inherited: Option<(String, String)> = tx
+        .conn
+        .query_row(
+            "SELECT r.record_json, l.state_json FROM cc_step_source s
+         JOIN cc_step_record r ON r.lineage_id = s.lineage_id AND r.source_mid = s.mid
+         JOIN cc_step_lineage l ON l.lineage_id = s.lineage_id
+         WHERE s.lineage_id = ?1 AND s.mid = ?2 AND s.ordinal = ?3 AND s.ingest = ?4",
+            rusqlite::params![
+                descent.lineage_id,
+                source.mid,
+                source.ordinal,
+                source.ingest
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((encoded, parent_state)) = inherited else {
+        return Ok(());
+    };
+    let record: StepRecord = serde_json::from_str(&encoded).map_err(json_error)?;
+    if record.answer.is_none() {
+        return Ok(());
+    }
+    // Copy the saved record verbatim. Reapplying operations could change the exact
+    // tagged JSON spelling or wrapper; resetting the report mark could report the
+    // same burned subjects twice. Retained-prefix inheritance preserves these too.
+    tx.conn.execute(
+        "INSERT INTO cc_step_record (lineage_id, source_mid, request_id, record_json)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            tx.lineage,
+            record.fence.source_mid,
+            record.fence.request_id,
+            encoded
+        ],
+    )?;
+    let parent: LineageState = serde_json::from_str(&parent_state).map_err(json_error)?;
+    state.lane.unserved_subjects.extend(
+        parent
+            .lane
+            .unserved_subjects
+            .into_iter()
+            .filter(|subject| subject.subject_mid == source.mid),
+    );
+    Ok(())
 }
 
 fn inherit_retained(

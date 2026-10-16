@@ -6893,3 +6893,18 @@ expect_red = ["cc_step_lane::tests::applicator_refuses_second_op_on_one_subject"
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-fork-reused-mid-keeps-parent-answer"
+guards = "A fork reusing an answered parent MID inherits its frozen served bytes at admission and never hooks it again."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = "inherit_reused(tx, state, &source)?;"
+new = "/* NON-VACUITY BREAK: skip reused-MID answer inheritance */"
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::fork_reused_tail_keeps_tagged_bytes_without_hooks_after_restart"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

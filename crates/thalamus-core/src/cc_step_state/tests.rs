@@ -1773,3 +1773,115 @@ fn completion_clean_terminal_transaction_wins_reconciliation_race() {
         })
         .unwrap();
 }
+
+#[test]
+fn reused_tail_admission_inherits_answer_and_reports_atomically() {
+    use crate::mid::provider_context::{Descent, ProviderContext};
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = descriptor(&dir);
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    let parent = ledger.current_scope("/project", "session").unwrap();
+    let sources = [
+        source(0, "keep"),
+        source(1, "rewrite"),
+        source(2, "tagged tail"),
+        source(3, "pending tail"),
+    ];
+    let report = UnservedSubject {
+        subject_mid: sources[2].mid.clone(),
+        hook: UnservedHook::PreUser,
+        subject_part: None,
+    };
+    let record = ledger
+        .with_actor(&parent, |actor| {
+            for source in &sources {
+                actor.admit(source.clone())?;
+            }
+            actor.begin_step(fence(&sources[2]))?;
+            actor.freeze_step_with_served(
+                &fence(&sources[2]),
+                answer(b"exact frozen answer"),
+                Some(
+                    "{\"role\":\"user\",\"content\":\"§7§ tagged tail\"}"
+                        .as_bytes()
+                        .to_vec(),
+                ),
+            )?;
+            actor.begin_step(fence(&sources[3]))?;
+            actor.update_lane(|lane| {
+                lane.unserved_subjects = vec![report.clone()];
+                Ok(())
+            })?;
+            Ok(actor
+                .steps()?
+                .into_iter()
+                .find(|record| record.fence.source_mid == sources[2].mid)
+                .unwrap())
+        })
+        .unwrap();
+    let child = ledger
+        .fork(
+            &parent,
+            "session",
+            Some(ProviderContext {
+                session: "inherited-session".into(),
+                descends_from: Some(Descent {
+                    lineage_id: parent.lineage_id(),
+                    through_ordinal: 0,
+                }),
+            }),
+        )
+        .unwrap();
+    ledger
+        .with_actor(&child, |actor| {
+            actor.admit(sources[0].clone())?;
+            actor.admit(source(1, "changed"))?;
+            ledger
+                .store
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER fail_reused_report BEFORE UPDATE ON cc_step_lineage
+             BEGIN SELECT RAISE(ABORT, 'admission state failure'); END;",
+                    )
+                })
+                .unwrap();
+            assert!(actor.admit(sources[2].clone()).is_err());
+            assert_eq!(actor.sources()?.len(), 2, "source insert must roll back");
+            assert!(actor.steps()?.is_empty(), "record copy must roll back");
+            assert!(actor.lane()?.unserved_subjects.is_empty());
+            assert_eq!(actor.next_ordinal()?, 2);
+            ledger
+                .store
+                .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_reused_report"))
+                .unwrap();
+            actor.admit(sources[2].clone())?;
+            assert_eq!(actor.steps()?, std::slice::from_ref(&record));
+            assert_eq!(
+                actor.lane()?.unserved_subjects,
+                std::slice::from_ref(&report)
+            );
+            actor.admit(sources[2].clone())?;
+            assert_eq!(
+                actor.lane()?.unserved_subjects,
+                std::slice::from_ref(&report),
+                "re-admission must not duplicate reports"
+            );
+            actor.admit(sources[3].clone())?;
+            assert_eq!(
+                actor.steps()?,
+                std::slice::from_ref(&record),
+                "unanswered parent hook must not be copied"
+            );
+            Ok(())
+        })
+        .unwrap();
+    drop(ledger);
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    ledger
+        .with_actor(&child, |actor| {
+            assert_eq!(actor.steps()?, [record]);
+            assert_eq!(actor.lane()?.unserved_subjects, [report]);
+            Ok(())
+        })
+        .unwrap();
+}
