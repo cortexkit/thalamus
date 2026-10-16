@@ -21,10 +21,13 @@ import zlib
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / 'probes/cc_step_replay'))
-from replay import decision_rows, start_private_daemon, stop_private_processes  # noqa: E402
+from replay import (active_lineage, decision_rows, read_mc_session_status,
+                    start_private_daemon, stop_private_processes)  # noqa: E402
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME  # noqa: E402
 from g8 import finish_run, ObservationRelay, Violation  # noqa: E402
 from privacy_relay import PrivacyRelay  # noqa: E402
+from drop_check import (assess_drop, FILLER_TURNS, MAX_EXTRA_TURNS,
+                        gateway_step_snapshot, mc_summary, measure_drop_exchange, scenario_prompts)  # noqa: E402
 
 BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
@@ -119,7 +122,7 @@ def error_type(raw, headers=()):
     return None
 
 
-def measure_exchange(meta_path, provider_records):
+def measure_exchange(meta_path, provider_records, drop_marker=None):
     stem = meta_path.name.removesuffix('-req-meta.json')
     base = meta_path.parent
     request = load(meta_path)
@@ -152,7 +155,7 @@ def measure_exchange(meta_path, provider_records):
     signed = [b for b in blocks(body) if b.get('type') == 'redacted_thinking'
               or (b.get('type') == 'thinking' and b.get('signature'))]
     refusals = base / (stem + '-fwd-refusal.json')
-    return {'exchange_id': request['exchange_id'], 'model': body.get('model'),
+    result = {'exchange_id': request['exchange_id'], 'model': body.get('model'),
             'thinking': safe_thinking, 'thinking_binding_drop_block': control,
             'anthropic_beta': beta_evidence, 'signed_thinking_blocks': len(signed),
             'cache_marker_ttls': marker_ttls(body),
@@ -166,6 +169,14 @@ def measure_exchange(meta_path, provider_records):
             'error_type': error_type(response_raw, response.get('headers', [])),
             'response_bytes': len(response_raw), 'response_sha256': sha(response_raw),
             'refused_upstream_status': load(refusals)['upstream_status'] if refusals.exists() else None}
+    if drop_marker is not None:
+        decoded = response_raw
+        encoding = next((v.lower() for k, v in response.get('headers', []) if k.lower() == 'content-encoding'), '')
+        if encoding in ('gzip', 'deflate'):
+            decoded = zlib.decompress(decoded, 31 if encoding == 'gzip' else 15)
+        result['drop'] = measure_drop_exchange((base / (stem + '-req-body')).read_bytes(),
+                                               raw, decoded, drop_marker)
+    return result
 
 
 def decision_summary(row):
@@ -200,14 +211,14 @@ def assess_rebuild(report):
     return 0, None
 
 
-def start_fake(private, processes, with_drop=False):
+def start_fake(private, processes, with_drop=False, marker=None):
     # The provider exports only body hashes and anthropic-beta, never authorization
     # headers or request text. Full gateway captures remain inside the scratch root.
     program = '''
 import {startFakeProvider} from PROVIDER;
 import {appendFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-const provider = await startFakeProvider({liveStep: {filePath: FILE, withDrop: DROP},
+const provider = await startFakeProvider({liveStep: {filePath: FILE, withDrop: DROP, marker: MARKER},
   observeRequest(record, raw) {
     if (record.path === '/v1/messages') appendFileSync(OUTPUT, JSON.stringify({
       body_sha256: createHash('sha256').update(raw).digest('hex'),
@@ -217,6 +228,7 @@ console.log(provider.url);
 '''.replace('PROVIDER', json.dumps((HERE / 'fake_provider.mjs').as_uri())).replace(
         'FILE', json.dumps(str(private / 'project/tiny.txt'))).replace(
         'DROP', json.dumps(with_drop)).replace(
+        'MARKER', json.dumps(marker)).replace(
         'OUTPUT', json.dumps(str(private / 'provider.jsonl')))
     log = open(private / 'fake.log', 'wb')
     child = subprocess.Popen(['node', '--input-type=module', '-e', program],
@@ -328,12 +340,21 @@ def g8_coverage(captures):
 
 def run(args):
     g8 = getattr(args, 'g8_output', None) is not None
+    drop_check = getattr(args, 'drop_check', False)
+    marker = os.urandom(12).hex() if drop_check else None
+    if drop_check and args.context_limit_tokens is None:
+        args.context_limit_tokens = 24000
     args.hook_tee = g8
     report = {'format': 1, 'fake_upstream': args.fake_upstream, 'turns': [],
               'with_drop': args.with_drop,
               'context_limit_tokens': args.context_limit_tokens,
               'wait_seconds': args.wait_seconds, 'expired_cache_sent': False,
               'exit_code': 2, 'measurement_error': None}
+    if drop_check:
+        assert marker is not None
+        report['drop_check'] = {'marker_sha256': sha(marker.encode()), 'marker_bytes': len(marker),
+                               'max_extra_turns': MAX_EXTRA_TURNS, 'filler_turns': FILLER_TURNS,
+                               'core_proven': False, 'counter_delta': {}}
     processes = []
     relay = None
     privacy = None
@@ -342,6 +363,8 @@ def run(args):
     chrome = Path.home() / '.claude/chrome/chrome-native-host'
     before = fingerprint(chrome)
     try:
+        if drop_check and (g8 or args.with_drop):
+            raise RuntimeError('incompatible_drop_check_mode')
         for key in ('daemon', 'mc', 'mc_store', 'gateway', 'bundle', 'claude', 'control'):
             path = getattr(args, key)
             if not path.is_file():
@@ -351,12 +374,13 @@ def run(args):
         if args.context_limit_tokens is not None and args.context_limit_tokens <= 0:
             raise RuntimeError('invalid_context_limit')
         private = private_root(g8)
-        upstream = start_fake(private, processes, args.with_drop) if args.fake_upstream else None
+        upstream = start_fake(private, processes, args.with_drop, marker) if args.fake_upstream else None
         _, connection, status, _, advertised, bundle, fixture = start_private_daemon(
             private, args, upstream, processes)
         if not advertised or advertised.raw() != bundle.read_bytes():
             raise RuntimeError('bundle_pin_mismatch')
         bound = status['bound_addr']
+        counter_before = status.get('ctx_reduce', {})
         if not re.fullmatch(r'127\.0\.0\.1:\d+', bound):
             raise RuntimeError('non_loopback_gateway')
         report['inputs'] = {key: fingerprint(getattr(args, key)) for key in
@@ -368,6 +392,9 @@ def run(args):
         env = claude_environment(private, privacy.bound, args.fake_upstream)
         project = private / 'project'
         (project / 'tiny.txt').write_text('A small private context reduction fixture.\n' * 64)
+        if drop_check:
+            assert marker is not None
+            (project / 'tiny.txt').write_text('Private reduction marker: ' + marker + '\n')
         if g8:
             (project / 'notes.txt').write_text('red green blue\nThese are harmless fixture colors.\n')
         # An exclusive scratch cwd lets us remove only this run's persisted transcript.
@@ -404,11 +431,13 @@ def run(args):
         prompts = [first_prompt,
             'A plain follow-up: acknowledge this message briefly without using tools.',
             'A final plain follow-up: acknowledge briefly without using tools.']
+        if drop_check:
+            prompts = scenario_prompts(first_prompt)
         if g8:
             prompts = load(HERE / 'g8_conversation.json')
         session = None
         for number, prompt in enumerate(prompts, 1):
-            if number == 3 and not g8:
+            if number == 3 and not g8 and not drop_check:
                 # The CLI has already exited after consuming turn two's final response:
                 # this wait starts no earlier than the gateway's clean completion.
                 started = time.monotonic()
@@ -428,7 +457,7 @@ def run(args):
                 raise privacy.errors[0]
             records = read_provider_records(private)
             seen = {e['exchange_id'] for t in report['turns'] for e in t['exchanges']}
-            exchanges = [measure_exchange(path, records) for path in sorted(
+            exchanges = [measure_exchange(path, records, marker) for path in sorted(
                 (private / 'gateway-captures').glob('*-req-meta.json'))]
             exchanges = [e for e in exchanges if e and e['exchange_id'] not in seen]
             current = json.loads(subprocess.check_output([str(args.control), 'status',
@@ -439,12 +468,25 @@ def run(args):
             raw_decisions = [row for row in decision_rows(private / 'state')
                              if row['exchange_id'] not in seen_decisions]
             decisions = [decision_summary(row) for row in raw_decisions]
+            if drop_check:
+                for decision in decisions:
+                    reason = decision.pop('reason')
+                    decision['reason_sha256'] = sha(reason.encode()) if reason else None
             report['turns'].append({'turn': number, 'claude_exit_code': child.returncode,
                                     'exchanges': exchanges, 'decisions': decisions,
                                     'gateway_only_decisions': sum(d['exchange_id'] not in
                                         {e['exchange_id'] for e in exchanges} for d in decisions)})
             report['ctx_reduce'] = {k: v for k, v in current.get('ctx_reduce', {}).items()
                                     if isinstance(v, (int, bool))}
+            if drop_check:
+                observed = active_lineage(private / 'data', raw_decisions)
+                envelope = read_mc_session_status(args.control, connection, project, observed['lineage']) if observed['lineage'] else {}
+                report['turns'][-1]['mc_status'] = mc_summary(envelope)
+                report['turns'][-1]['gateway_step_snapshot'] = gateway_step_snapshot(observed['current'])
+                report['drop_check']['counter_delta'] = {k: v - counter_before.get(k, 0)
+                    for k, v in report['ctx_reduce'].items() if type(v) is int}
+                report['drop_check']['extra_turns'] = max(0, number - 2 - FILLER_TURNS)
+                report['drop_check']['filler_bytes_sent'] = sum(len(p.encode()) for p in prompts[2:number])
             report['expired_cache_sent'] = number == 3 and any(
                 d['prefix_rebuilding'] == 'expired_cache' and d['mc_calls']['compaction_step'] > 0
                 for d in decisions)
@@ -462,6 +504,12 @@ def run(args):
             if session and session != resumed:
                 raise RuntimeError('session_changed')
             session = resumed
+            if drop_check and number >= 2 + FILLER_TURNS:
+                final = number == len(prompts)
+                code, error = assess_drop(report, final=final)
+                report['exit_code'], report['measurement_error'] = code, error
+                if code == 0 or code == 1 or final:
+                    break
         else:
             all_exchanges = [e for t in report['turns'] for e in t['exchanges']]
             if not all(e['ctx_reduce_exact_surface'] for e in all_exchanges):
@@ -528,6 +576,8 @@ def build_parser():
     parser.add_argument('--fake-upstream', action='store_true')
     parser.add_argument('--with-drop', action='store_true',
                          help='Also call ctx_reduce; requires MC to render numeric tool-result tags')
+    parser.add_argument('--drop-check', action='store_true',
+                        help='Prove a delivered tagged drop removes a marker; defaults usable_soft to 24000')
     parser.add_argument('--g8-output', type=lambda p: Path(p).resolve(),
                         help='Run the ten-turn G8 script, tee hooks, and write checked fixture JSON here')
     parser.add_argument('--control', type=lambda p: Path(p).resolve(),

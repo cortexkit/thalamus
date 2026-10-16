@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_step_check as check
+import drop_check as drop
 from privacy_relay import PrivacyRelay, RequestScrubber
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME
 
@@ -341,6 +342,288 @@ class LiveStepCheck(unittest.TestCase):
             with patch('live_step_check.os.killpg') as kill:
                 self.assertEqual(check.wait_for_claude(child, root), -15)
                 kill.assert_called_once_with(1234, check.signal.SIGTERM)
+
+
+class DropCheck(unittest.TestCase):
+    marker = 'marker-0123456789abcdefXYZ'
+
+    def bodies(self):
+        return {'system': [], 'messages': [
+            {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'private thought', 'signature': 'private signature'}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'read',
+                                         'content': [{'type': 'text', 'text': '§19§ ' + self.marker}]}]}],
+            'tools': [{'name': WIRE_NAME, 'input_schema': SCHEMA}]}
+
+    def evidence(self, absent=False):
+        original = json.dumps(self.bodies()).encode()
+        forwarded = original.replace(self.marker.encode(), b'[dropped]') if absent else original
+        return drop.measure_drop_exchange(original, forwarded, b'{"content":[]}', self.marker)
+
+    def report(self, applied=True):
+        turns = []
+        for number in range(1, 8):
+            evidence = self.evidence(absent=applied and number >= 4)
+            evidence['model_drops'] = ['19'] if number == 2 else []
+            decision = {'exchange_id': number, 'outcome': 'rewritten',
+                        'mc_step_answer': 'compaction_message', 'prefix_rebuilding': None}
+            turns.append({'turn': number, 'decisions': [decision], 'exchanges': [{
+                'exchange_id': number, 'drop': evidence, 'upstream_status': 200,
+                'refused_upstream_status': None, 'ctx_reduce_exact_surface': True}],
+                'mc_status': drop.mc_summary({'provider_session': 'private-session', 'mc': {
+                    'admission_tags': {'enabled': True, 'reason': 'enabled'}, 'tag_count': 20,
+                    'pending_drop_count': 1 if number in (2, 3) else 0}})})
+        return {'turns': turns, 'drop_check': {'counter_delta': {
+            'intercepted': 1, 'queued': 1, 'resolved': 1, 'server_queued': 1}}}
+
+    def test_marker_still_present_cannot_pass(self):
+        self.assertFalse(self.evidence()['marker_absent'])
+
+    def test_marker_absence_checks_entire_forwarded_request(self):
+        body = self.bodies()
+        original = json.dumps(body).encode()
+        body['messages'][-1]['content'][0]['content'] = '[dropped]'
+        body['system'] = [{'type': 'text', 'text': self.marker}]
+        measured = drop.measure_drop_exchange(original, json.dumps(body).encode(), b'{"content":[]}', self.marker)
+        self.assertFalse(measured['marker_absent'])
+        body['system'] = []
+        body[self.marker] = 'non-content value'
+        measured = drop.measure_drop_exchange(original, json.dumps(body).encode(), b'{"content":[]}', self.marker)
+        self.assertFalse(measured['marker_absent'])
+        del body[self.marker]
+        measured = drop.measure_drop_exchange(original, json.dumps(body).encode(), b'{"content":[]}', self.marker)
+        self.assertTrue(measured['marker_absent'])
+        self.assertTrue(measured['source_marker_present'])
+        self.assertNotIn(self.marker, json.dumps(measured))
+        self.assertNotIn('private thought', json.dumps(measured))
+        self.assertNotIn('private signature', json.dumps(measured))
+
+    def test_success_names_first_absent_turn_and_pending_transition(self):
+        report = self.report()
+        self.assertEqual(drop.assess_drop(report, final=True), (0, None))
+        self.assertEqual(report['drop_check']['first_absent_turn'], 4)
+        self.assertEqual(report['drop_check']['present_requests_before_application'], 3)
+        self.assertTrue(report['drop_check']['pending_drop_drained'])
+        self.assertTrue(report['drop_check']['core_proven'])
+
+    def test_never_applied_drop_fails_closed_at_bound(self):
+        report = self.report(applied=False)
+        self.assertEqual(drop.assess_drop(report, final=True), (1, 'drop_not_applied_within_bound'))
+        self.assertEqual(report['drop_check']['last_mc_step_answer'], 'compaction_message')
+        self.assertFalse(report['drop_check']['core_proven'])
+
+    def test_zero_model_drops_or_zero_deliveries_cannot_report_success(self):
+        for missing in ('model', 'intercepted', 'queued', 'resolved', 'server_queued'):
+            report = self.report()
+            if missing == 'model':
+                report['turns'][1]['exchanges'][0]['drop']['model_drops'] = []
+            else:
+                report['drop_check']['counter_delta'][missing] = 0
+            with self.subTest(missing=missing):
+                self.assertEqual(drop.assess_drop(report, final=True), (1, 'drop_not_delivered'))
+
+    def test_no_pending_drop_transition_is_not_application_evidence(self):
+        report = self.report()
+        for turn in report['turns']:
+            turn['mc_status']['pending_drop_count'] = 0
+        self.assertEqual(drop.assess_drop(report, final=True), (2, 'drop_mc_application_unconfirmed'))
+
+    def test_missing_mc_evidence_and_disabled_tagging_do_not_pass(self):
+        report = self.report()
+        report['turns'][0]['mc_status']['pending_drop_count'] = 'unavailable'
+        self.assertEqual(drop.assess_drop(report, final=True), (2, 'drop_mc_evidence_unavailable'))
+        report = self.report()
+        report['turns'][0]['mc_status']['admission_tags'] = False
+        self.assertEqual(drop.assess_drop(report, final=True), (2, 'drop_admission_tags_not_enabled'))
+
+    def test_mc_summary_uses_only_supported_status_fields(self):
+        self.assertEqual(drop.mc_summary({})['pending_drop_count'], 'unavailable')
+        status = drop.mc_summary({'provider_session': 'secret', 'mc': {
+            'admission_tags': {'enabled': True}, 'pending_drop_count': 1, 'tag_count': 4,
+            'pass_trace': {'scheduler_history': ['private']}, 'step_lane': {'private': 'text'}}})
+        self.assertEqual(status['pending_drop_count'], 1)
+        self.assertEqual(status['protected_floor_and_provenance'], 'not reported by MC at this build')
+        self.assertNotIn('private', json.dumps(status))
+        self.assertNotIn('secret', json.dumps(status))
+
+    def test_gateway_snapshot_exports_only_last_range_and_numeric_geometry(self):
+        snapshot = drop.gateway_step_snapshot({'lane': {'applied': {
+            'range_from': 0, 'range_to': 19, 'bytes': 'PRIVATE'}, 'status_template': json.dumps({
+                'geometry': {'usable_soft': 24000, 'usable_hard': 90000, 'absolute_wall': 100000},
+                'estimate': {'request_tokens': 22000}, 'messages': ['PRIVATE']})}})
+        self.assertEqual(snapshot['last_applied_range'], {'range_from': 0, 'range_to': 19})
+        self.assertEqual(snapshot['last_status_geometry']['usable_soft'], 24000)
+        self.assertEqual(snapshot['last_status_request_tokens'], 22000)
+        self.assertNotIn('PRIVATE', json.dumps(snapshot))
+
+    def test_drop_must_target_observed_marker_tag(self):
+        report = self.report()
+        report['turns'][1]['exchanges'][0]['drop']['model_drops'] = ['20']
+        self.assertEqual(drop.assess_drop(report, final=True), (1, 'drop_target_unproven'))
+
+    def test_client_omission_is_not_a_gateway_drop(self):
+        report = self.report()
+        report['turns'][3]['exchanges'][0]['drop']['source_marker_present'] = False
+        self.assertEqual(drop.assess_drop(report, final=True), (1, 'drop_marker_disappeared_without_reduction'))
+
+    def test_marker_reappearance_or_unmeasured_rewrite_fails(self):
+        report = self.report()
+        report['turns'][-1]['exchanges'][0]['drop'] = self.evidence()
+        self.assertEqual(drop.assess_drop(report, final=True), (1, 'drop_marker_reappeared'))
+        report = self.report()
+        report['turns'][3]['decisions'][0]['mc_step_answer'] = 'noop'
+        self.assertEqual(drop.assess_drop(report, final=True), (1, 'drop_rewriting_pass_unmeasured'))
+
+    def test_upstream_refusals_and_changed_or_zero_signed_thinking_fail(self):
+        for field, value, error in [('upstream_status', 201, 'drop_upstream_not_200'),
+                                    ('signed_thinking_byte_identical', False, 'drop_signed_thinking_changed'),
+                                    ('signed_thinking_measured', 0, 'drop_signed_thinking_unmeasured')]:
+            report = self.report()
+            for turn in report['turns']:
+                row = turn['exchanges'][0]
+                (row if field == 'upstream_status' else row['drop'])[field] = value
+            with self.subTest(field=field):
+                self.assertEqual(drop.assess_drop(report, final=True)[1], error)
+
+    def test_signed_thinking_spelling_is_compared_as_bytes(self):
+        raw = json.dumps(self.bodies()).encode()
+        changed = raw.replace(b'private signature', b'private signatur\\u0065')
+        self.assertEqual(json.loads(raw), json.loads(changed))
+        self.assertFalse(drop.measure_drop_exchange(raw, changed, b'{"content":[]}', self.marker)['signed_thinking_byte_identical'])
+
+    def test_streamed_model_drop_input_is_reassembled_and_privacy_checked(self):
+        events = [{'type': 'content_block_start', 'index': 1, 'content_block': {
+                      'type': 'tool_use', 'name': WIRE_NAME, 'input': {}}},
+                  {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': '{"drop":'}},
+                  {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': '"19"}'}},
+                  {'type': 'message_stop'}]
+        raw = b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events)
+        self.assertEqual(drop.response_drops(raw, [WIRE_NAME]), ['19'])
+        with self.assertRaisesRegex(RuntimeError, 'drop_response_incomplete'):
+            drop.response_drops(raw.rsplit(b'data: ', 1)[0], [WIRE_NAME])
+        with self.assertRaisesRegex(RuntimeError, 'drop_input_not_numeric'):
+            drop.response_drops(json.dumps({'content': [{'type': 'tool_use', 'name': WIRE_NAME,
+                'input': {'drop': 'PRIVATE'}}]}).encode(), [WIRE_NAME])
+
+    def test_filler_sequence_is_bounded_and_exceeds_two_thousand_words(self):
+        prompts = drop.scenario_prompts('LIVE_STEP_CHECK_READ: read tiny.txt')
+        self.assertEqual(len(prompts), 2 + 5 + 6)
+        self.assertIn('LIVE_DROP_CHECK_DROP', prompts[1])
+        self.assertGreater(sum(len(p.split()) for p in prompts[2:7]), 5000)
+        self.assertTrue(all('do not use tools' in p for p in prompts[2:]))
+
+    def test_live_runner_stops_after_five_fillers_or_six_extra_turns(self):
+        for applied, expected_turns, expected_exit in ((True, 7, 0), (False, 13, 1)):
+            with self.subTest(applied=applied), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                private = root / 'private'
+                private.mkdir()
+                source = root / 'input'
+                source.write_bytes(b'{}')
+                output = root / 'report.json'
+                args = check.build_parser().parse_args([
+                    '--daemon', str(source), '--mc', str(source), '--mc-store', str(source),
+                    '--gateway', str(source), '--bundle', str(source), '--control', str(source),
+                    '--claude', str(source), '--output', str(output), '--fake-upstream', '--drop-check'])
+                count = [0]
+                sent = []
+                marker = []
+
+                def start(*unused):
+                    for name in ('project', 'gateway-captures', 'state'):
+                        (private / name).mkdir()
+                    bundle = private / 'bundle.json'
+                    bundle.write_bytes(b'{}')
+                    advertised = Mock()
+                    advertised.raw.return_value = b'{}'
+                    return None, private / 'connection', {'bound_addr': '127.0.0.1:1'}, None, advertised, bundle, {}
+
+                def spawn(command, **kwargs):
+                    count[0] += 1
+                    sent.append(command[-1])
+                    marker.append((private / 'project/tiny.txt').read_text().split()[-1])
+                    kwargs['stdout'].write(json.dumps({'session_id': '12345678-1234-1234-1234-123456789abc'}).encode())
+                    (private / 'gateway-captures' / ('%04d-req-meta.json' % count[0])).write_text('{}')
+                    return Mock(returncode=0)
+
+                def measure(path, records, token):
+                    self.assertEqual(token, marker[0])
+                    number = int(path.name.split('-')[0])
+                    fixture = self.report(applied)['turns'][min(number, 7) - 1]['exchanges'][0]
+                    fixture['exchange_id'] = number
+                    return fixture
+
+                def decisions(unused):
+                    return [{'exchange_id': count[0], 'outcome': 'rewritten', 'step_timing': {
+                        'mc_step_answer': 'compaction_message', 'compaction_step_count': 1}}]
+
+                def status(*unused):
+                    return {'provider_session': 'secret', 'mc': {'admission_tags': {'enabled': True},
+                        'pending_drop_count': 1 if count[0] in (2, 3) or (not applied and count[0] >= 2) else 0,
+                        'tag_count': 20}}
+
+                with patch.object(check, 'private_root', return_value=private), \
+                     patch.object(check, 'start_fake', return_value='127.0.0.1:1'), \
+                     patch.object(check, 'start_private_daemon', side_effect=start), \
+                     patch.object(check.subprocess, 'Popen', side_effect=spawn), \
+                     patch.object(check.subprocess, 'check_output', return_value=json.dumps({
+                         'ctx_reduce': self.report()['drop_check']['counter_delta']}).encode()), \
+                     patch.object(check, 'wait_for_claude'), patch.object(check, 'stop_private_processes'), \
+                     patch.object(check, 'measure_exchange', side_effect=measure), \
+                     patch.object(check, 'decision_rows', side_effect=decisions), \
+                     patch.object(check, 'active_lineage', return_value={'lineage': 'secret', 'current': {}}), \
+                     patch.object(check, 'read_mc_session_status', side_effect=status):
+                    self.assertEqual(check.run(args), expected_exit)
+                report = json.loads(output.read_bytes())
+                self.assertEqual(len(report['turns']), expected_turns)
+                self.assertEqual(args.context_limit_tokens, 24000)
+                self.assertEqual(report['drop_check']['extra_turns'], expected_turns - 7)
+                self.assertTrue(report['private_root_removed'])
+                self.assertNotIn(marker[0], output.read_text())
+                self.assertTrue(all(marker[0] not in prompt for prompt in sent))
+
+    def test_fake_provider_finds_marker_tag_and_request_wire_name(self):
+        program = '''
+import {markerDropCall, startFakeProvider} from PROVIDER;
+const marker = 'marker-0123456789abcdefXYZ';
+const name = 'mcp__different__magic-context_ctx_reduce';
+const body = {tools: [{name}], messages: [{role: 'user', content: [
+  {type: 'text', text: '§999§ decoy'},
+  {type: 'tool_result', content: [{type: 'text', text: '§19§ ' + marker}]}]}]};
+const found = markerDropCall(body, marker);
+let rejected = 0;
+for (const text of [marker, 'decoy']) {
+  const invalid = structuredClone(body);
+  invalid.messages[0].content[1].content[0].text = text;
+  try { markerDropCall(invalid, marker); } catch { rejected++; }
+}
+const ambiguous = structuredClone(body);
+ambiguous.messages[0].content.push({type: 'tool_result', content: '§20§ ' + marker});
+try { markerDropCall(ambiguous, marker); } catch { rejected++; }
+const provider = await startFakeProvider({liveStep: {marker, filePath: '/tiny.txt'}});
+try {
+  const ask = async (b) => {
+    const r = await fetch(provider.url + '/v1/messages', {method: 'POST', body: JSON.stringify(b)});
+    if (r.status !== 200) throw new Error('unexpected_status');
+    return (await r.json()).content;
+  };
+  const reminder = {type: 'text', text: '§999§ <system-reminder>fixture</system-reminder>'};
+  const read = await ask({messages: [{role: 'user', content: [
+    {type: 'text', text: 'LIVE_STEP_CHECK_READ'}, reminder]}]});
+  body.messages.push({role: 'user', content: [{type: 'text', text: 'LIVE_DROP_CHECK_DROP'}, reminder]});
+  const reduced = await ask(body);
+  const after = await ask(body);
+  console.log(JSON.stringify({found, rejected, read: read[0].name, reduced: reduced[0], after: after[0].type}));
+} finally { await provider.close(); }
+'''.replace('PROVIDER', json.dumps((check.HERE / 'fake_provider.mjs').as_uri()))
+        result = subprocess.run(['node', '--input-type=module', '-e', program],
+                                capture_output=True, text=True, timeout=15, check=True)
+        found = json.loads(result.stdout)
+        self.assertEqual(found['found'], {'name': 'mcp__different__magic-context_ctx_reduce', 'input': {'drop': '19'}})
+        self.assertEqual(found['rejected'], 3)
+        self.assertEqual(found['read'], 'Read')
+        self.assertEqual(found['reduced']['name'], found['found']['name'])
+        self.assertEqual(found['reduced']['input'], {'drop': '19'})
+        self.assertEqual(found['after'], 'thinking')
 
 
 if __name__ == '__main__':

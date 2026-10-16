@@ -44,6 +44,26 @@ function hasToolResult(message) {
   return Array.isArray(message?.content) && message.content.some((b) => b.type === 'tool_result')
 }
 
+export function markerDropCall(body, marker) {
+  const tools = (body.tools ?? []).filter((t) => /(?:^|__)magic-context_ctx_reduce$/.test(t.name))
+  const tags = new Set()
+  function visit(value) {
+    if (typeof value === 'string' && value.includes(marker)) {
+      const tag = /^\s*§(\d+)§ /.exec(value)
+      if (!tag) throw new Error('missing_rendered_tag')
+      tags.add(tag[1])
+    } else if (Array.isArray(value)) value.forEach(visit)
+    else if (value && typeof value === 'object') Object.values(value).forEach(visit)
+  }
+  for (const message of body.messages ?? []) {
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) if (block.type === 'tool_result') visit(block.content)
+    }
+  }
+  if (tags.size !== 1 || tools.length !== 1) throw new Error('missing_rendered_tag')
+  return { name: tools[0].name, input: { drop: [...tags][0] } }
+}
+
 export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, observeRequest = () => {} } = {}) {
   const requests = []
   const gateway = { takes: [], reports: [], unreported: [], cuts: [] }
@@ -52,6 +72,8 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
   let counter = 0
   const holds = new Set()
   const tooLongRefused = new Set()
+  let markerRead = false
+  let markerDropped = false
 
   function respondMessage(res, body, req, record) {
     // A client that drops the connection before the reply ended aborted this request.
@@ -103,10 +125,24 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
         .filter((b) => b.type === 'tool_use')
       const read = calls.find((b) => b.name === 'Read')
       const reduced = calls.some((b) => b.name === 'mcp__subc__magic-context_ctx_reduce')
-      if (!read && /LIVE_STEP_CHECK_READ/.test(JSON.stringify(messages))) {
+      if (liveStep.marker && !markerRead && /LIVE_STEP_CHECK_READ/.test(allText)) {
+        markerRead = true
         content = [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: liveStep.filePath } }]
         stop = 'tool_use'
-      } else if (liveStep.withDrop && read && !reduced) {
+      } else if (liveStep.marker && !markerDropped && /LIVE_DROP_CHECK_DROP/.test(allText)) {
+        try {
+          content = [{ type: 'tool_use', id: toolId, ...markerDropCall(body, liveStep.marker) }]
+          markerDropped = true
+          stop = 'tool_use'
+        } catch {
+          res.writeHead(422, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ type: 'error', error: { type: 'missing_rendered_tag' } }))
+          return
+        }
+      } else if (!liveStep.marker && !read && /LIVE_STEP_CHECK_READ/.test(JSON.stringify(messages))) {
+        content = [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: liveStep.filePath } }]
+        stop = 'tool_use'
+      } else if (!liveStep.marker && liveStep.withDrop && read && !reduced) {
         const result = messages.flatMap((m) => Array.isArray(m.content) ? m.content : [])
           .find((b) => b.type === 'tool_result' && b.tool_use_id === read.id)
         const tag = /§(\d+)§/.exec(JSON.stringify(result))
