@@ -6763,6 +6763,29 @@ expect_red = ["test_replay.AdmissionTagging.test_enabled_without_tagged_parts_fa
 timeout_s = 30
 
 [[control]]
+id = "cc-replay-hook-tee-is-not-production"
+guards = "A no-feature build never records hooks, even with THALAMUS_HOOK_TEE set. The recorder stub stands in for compiling the feature-only tee."
+file = "crates/thalamus-module/src/step_contract.rs"
+old = 'drop(profile);'
+new = '''drop(profile);
+        if method == "transform.hook" {
+            if let Some(path) = std::env::var_os("THALAMUS_HOOK_TEE") {
+                std::fs::write(path, b"NON-VACUITY BREAK: recorder stub\n").unwrap();
+            }
+        }'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["step_contract::tests::hook_tee_env_has_no_effect_without_replay_feature"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "step_contract::tests"
+
+[[control]]
 id = "cc-replay-mc-status-is-not-production"
 guards = "A no-feature build must answer unknown_method. The recognizer stub stands in for removing the cfg gate, without compiling feature-only forwarding helpers."
 file = "crates/thalamus-module/src/main.rs"

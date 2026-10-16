@@ -1,0 +1,224 @@
+# G8 admission-tag recordings
+
+Magic Context is the step-transform provider. These tools record its actual
+`transform.hook` exchanges and the gateway's committed interpretation, for MC's
+G8 replay test. No MC executable, MC database, real account data, or generated
+hook recording is supplied here.
+
+- `synthetic/`: eight harmless Claude Code request capture pairs, checked in.
+- `synthetic-hooks.json`: generated **synthetic** hook exchanges (generated and
+  committed by the operator, not by this tooling change).
+- `live-hooks.json`: generated **live** Claude Code hook exchanges (likewise
+  generated and reviewed by the operator). A live recording is not synthetic
+  evidence even though its project files and prompts are harmless.
+- `../g8.py`: fixture builder and invariant checker.
+- `../g8_record.py`: private synthetic recording driver.
+- `../../claude-code/live_step_check.py --g8-output ...`: private live driver.
+
+## Prerequisites and single-command recording
+
+Supply **existing, compatible binaries for this machine**. The gateway must be a
+**debug** build of `thalamus-module` built with `--features replay-harness`; a
+release build rejects the replay bypass. Neither driver compiles anything. Both
+copy the supplied executables, advertised bundle, and MC database into a fresh
+private directory; neither writes to the original MC DB. `--bundle` is the exact
+advertised Claude Code bundle, not a fabricated substitute. Each binary path is
+an explicit argument, including the replay control helper. MC 47ce828b is the
+operator's intended provider build for these recordings.
+
+Set these environment variables to your staged inputs (absolute paths):
+
+```sh
+export DAEMON=/absolute/path/to/ckdev-subc
+export GATEWAY=/absolute/path/to/debug/ck-thalamus
+export CONTROL=/absolute/path/to/cc-step-replay-control
+export MC=/absolute/path/to/ckdev-mc
+export MC_STORE=/absolute/path/to/mc-fixture.db
+export BUNDLE=/absolute/path/to/claude-code-bundle.json
+export CLAUDE=/opt/homebrew/bin/claude
+```
+
+From the repository root, regenerate the synthetic recording with **one command**:
+
+```sh
+python3 probes/cc_step_replay/g8_record.py --daemon "$DAEMON" --gateway "$GATEWAY" --control "$CONTROL" --mc "$MC" --mc-store "$MC_STORE" --bundle "$BUNDLE" --output probes/cc_step_replay/g8/synthetic-hooks.json
+```
+
+The synthetic driver has no real-provider route or real credential. It uses a
+private daemon and a loopback fake upstream. It verifies the retained-prefix
+fork and a `compaction.step` call preceding the exact retry. A compaction **step**
+does not necessarily return a replacement view: that remains MC's decision.
+Request 7 asks the fake upstream to return 503; request 8 repeats it and receives
+a clean completion. Recording fails if any planned send does not occur, a
+required shape/fork/step is missing, no tag allocation is observed, or an
+invariant fails.
+
+With an installed, signed-in Claude Code, regenerate the live recording with
+**one command** (this spends real Anthropic quota):
+
+```sh
+python3 probes/claude-code/live_step_check.py --daemon "$DAEMON" --gateway "$GATEWAY" --control "$CONTROL" --mc "$MC" --mc-store "$MC_STORE" --bundle "$BUNDLE" --claude "$CLAUDE" --model claude-sonnet-5-5 --g8-output probes/cc_step_replay/g8/live-hooks.json --output /tmp/g8-live-report.json
+```
+
+Do not run this command without a real Claude account. It preserves the existing
+login/config directory but strips alternate provider routes and credential
+helpers. It creates a fresh project containing only its own fixture files,
+permits Read/Write and `ls`/`wc` commands, and runs the ten prompts in
+`probes/claude-code/g8_conversation.json`. A private, controlled
+`UserPromptSubmit` hook adds context on the `[G8_REMINDER]` turn; Claude Code
+renders that as an attached `<system-reminder>` text block. The `ultrathink` turn
+requests adaptive thinking. **Actual captured request shapes**, not merely the
+prompt strings, must show two top-level user text blocks including a reminder,
+adaptive thinking, signed thinking, tool calls, and tool results. Otherwise no
+fixture is written. G8 mode does not perform the older check's 330-second cache
+expiry wait. Without `--g8-output`, the original three-turn expiry check remains
+unchanged.
+
+The live driver uses a loopback observation relay in front of the gateway. It
+passes the JSON and response body bytes intact, but buffers each response until
+it has read the gateway's terminal completion. This prevents Claude Code's next
+tool request from pruning that completion before it can be checked. This is
+functional recording, **not latency measurement**. The synthetic driver reads
+the same evidence after each synchronous request. Neither adds gateway lane
+recording or changes gateway allocation/service behavior.
+
+Both drivers remove their private daemon, copied stores, tee, captures,
+observations, and temporary project afterwards, including on failure. The live
+driver also removes only this run's Claude transcript directory. The requested
+fixture and the live summary report are the exported artifacts; review the
+fixture before committing it. A failed check never replaces an existing fixture.
+Neither end-to-end recording was run as part of this tooling change: the operator
+will run both commands with the pinned binaries and real account.
+
+## Capture corpus
+
+The capture format is the existing replay harness format: `NN-req-body` is a
+native JSON request and `NN-req-meta.json` has `method`, `path`,
+`received_at_ms`, `exchange_id`, and `headers`, including
+`x-claude-code-session-id`. The content/tool/result/thinking shapes follow the
+existing Claude Code hook vectors and real-shaped gateway fixtures, but all text,
+paths, tool IDs, and signatures here were invented for this corpus.
+
+1. User prompt plus a separate top-level `<system-reminder>` text block.
+2. Signed thinking, text, a Read call, and a two-text-block tool result.
+3–4. Harmless conversation extensions.
+5. A fork retaining the first three messages and replacing the later suffix.
+6. An exact retry of request 5, after its compaction step.
+7. Another append, with `replay_upstream_status: 503` in its **capture metadata**.
+8. An exact retry of request 7 with successful upstream completion.
+
+The optional metadata status is consumed only by `g8_record.py`, which configures
+`FakeUpstream.response_statuses` for the selected zero-based upstream request.
+It is not sent as a provider request field. The fake upstream's default remains
+200, and subsequent requests are unaffected.
+
+## Tee format and feature fence
+
+Only `replay-harness` compiles `step_contract/hook_tee.rs`. The private step lane
+reads `THALAMUS_HOOK_TEE` once at startup. If absent, there is no recorder. If set,
+it opens the path append-only, creating it with mode 0600. Use a fresh private
+path for each run, owned by one gateway process. A reopened recording continues
+after the greatest existing sequence. Malformed prior JSONL is refused. Recording
+errors are diagnostic only: they cannot change a request, answer, or decision.
+
+After every attempted hook RPC returns, one JSON line contains:
+
+```json
+{"sequence":1,"params":{"session":"provider-session","harness":"claude-code","lineage_id":"real-lineage"},"answer_bytes":[123,125],"provider_session":"provider-session","lineage_id":"real-lineage","request_id":"gateway-hook-fence-id","error_code":null,"recorded_at_unix_ms":1000}
+```
+
+`params` is a **JSON value parsed from the very envelope bytes sent**, not a
+reconstruction from the hook object; JSON envelope whitespace is not retained.
+`raw_message`, itself a string, retains its exact native message spelling.
+`answer_bytes` is a JSON **array of byte integers**, not base64 and not reencoded
+JSON. Whitespace, escapes, and even invalid UTF-8 in an answer are preserved by
+the tee. No-answer transport/module failures use null and record the available
+error code; the StepTransport API does not expose an ERROR frame's raw encoding.
+The request ID is the gateway's persisted hook fence ID (several subjects of one
+message share it). Sequence order is serialized across the process; wall-clock
+timestamps are diagnostic, not used for ordering/correlation.
+
+A normal build ignores `THALAMUS_HOOK_TEE`, tested by
+`step_contract::tests::hook_tee_env_has_no_effect_without_replay_feature`.
+The `mutations.toml` regression control `cc-replay-hook-tee-is-not-production`
+deliberately compiles a recorder stub into the normal RPC boundary; it must make
+exactly that no-feature test fail, proving the feature fence is actually tested.
+
+## Fixture format and normalizations
+
+```json
+{"hooks":[{"params":{"session":"cc","harness":"claude-code","lineage_id":"L"},"expected":{"answer_bytes":[123,125],"applied":[],"served":"{\"role\":\"user\",\"content\":\"example\"}"}}]}
+```
+
+There is **one entry per hook call actually made**, in tee sequence order. Subjects
+not offered to MC have no entry; there is no invented omission reason.
+
+The only parameter normalizations are protocol session IDs → `"cc"`, harness →
+`"claude-code"`, and lineage IDs → `"L"`, `"L2"`, etc., in first-seen order across
+the recording (the hook's own lineage is visited before its ancestry fields).
+Normalization reaches `descends_from.lineage_id` and other
+structured protocol identity fields. Opaque user payloads (`message`,
+`raw_message`, `blocks`, preset `params`), subject MIDs/parts/ordinals, request
+IDs, signatures, operations, and answer bytes are otherwise unchanged. The second
+lineage need not be the child: first-seen order, not ancestry, defines the mapping.
+
+`expected` holds exact `answer_bytes`, plus exactly one committed result:
+
+- `"applied": [...]`: this subject's decoded frozen operations, including an empty
+  list for pass/no-op;
+- `"unavailable": "reason"`: the frozen message's unavailable/applicator-refusal
+  reason (one subject's refusal rolls back the whole message);
+- `"hook_error": "code"`: a hook failure code supplied by the tee, including a
+  failure that stopped without freezing an answer.
+
+`served` is the frozen record's UTF-8 served-message bytes. If that field is null,
+it is the message string obtained from the **forwarded** request through the
+existing control helper's `strip` command, which performs the gateway's own
+transport-only cache_control removal. It is never `json.dumps` of decoded
+messages, never synthesized by replaying operations, and never assumed equal to
+the inbound request. Missing or ambiguous evidence fails and names the hook or
+capture; it is not silently omitted. A subject's `served` covers its whole native
+message, including other subjects and untouched signed blocks.
+
+## Checks before writing
+
+All allocations are scoped by the **provider session**, not native Claude Code
+session or lineage. Subjects are identified by MID, hook kind, and optional tool
+result part. When a fork retains original prefix messages, their MIDs, hook
+kinds and result parts remain the same rather than becoming new subjects.
+
+- **(a)** Every newly offered number exceeds all numbers previously served in
+  clean completions of that provider session.
+- **(b)** Distinct subjects cannot share a number in that session.
+- **(c)** An exact unserved retry keeps its number and operations; repeated
+  forwarded splices for the same tagged subject keep their byte spelling.
+- **(d)** Once a hook reports an `unserved_subjects` identity, its allocated
+  numbers never appear tagged in a later forwarded body of that session.
+- **(e)** A refused/crashed send retains its frozen allocation, and a subsequent
+  clean completion advances the saved highest-served source ordinal to cover all
+  carried subjects (the service watermark).
+
+The checker consumes a read-only SQLite snapshot, the tee's hook request/answer
+rows, and per-send private observations of forwarded messages and completion/service
+rows. Saved
+splices alone are not proof of successful service. No next request is admitted
+until its predecessor's observation is captured; completion pruning therefore
+does not erase evidence. Missing ordering, correlation, allocation, or byte
+evidence prevents output. Output is written atomically with mode 0600 only after
+all checks succeed.
+
+The standalone builder accepts already retained private evidence:
+
+```sh
+python3 probes/cc_step_replay/g8.py --tee /private/hooks.jsonl --store /private/data/cortexkit/thalamus/store.db --observations /private/g8-observations.jsonl --output /private/checked-hooks.json
+```
+
+Unit tests use synthetic tee/store/forwarding inputs: a passing case, negative
+cases for each invariant, actual SQLite read-only checks, collector behavior
+across completion pruning, refusal response selection, exact forwarded bytes when
+the frozen record has no served payload, and live request-shape guards. Run them with:
+
+```sh
+python3 -m unittest discover -s probes/cc_step_replay -p 'test_*.py'
+python3 -m unittest discover -s probes/claude-code -p 'test_*.py'
+```

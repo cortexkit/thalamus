@@ -25,6 +25,45 @@ class LiveStepCheck(unittest.TestCase):
         self.assertEqual(args.wait_seconds, 330)
         self.assertEqual(args.model, 'claude-sonnet-5-5')
         self.assertIsNone(args.context_limit_tokens)
+        self.assertIsNone(args.g8_output)
+
+    def test_g8_script_has_ten_turns_and_only_scratch_file_tools(self):
+        args = check.build_parser().parse_args([
+            '--daemon', 'd', '--mc', 'm', '--mc-store', 's', '--gateway', 'g',
+            '--bundle', 'b', '--control', 'c', '--claude', '/claude',
+            '--output', 'report', '--g8-output', 'hooks'])
+        command = check.claude_command(args, Path('/private'), None)
+        self.assertIn('Read,Write,Bash', command)
+        self.assertIn('Bash(ls:*)', command)
+        self.assertIn('Bash(wc:*)', command)
+        self.assertIn('Write', command)
+        prompts = check.load(check.HERE / 'g8_conversation.json')
+        self.assertEqual(len(prompts), 10)
+        self.assertTrue(any('[G8_REMINDER]' in prompt for prompt in prompts))
+        self.assertTrue(any('ultrathink' in prompt for prompt in prompts))
+
+    def test_g8_prompt_hook_attaches_context_only_on_marked_turn(self):
+        for prompt in ('ordinary prompt', '[G8_REMINDER] read summary.txt'):
+            output = subprocess.check_output([sys.executable, str(check.HERE / 'g8_prompt_hook.py')],
+                input=json.dumps({'prompt': prompt}).encode())
+            if prompt.startswith('[G8_REMINDER]'):
+                context = json.loads(output)['hookSpecificOutput']
+                self.assertEqual(context['hookEventName'], 'UserPromptSubmit')
+                self.assertIn('temporary G8 project', context['additionalContext'])
+            else:
+                self.assertEqual(output, b'')
+
+    def test_g8_coverage_requires_observed_shapes_not_prompts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(any(check.g8_coverage(root).values()))
+            (root / '1-req-body').write_text(json.dumps({'thinking': {'type': 'adaptive'}, 'messages': [
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'prompt'},
+                    {'type': 'text', 'text': '<system-reminder>context</system-reminder>'}]},
+                {'role': 'assistant', 'content': [{'type': 'thinking', 'signature': 'sig'},
+                    {'type': 'tool_use', 'id': 'call', 'name': 'Read', 'input': {}}]},
+                {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'call', 'content': 'notes'}]}]}))
+            self.assertTrue(all(check.g8_coverage(root).values()))
 
     def test_mcp_stdio_advertises_exact_canonical_tool_and_inert_result(self):
         requests = [{'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
@@ -79,7 +118,7 @@ class LiveStepCheck(unittest.TestCase):
             sqlite3.connect(db).close()
             args = argparse.Namespace(daemon=source, mc=source, gateway=source,
                 mc_store=db, bundle=bundle, repo=check.REPO, control=source,
-                context_limit_tokens=22000)
+                context_limit_tokens=22000, hook_tee=True)
             for upstream in (None, '127.0.0.1:9999'):
                 private = root / ('live' if upstream is None else 'fake')
                 (private / 'runtime').mkdir(parents=True)
@@ -90,6 +129,7 @@ class LiveStepCheck(unittest.TestCase):
                 config = json.loads((private / 'config/cortexkit/subc.jsonc').read_text())
                 env = config['modules']['thalamus']['env']
                 self.assertEqual(env['AIPROXY_CONTEXT_LIMIT_TOKENS'], '22000')
+                self.assertEqual(env['THALAMUS_HOOK_TEE'], str(private / 'hooks.jsonl'))
                 if upstream is None:
                     self.assertNotIn('AIPROXY_UPSTREAM_HTTP', env)
                 else:

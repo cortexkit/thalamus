@@ -376,6 +376,7 @@ class ReplayServer(http.server.ThreadingHTTPServer):
     mode: str
     records: list
     records_lock: threading.Lock
+    response_statuses: dict[int, int]
 
 
 class FakeUpstream(http.server.BaseHTTPRequestHandler):
@@ -399,6 +400,16 @@ class FakeUpstream(http.server.BaseHTTPRequestHandler):
                 headers = list(self.headers.items())
                 path.with_suffix('.headers.json').write_text(json.dumps(headers))
                 server.records.append((path, headers, trace))
+            status = getattr(server, 'response_statuses', {}).get(index, 200)
+            if not 200 <= status < 300:
+                refusal = b'{"type":"error","error":{"type":"overloaded_error","message":"synthetic refusal"}}'
+                self.send_response(status)
+                self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(refusal)))
+                self.end_headers()
+                trace['headers_sent'] = time.perf_counter()
+                self.wfile.write(refusal)
+                return
         usage = max(1, len(body) // 4)
         message = {'id': 'msg_replay', 'type': 'message', 'role': 'assistant', 'model': 'claude-replay',
                    'content': [], 'stop_reason': None, 'stop_sequence': None,
@@ -1058,7 +1069,8 @@ def start_private_daemon(private, args, upstream, processes):
                                + getattr(args, 'private_env_excludes', ()))}
     env.update({'HOME': str(private / 'home'), 'XDG_CONFIG_HOME': str(private / 'config'),
                 'XDG_RUNTIME_DIR': str(private / 'runtime'), 'XDG_DATA_HOME': str(private / 'data'),
-                'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
+                 'XDG_CACHE_HOME': str(private / 'cache'), 'SUBC_PORT': '0'})
+    env.pop('THALAMUS_HOOK_TEE', None)
     context_db = private / 'data/cortexkit/magic-context/context.db'
     store_fixture = None
     if args.mc_store:
@@ -1085,6 +1097,8 @@ def start_private_daemon(private, args, upstream, processes):
         config['modules']['thalamus']['env']['AIPROXY_UPSTREAM_HTTP'] = upstream
     if getattr(args, 'context_limit_tokens', None) is not None:
         config['modules']['thalamus']['env']['AIPROXY_CONTEXT_LIMIT_TOKENS'] = str(args.context_limit_tokens)
+    if getattr(args, 'hook_tee', False):
+        config['modules']['thalamus']['env']['THALAMUS_HOOK_TEE'] = str(private / 'hooks.jsonl')
     if getattr(args, 'profile', False) and not getattr(args, 'no_latency', False):
         config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
     (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))

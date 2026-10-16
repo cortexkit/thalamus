@@ -388,6 +388,8 @@ async fn measured_fill_is_refused_before_wire_and_request_reserve_is_attributed(
 }
 #[tokio::test]
 async fn raw_hooks_are_fenced_and_preserved() {
+    #[cfg(feature = "replay-harness")]
+    hook_tee::init();
     let fake = Arc::new(FakeMc::new());
     let client = ready(fake.clone()).await;
     for (ordinal, case) in vector("hooks")["hooks"]
@@ -433,6 +435,87 @@ async fn raw_hooks_are_fenced_and_preserved() {
             .is_err());
     }
 }
+
+#[cfg(feature = "replay-harness")]
+#[test]
+fn hook_tee_records_the_rpc_boundary_without_changing_hooks() {
+    let path = std::env::temp_dir().join(format!(
+        "thalamus-hook-tee-enabled-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "step_contract::tests::raw_hooks_are_fenced_and_preserved",
+        ])
+        .env("THALAMUS_HOOK_TEE", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    std::fs::remove_file(path).unwrap();
+    let cases = vector("hooks");
+    assert_eq!(rows.len(), cases["hooks"].as_array().unwrap().len());
+    for (ordinal, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row["params"]["raw_message"],
+            cases["hooks"][ordinal]["request"]["raw_message"]
+        );
+        assert_eq!(
+            row["answer_bytes"],
+            serde_json::json!(br#"{"answer":"pass"}"#)
+        );
+        assert_eq!(row["sequence"], ordinal + 1);
+        assert_eq!(row["lineage_id"], "l1");
+        assert_eq!(row["provider_session"], "s");
+        assert_eq!(row["request_id"], format!("hook-{ordinal}"));
+    }
+}
+
+#[cfg(not(feature = "replay-harness"))]
+#[test]
+fn hook_tee_env_has_no_effect_without_replay_feature() {
+    let path = std::env::temp_dir().join(format!(
+        "thalamus-hook-tee-disabled-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "step_contract::tests::raw_hooks_are_fenced_and_preserved",
+        ])
+        .env("THALAMUS_HOOK_TEE", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let created = path.exists();
+    if created {
+        std::fs::remove_file(&path).unwrap();
+    }
+    assert!(!created, "a production build honored THALAMUS_HOOK_TEE");
+}
+
 fn replacement_status() -> StepStatus {
     let mut s = status();
     s.request_id = "r1".into();

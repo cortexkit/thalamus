@@ -326,6 +326,8 @@ impl StepLane {
     /// Open the step ledger and cut journal on the MID store's leased handle, so all
     /// conversation state lives in one database under one writer lease.
     pub fn new(config: StepLaneConfig) -> Result<Self, String> {
+        #[cfg(feature = "replay-harness")]
+        crate::step_contract::hook_tee::init();
         let shared = config.mids.shared_store();
         let ledger = StepLedger::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
         let provider_contexts =

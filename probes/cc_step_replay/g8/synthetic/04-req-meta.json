@@ -1,0 +1,21 @@
+{
+  "method": "POST",
+  "path": "/v1/messages",
+  "received_at_ms": 4000,
+  "exchange_id": "g8-04",
+  "headers": [
+    [
+      "content-type",
+      "application/json"
+    ],
+    [
+      "anthropic-version",
+      "2023-06-01"
+    ],
+    [
+      "x-claude-code-session-id",
+      "00000000-0000-4000-8000-000000000008"
+    ]
+  ],
+  "replay_upstream_status": 200
+}

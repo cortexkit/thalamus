@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / 'probes/cc_step_replay'))
 from replay import decision_rows, start_private_daemon, stop_private_processes  # noqa: E402
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME  # noqa: E402
+from g8 import finish_run, ObservationRelay, Violation  # noqa: E402
 
 BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
@@ -280,12 +282,16 @@ def claude_environment(private, bound, fake):
 
 
 def claude_command(args, private, session):
+    g8 = getattr(args, 'g8_output', None) is not None
     command = [str(args.claude), '-p', '--output-format', 'json', '--model', args.model,
                '--debug-file', str(private / 'claude-debug.log'),
                '--setting-sources=', '--settings', str(private / 'settings.json'),
                '--mcp-config', str(private / 'mcp.json'), '--strict-mcp-config',
-               '--no-chrome', '--disable-slash-commands', '--tools', 'Read',
-               '--allowedTools', 'Read', WIRE_NAME, '--permission-mode', 'dontAsk',
+               '--no-chrome', '--disable-slash-commands', '--tools', 'Read,Write,Bash' if g8 else 'Read',
+               '--allowedTools', 'Read', WIRE_NAME]
+    if g8:
+        command += ['Write', 'Bash(ls:*)', 'Bash(wc:*)']
+    command += ['--permission-mode', 'dontAsk',
                '--max-turns', '6']
     if session:
         # A resumed session must not also receive --session-id or --continue.
@@ -298,13 +304,30 @@ def read_provider_records(private):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def g8_coverage(captures):
+    bodies = [load(path) for path in captures.glob('*-req-body')]
+    reminder = any(message.get('role') == 'user' and isinstance(message.get('content'), list)
+        and len([b for b in message['content'] if b.get('type') == 'text']) >= 2
+        and any('<system-reminder>' in b.get('text', '') for b in message['content'])
+        for body in bodies for message in body.get('messages', []))
+    signed = any(block.get('type') == 'thinking' and block.get('signature')
+                 for body in bodies for block in blocks(body))
+    return {'attached_system_reminder': reminder, 'signed_thinking': bool(signed),
+            'adaptive_thinking': any(body.get('thinking', {}).get('type') == 'adaptive' for body in bodies),
+            'tool_calls': any(block.get('type') == 'tool_use' for body in bodies for block in blocks(body)),
+            'tool_results': any(block.get('type') == 'tool_result' for body in bodies for block in blocks(body))}
+
+
 def run(args):
+    g8 = getattr(args, 'g8_output', None) is not None
+    args.hook_tee = g8
     report = {'format': 1, 'fake_upstream': args.fake_upstream, 'turns': [],
               'with_drop': args.with_drop,
               'context_limit_tokens': args.context_limit_tokens,
               'wait_seconds': args.wait_seconds, 'expired_cache_sent': False,
               'exit_code': 2, 'measurement_error': None}
     processes = []
+    relay = None
     private = None
     transcript_dir = None
     chrome = Path.home() / '.claude/chrome/chrome-native-host'
@@ -331,19 +354,29 @@ def run(args):
         report['inputs'] = {key: fingerprint(getattr(args, key)) for key in
                             ('daemon', 'mc', 'gateway', 'bundle')}
         report['store_fixture'] = fixture
-        env = claude_environment(private, bound, args.fake_upstream)
+        if g8:
+            relay = ObservationRelay(private, args.control, bound)
+        env = claude_environment(private, relay.bound if relay else bound, args.fake_upstream)
         project = private / 'project'
         (project / 'tiny.txt').write_text('A small private context reduction fixture.\n' * 64)
+        if g8:
+            (project / 'notes.txt').write_text('red green blue\nThese are harmless fixture colors.\n')
         # An exclusive scratch cwd lets us remove only this run's persisted transcript.
         config = Path(env.get('CLAUDE_CONFIG_DIR', str(Path(env['HOME']) / '.claude')))
         transcript_dir = config / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(project))
         if transcript_dir.exists():
             transcript_dir = None
             raise RuntimeError('transcript_directory_collision')
-        (private / 'settings.json').write_text(json.dumps({
+        settings = {
             'disableAllHooks': True, 'disableBundledSkills': True,
             'enabledPlugins': {'cc-plugin-agents-md@builtin': False,
-                               'cc-plugin-plugin-authoring@builtin': False}}))
+                               'cc-plugin-plugin-authoring@builtin': False}}
+        if g8:
+            shutil.copyfile(HERE / 'g8_prompt_hook.py', private / 'g8_prompt_hook.py')
+            settings['disableAllHooks'] = False
+            settings['hooks'] = {'UserPromptSubmit': [{'hooks': [{'type': 'command',
+                'command': shlex.join([sys.executable, str(private / 'g8_prompt_hook.py')])}]}]}
+        (private / 'settings.json').write_text(json.dumps(settings))
         shutil.copyfile(HERE / 'ctx_reduce_mcp.py', private / 'ctx_reduce_mcp.py')
         (private / 'mcp.json').write_text(json.dumps({'mcpServers': {'subc': {
             'command': sys.executable, 'args': [str(private / 'ctx_reduce_mcp.py')]}}}))
@@ -362,9 +395,11 @@ def run(args):
         prompts = [first_prompt,
             'A plain follow-up: acknowledge this message briefly without using tools.',
             'A final plain follow-up: acknowledge briefly without using tools.']
+        if g8:
+            prompts = load(HERE / 'g8_conversation.json')
         session = None
         for number, prompt in enumerate(prompts, 1):
-            if number == 3:
+            if number == 3 and not g8:
                 # The CLI has already exited after consuming turn two's final response:
                 # this wait starts no earlier than the gateway's clean completion.
                 started = time.monotonic()
@@ -378,6 +413,8 @@ def run(args):
                                          stdin=subprocess.DEVNULL, start_new_session=True)
                 processes.append(child)
                 wait_for_claude(child, private / 'gateway-captures')
+            if relay and relay.errors:
+                raise relay.errors[0]
             records = read_provider_records(private)
             seen = {e['exchange_id'] for t in report['turns'] for e in t['exchanges']}
             exchanges = [measure_exchange(path, records) for path in sorted(
@@ -420,15 +457,27 @@ def run(args):
                 raise RuntimeError('ctx_reduce_surface_unmeasured')
             if args.with_drop and not report.get('ctx_reduce', {}).get('server_queued', 0):
                 raise RuntimeError('drop_not_enqueued')
-            report['exit_code'], report['measurement_error'] = assess_rebuild(report)
+            if g8:
+                report['g8_coverage'] = g8_coverage(private / 'gateway-captures')
+                if not all(report['g8_coverage'].values()):
+                    raise RuntimeError('g8_required_request_shapes_not_observed')
+                assert relay is not None
+                report['g8_hooks'] = finish_run(private, args.control, args.g8_output, relay.events)
+                report['exit_code'] = 0
+            else:
+                report['exit_code'], report['measurement_error'] = assess_rebuild(report)
     except Exception as exc:
         # Exceptions can include stderr, keys, or conversation text. Export only a
         # fixed local failure code or the exception class, never its arbitrary text.
         code = str(exc)
         report['measurement_error'] = code if re.fullmatch(r'[a-z_]{1,80}', code) else type(exc).__name__
+        if isinstance(exc, Violation):
+            report['g8_error'] = str(exc)
     finally:
         try:
             stop_private_processes(processes)
+            if relay:
+                relay.close()
             if transcript_dir is not None and transcript_dir.exists():
                 shutil.rmtree(transcript_dir)
         except Exception:
@@ -465,7 +514,9 @@ def build_parser():
     parser.add_argument('--output', type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument('--fake-upstream', action='store_true')
     parser.add_argument('--with-drop', action='store_true',
-                        help='Also call ctx_reduce; requires MC to render numeric tool-result tags')
+                         help='Also call ctx_reduce; requires MC to render numeric tool-result tags')
+    parser.add_argument('--g8-output', type=lambda p: Path(p).resolve(),
+                        help='Run the ten-turn G8 script, tee hooks, and write checked fixture JSON here')
     parser.add_argument('--control', type=lambda p: Path(p).resolve(),
                         default=REPO / 'probes/cc_step_replay/target/release/cc-step-replay-control',
                         help='Existing private-daemon status helper; build command is in README.md')

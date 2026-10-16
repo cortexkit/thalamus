@@ -18,6 +18,8 @@ use thalamus_core::mid::cc_step_state::StepFence;
 
 pub mod adapters;
 mod errors;
+#[cfg(feature = "replay-harness")]
+pub(crate) mod hook_tee;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -196,6 +198,18 @@ impl StepClient {
         cap: usize,
         deadline: Instant,
     ) -> Result<(R, Vec<u8>), Failure> {
+        self.rpc_with_hook_id(method, params, cap, deadline, None)
+            .await
+    }
+
+    async fn rpc_with_hook_id<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &T,
+        cap: usize,
+        deadline: Instant,
+        _hook_request_id: Option<&str>,
+    ) -> Result<(R, Vec<u8>), Failure> {
         let body = serde_json::to_vec(&transform::OpRequest::new(method, params))
             .map_err(|_| Failure::local("encode"))?;
         if body.len() >= cap.min(transform::claude_code::MAX_ENVELOPE_BYTES) {
@@ -219,6 +233,8 @@ impl StepClient {
                 .swap(false, std::sync::atomic::Ordering::Relaxed);
         let wait = thalamus_core::decision_log::timing::wait(method, first_step);
         let profile = crate::cc_step_lane::profile::phase(crate::cc_step_lane::profile::MC_WAIT);
+        #[cfg(feature = "replay-harness")]
+        let tee_request = (method == "transform.hook").then(|| body.clone());
         let result = tokio::time::timeout(
             remaining,
             self.transport
@@ -227,6 +243,26 @@ impl StepClient {
         .await;
         drop(wait);
         drop(profile);
+        let reply_was_late = Instant::now() >= deadline;
+        #[cfg(feature = "replay-harness")]
+        if let Some(request) = tee_request {
+            let error_code = match &result {
+                Ok(Err(CallError::Module(error))) => Some(error.code.as_str()),
+                Ok(Err(_)) => Some("transport"),
+                Err(_) => Some("late"),
+                Ok(Ok(_)) => None,
+            };
+            hook_tee::record(
+                &request,
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|reply| reply.as_ref().ok())
+                    .map(Vec::as_slice),
+                _hook_request_id,
+                error_code,
+            );
+        }
         let wire = match result {
             Ok(Ok(wire)) => wire,
             Ok(Err(CallError::Module(error))) => {
@@ -240,7 +276,7 @@ impl StepClient {
             }
             Err(_) => return Err(Failure::local("late")),
         };
-        if Instant::now() >= deadline {
+        if reply_was_late {
             return Err(Failure::local("late"));
         }
         if wire.len() >= transform::claude_code::MAX_ENVELOPE_BYTES {
@@ -451,11 +487,12 @@ impl StepClient {
                 )
             })?;
         let (answer, wire) = self
-            .rpc(
+            .rpc_with_hook_id(
                 "transform.hook",
                 request,
                 plan.bundle.caps.hook_envelope_bytes,
                 Instant::now() + budget.min(Duration::from_millis(declared.budget_ms)),
+                Some(&fence.request_id),
             )
             .await?;
         transform::answer::check_answer(&request.subject, &declared.ops, None, &answer)
