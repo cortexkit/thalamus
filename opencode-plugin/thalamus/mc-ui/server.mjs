@@ -19,8 +19,9 @@ export async function createUiLane(input, { env = process.env, transport, root, 
     if (!session) return;
     if (event.type === "session.deleted") { controller.close(); return; }
     if (event.type === "session.created") {
-      // bridge.mjs independently admits the native session with the module.
-      // Retry only binding lookup while that handshake finishes, never job admission.
+      // bridge.mjs registers the new OpenCode session with the harness module on its own,
+      // and the module serves the session's binding only after that. So the binding
+      // lookup may briefly fail and is retried; commands are never retried.
       for (let attempt = 0; attempt < 20; attempt++) {
         try { await controller.connect(session); return; }
         catch (error) {

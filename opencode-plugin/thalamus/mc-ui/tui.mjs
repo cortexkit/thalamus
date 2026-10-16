@@ -71,8 +71,9 @@ export async function installTui(api, options, runtime) {
   }
   api.command.register(() => [...COMMANDS.map((name) => ({
     title: name, value: `thalamus.${name}`, category: "Magic Context", slash: { name },
-    // Dream, recomp and wrapup remain discoverable but their unsupported
-    // controls-dialog buttons are disabled with the runner's reason.
+    // The dream, recomp and wrapup commands stay listed even when Magic Context doesn't
+    // support them yet; their dialog buttons are then disabled and show Magic Context's
+    // reason.
     onSelect: () => select(name).catch(failure),
   })), { title: "Magic Context controls", value: "thalamus.mc-controls", category: "Magic Context", onSelect: showControls },
   ...["start", "pause"].map((action) => ({ title: `Magic Context embed ${action}`, value: `thalamus.embed-${action}`, category: "Magic Context", onSelect: () => call("embed", { action }).catch(failure) }))]);

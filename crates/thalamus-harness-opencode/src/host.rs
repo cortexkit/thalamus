@@ -89,7 +89,9 @@ pub struct BridgeLaunch {
     pub providers: serde_json::Value,
     pub magic_context: Option<MagicContextLaunch>,
     pub native_tools: bool,
-    /// Enables the bridge-owned UI facade and the separate OpenCode 1 TUI plugin.
+    /// Enables the Magic Context screens: the bridge's own command and action channel in the
+    /// server plugin, plus a second plugin that OpenCode 1.x loads into its terminal UI to
+    /// draw the sidebar and dialogs.
     pub mc_ui: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name. Must be empty on V1, which has no such switch.

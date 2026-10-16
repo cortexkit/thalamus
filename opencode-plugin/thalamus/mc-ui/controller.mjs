@@ -144,7 +144,8 @@ export function createUiController({ transport, nativeClient, present, journal =
     finally { presentingCompletions.delete(key); }
   }
   // Magic Context's adapter applies these refresh obligations on its next run.
-  // Forward them without editing the host history; MC will name the final operation.
+  // Forward them without editing the host history. `mc.flush_handoff` is a placeholder
+  // name until Magic Context names the real operation.
   async function handoffFlush(bound, value) {
     const result = await request(bound, "mc.flush_handoff", { job_id: value.job_id, obligations: value.obligations }, true);
     if (result.kind !== "admission" || result.value.result !== "completed") throw uiError("outcome_unknown", "Flush adapter hand-off not confirmed");

@@ -159,7 +159,8 @@ export function createMcUi({ settings, enabled = false, mode = "headless", resol
       const version = generation;
       const active = binding;
       const current = sameTarget(event.target, active?.target) && event.kind !== "withdrawn";
-      // The harness module checks with the notice's owner that it is still relevant before push.
+      // Before pushing a notice, the harness module asks the module that sent it whether
+      // it is still relevant; this check only handles a target that changed since.
       if (!current) outcome = "suppressed";
       else if (event.kind === "read_invalidated") {
         await read("sidebar", false);

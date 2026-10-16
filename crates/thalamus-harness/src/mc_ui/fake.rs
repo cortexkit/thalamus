@@ -240,7 +240,8 @@ impl FakeMc {
     }
 
     /// Magic Context's adapter owns materialization and history/system refresh on
-    /// its next run. The operation name is provisional pending protocol negotiation.
+    /// its next run. `mc.flush_handoff` is a placeholder name until Magic Context names
+    /// the real operation.
     fn flush_handoff(&self, request: &Request) -> Reply {
         let mut state = self.state.lock().unwrap();
         let Some(job) = Self::find_job(&state, request).cloned() else {
