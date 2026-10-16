@@ -1845,6 +1845,9 @@ async fn post_assistant_frozen_outcomes_survive_restart() {
     assert_eq!(hooks.len(), 2);
     let bytes = rig.forwarded_raw()[0].clone();
     let outcomes = rig.hook_outcomes().await;
+    // Response EOF does not join the completion writer, which retains the store
+    // lease. Drain it before reopening the same store in this process.
+    completion_tests::completed(&rig).await;
     let dir = rig.dir.clone();
     let mc = Arc::clone(&rig.mc);
     rig.proxy.abort();
@@ -3145,6 +3148,12 @@ async fn an_unanswered_step_serves_the_last_view_for_an_append() {
     ] {
         let rig = rig().await;
         assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+        // Assistant tags require durable clean-producer evidence, not just HTTP
+        // EOF. Finish that write before testing the unanswered-step fallback.
+        assert_eq!(
+            freshness_tests::terminal(&rig).await.state,
+            thalamus_core::mid::cc_step_state::CompletionState::Clean
+        );
         rig.mc.push(failure);
         let response = rig.turn(HELLO_NEXT).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
