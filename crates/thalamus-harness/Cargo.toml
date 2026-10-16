@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 description = "Pure harness adapter contract, liveness merge, and durable delivery receipt ledger"
 
+[features]
+test-support = []
+
 [dependencies]
 async-trait = { workspace = true }
 libc = "0.2"

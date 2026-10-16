@@ -7355,3 +7355,83 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["mc_relay::tests::route_open_refusal_records_one_safe_warning_and_session_health_without_changing_wire"]
 select = "expected"
+
+[[control]]
+id = "mc-ui-native-receipt-not-socket-receipt"
+guards = "Socket delivery alone never acknowledges native UI presentation"
+file = "crates/thalamus-harness-module/src/mc_ui/push.rs"
+old = '''        if self.pending.insert(event.event_id.clone()) {
+            Delivery::Present
+        } else {
+            Delivery::Pending
+        }'''
+new = '''        Delivery::Acknowledge(Self::receipt(event, Disposition::Shown)) // NON-VACUITY BREAK: acknowledge socket receipt'''
+test_file = "crates/thalamus-harness-module/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::crash_before_and_after_native_ack_replays_only_pending_events"]
+expect_message = "socket receipt acknowledged native presentation"
+
+[[control]]
+id = "mc-ui-independent-step-capacity"
+guards = "Saturated UI workers do not consume the step relay's real permits"
+file = "crates/thalamus-harness-module/src/mc_relay.rs"
+old = '''        let provider = self.relay.provider.as_ref().ok_or(Code::RelayUnavailable)?;'''
+new = '''        self.permits.try_acquire().map_err(|_| Code::RelayUnavailable)?.forget(); // NON-VACUITY BREAK: UI takes a step permit
+        let provider = self.relay.provider.as_ref().ok_or(Code::RelayUnavailable)?;'''
+test_file = "crates/thalamus-harness-module/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::saturated_disconnected_ui_never_blocks_actual_step_relay"]
+expect_message = "UI path took a step-relay permit"
+
+[[control]]
+id = "mc-ui-ambiguity-keeps-command-id"
+guards = "An ambiguous write only reads the original command ID, never re-admits under a new ID"
+file = "crates/thalamus-harness-module/src/mc_ui.rs"
+old = '''        read.operation = Operation::JobRead;
+        read.params = json!({"command_id": request.command_id});'''
+new = '''        read.operation = request.operation;
+        read.command_id = Some("resent-command".into()); // NON-VACUITY BREAK: resend with another command ID
+        read.params = request.params.clone();'''
+test_file = "crates/thalamus-harness-module/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::ambiguous_write_reconciles_by_original_command_id_without_resend"]
+expect_message = "ambiguous write resent under a new command ID"
+
+[[control]]
+id = "mc-ui-stale-epoch-suppressed"
+guards = "Old-epoch job completions never become displayed UI events"
+file = "crates/thalamus-harness-module/src/mc_ui/push.rs"
+old = '''            let current = if event.target != self.binding.target'''
+new = '''            let current = if false && event.target != self.binding.target // NON-VACUITY BREAK: ignore target epoch'''
+test_file = "crates/thalamus-harness-module/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::stale_epoch_completion_is_suppressed_never_displayed"]
+expect_message = "stale epoch event displayed"
+
+[[control]]
+id = "mc-ui-fake-not-in-normal-build"
+guards = "A normal independent consumer cannot import the test-support fake"
+file = "crates/thalamus-harness/src/mc_ui/mod.rs"
+old = '''#[cfg(any(test, feature = "test-support"))]
+pub mod fake;'''
+new = '''// NON-VACUITY BREAK: compile fake into normal builds
+pub mod fake;'''
+test_file = "crates/thalamus-harness-module/src/mc_ui/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_ui::tests::normal_build_excludes_test_support_fake"]
+expect_message = "test-support fake compiled into a normal build"

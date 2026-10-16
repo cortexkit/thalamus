@@ -2,24 +2,17 @@
 use super::*;
 use std::sync::Mutex;
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Reply {
-    Capabilities(Capabilities),
-    Read(ReadModel),
-    Admission(Admission),
-    Job(Option<Job>),
-    Cancel(CancelResult),
-    Events(EventBatch),
-    Currentness(NoticeCurrentness),
-}
+pub use super::Response as Reply;
 
 #[derive(Default)]
 struct State {
     commands: BTreeMap<(String, String), (Operation, Value, Job)>,
     next_job: u64,
+    events: Option<Vec<Event>>,
+    acknowledged: u64,
 }
 
-pub(super) struct FakeMc {
+pub struct FakeMc {
     fixtures: Value,
     state: Mutex<State>,
 }
@@ -34,6 +27,16 @@ impl Default for FakeMc {
 }
 
 impl FakeMc {
+    pub fn events(&self, events: Vec<Event>) {
+        self.state.lock().unwrap().events = Some(events);
+    }
+    pub fn acknowledged(&self) -> u64 {
+        self.state.lock().unwrap().acknowledged
+    }
+    pub fn job_count(&self) -> usize {
+        self.state.lock().unwrap().commands.len()
+    }
+
     pub fn request(&self, request: &Request) -> Reply {
         use Operation::*;
         match request.operation {
@@ -82,8 +85,18 @@ impl FakeMc {
             }
             UiEvents => {
                 let after = request.params["after_sequence"].as_u64().unwrap_or(0);
-                let events: Vec<Event> =
-                    serde_json::from_value(self.fixtures["events"].clone()).unwrap();
+                let mut state = self.state.lock().unwrap();
+                if let Some(sequence) = request.params["ack_sequence"].as_u64() {
+                    state.acknowledged = sequence;
+                    return Reply::Events(EventBatch {
+                        after_sequence: after,
+                        gap: false,
+                        events: vec![],
+                    });
+                }
+                let events: Vec<Event> = state.events.clone().unwrap_or_else(|| {
+                    serde_json::from_value(self.fixtures["events"].clone()).unwrap()
+                });
                 let events: Vec<_> = events
                     .into_iter()
                     .filter(|e| e.target == request.target && e.sequence > after)

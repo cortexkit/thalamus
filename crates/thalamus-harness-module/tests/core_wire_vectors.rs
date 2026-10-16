@@ -196,6 +196,7 @@ fn fake_config(root: &Path) -> Config {
         magic_context: Default::default(),
         native_tools: Default::default(),
         mc_relay: Default::default(),
+        mc_ui: Default::default(),
     }
 }
 /// Stops the manager's private hosts even when an assertion fails first. A separate runtime

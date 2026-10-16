@@ -5,8 +5,8 @@
 pub mod grammar;
 pub mod inventory;
 
-#[cfg(test)]
-mod fake;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 #[cfg(test)]
 mod tests;
 
@@ -232,6 +232,8 @@ pub enum RelayCode {
     DeadlineBeforeSend,
     Cancelled,
     OutcomeUnknown,
+    CapacityExceeded,
+    OutboxFull,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +254,7 @@ pub struct UiError {
     pub command_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub job_id: Option<String>,
-    pub message: String,
+    pub message: Box<str>,
 }
 
 impl UiError {
@@ -263,7 +265,7 @@ impl UiError {
             request_id: None,
             command_id: None,
             job_id: None,
-            message: message.into(),
+            message: message.into().into_boxed_str(),
         }
     }
 }
@@ -345,6 +347,29 @@ pub struct Request {
     pub deadline_ms: u64,
     pub operation: Operation,
     pub params: Value,
+}
+
+/// Provisional scoped Magic Context response. Correlation is checked before
+/// returning data to a bridge, so another request's reply cannot be displayed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Response {
+    Capabilities(Capabilities),
+    Read(ReadModel),
+    Admission(Admission),
+    Job(Option<Job>),
+    Cancel(CancelResult),
+    Events(EventBatch),
+    Currentness(NoticeCurrentness),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseEnvelope {
+    pub schema_version: Version,
+    pub request_id: String,
+    pub command_id: Option<String>,
+    pub response: Response,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

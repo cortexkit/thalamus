@@ -82,7 +82,7 @@ impl Relay {
         };
         Ok(Self::new(provider, GLOBAL_LIMIT))
     }
-    fn new(provider: Option<Arc<dyn Provider>>, limit: usize) -> Arc<Self> {
+    pub(crate) fn new(provider: Option<Arc<dyn Provider>>, limit: usize) -> Arc<Self> {
         Arc::new(Self {
             provider,
             permits: Arc::new(Semaphore::new(limit)),
@@ -166,6 +166,34 @@ impl Session {
                     .zip(root.canonicalize().ok())
                     .is_some_and(|(admitted, requested)| admitted == requested))
     }
+    pub(crate) async fn invalidate(&self, route: &Arc<dyn Route>) {
+        let mut cached = self.route.lock().await;
+        if cached
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, route))
+        {
+            cached.take();
+        }
+    }
+    /// Returns the session's cached scoped route, opening it if needed. It takes no
+    /// step permits, so UI calls can share the route without sharing step capacity.
+    pub(crate) async fn route(&self, session: &str) -> Result<Arc<dyn Route>, Failure> {
+        let provider = self
+            .relay
+            .provider
+            .as_ref()
+            .ok_or_else(|| Failure::new("relay_disabled"))?;
+        let scope = self.scope.as_ref().ok_or(Code::SessionScopeMissing)?;
+        let mut route = self.route.lock().await;
+        if route.is_none() {
+            *route = Some(
+                provider
+                    .open(scope, &self.root, &self.harness, session)
+                    .await?,
+            );
+        }
+        Ok(route.as_ref().expect("opened route").clone())
+    }
     pub fn cancel(&self, id: &str) {
         if let Some(call) = self.calls.lock().expect("relay calls").get(id) {
             call.send_replace(true);
@@ -209,12 +237,6 @@ impl Session {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Reply, Failure> {
-        let provider = self
-            .relay
-            .provider
-            .as_ref()
-            .ok_or_else(|| Failure::new("relay_disabled"))?;
-        let scope = self.scope.as_ref().ok_or(Code::SessionScopeMissing)?;
         if bytes.len() > MAX_BYTES {
             return Err(Failure::new("request_too_large"));
         }
@@ -243,30 +265,14 @@ impl Session {
         let cancel_flag = cancelled.clone();
         let close_flag = closed.clone();
         let work = async {
-            let route = {
-                let mut route = self.route.lock().await;
-                if route.is_none() {
-                    *route = Some(
-                        provider
-                            .open(scope, &self.root, &self.harness, session)
-                            .await?,
-                    );
-                }
-                route.as_ref().expect("opened route").clone()
-            };
+            let route = self.route(session).await?;
             let result = route.request(bytes).await;
             if result
                 .as_ref()
                 .err()
                 .is_some_and(|failure| failure.wire == Code::RelayUnavailable)
             {
-                let mut cached = self.route.lock().await;
-                if cached
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &route))
-                {
-                    cached.take();
-                }
+                self.invalidate(&route).await;
             }
             let reply = result?;
             // Recheck the caller's deadline and cancellation flags after receiving

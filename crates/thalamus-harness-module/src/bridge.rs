@@ -21,6 +21,7 @@ use thalamus_harness::contract::{NativeSessionId, SessionHandle};
 use thalamus_harness_opencode::host::MagicContextLaunch;
 use thalamus_harness_opencode::runner::Admission;
 use tokio::sync::{mpsc, oneshot};
+type ResponseBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
 
 const LIMIT: usize = 1024 * 1024;
 #[derive(Default)]
@@ -37,6 +38,9 @@ struct LaunchState {
     native_tools: Option<Arc<crate::native_tools::Lane>>,
     scope_missing: bool,
     mc_relay: Option<Arc<crate::mc_relay::Session>>,
+    ui: Option<Arc<crate::mc_ui::Session>>,
+    ui_binding: Option<(crate::management::SessionScope, std::path::PathBuf, String)>,
+    ui_workers: Option<Arc<crate::mc_ui::Workers>>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -58,7 +62,26 @@ impl thalamus_harness_pi::runner::Admission for Launch {
 }
 impl Launch {
     pub fn relay_scope(&self, relay: Arc<crate::mc_relay::Session>) {
-        self.state.lock().expect("bridge state").mc_relay = Some(relay);
+        let mut state = self.state.lock().expect("bridge state");
+        if let Some(ui) = state.ui.take() {
+            ui.close();
+        }
+        state.mc_relay = Some(relay);
+    }
+    pub fn ui_scope(
+        &self,
+        scope: Option<crate::management::SessionScope>,
+        root: std::path::PathBuf,
+        harness: String,
+    ) {
+        let mut state = self.state.lock().expect("bridge state");
+        let binding = scope.map(|scope| (scope, root, harness));
+        if state.ui_binding != binding {
+            if let Some(ui) = state.ui.take() {
+                ui.close();
+            }
+        }
+        state.ui_binding = binding;
     }
     pub fn select(&self, lane: Lane, ledger: crate::management::SharedLedger) {
         if let Ok(mut state) = self.state.lock() {
@@ -87,6 +110,9 @@ impl Launch {
             if let Some(relay) = &state.mc_relay {
                 relay.close();
             }
+            if let Some(ui) = &state.ui {
+                ui.close();
+            }
             if let Some(lane) = state.native_tools.clone() {
                 // Let pending executions settle to typed cancellation before their
                 // owner route is closed; never abort the HTTP execution task here.
@@ -105,6 +131,7 @@ struct State {
     health: Arc<Health>,
     observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
     mc_relay: Arc<crate::mc_relay::Relay>,
+    ui_workers: Option<Arc<crate::mc_ui::Workers>>,
 }
 pub struct Bridge {
     pub url: String,
@@ -120,6 +147,40 @@ impl Bridge {
         health: Arc<Health>,
         config: &crate::mc_relay::Config,
     ) -> Result<Self, Error> {
+        Self::with_ui_workers(health, config, None)
+    }
+    pub fn with_mc_ui(
+        health: Arc<Health>,
+        relay: &crate::mc_relay::Config,
+        ui: &crate::mc_ui::Config,
+        root: std::path::PathBuf,
+    ) -> Result<Self, Error> {
+        let workers = if ui.enabled {
+            if !relay.enabled {
+                return Err("mc_ui_requires_relay".into());
+            }
+            let descriptor = cortexkit_store_types::StorageDescriptor {
+                module_id: crate::MODULE_ID.into(),
+                storage_namespace: crate::MODULE_ID.into(),
+                isolation: cortexkit_store_types::Isolation::Module,
+                backend: cortexkit_store_types::StorageBackend::Sqlite {
+                    path: root.join("mc-ui.sqlite").to_string_lossy().into_owned(),
+                },
+            };
+            let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);
+            Some(crate::mc_ui::Workers::new(Arc::new(
+                crate::ledger_ui::Outbox::open(store)?,
+            )))
+        } else {
+            None
+        };
+        Self::with_ui_workers(health, relay, workers)
+    }
+    fn with_ui_workers(
+        health: Arc<Health>,
+        config: &crate::mc_relay::Config,
+        ui: Option<Arc<crate::mc_ui::Workers>>,
+    ) -> Result<Self, Error> {
         let mc_relay = crate::mc_relay::Relay::configured(config)?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
@@ -130,6 +191,7 @@ impl Bridge {
             health,
             observations,
             mc_relay,
+            ui_workers: ui,
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -215,6 +277,7 @@ impl Bridge {
             active: true,
             magic_context,
             native_tools,
+            ui_workers: self.state.ui_workers.clone(),
             ..LaunchState::default()
         }));
         self.state
@@ -233,6 +296,15 @@ impl Bridge {
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
+        if let Ok(launches) = self.state.launches.lock() {
+            for launch in launches.values() {
+                if let Ok(launch) = launch.lock() {
+                    if let Some(ui) = &launch.ui {
+                        ui.close();
+                    }
+                }
+            }
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -288,7 +360,7 @@ fn uuid(value: &Value) -> bool {
 async fn exchange(
     state: Arc<State>,
     request: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<ResponseBody>, std::convert::Infallible> {
     let denied = || response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
     let token = request
         .headers()
@@ -297,10 +369,13 @@ async fn exchange(
         .and_then(|h| h.strip_prefix("Bearer "));
     let launch = token.and_then(|token| state.launches.lock().ok()?.get(token).cloned());
     let Some(launch) = launch else {
-        return Ok(denied());
+        return Ok(denied().map(BodyExt::boxed));
     };
+    if request.uri().path().starts_with("/bridge/v2/ui/") {
+        return Ok(ui::exchange(&launch, request).await);
+    }
     if request.uri().path().starts_with("/bridge/v2/mc/") {
-        return Ok(mc_exchange(&launch, request).await);
+        return Ok(mc_exchange(&launch, request).await.map(BodyExt::boxed));
     }
     if request.method() != "POST"
         || request
@@ -309,10 +384,10 @@ async fn exchange(
             .and_then(|h| h.to_str().ok())
             != Some("application/json")
     {
-        return Ok(response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"invalid_request"}),
-        ));
+        return Ok(
+            response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}))
+                .map(BodyExt::boxed),
+        );
     }
     let path = request.uri().path().to_owned();
     let body = tokio::time::timeout(
@@ -324,28 +399,32 @@ async fn exchange(
         Ok(Ok(body)) => match serde_json::from_slice(&body.to_bytes()) {
             Ok(value) => value,
             Err(_) => {
-                return Ok(response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error":"invalid_json"}),
-                ))
+                return Ok(
+                    response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}))
+                        .map(BodyExt::boxed),
+                )
             }
         },
         _ => {
-            return Ok(response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({"error":"body_limit"}),
-            ))
+            return Ok(
+                response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error":"body_limit"}))
+                    .map(BodyExt::boxed),
+            )
         }
     };
     if path.starts_with("/bridge/v2/native-tools/") {
-        return Ok(native_exchange(&launch, &path, value).await);
+        return Ok(native_exchange(&launch, &path, value)
+            .await
+            .map(BodyExt::boxed));
     }
-    Ok(handle(&state, &launch, &path, value))
+    Ok(handle(&state, &launch, &path, value).map(BodyExt::boxed))
 }
 
 #[path = "bridge/mc.rs"]
 mod mc;
 use mc::exchange as mc_exchange;
+#[path = "bridge/ui.rs"]
+mod ui;
 
 async fn native_exchange(
     launch: &Mutex<LaunchState>,

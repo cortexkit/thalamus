@@ -50,6 +50,16 @@ KNOWN_VERDICT_LATCHES = {
 # Slots that hold a live state rewritten on every transition, keyed by file and name
 # because the name alone ("control") says nothing about whether it latches.
 LIVE_STATES = {
+    ("crates/thalamus-harness-module/src/bridge.rs", "ui"): "per-launch UI session handle: "
+    "replaced and closed on scoped rebind, revoked at launch end; not a health verdict",
+    ("crates/thalamus-harness-module/src/bridge.rs", "ui_binding"): "admitted scope/project/harness "
+    "binding: replaced by module lifecycle, never selected by the UI caller",
+    ("crates/thalamus-harness-module/src/bridge.rs", "ui_workers"): "published default-off UI "
+    "worker/store handle for this launch, not a cached provider availability verdict",
+    ("crates/thalamus-harness-module/src/mc_ui.rs", "closed"): "per-scoped-session revocation "
+    "signal: permanent for that session only; a new binding gets a fresh worker",
+    ("crates/thalamus-harness-module/src/mc_ui.rs", "connection"): "replaceable streaming "
+    "generation: incremented on every open, closes the previous stream, not job health",
     ("crates/thalamus-module/src/cc_step_lane/benchmark.rs", "cut"): "scripted benchmark "
     "reply: replaced when a cut is prepared and consumed with take on the next "
     "compaction.step call, not a cached availability verdict",
@@ -78,6 +88,16 @@ LIVE_STATES = {
     "admission handle: its launch permission is revoked at stop and the handle is "
     "discarded on close, never reused across launches",
 }
+
+# UI lifecycle handles use Option/watch rather than the one-shot containers above.
+# Match only type declarations, not constructors, and keep the file/name pair in
+# the classification so a similarly named field elsewhere cannot inherit it.
+UI_FIELD = re.compile(
+    r"^ {4}(?:pub(?:\(crate\))?\s+)?(ui|ui_binding|ui_workers|connection|closed)\s*:\s*"
+    r"(Option<|watch::Sender<)"
+)
+UI_FILES = {"crates/thalamus-harness-module/src/bridge.rs",
+            "crates/thalamus-harness-module/src/mc_ui.rs"}
 
 
 TEST_MARKER = "#[cfg(test)]"
@@ -269,6 +289,14 @@ CONTROL_SLOTS = [
 ]
 # The live-state rule must match the file and name together, not the name alone.
 CONTROL_LIVE = [
+    ("crates/thalamus-harness-module/src/bridge.rs", "ui", "live"),
+    ("crates/thalamus-harness-module/src/bridge.rs", "ui_binding", "live"),
+    ("crates/thalamus-harness-module/src/bridge.rs", "ui_workers", "live"),
+    ("crates/thalamus-harness-module/src/mc_ui.rs", "closed", "live"),
+    ("crates/thalamus-harness-module/src/mc_ui.rs", "connection", "live"),
+    ("crates/other/src/ui.rs", "ui", "UNCLASSIFIED"),
+    ("crates/other/src/ui.rs", "closed", "UNCLASSIFIED"),
+    ("crates/other/src/ui.rs", "connection", "UNCLASSIFIED"),
     ("crates/thalamus-module/src/cc_step_lane/benchmark.rs", "cut", "live"),
     ("crates/other/src/benchmark.rs", "cut", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/health.rs", "control", "live"),
@@ -325,6 +353,11 @@ CONTROL_LINES = {"ready": 8, "after_comment": 17}
 def control_failures():
     """Every way the planted controls were misread; empty means the audit can see."""
     failures = []
+    for line, expected in [("    pub(crate) connection: watch::Sender<u64>,", True),
+                           ("    ui: Option<Arc<Session>>,", True),
+                           ("    ui: Some(session),", False)]:
+        if bool(UI_FIELD.match(line)) != expected:
+            failures.append(f"UI lifecycle field misread: {line}")
     for line, name, kind in CONTROL_SLOTS:
         match = SLOT.match(line)
         if not match or match.group(1) != name:
@@ -380,6 +413,8 @@ def main():
         body = shipped_source(path)
         for lineno, line in enumerate(body.splitlines(), 1):
             match = SLOT.match(line)
+            if not match and path in UI_FILES:
+                match = UI_FIELD.match(line)
             if not match:
                 continue
             name = match.group(1)

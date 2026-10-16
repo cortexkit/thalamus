@@ -100,6 +100,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         magic_context: Default::default(),
         native_tools: Default::default(),
         mc_relay: Default::default(),
+        mc_ui: Default::default(),
     }
 }
 #[tokio::test]
@@ -562,6 +563,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         magic_context: Default::default(),
         native_tools: Default::default(),
         mc_relay: Default::default(),
+        mc_ui: Default::default(),
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);

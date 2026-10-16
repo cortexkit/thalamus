@@ -44,6 +44,8 @@ pub struct Config {
     pub native_tools: crate::native_tools::Config,
     #[serde(default)]
     pub mc_relay: crate::mc_relay::Config,
+    #[serde(default)]
+    pub mc_ui: crate::mc_ui::Config,
 }
 
 #[derive(Clone, Deserialize)]
@@ -137,6 +139,9 @@ impl Config {
             && !self.mc_relay.enabled
         {
             return Err("mc_lane_requires_relay".into());
+        }
+        if self.mc_ui.enabled && !self.mc_relay.enabled {
+            return Err("mc_ui_requires_relay".into());
         }
         if !self.providers.is_object()
             || self
@@ -328,7 +333,12 @@ impl Manager {
                 )
             })
             .transpose()?;
-        let bridge = Bridge::with_mc_relay(health.clone(), &config.mc_relay)?;
+        let bridge = Bridge::with_mc_ui(
+            health.clone(),
+            &config.mc_relay,
+            &config.mc_ui,
+            root.clone(),
+        )?;
         Ok(Self {
             claude,
             config,
@@ -559,15 +569,18 @@ impl Manager {
             .map_err(|_| Refusal::HostUnavailable)?;
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         if self.config.mc_relay.enabled {
-            let relay = self.bridge.mc_relay_session(
-                scope.cloned(),
-                project_root
-                    .or_else(|| magic_context.as_ref().map(|mc| mc.project_root.as_path()))
-                    .unwrap_or(&self.root)
-                    .to_path_buf(),
-                if pi { "pi" } else { "opencode" }.into(),
-            );
+            // The UI relay must share the step relay's exact binding, so both use one
+            // root, scope and harness.
+            let root = project_root
+                .or_else(|| magic_context.as_ref().map(|mc| mc.project_root.as_path()))
+                .unwrap_or(&self.root)
+                .to_path_buf();
+            let harness: String = if pi { "pi" } else { "opencode" }.into();
+            let relay = self
+                .bridge
+                .mc_relay_session(scope.cloned(), root.clone(), harness.clone());
             self.health.mc_relay_for(caller, &relay.diagnostics());
+            launch.ui_scope(scope.cloned(), root.clone(), harness.clone());
             launch.relay_scope(relay);
         }
         if pi {
