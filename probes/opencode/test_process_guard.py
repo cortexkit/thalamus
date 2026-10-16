@@ -110,9 +110,11 @@ class ProcessGuardTests(unittest.TestCase):
         return child, {"pid": child.pid, "pgid": identity["pgid"], "start_time": identity["start_time"],
                        "runtime_dir": str(runtime_dir)}
 
-    def run_reaper(self, private_dir, record):
+    def run_reaper(self, private_dir, records):
         ledger = private_dir / "host-process-ledger.json"
-        ledger.write_text(json.dumps([record]))
+        if not isinstance(records, list):
+            records = [records]
+        ledger.write_text(json.dumps(records))
         os.chmod(ledger, 0o600)
         return ProcessGroupManager("reaper-test", private_dir=private_dir)
 
@@ -153,34 +155,31 @@ class ProcessGuardTests(unittest.TestCase):
             self.assertTrue(group_is_gone(pgid), "private child survived its leader")
             manager.close()
 
-    def test_startup_reaper_stops_matching_stale_process_group(self):
+    def test_startup_reaper_resolves_runtime_symlink_and_spares_wrong_start_time(self):
         with tempfile.TemporaryDirectory(prefix="process-guard-reaper-") as folder:
             private_dir = Path(folder) / "private"
             manager = ProcessGroupManager("reaper-test", private_dir=private_dir)
             manager.close()
             runtime = private_dir / "old-run"
-            child, record = self.plant_process(private_dir, runtime)
-            waiter = threading.Thread(target=child.wait)
+            runtime_alias = private_dir / "runtime-link"
+            runtime_alias.symlink_to(runtime, target_is_directory=True)
+            matching_child, matching_record = self.plant_process(private_dir, runtime, runtime_alias)
+            wrong_runtime = private_dir / "wrong-start-run"
+            wrong_child, wrong_record = self.plant_process(private_dir, wrong_runtime)
+            wrong_record["start_time"] += " not-the-recorded-start"
+            waiter = threading.Thread(target=matching_child.wait)
             waiter.start()
-            reaper = self.run_reaper(private_dir, record)
-            waiter.join(timeout=1)
-            self.assertFalse(waiter.is_alive(), "test driver did not reap the stopped child")
-            self.assertEqual(child.returncode, -signal.SIGTERM)
-            self.assertTrue(group_is_gone(record["pgid"]))
-            reaper.close()
-
-    def test_startup_reaper_preserves_pid_with_different_start_time(self):
-        with tempfile.TemporaryDirectory(prefix="process-guard-reaper-") as folder:
-            private_dir = Path(folder) / "private"
-            manager = ProcessGroupManager("reaper-test", private_dir=private_dir)
-            manager.close()
-            runtime = private_dir / "old-run"
-            child, record = self.plant_process(private_dir, runtime)
-            record["start_time"] += " not-the-recorded-start"
-            reaper = self.run_reaper(private_dir, record)
-            self.assertIsNone(child.poll(), "a PID with a mismatched start time must not be signaled")
-            self.stop_planted_child(child)
-            reaper.close()
+            reaper = self.run_reaper(private_dir, [matching_record, wrong_record])
+            try:
+                waiter.join(timeout=1)
+                self.assertFalse(waiter.is_alive(), "test driver did not reap the symlinked child")
+                self.assertEqual(matching_child.returncode, -signal.SIGTERM)
+                self.assertTrue(group_is_gone(matching_record["pgid"]))
+                self.assertIsNone(wrong_child.poll(), "a PID with a mismatched start time must not be signaled")
+            finally:
+                self.stop_planted_child(matching_child)
+                self.stop_planted_child(wrong_child)
+                reaper.close()
 
     def test_startup_reaper_preserves_pid_with_different_command_line(self):
         with tempfile.TemporaryDirectory(prefix="process-guard-reaper-") as folder:

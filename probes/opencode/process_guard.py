@@ -152,12 +152,16 @@ def _wait_group_gone(pgid, timeout):
 
 
 def _command_points_into(argv, runtime_dir):
+    try:
+        runtime_dir = Path(runtime_dir).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
     for argument in argv:
         value = argument.partition("=")[2] if argument.startswith("--") and "=" in argument else argument
         try:
             if not value or not os.path.isabs(value):
                 continue
-            candidate = Path(os.path.normpath(value))
+            candidate = Path(value).resolve(strict=False)
             if candidate == runtime_dir or runtime_dir in candidate.parents:
                 return True
         except (OSError, RuntimeError):

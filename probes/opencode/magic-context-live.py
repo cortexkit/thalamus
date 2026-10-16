@@ -80,9 +80,9 @@ class Flow:
         self.server = None
         self.host_runner = required("THALAMUS_MC_HOST_RUNNER")
         self.mc = required("THALAMUS_MC_BIN")
-        # Give the supervised module an argv[0] in this run so its signals can be verified safely.
+        # Run a private copy so the module's argv[0] identifies this run for safe signals.
         self.mc_runtime = root / "private-mc"
-        self.mc_runtime.symlink_to(self.mc)
+        shutil.copy2(self.mc, self.mc_runtime)
         self.opencode = required("THALAMUS_OPENCODE_BIN")
         self.bun = shutil.which("bun")
         assert self.bun, "Bun required for MC fixture/control-plane helpers"
