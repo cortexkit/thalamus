@@ -1,7 +1,6 @@
 use super::Code;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::Write;
 use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,9 +81,9 @@ impl Default for Diagnostics {
     fn default() -> Self {
         Self {
             state: Mutex::new(Snapshot::default()),
-            warning: Box::new(|record| {
-                let _ = writeln!(std::io::stderr().lock(), "{record}");
-            }),
+            // `eprintln!` writes to stderr like a direct write, but the test harness
+            // captures it per test, so a record never splits a test's status line.
+            warning: Box::new(|record| eprintln!("{record}")),
         }
     }
 }

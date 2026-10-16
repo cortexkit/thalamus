@@ -7378,9 +7378,9 @@ expect_message = "socket receipt acknowledged native presentation"
 id = "mc-ui-independent-step-capacity"
 guards = "Saturated UI workers do not consume the step relay's real permits"
 file = "crates/thalamus-harness-module/src/mc_relay.rs"
-old = '''        let provider = self.relay.provider.as_ref().ok_or(Code::RelayUnavailable)?;'''
-new = '''        self.permits.try_acquire().map_err(|_| Code::RelayUnavailable)?.forget(); // NON-VACUITY BREAK: UI takes a step permit
-        let provider = self.relay.provider.as_ref().ok_or(Code::RelayUnavailable)?;'''
+old = '''        let mut route = self.route.lock().await;'''
+new = '''        self.permits.try_acquire().map_err(|_| Failure::new("session_capacity"))?.forget(); // NON-VACUITY BREAK: UI takes a step permit
+        let mut route = self.route.lock().await;'''
 test_file = "crates/thalamus-harness-module/src/mc_ui/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"

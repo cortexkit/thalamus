@@ -179,15 +179,20 @@ frame rejects as `{source:"module",...originalError}` so MC retains its existing
 module-error policy. Neither case can trigger a direct connection. Answer bytes
 are returned unchanged and MC assembles pages. To prevent reusing a route bound
 to another project, the
-`x-thalamus-project-root` header must exactly match the module session's admitted
-root, before it opens or reuses any route. MC payloads remain opaque.
+`x-thalamus-project-root` header must name the module session's admitted root
+(the same spelling, or another absolute spelling of the same directory) before
+the module opens or reuses any route. MC payloads remain opaque.
 
 ### Adapter-owned relay-v1 obligations
 
-The host record engine is MC's public adapter, not a second implementation in
-this plugin. At pinned MC commit `9833a2a4`, these tests under
-`packages/plugin/src/hooks/magic-context/host-runner/` exercise the delegated
-properties (the module's transport vector replay alone does **not** prove them):
+Magic Context (MC) publishes `relay-v1.json`, a set of recorded relay exchanges
+with expected outcomes. The module's tests replay them through its transport, which
+proves the relay forwards bytes, errors, deadlines and cancellation correctly. The
+remaining expectations concern the record MC's adapter keeps of each step, and that
+record is kept by MC's public adapter, which this plugin loads rather than
+reimplements. The MC tests below, under
+`packages/plugin/src/hooks/magic-context/host-runner/` at MC commit `9833a2a4`,
+cover those expectations:
 
 | Obligation | MC source test |
 | --- | --- |
@@ -199,8 +204,8 @@ properties (the module's transport vector replay alone does **not** prove them):
 | Accepted replacement plus frozen tail; coverage retains raw end-message ID and ordinal, not only a watermark | `record.test.ts`: `structural validator sees replacement plus frozen served tail, not live host bytes`; `opencode-adapter.test.ts`: `marker rows have no ordinal, hook or status slot; markers move only on applied views` |
 | Pi branch/entry aliases | Not applicable: this is the OpenCode 1 lane; Pi alias projection remains in MC's Pi adapter. |
 
-These are source-level delegation evidence, not a claim that this repository
-replays every adapter snapshot in `relay-v1.json`. Plugin tests independently
+These tests live in MC's repository; this repository does not replay every
+adapter snapshot in `relay-v1.json` itself. Plugin tests independently
 assert opaque bytes, cancel correlation, absolute deadlines, error provenance,
 no retries, no direct transport, and commit/frozen-view publication fences.
 
@@ -210,8 +215,10 @@ The registered ignored test is
 `opencode::tests::real_opencode_magic_context_lane`. Its previous fake HTTP
 bridge/direct-MC live flow was removed because it cannot satisfy MC's strict
 host-lane admission. The replacement uses a supervised real harness module,
-real MC, real OpenCode 1.18.35, and a supervised fake prefrontal-core to mint the
-same `owner_authorized` carrier scope as the real-daemon integration tests.
+real MC, real OpenCode 1.18.35, and a supervised fake prefrontal-core. The fake
+core publishes the session scope that real Prefrontal would: a scope it owns and
+has authorized, listing the harness module as allowed to carry calls to MC. MC
+refuses the relay without it.
 Only the model is fake. No paid provider or operator state is used.
 
 Build the daemon from the pin into **this worktree's** build directory, and build
@@ -219,11 +226,11 @@ the module and scope-owner fixture. Capture Cargo's actual paths rather than
 assuming its configured target directory:
 
 ```sh
-export THALAMUS_SUBCONSCIOUS_ROOT=/Users/sampleuser/.local/share/cortexkit/thalamus/verification/subc031-668dfbde
-export THALAMUS_MC_HOST_RUNNER=/Users/sampleuser/Work/Projects/CortexKit-scratch/magic-context-pin-9833a2a4/packages/plugin/dist/host-runner.js
-export THALAMUS_MC_BIN=/Users/sampleuser/Work/Projects/CortexKit-scratch/mc-bridge-9833a2a4/ckdev-mc
-export THALAMUS_MC_CONTEXT_FIXTURE=/Users/sampleuser/Work/Projects/CortexKit-scratch/mc-bridge-9833a2a4/context-v100.db
-export THALAMUS_OPENCODE_BIN=/Users/sampleuser/.opencode/bin/opencode
+export THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout at the pinned test-daemon commit>
+export THALAMUS_MC_HOST_RUNNER=<magic-context checkout at the pinned commit, built>/packages/plugin/dist/host-runner.js
+export THALAMUS_MC_BIN=<staged MC test build directory>/ckdev-mc
+export THALAMUS_MC_CONTEXT_FIXTURE=<staged MC test build directory>/context-v100.db
+export THALAMUS_OPENCODE_BIN=<OpenCode 1.18.35 executable>
 export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
 export THALAMUS_SUBC_BIN="$(CARGO_TARGET_DIR="$PWD/target/local-subc" cargo build --locked --manifest-path "$THALAMUS_SUBCONSCIOUS_ROOT/Cargo.toml" --bin ck-subc --message-format=json | python3 -c 'import sys,json; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="ck-subc"))')"
 eval "$(cargo build --locked -p thalamus-harness-module --bins --message-format=json | python3 -c 'import sys,json,shlex; names={"ck-thalamus-harness":"THALAMUS_HARNESS_BIN","harness-native-fixture":"THALAMUS_SCOPE_FIXTURE_BIN"}; [print("export "+names[m["target"]["name"]]+"="+shlex.quote(m["executable"])) for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"] in names]')"
@@ -248,8 +255,9 @@ OpenCode 1.18.35 port 9999: unchanged before/after
 ```
 
 Deadline and abort controls suspend the real MC process mid-call; the module's
-real cancellation/deadline path is exercised. After resuming MC, the next managed
-send must retain the frozen provider prefix and outcomes. A stopped-MC control
+real cancellation/deadline path is exercised. After resuming MC, the next model
+request that MC prepares must keep the history MC had already sent to the provider
+and the hook outcomes it had already recorded. A stopped-MC control
 disables its test launcher before killing it, so daemon restart cannot mask the
 outage. The plugin's MC `connectionFile` deliberately names a nonexistent path,
 while only the module receives the real connection file. A public-constructor
@@ -258,15 +266,18 @@ it otherwise delegates unchanged to MC's real adapter. No extra MC route kind
 is opened if admission refuses. Port 9999's listener is compared before and after,
 including failure cleanup.
 
-The local proof needs permission to publish development-named binary copies under
-`/tmp` through `ckdev_binary`, process signaling and `lsof`. It is not
+The local proof needs three things a sandbox may block. `ckdev_binary` copies each
+built binary to a `ckdev-`-named file under `/tmp` before launch, because test
+runs never execute `ck-` names or binaries straight from the build directory. The
+proof also signals processes and runs `lsof`. It is not
 part of the Linux gate. Its scratch-setup controls can run without those services:
 `python3 -m unittest probes/opencode/test_mc_relay_live.py`.
 
 ### Relay failure diagnostics and retained logs
 
 The HTTP wire contract is unchanged: transport failures still report the agreed
-relay code, and MC Error frames retain their original bytes. Internally the
+relay code, and an error MC itself returns (an MC Error frame) reaches the
+adapter with its original bytes. Internally the
 module assigns a static reason at the failing stage, such as `nonce_missing`,
 `root_mismatch` or `route_open_refused`, and preserves the upstream error's
 sanitized `code` rather than discarding a route refusal as an unexplained outage.
@@ -279,11 +290,11 @@ Each failed request writes one stderr record containing only these fields:
 No request/answer payload, error message, credential or path enters that record.
 Nonce, connection-file, endpoint, connect/authentication, route-open and frame
 failures have distinct fixed labels. Missing/mismatched project-root headers
-are `root_header_missing`/`root_mismatch`. An MC Error frame is recorded as
-`module_error` with its code, without rewriting the response for the adapter.
+are `root_header_missing`/`root_mismatch`. An error MC itself returns is recorded
+as `module_error` with MC's code, without rewriting the response for the adapter.
 
 Module health metrics expose `components.mc_relay.sessions`, keyed like the
-existing caller/session health entries. Each live session has `failure_count`
+existing caller/session health entries. Each open session has `failure_count`
 and `last_failure: {reason, upstream_code, timestamp_ms}` (Unix milliseconds).
 These are cumulative diagnostics, not a cached assertion that a route is healthy.
 Successful calls do not erase a previous failure; closed sessions leave the map.
@@ -309,7 +320,8 @@ plus Bearer token strings. The evidence directory has:
 - `mc.log`: ck-mc's dated fleet logs and captured stdout/stderr.
 - `logs/`: retained individual log files; `log-manifest.json` lists source paths,
   copies, existence/byte counts, missing patterns and unreadable files.
-- `relay.jsonl`: request-method/result-code evidence, without MC error messages.
+- `relay.jsonl`: each relayed request's method and result code; the text of
+  errors MC returns is left out.
 
 The pinned daemon's real destinations are
 `$XDG_DATA_HOME/cortexkit/run/logs/subc.<date>.log`,
