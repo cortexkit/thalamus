@@ -4094,7 +4094,7 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-step-applicator-one-op-per-subject"
-guards = "A second operation on the same block index is refused as second_op."
+guards = "Two tag operations on the same text block of one message are refused (applicator_refused:second_op) and the message goes out untagged."
 file = "crates/thalamus-module/src/cc_step_lane/render.rs"
 old = "if !blocks.insert(op.block()) {"
 new = "if !blocks.insert(op.block()) && false { /* NON-VACUITY BREAK */"
@@ -6016,7 +6016,7 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-step-freshness-resume-fence"
-guards = "An interrupted hook reuses all saved fence parts so its answer freezes after restart."
+guards = "A hook interrupted by a restart is resumed with exactly the subjects it had already offered, so its answer can still be recorded after the restart."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
 old = '''step.fence
                 .parts
@@ -6400,7 +6400,7 @@ expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::served_wire_m
 
 [[control]]
 id = "cc-single-provider-declare-compaction-owner"
-guards = "The single-provider declare and setup both name Magic Context as compaction owner."
+guards = "transform.declare and compaction.setup both name Magic Context as the compaction provider, which is what turns its admission tagging on."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
 old = ".with_composition(magic_context_composition(&lane.module_id))"
 new = ".with_composition(Map::new()) /* NON-VACUITY BREAK */"
@@ -6838,7 +6838,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-replay-groups-hook-failures-by-source-kind"
-guards = "Replay classifies each frozen unavailable hook failure from its source message before deleting the private store."
+guards = "Before deleting its scratch store, the replay counts each failed hook (a message recorded as Unavailable) under the hook kind its source message implies."
 file = "probes/cc_step_replay/replay.py"
 old = "        return 'post_assistant'"
 new = "        return 'pre_user' # NON-VACUITY BREAK"
@@ -6851,7 +6851,7 @@ timeout_s = 30
 
 [[control]]
 id = "cc-step-bulk-assistant-hooks-ignore-freshness"
-guards = "Every newly ingested assistant is offered before its tool results, even when none is fresh."
+guards = "Every newly ingested assistant message gets a post_assistant hook before its tool results' hooks, even when none of those replies may be tagged."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
 old = ".filter(|spec| subscription_for(&plan, spec).is_some())"
 new = ".filter(|spec| subscription_for(&plan, spec).is_some()).filter(|spec| spec.hook != transform::subscription::Hook::PostAssistant || fresh_for_tag) /* NON-VACUITY BREAK */"
