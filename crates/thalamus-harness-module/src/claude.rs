@@ -587,6 +587,9 @@ impl Manager {
             .lock()
             .unwrap()
             .register_agent_session(&session.id, &record, Some(&path))
+            .inspect_err(|_| {
+                tracing::error!(target: "ledger", reason = "register_agent_session_failed", "ledger write failed");
+            })
             .is_err()
         {
             if host::stop(child).await.is_ok() {
@@ -725,10 +728,14 @@ impl Manager {
             }
             *monitor_carrier.runner.write().unwrap() = None;
             monitor_health.host_for(&monitor_caller, Some("Claude process exited".into()));
+            tracing::info!(target: "host", reason = "host_stop", "Claude harness process exited");
             workers
                 .lock()
                 .unwrap()
                 .done(&worker.worker_id, crate::now())
+                .inspect_err(|_| {
+                    tracing::error!(target: "ledger", reason = "worker_done_write_failed", "ledger write failed");
+                })
                 .map_err(|_| "worker done write failed".to_owned())?;
             result.and(unregister)
         });

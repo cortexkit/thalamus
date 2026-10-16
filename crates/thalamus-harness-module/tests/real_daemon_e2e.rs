@@ -127,7 +127,7 @@ mod mc_relay_daemon {
             .unwrap();
         let bytes =
             b"{ \"method\":\"transform.hook\", \"params\":{\"z\":1e0,\"a\":\"\\u0061\"}}\r\n";
-        for index in 0..2 {
+        for index in 0..3 {
             let socket = TcpStream::connect(address).await.unwrap();
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
@@ -136,11 +136,15 @@ mod mc_relay_daemon {
             let task = tokio::spawn(async move {
                 let _ = connection.await;
             });
-            let deadline = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-                + 5000;
+            let deadline = if index == 2 {
+                0
+            } else {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+                    + 5000
+            };
             let response = sender
                 .send_request(
                     hyper::Request::builder()
@@ -170,18 +174,19 @@ mod mc_relay_daemon {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.headers()["x-thalamus-mc-source"], "answer");
+            if index != 2 {
+                assert_eq!(response.headers()["x-thalamus-mc-source"], "answer");
+            }
             use http_body_util::BodyExt;
-            assert_eq!(
-                response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .as_ref(),
-                bytes
-            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            if index == 2 {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"source":"relay","code":"deadline"})
+                );
+            } else {
+                assert_eq!(body.as_ref(), bytes);
+            }
             task.abort();
         }
         let bindings: Vec<Value> = std::fs::read_to_string(&binds)
@@ -204,6 +209,44 @@ mod mc_relay_daemon {
         assert_eq!(
             std::fs::read(binds.with_extension("bytes")).unwrap(),
             bytes.repeat(2)
+        );
+        let logs = rig.join("data/cortexkit/thalamus-harness/logs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rendered = std::fs::read_dir(&logs)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    assert_eq!(
+                        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                    std::fs::read_to_string(path).unwrap()
+                })
+                .collect::<String>();
+            let failures: Vec<_> = rendered
+                .lines()
+                .filter(|line| line.contains("request_deadline"))
+                .collect();
+            if !failures.is_empty() {
+                assert_eq!(
+                    failures.len(),
+                    1,
+                    "one failed request must produce one record: {rendered}"
+                );
+                assert!(failures[0].contains("thalamus-harness"), "{rendered}");
+                assert!(!rendered.contains(launch["THALAMUS_BRIDGE_TOKEN"].as_str().unwrap()));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "relay failure was not logged in the rig data home"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            std::fs::metadata(logs).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
 }

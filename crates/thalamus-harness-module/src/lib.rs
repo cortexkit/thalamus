@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod logging;
+
 pub mod agent_data;
 pub mod agent_data_files;
 pub mod bridge;

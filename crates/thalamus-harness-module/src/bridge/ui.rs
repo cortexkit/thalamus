@@ -12,6 +12,7 @@ fn full(status: StatusCode, value: Value) -> Response<ResponseBody> {
     response(status, value).map(BodyExt::boxed)
 }
 fn error(error: UiError) -> Response<ResponseBody> {
+    crate::logging::ui_failure(&error);
     full(StatusCode::BAD_REQUEST, json!({"error":error}))
 }
 
@@ -211,6 +212,9 @@ impl hyper::body::Body for StreamBody {
 }
 
 fn line(push: &Push) -> Result<Bytes, UiError> {
+    if let Push::Error(error) = push {
+        crate::logging::ui_failure(error);
+    }
     let mut bytes = serde_json::to_vec(push)
         .map_err(|_| UiError::relay(RelayCode::MalformedReply, "invalid event"))?;
     bytes.push(b'\n');

@@ -66,15 +66,17 @@ impl Default for Health {
 
 impl Health {
     pub fn session_for(&self, caller: &str, facts: Value) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .sessions
-            .insert(caller.into(), facts);
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        if !r.sessions.contains_key(caller) {
+            tracing::info!(target: "host", reason = "host_start", "harness host session started");
+        }
+        r.sessions.insert(caller.into(), facts);
     }
     pub fn session_closed(&self, caller: &str) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        r.sessions.remove(caller);
+        if r.sessions.remove(caller).is_some() {
+            tracing::info!(target: "host", reason = "host_stop", "harness host session stopped");
+        }
         r.mc_relays.remove(caller);
     }
     pub fn mc_relay_for(
@@ -115,16 +117,16 @@ impl Health {
             .magic_context_kind = Some(kind.into());
     }
     pub fn magic_context_ready(&self, ready: bool) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .magic_context_ready = ready;
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        crate::logging::transition("magic_context", r.magic_context_ready, ready);
+        r.magic_context_ready = ready;
     }
     pub fn magic_context_configured(&self, configured: bool, config_wired: bool) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         r.magic_context_configured = configured;
         r.magic_context_config_wired = configured && config_wired;
         if configured {
+            tracing::info!(target: "health", component = "magic_context", configured, config_wired, reason = "magic_context_configured", "Magic Context configuration readiness");
             r.magic_context_last_failure = Some(
                 if config_wired {
                     "magic_context_adapter_seams_unavailable"
@@ -136,51 +138,58 @@ impl Health {
         }
     }
     pub fn magic_context_failure(&self, code: &str) {
+        // The plugin supplies a free-form code, which can contain launch secrets.
+        tracing::warn!(target: "health", reason = "magic_context_failure", "Magic Context readiness failed");
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         r.magic_context_last_failure = Some(code.into());
         r.magic_context_versions = None;
     }
     pub fn magic_context_store_mismatch(&self, found: u64, expected: u64) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        crate::logging::transition("magic_context", r.magic_context_ready, false);
+        tracing::warn!(target: "health", reason = "store_version_mismatch", found, expected, "Magic Context store version mismatch");
         r.magic_context_ready = false;
         r.magic_context_last_failure = Some("store_version_mismatch".into());
         r.magic_context_versions = Some((found, expected));
     }
     pub fn connected(&self, connected: bool) {
-        self.control.store(connected, Ordering::Relaxed);
+        let old = self.control.swap(connected, Ordering::Relaxed);
+        crate::logging::transition("control", old, connected);
     }
     pub fn storage(&self, error: Option<String>) {
         let mut readiness = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("store", &readiness.store, &error);
         readiness.store = error.clone();
         readiness.lease = error.clone();
         readiness.migration = error;
     }
     pub fn lease(&self, error: Option<String>) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .lease = error;
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("lease", &r.lease, &error);
+        r.lease = error;
     }
     pub fn outbox(&self, error: Option<String>) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .outbox = error;
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("receipt_outbox", &r.outbox, &error);
+        r.outbox = error;
     }
     pub fn host(&self, error: Option<String>) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .host = error;
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("host_readiness", &r.host, &error);
+        r.host = error;
     }
     pub fn bridge(&self, error: Option<String>) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .bridge = error;
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("bridge_handshake", &r.bridge, &error);
+        r.bridge = error;
     }
     pub fn host_for(&self, caller: &str, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change(
+            "host_readiness",
+            &r.host_errors.get(caller).cloned(),
+            &error,
+        );
         if let Some(error) = error {
             r.host_errors.insert(caller.to_owned(), error);
         } else {
@@ -190,6 +199,11 @@ impl Health {
     }
     pub fn bridge_for(&self, caller: &str, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change(
+            "bridge_handshake",
+            &r.bridge_errors.get(caller).cloned(),
+            &error,
+        );
         if let Some(error) = error {
             r.bridge_errors.insert(caller.to_owned(), error);
         } else {
@@ -200,10 +214,9 @@ impl Health {
     pub fn observation(&self, error: Option<String>) {
         // Loss is cumulative for a launch; later successful delivery cannot repair missing events.
         if error.is_some() {
-            self.readiness
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .observation = error;
+            let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+            log_error_change("observation_quality", &r.observation, &error);
+            r.observation = error;
         }
     }
     pub fn observed(&self) {
@@ -264,6 +277,14 @@ impl Health {
             metrics["components"]["mc_relay"] = json!({"sessions":relays});
         }
         (status, detail, metrics)
+    }
+}
+
+fn log_error_change(component: &'static str, old: &Option<String>, new: &Option<String>) {
+    crate::logging::transition(component, old.is_none(), new.is_none());
+    if old != new && new.is_some() {
+        // Storage and host errors can include paths, arguments and captured child output.
+        tracing::warn!(target: "health", component, reason = "component_unavailable", "harness component failed");
     }
 }
 

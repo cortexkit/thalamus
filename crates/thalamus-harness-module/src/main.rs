@@ -17,10 +17,19 @@ fn main() -> Result<(), Error> {
             "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains"
         ),
         Command::Run(path) => {
-            tokio::runtime::Builder::new_multi_thread()
+            // Keep the writer alive until the frame loop and all shutdown work finish.
+            let _log = thalamus_harness_module::logging::install();
+            tracing::info!(target: "lifecycle", reason = "module_start", "harness module starting");
+            let result = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(wire::run(path))?;
+                .block_on(wire::run(path));
+            if result.is_err() {
+                tracing::error!(target: "lifecycle", reason = "module_run_failed", "harness module stopped");
+            } else {
+                tracing::info!(target: "lifecycle", reason = "module_stop", "harness module stopped");
+            }
+            result?;
         }
     }
     Ok(())

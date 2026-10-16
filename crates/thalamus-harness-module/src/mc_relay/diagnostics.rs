@@ -81,9 +81,9 @@ impl Default for Diagnostics {
     fn default() -> Self {
         Self {
             state: Mutex::new(Snapshot::default()),
-            // `eprintln!` writes to stderr like a direct write, but the test harness
-            // captures it per test, so a record never splits a test's status line.
-            warning: Box::new(|record| eprintln!("{record}")),
+            warning: Box::new(|record| {
+                tracing::warn!(target: "mc_relay", reason = record["reason"].as_str().unwrap_or("relay_unavailable"), code = record["code"].as_str(), "MC relay failure");
+            }),
         }
     }
 }

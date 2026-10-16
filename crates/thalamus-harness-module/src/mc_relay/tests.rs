@@ -755,3 +755,174 @@ fn diagnostic_warning_sanitizes_upstream_code_and_never_logs_the_message() {
     );
     assert!(!diagnostics.snapshot().to_string().contains("PRIVATE"));
 }
+
+// Each probe runs with a fresh global subscriber and a private, redirected data home.
+#[cfg(unix)]
+fn fleet_log_child(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(root) = std::env::var_os("CK_HARNESS_LOG_PROBE_ROOT") {
+        return Some(root.into());
+    }
+    let root = std::env::temp_dir().join(format!("harness-logs-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let output = std::process::Command::new("sh")
+        .args(["-c", "umask 002; exec \"$@\"", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("CK_HARNESS_LOG_PROBE_ROOT", &root)
+        .env("XDG_DATA_HOME", &root)
+        .env("HOME", &root)
+        .env_remove("CK_LOG")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        output.status.success(),
+        "logger probe {name} failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[cfg(unix)]
+fn fleet_log_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let files: Vec<_> = std::fs::read_dir(root.join("cortexkit/thalamus-harness/logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!files.is_empty(), "the logger must create a real segment");
+    files
+}
+
+#[test]
+#[cfg(unix)]
+fn fleet_logs_are_owner_only_under_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) =
+        fleet_log_child("mc_relay::tests::fleet_logs_are_owner_only_under_permissive_umask")
+    else {
+        return;
+    };
+    let probe = root.join("umask-probe");
+    std::fs::create_dir(&probe).unwrap();
+    assert_eq!(
+        std::fs::metadata(probe).unwrap().permissions().mode() & 0o777,
+        0o775,
+        "child must run under umask 002"
+    );
+    let dir = root.join("cortexkit/thalamus-harness/logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let handle = crate::logging::install().expect("fleet logger installed");
+    tracing::info!(target: "lifecycle", reason = "permission_probe", "logger permission probe");
+    drop(handle);
+    let directory_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    let files = fleet_log_files(&root);
+    let file_modes: Vec<_> = files
+        .iter()
+        .map(|path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777)
+        .collect();
+    assert!(directory_mode == 0o700 && file_modes.iter().all(|mode| *mode == 0o600), "owner-only permissions required under umask 002: directory={directory_mode:o}, files={file_modes:?}");
+    assert!(files.iter().any(|path| std::fs::read_to_string(path)
+        .unwrap()
+        .contains("permission_probe")));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn fleet_log_records_relay_failure_once() {
+    let Some(root) = fleet_log_child("mc_relay::tests::fleet_log_records_relay_failure_once")
+    else {
+        return;
+    };
+    let handle = crate::logging::install().expect("fleet logger installed");
+    let relay = Relay::new(Some(Arc::new(RefusingProvider)), GLOBAL_LIMIT);
+    let session = session(&relay, true);
+    assert_eq!(
+        call(&session, "one", b"PRIVATE_REQUEST".to_vec()).await,
+        Err(Code::RelayUnavailable)
+    );
+    drop(handle);
+    let rendered: String = fleet_log_files(&root)
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let failures: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.contains("route_open_refused"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "one failure must produce one real log record: {rendered}"
+    );
+    assert!(failures[0].contains("thalamus-harness"), "{rendered}");
+    assert!(failures[0].contains("scope_not_carrier"), "{rendered}");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn fleet_logs_exclude_planted_secrets() {
+    let Some(root) = fleet_log_child("mc_relay::tests::fleet_logs_exclude_planted_secrets") else {
+        return;
+    };
+    let handle = crate::logging::install().expect("fleet logger installed");
+    let secret = "PLANTED-SECRET-password-token-prompt";
+    let original =
+        serde_json::to_vec(&serde_json::json!({"code":"host_lane_scope_missing","message":secret}))
+            .unwrap();
+    let fake = Fake::new([Delivery::Module(original.clone())]);
+    let session = session(&fake.relay(GLOBAL_LIMIT), true);
+    assert_eq!(
+        call(&session, "secret-call", secret.as_bytes().to_vec()).await,
+        Ok(Reply::Module(original))
+    );
+    let health = Arc::new(crate::health::Health::default());
+    health.host(Some(secret.into()));
+    health.storage(Some(secret.into()));
+    health.outbox(Some(secret.into()));
+    health.bridge(Some(secret.into()));
+    health.observation(Some(secret.into()));
+    health.magic_context_failure(secret);
+    crate::logging::ui_failure(&thalamus_harness::mc_ui::UiError::relay(
+        thalamus_harness::mc_ui::RelayCode::NotAdmitted,
+        secret,
+    ));
+    crate::logging::ui_failure(&thalamus_harness::mc_ui::UiError {
+        origin: thalamus_harness::mc_ui::ErrorOrigin::Module {
+            code: secret.into(),
+        },
+        retryable: false,
+        request_id: Some(secret.into()),
+        command_id: Some(secret.into()),
+        job_id: Some(secret.into()),
+        message: secret.into(),
+    });
+    let bridge = crate::bridge::Bridge::start(health).unwrap();
+    let launch = bridge.launch().unwrap();
+    admit(&bridge, &launch).await;
+    crate::logging::refusal(
+        "management",
+        &serde_json::json!({"ok":false,"error":{"session_moving":{"holder":secret}}}),
+    );
+    drop(handle);
+    let rendered: String = fleet_log_files(&root)
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    assert!(
+        rendered.contains("module_error") && rendered.contains("host_lane_scope_missing"),
+        "positive failure control: {rendered}"
+    );
+    for forbidden in [
+        secret,
+        launch.token.as_str(),
+        "secret-nonce",
+        "PRIVATE_REQUEST",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "a secret reached a fleet log"
+        );
+    }
+}

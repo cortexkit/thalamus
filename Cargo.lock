@@ -1256,6 +1256,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "cortexkit-log",
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-provider",
@@ -1279,6 +1280,7 @@ dependencies = [
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

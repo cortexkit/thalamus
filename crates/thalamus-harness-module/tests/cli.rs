@@ -28,6 +28,7 @@ fn unknown_flag_is_refused_before_any_io() {
     )
     .unwrap();
     let output = Command::new(&binary)
+        .env("XDG_DATA_HOME", dir.join("data"))
         .args([
             std::ffi::OsStr::new("--subc"),
             connection.as_os_str(),
@@ -43,6 +44,7 @@ fn unknown_flag_is_refused_before_any_io() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown argument: --unknown-flag"));
     for prefix in ["--subc", "--version", "--migration-chains"] {
         let mut command = Command::new(&binary);
+        command.env("XDG_DATA_HOME", dir.join("data"));
         command.arg(prefix);
         if prefix == "--subc" {
             command.arg(&missing);
@@ -61,6 +63,10 @@ fn unknown_flag_is_refused_before_any_io() {
         );
         assert!(output.stdout.is_empty());
         assert!(!missing.exists());
+        assert!(
+            !dir.join("data").exists(),
+            "unknown flags must not initialize logging"
+        );
     }
 }
 

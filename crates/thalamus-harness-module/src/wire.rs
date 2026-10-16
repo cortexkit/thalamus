@@ -169,7 +169,9 @@ pub fn open_ledger(
     };
     let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);
     let mut ledger = Ledger::open(store.clone(), HoldLimit(60_000))?;
-    ledger.restart_sweep(crate::now())?;
+    ledger.restart_sweep(crate::now()).inspect_err(|_| {
+        tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
+    })?;
     Ok((store, Arc::new(Mutex::new(ledger)), root))
 }
 
@@ -205,7 +207,9 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
     // It caches the daemon's secret because the inherited pipe is readable only once.
     let nonce = subc_os::launch_nonce()?;
-    let connection = connection_file::read(&connection_file_path)?;
+    let connection = connection_file::read(&connection_file_path).inspect_err(|_| {
+        tracing::error!(target: "control", reason = "connection_file_unavailable", "daemon connection failed");
+    })?;
     let endpoint = connection
         .endpoints
         .first()
@@ -216,7 +220,9 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     )
     .await??;
     authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
-    let ack = handshake(&mut stream, nonce.as_ref()).await?;
+    let ack = handshake(&mut stream, nonce.as_ref()).await.inspect_err(|_| {
+        tracing::error!(target: "control", reason = "module_handshake_failed", "daemon handshake failed");
+    })?;
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
@@ -278,7 +284,9 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
             ledger
                 .lock()
                 .map_err(|_| "ledger mutex poisoned")?
-                .restart_sweep(crate::now())?;
+                .restart_sweep(crate::now()).inspect_err(|_| {
+                    tracing::error!(target: "ledger", reason = "shutdown_sweep_failed", "ledger write failed");
+                })?;
             Ok(())
         })
         .await??;
@@ -431,12 +439,14 @@ pub async fn serve_with_door<R: AsyncRead + Unpin>(
                     },
                 };
                 let response = match result {
-                    Ok(value) => reply(
-                        &job.frame,
-                        FrameType::Response,
-                        serde_json::json!({"result":value}),
-                    ),
-                    Err(e) => error(&job.frame, "delivery_refused", &e.to_string()),
+                    Ok(value) => {
+                        crate::logging::refusal("management", &value);
+                        reply(&job.frame, FrameType::Response, serde_json::json!({"result":value}))
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "ledger", reason = "delivery_refused", "harness management operation failed");
+                        error(&job.frame, "delivery_refused", &e.to_string())
+                    }
                 };
                 if let Ok(frame) = response {
                     let _ = send(&egress, frame).await;

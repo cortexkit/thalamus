@@ -306,6 +306,7 @@ impl Drop for Bridge {
     }
 }
 fn response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    crate::logging::refusal("bridge", &body);
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")

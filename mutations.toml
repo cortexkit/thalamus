@@ -7643,6 +7643,28 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_uses_same_route_and_exact_string_across_lineage_switch"]
+
+[[control]]
+id = "harness-fleet-logs-owner-only"
+guards = "Fleet log directories and segments are owner-only even under umask 002 and when the directory already exists."
+file = "crates/thalamus-harness-module/src/logging.rs"
+old = 'cortexkit_log::init(cortexkit_log::Config::in_dir(MODULE_ID, dir))'
+new = '''cortexkit_log::init(cortexkit_log::Config::in_dir(MODULE_ID, &dir)).map(|handle| {
+    /* NON-VACUITY BREAK: leave the log destination with ordinary umask-002 permissions. */
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            std::fs::set_permissions(entry.unwrap().path(), std::fs::Permissions::from_mode(0o664)).unwrap();
+        }
+    }
+    handle
+})'''
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::fleet_logs_are_owner_only_under_permissive_umask"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -7723,3 +7745,18 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_live_step_check.DropCheck.test_never_applied_drop_fails_closed_at_bound"]
 timeout_s = 30
+
+[[control]]
+id = "harness-fleet-relay-failure-emitted"
+guards = "One failed relay request emits one fleet record with its fixed reason label and safe error code."
+file = "crates/thalamus-harness-module/src/mc_relay/diagnostics.rs"
+old = '''tracing::warn!(target: "mc_relay", reason = record["reason"].as_str().unwrap_or("relay_unavailable"), code = record["code"].as_str(), "MC relay failure");'''
+new = 'let _ = record; /* NON-VACUITY BREAK: suppress the fleet record. */'
+test_file = "crates/thalamus-harness-module/src/mc_relay/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["mc_relay::tests::fleet_log_records_relay_failure_once"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

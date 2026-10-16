@@ -418,6 +418,18 @@ impl Manager {
         caller: &str,
         options: OpenOptions<'_>,
     ) -> Result<SessionHandle, Refusal> {
+        let result = self.open_session_inner(caller, options).await;
+        if let Err(refusal) = &result {
+            crate::logging::refusal("harness_launch", &json!({"error":refusal}));
+        }
+        result
+    }
+
+    async fn open_session_inner(
+        &self,
+        caller: &str,
+        options: OpenOptions<'_>,
+    ) -> Result<SessionHandle, Refusal> {
         if options.harness == crate::management::OpenHarness::ClaudeCode {
             let slot = self.slot(caller).await;
             let live = slot.lock().await;
@@ -807,6 +819,9 @@ impl Manager {
                         .lock()
                         .map_err(|_| Refusal::TransportUnavailable)?
                         .register_agent_session(&session.id, &record, Some(&native_path))
+                        .inspect_err(|_| {
+                            tracing::error!(target: "ledger", reason = "register_agent_session_failed", "ledger write failed");
+                        })
                         .map_err(|_| Refusal::TransportUnavailable)?;
                 }
                 // Read the grade once, from the runner's facts for this session, while no
@@ -831,6 +846,7 @@ impl Manager {
                     loop {
                         ticks.tick().await;
                         if !endpoint.healthy().await {
+                            tracing::warn!(target: "host", reason = "host_stop", "private harness host exited or stopped responding");
                             credential.revoke();
                             health.host_for(
                                 &monitor_caller,
