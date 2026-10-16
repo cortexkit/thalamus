@@ -9,7 +9,7 @@ import io
 from pathlib import Path
 from replay import parse_spans, signed_blocks, m0_prefix, first_difference, marker_count, select_sessions, stage_bundle, stage_store, attachment_refusal, refusal_fingerprint, cache_ordered_body, signed_fidelity, field_fingerprints, receipt_counts, normal_stop_refusal, refusal_label, store_tables, table_growth, provider_evidence, retained_count, provider_context, store_files
 from replay import decision_timing, timing_breakdown, run_sessions, view_change, shrink_reason, session_records, ReplayServer, FakeUpstream, decision_rows, phase_profiles
-from replay import active_lineage, MidContinuity, digest
+from replay import active_lineage, MidContinuity, digest, hook_failure_report
 from replay import build_parser, write_discovered_bundle, read_admission_tags, admission_tag_reason_counts, expect_tagging_failures, write_report
 
 
@@ -241,6 +241,58 @@ class FunctionalReports(unittest.TestCase):
             'latency': 'not_measured',
             'latency_reason': '--no-latency selects functional replay, not performance measurement',
         })
+
+
+class HookFailureReports(unittest.TestCase):
+    def test_unavailable_reasons_are_grouped_by_source_hook_kind(self):
+        lineage = 'synthetic-lineage'
+        sources = [
+            ('pre-user', {'role': 'user', 'content': 'private user text'}),
+            ('assistant', {'role': 'assistant', 'content': 'private assistant text'}),
+            ('tool-result', {'role': 'user', 'content': [
+                {'type': 'tool_result', 'content': 'private tool result text'}]}),
+            ('record-hook', {'role': 'assistant', 'content': 'private overridden text'}),
+        ]
+        reasons = [
+            ('pre-user', 'applicator_refused:append', {}),
+            ('assistant', 'Unavailable { code: "unpaired_tool_result", message: "secret failure detail" }', {}),
+            ('tool-result', 'provider returned secret backend text', {}),
+            ('record-hook', 'Refused { code: "late", message: "private refusal text", retryable: false }',
+             {'hook': 'post_tool'}),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = root / 'cortexkit/thalamus/store.db'
+            db.parent.mkdir(parents=True)
+            with sqlite3.connect(db) as conn:
+                conn.execute('CREATE TABLE cc_step_source (lineage_id TEXT, ordinal INTEGER, mid TEXT, ingest BLOB, provenance BLOB)')
+                conn.execute('CREATE TABLE cc_step_record (lineage_id TEXT, source_mid TEXT, request_id TEXT, record_json TEXT)')
+                for index, (mid, source) in enumerate(sources):
+                    conn.execute('INSERT INTO cc_step_source VALUES (?,?,?,?,?)',
+                                 (lineage, index, mid, json.dumps(source).encode(), b''))
+                for mid, reason, extra in reasons:
+                    record = {**extra, 'answer': {'outcome': {'Unavailable': {'reason': reason}}}}
+                    conn.execute('INSERT INTO cc_step_record VALUES (?,?,?,?)',
+                                 (lineage, mid, mid, json.dumps(record)))
+            original = db.read_bytes()
+
+            report = hook_failure_report(root, [lineage])
+
+            expected = {
+                'pre_user': {'applicator_refused:append': 1},
+                'post_assistant': {'unavailable:unpaired_tool_result': 1},
+                'post_tool': {'other': 1, 'refused:late': 1},
+            }
+            self.assertEqual(report['hook_failures_by_kind'], expected)
+            self.assertEqual(report['hook_failures_total'], 4)
+            per_lineage = report['hook_failures_by_lineage'][digest(lineage.encode())]
+            self.assertEqual(per_lineage['hook_failures_by_kind'], expected)
+            self.assertEqual(per_lineage['hook_failures_total'], 4)
+            self.assertEqual(db.read_bytes(), original)
+            for private_text in ('private user text', 'private assistant text',
+                                 'private tool result text', 'secret failure detail',
+                                 'secret backend text', 'private refusal text'):
+                self.assertNotIn(private_text, repr(report))
 
 
 class LineageMeasurements(unittest.TestCase):

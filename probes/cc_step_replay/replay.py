@@ -533,6 +533,105 @@ def source_rows(conn, lineage):
                 'SELECT ordinal,mid,ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal', (lineage,))]
 
 
+HOOK_KINDS = ('pre_user', 'post_assistant', 'post_tool')
+HOOK_FAILURE_CODE = re.compile(r'[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)*\Z')
+FAILURE_DEBUG_CODE = re.compile(
+    r'^(Terminal|Unavailable|Refused)\s*\{\s*code:\s*"([^"]+)"(?:,|\s*\})')
+
+
+def hook_failure_code(reason):
+    if not isinstance(reason, str):
+        return 'other'
+    failure = FAILURE_DEBUG_CODE.match(reason)
+    if failure:
+        code = failure.group(2)
+        if HOOK_FAILURE_CODE.fullmatch(code):
+            return '%s:%s' % (failure.group(1).lower(), code)
+        return 'other'
+    if HOOK_FAILURE_CODE.fullmatch(reason):
+        return reason
+    return 'other'
+
+
+def hook_kind_for_record(record, source):
+    for container in (record, record.get('fence')):
+        if not isinstance(container, dict):
+            continue
+        for field in ('hook', 'hook_kind'):
+            kind = container.get(field)
+            if kind in HOOK_KINDS:
+                return kind
+    if not isinstance(source, dict):
+        return None
+    role = source.get('role')
+    if role == 'assistant':
+        return 'post_assistant'
+    if role == 'user':
+        content = source.get('content')
+        if isinstance(content, list) and any(
+                isinstance(block, dict) and block.get('type') == 'tool_result' for block in content):
+            return 'post_tool'
+        return 'pre_user'
+    return None
+
+
+def hook_failure_report(data_home, lineage_ids):
+    totals = {kind: collections.Counter() for kind in HOOK_KINDS}
+    by_lineage = {}
+    store_path = data_home / 'cortexkit/thalamus/store.db'
+    if not store_path.is_file():
+        return {'hook_failures_by_lineage': by_lineage,
+                'hook_failures_by_kind': {kind: {} for kind in HOOK_KINDS},
+                'hook_failures_total': 0}
+    try:
+        conn = sqlite3.connect('file:%s?mode=ro' % store_path, uri=True)
+    except sqlite3.Error:
+        return {'hook_failures_by_lineage': by_lineage,
+                'hook_failures_by_kind': {kind: {} for kind in HOOK_KINDS},
+                'hook_failures_total': 0}
+    try:
+        conn.execute('BEGIN')
+        for lineage in sorted(set(lineage_ids)):
+            sources = {mid: ingest for mid, ingest in conn.execute(
+                'SELECT mid,ingest FROM cc_step_source WHERE lineage_id=?', (lineage,))}
+            counts = {kind: collections.Counter() for kind in HOOK_KINDS}
+            records = conn.execute(
+                'SELECT source_mid,record_json FROM cc_step_record WHERE lineage_id=?', (lineage,))
+            for mid, encoded in records:
+                try:
+                    record = json.loads(encoded)
+                    answer = record.get('answer') if isinstance(record, dict) else None
+                    outcome = answer.get('outcome') if isinstance(answer, dict) else None
+                    unavailable = outcome.get('Unavailable') if isinstance(outcome, dict) else None
+                    if not isinstance(unavailable, dict):
+                        continue
+                    source = json.loads(sources[mid]) if mid in sources else None
+                    kind = hook_kind_for_record(record, source)
+                    if kind is None:
+                        continue
+                    code = hook_failure_code(unavailable.get('reason'))
+                except (TypeError, ValueError, UnicodeDecodeError):
+                    continue
+                counts[kind][code] += 1
+            key = digest(lineage.encode())
+            by_lineage[key] = {
+                'hook_failures_by_kind': {kind: dict(counts[kind]) for kind in HOOK_KINDS},
+                'hook_failures_total': sum(sum(counts[kind].values()) for kind in HOOK_KINDS),
+            }
+            for kind in HOOK_KINDS:
+                totals[kind].update(counts[kind])
+    except sqlite3.Error:
+        by_lineage = {}
+        totals = {kind: collections.Counter() for kind in HOOK_KINDS}
+    finally:
+        conn.close()
+    return {
+        'hook_failures_by_lineage': by_lineage,
+        'hook_failures_by_kind': {kind: dict(totals[kind]) for kind in HOOK_KINDS},
+        'hook_failures_total': sum(sum(totals[kind].values()) for kind in HOOK_KINDS),
+    }
+
+
 def served_rows(conn, lineage, current):
     try:
         view = (current or {}).get('lane', {}).get('applied')
@@ -1200,6 +1299,7 @@ def replay(args):
             corpus_hash = hashlib.sha256()
             previous_prefix = previous_view = previous_main = previous_lineage = None
             status_lineage = None
+            replayed_lineages = set()
             before_sizes = store_sizes(private / 'data')
             turn_sizes = before_sizes
             before_tables = store_tables(private / 'data')
@@ -1254,6 +1354,8 @@ def replay(args):
                 managed = any(row['outcome'] == 'rewritten' for row in new_decisions)
                 observed = active_lineage(private / 'data', new_decisions)
                 lineage, current = observed['lineage'], observed['current']
+                if lineage is not None:
+                    replayed_lineages.add(lineage)
                 if not agent:
                     status_lineage = lineage
                 view = (current or {}).get('lane', {}).get('applied')
@@ -1501,9 +1603,41 @@ def replay(args):
             report['cc_pending'] = pending
             report['provider_sessions'] = provider_sessions
             print('session', report['session_sha256'][:16], 'served', report['served'], '/', len(requests), flush=True)
+            report['_replayed_lineage_ids'] = sorted(replayed_lineages)
             return report
 
         summary['sessions'] = run_sessions(corpus, run_session, args.concurrent)
+        for session_report in summary['sessions']:
+            try:
+                failure_report = hook_failure_report(
+                    private / 'data', session_report.pop('_replayed_lineage_ids', []))
+            except Exception:
+                failure_report = {
+                    'hook_failures_by_lineage': {},
+                    'hook_failures_by_kind': {kind: {} for kind in HOOK_KINDS},
+                    'hook_failures_total': 0,
+                }
+            session_report.update(failure_report)
+        lineage_counts = {}
+        for session_report in summary['sessions']:
+            for lineage_hash, lineage_report in session_report['hook_failures_by_lineage'].items():
+                counts = lineage_counts.setdefault(
+                    lineage_hash, {kind: collections.Counter() for kind in HOOK_KINDS})
+                for kind in HOOK_KINDS:
+                    counts[kind].update(lineage_report['hook_failures_by_kind'][kind])
+        summary['hook_failures_by_lineage'] = {
+            lineage_hash: {
+                'hook_failures_by_kind': {kind: dict(counts[kind]) for kind in HOOK_KINDS},
+                'hook_failures_total': sum(sum(counts[kind].values()) for kind in HOOK_KINDS),
+            }
+            for lineage_hash, counts in lineage_counts.items()
+        }
+        summary['hook_failures_by_kind'] = {
+            kind: dict(sum((counts[kind] for counts in lineage_counts.values()), collections.Counter()))
+            for kind in HOOK_KINDS
+        }
+        summary['hook_failures_total'] = sum(
+            sum(counts[kind].values()) for counts in lineage_counts.values() for kind in HOOK_KINDS)
         summary['admission_tags'] = {key: value for session in summary['sessions']
                                      for key, value in session['admission_tags'].items()}
         summary['admission_tag_counts_by_reason'] = admission_tag_reason_counts(summary['admission_tags'])
