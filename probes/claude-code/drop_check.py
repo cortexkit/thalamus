@@ -163,7 +163,11 @@ def assess_drop(report, final=False):
     delta = proof['counter_delta']
     drops = [(turn, d) for turn, e in rows for d in e['drop']['model_drops']]
     proof['model_drop_calls'] = len(drops)
-    if not drops or not all(delta.get(k, 0) > 0 for k in ('intercepted', 'queued', 'resolved', 'server_queued')):
+    # The step lane delivers through Magic Context's tool facade, which reports
+    # acknowledged tags as `step_tags_acknowledged`; `server_queued` counts only the
+    # older full-array delivery. Either one shows the drop reached Magic Context.
+    delivered = delta.get('server_queued', 0) > 0 or delta.get('step_tags_acknowledged', 0) > 0
+    if not drops or not delivered or not all(delta.get(k, 0) > 0 for k in ('intercepted', 'queued', 'resolved')):
         return (1 if final else 2), 'drop_not_delivered'
     if delta['queued'] != delta['resolved'] or any(delta.get(k, 0) for k in
             ('queue_dropped', 'parse_failed', 'enqueue_failed', 'tool_unauthorized')):

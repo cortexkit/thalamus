@@ -91,7 +91,13 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
     const allText = textBlocks(last).join('\n')
     const n = ++counter
     const usageMatch = /MARK_USAGE=(\d+)/.exec(allText)
-    const inputTokens = usageMatch ? Number(usageMatch[1]) : 50
+    // The gateway estimates each request's token count from the bytes-per-token ratio of
+    // the conversation's previous usage, and Magic Context schedules rewriting passes from
+    // that estimate. A fixed 50 would make every request look tiny, so the drop scenario
+    // never reaches a rewriting pass. It reports about 4 bytes per token instead, roughly
+    // what real Claude Code requests measure; other scenarios keep the fixed value.
+    const inputTokens = usageMatch ? Number(usageMatch[1])
+      : liveStep?.marker ? Math.ceil(JSON.stringify(body).length / 4) : 50
     let content
     let stop = 'end_turn'
     if (/MARK_ERR400/.test(joined)) {
