@@ -691,6 +691,7 @@ impl Manager {
                     },
                     magic_context,
                     native_tools: offered,
+                    mc_ui: self.config.mc_ui.enabled,
                     disabled_builtins: Vec::new(),
                     own_compaction: false,
                 },

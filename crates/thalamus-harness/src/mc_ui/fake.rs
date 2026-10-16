@@ -10,6 +10,7 @@ struct State {
     next_job: u64,
     events: Option<Vec<Event>>,
     acknowledged: u64,
+    flush_handoffs: BTreeMap<(String, String), Value>,
 }
 
 pub struct FakeMc {
@@ -47,21 +48,25 @@ impl FakeMc {
             Dream => self.refusal("dream"),
             RecompPreview | RecompStart => self.refusal("recomp"),
             Wrapup => self.refusal("wrapup"),
-            Flush => Reply::Admission(
-                serde_json::from_value(
-                    self.fixtures[if request.params["compaction_off"] == true {
-                        "flush_off"
-                    } else {
-                        "flush"
-                    }]
-                    .clone(),
-                )
-                .unwrap(),
-            ),
+            Flush => self.flush(request),
+            FlushHandoff => self.flush_handoff(request),
             Embed | Rescore => self.admit(request),
             JobRead => {
-                let state = self.state.lock().unwrap();
-                Reply::Job(Self::find_job(&state, request).cloned())
+                let mut state = self.state.lock().unwrap();
+                let job = Self::find_job(&state, request).cloned();
+                if let Some(job) = &job {
+                    let key = (job.session.clone(), job.job_id.clone());
+                    if job.state == JobState::Armed && state.flush_handoffs.contains_key(&key) {
+                        // The fake's next read stands in for the adapter's next transform pass.
+                        state
+                            .commands
+                            .get_mut(&(job.session.clone(), job.command_id.clone()))
+                            .unwrap()
+                            .2
+                            .state = JobState::Drained { count: 3 };
+                    }
+                }
+                Reply::Job(job)
             }
             JobCancel => {
                 let mut state = self.state.lock().unwrap();
@@ -70,7 +75,11 @@ impl FakeMc {
                 };
                 let terminal = matches!(
                     job.state,
-                    JobState::Completed { .. } | JobState::Failed { .. } | JobState::Cancelled
+                    JobState::Completed { .. }
+                        | JobState::Failed { .. }
+                        | JobState::Cancelled
+                        | JobState::Drained { .. }
+                        | JobState::Superseded
                 );
                 if terminal {
                     return Reply::Cancel(CancelResult::TooLate);
@@ -194,6 +203,64 @@ impl FakeMc {
     fn refusal(&self, name: &str) -> Reply {
         Reply::Admission(Admission::Refusal {
             error: serde_json::from_value(self.fixtures["refusals"][name].clone()).unwrap(),
+        })
+    }
+
+    fn flush(&self, request: &Request) -> Reply {
+        if request.params["compaction_off"] == true {
+            return Reply::Admission(
+                serde_json::from_value(self.fixtures["flush_off"].clone()).unwrap(),
+            );
+        }
+        let reply = self.admit(request);
+        let Reply::Admission(Admission::Accepted { job_id, .. }) = reply else {
+            return reply;
+        };
+        let mut state = self.state.lock().unwrap();
+        let newly_queued = state.commands.values().any(|(_, _, job)| {
+            job.job_id == job_id
+                && job.session == request.target.session
+                && job.state == JobState::Queued
+        });
+        for (_, _, job) in state.commands.values_mut() {
+            if newly_queued
+                && job.session == request.target.session
+                && job.operation == Operation::Flush
+            {
+                if job.job_id == job_id && job.state == JobState::Queued {
+                    job.state = JobState::Armed;
+                } else if job.job_id != job_id && job.state == JobState::Armed {
+                    job.state = JobState::Superseded;
+                }
+            }
+        }
+        let mut value = self.fixtures["flush"]["value"].clone();
+        value["job_id"] = job_id.into();
+        Reply::Admission(Admission::Completed { value })
+    }
+
+    /// Magic Context's adapter owns materialization and history/system refresh on
+    /// its next run. The operation name is provisional pending protocol negotiation.
+    fn flush_handoff(&self, request: &Request) -> Reply {
+        let mut state = self.state.lock().unwrap();
+        let Some(job) = Self::find_job(&state, request).cloned() else {
+            return Reply::Admission(Admission::Refusal {
+                error: UiError::relay(RelayCode::InvalidArguments, "flush job not found"),
+            });
+        };
+        if job.operation != Operation::Flush
+            || request.params["obligations"] != self.fixtures["flush"]["value"]["obligations"]
+        {
+            return Reply::Admission(Admission::Refusal {
+                error: UiError::relay(RelayCode::InvalidArguments, "flush obligations mismatch"),
+            });
+        }
+        state.flush_handoffs.insert(
+            (job.session, job.job_id),
+            request.params["obligations"].clone(),
+        );
+        Reply::Admission(Admission::Completed {
+            value: serde_json::json!({"handed_off":true}),
         })
     }
 

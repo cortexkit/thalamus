@@ -730,6 +730,7 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
             providers: serde_json::json!({}),
             magic_context: Some(mc.clone()),
             native_tools: false,
+            mc_ui: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
         },
@@ -789,6 +790,7 @@ impl Fixture {
             providers: serde_json::json!({}),
             magic_context: None,
             native_tools: false,
+            mc_ui: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
         }
@@ -912,6 +914,8 @@ async fn v1_launch_writes_no_v2_switches() {
         serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
     assert_eq!(env["OPENCODE_SERVER_PASSWORD"], host.endpoint().password);
     assert!(env.get("OPENCODE_PASSWORD").is_none());
+    assert!(env.get("OPENCODE_TUI_CONFIG").is_none());
+    assert!(!state_dir.join("tui.json").exists());
     host.shutdown().await.unwrap();
 
     let fixture = Fixture::new(serde_json::json!({}));
@@ -922,6 +926,47 @@ async fn v1_launch_writes_no_v2_switches() {
         Some(HostError::InvalidLaunch(_))
     ));
     assert!(!fixture.config.state_dir.exists(), "nothing may be spawned");
+}
+
+#[tokio::test]
+async fn v1_mc_ui_opt_in_writes_both_private_plugin_entries() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut bridge = fixture.bridge(HostLane::V1);
+    bridge.mc_ui = true;
+    let tui = bridge.plugin.parent().unwrap().join("mc-ui/tui.mjs");
+    fs::create_dir_all(tui.parent().unwrap()).unwrap();
+    fs::write(&tui, "export default {tui:async()=>{}};").unwrap();
+    let mut host = start_managed(fixture.config.clone(), bridge.clone())
+        .await
+        .unwrap();
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
+    assert_eq!(
+        settings["plugin"],
+        serde_json::json!([[file_uri(&fs::canonicalize(&bridge.plugin).unwrap()).unwrap(), {"mcUi":true}]])
+    );
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("tui.json")).unwrap()).unwrap();
+    assert_eq!(
+        settings["plugin"],
+        serde_json::json!([[file_uri(&tui).unwrap(), {"enabled":true, "stateRoot":state_dir.join("state/thalamus/mc-ui")}]])
+    );
+    assert_eq!(
+        fs::metadata(state_dir.join("tui.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(
+        env["OPENCODE_TUI_CONFIG"],
+        state_dir.join("tui.json").to_str().unwrap()
+    );
+    host.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1162,6 +1207,7 @@ impl Rig {
             providers: self.providers(),
             magic_context: None,
             native_tools: false,
+            mc_ui: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
         }

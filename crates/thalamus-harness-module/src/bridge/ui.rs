@@ -87,6 +87,16 @@ pub(super) async fn exchange(
             "UI session not admitted",
         ));
     }
+    if request.uri().path() == "/bridge/v2/ui/binding" && request.method() == "GET" {
+        return full(
+            StatusCode::OK,
+            json!({
+                "harness": session.binding.harness,
+                "project_root": session.binding.root,
+                "target": session.binding.target,
+            }),
+        );
+    }
     if request.uri().path() == "/bridge/v2/ui/events" && request.method() == "GET" {
         let cursor = request
             .headers()
@@ -300,7 +310,109 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc_ui::tests::{event, fixture};
+    use crate::mc_ui::tests::{call, event, fixture};
+
+    #[tokio::test]
+    async fn binding_bootstrap_is_authenticated_and_tracks_the_admitted_target() {
+        let f = fixture();
+        let bridge = Bridge::with_ui_workers(
+            Arc::new(Health::default()),
+            &crate::mc_relay::Config::default(),
+            Some(f.session.workers.clone()),
+        )
+        .unwrap();
+        let launch = bridge.launch().unwrap();
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<Full<Bytes>>();
+        let get = |token: &str| {
+            Request::builder()
+                .uri(format!("{}/bridge/v2/ui/binding", bridge.url))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("X-Thalamus-Session", "session-1")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        assert_eq!(
+            client.request(get("wrong")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client.request(get(&launch.token)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            "not_admitted"
+        );
+        {
+            let mut state = launch.state.lock().unwrap();
+            state.recorded = true;
+            state.session = Some("session-1".into());
+            state.ui = Some(f.session.clone());
+            state.ui_binding = Some((
+                f.session.binding.scope.clone(),
+                f.session.binding.root.clone(),
+                f.session.binding.harness.clone(),
+            ));
+        }
+        let body = client
+            .request(get(&launch.token))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let binding: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            binding,
+            json!({"harness":"opencode", "project_root":"/admitted/project", "target": f.session.binding.target})
+        );
+        let mut read = call(
+            &f.session,
+            thalamus_harness::mc_ui::Operation::ReadStatus,
+            "bootstrap",
+        );
+        read.request.target = serde_json::from_value(binding["target"].clone()).unwrap();
+        read.request.deadline_ms = crate::now().0 + 5000;
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{}/bridge/v2/ui/request", bridge.url))
+            .header("Authorization", format!("Bearer {}", launch.token))
+            .header("X-Thalamus-Session", "session-1")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&read).unwrap())))
+            .unwrap();
+        assert_eq!(
+            client.request(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let mut scope = f.session.binding.scope.clone();
+        scope.epoch += 1;
+        {
+            let mut state = launch.state.lock().unwrap();
+            state.mc_relay = Some(f.step.clone());
+        }
+        launch.ui_scope(
+            Some(scope),
+            f.session.binding.root.clone(),
+            "opencode".into(),
+        );
+        let body = client
+            .request(get(&launch.token))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let rebound: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rebound["target"]["scope_epoch"], 8);
+        assert_ne!(rebound["target"], binding["target"]);
+        bridge.revoke(&launch);
+    }
 
     #[tokio::test]
     async fn oversized_event_line_is_refused_not_truncated_or_presented() {
@@ -470,7 +582,7 @@ mod tests {
         let client =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .build_http::<Full<Bytes>>();
-        for path in ["request", "events", "ack"] {
+        for path in ["binding", "request", "events", "ack"] {
             let request = Request::builder()
                 .uri(format!("{}/bridge/v2/ui/{path}", bridge.url))
                 .header("Authorization", format!("Bearer {}", launch.token))

@@ -6,6 +6,8 @@ const files = [
   "server.mjs", "bridge-v2.mjs", "native-tools-v2.mjs",
   "test/helpers.mjs", "test/unit.test.mjs", "test/magic-context.test.mjs", "test/native-tools.test.mjs", "test/mc-peer.mjs",
   "test/helpers-v2.mjs", "test/bridge-v2.test.mjs", "test/native-tools-v2.test.mjs",
+  "mc-ui/controller.mjs", "mc-ui/transport.mjs", "mc-ui/ipc.mjs", "mc-ui/server.mjs", "mc-ui/tui.mjs",
+  "mc-ui/grammar.mjs", "mc-ui/grammar.test.mjs", "test/mc-ui.test.mjs",
 ];
 console.log(`Node ${process.version}`);
 for (const file of files) {

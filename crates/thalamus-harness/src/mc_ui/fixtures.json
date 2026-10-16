@@ -20,7 +20,7 @@
   "status":{"cacheRemainingMs":0,"cacheTtlMs":-1,"schema_version":null,"tag_authority":"host_mirror"},
   "embed":{"enabled":false,"drain":"paused","session_coverage":null,"memory_coverage":0,"commit_coverage":null},
   "todos":{"items":[]},
-  "flush":{"result":"completed","value":{"queued_drops_processed":3,"refresh_armed":{"history":true,"materialization":true,"system":true}}},
+  "flush":{"result":"completed","value":{"pending":{"count":3,"tag_ids":["tag-1","tag-2","tag-3"]},"job_id":"job-1","obligations":["materialize","history_refresh","system_refresh"]}},
   "flush_off":{"result":"no_op","reason":"compaction is off; no refresh armed"},
   "refusals": {
     "dream":{"source":"module","code":"dream_unsupported","retryable":false,"message":"dream: Rust dreamer runner unavailable"},

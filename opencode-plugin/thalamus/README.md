@@ -331,3 +331,109 @@ streams use the `.stderr.log` file. ck-mc's own logger writes under
 runtime-derived log directory and a test-private `TMPDIR` for plugin logs.
 Each source's existence and byte count is printed before scratch removal, so
 an empty daemon stdout capture cannot hide a missing or unread component log.
+
+
+## Magic Context native UI (OpenCode 1.18.35, default off)
+
+The module's `mc_ui.enabled` flag opts the private host into both halves:
+`opencode.json` names the server entry with `{mcUi:true}`; a separate, owner-only
+`tui.json` names `mc-ui/tui.mjs` with `{enabled:true,stateRoot:...}`. The launcher
+sets `OPENCODE_TUI_CONFIG` for its private environment. A separately launched
+`opencode attach` must use that same private TUI config; do not load the server
+function entry as the TUI entry. Neither entry is enabled by default. OpenCode 2
+and Pi do not use this TUI entry.
+
+### Public host APIs versus bridge-owned IPC
+
+OpenCode supplies the server `config` and `command.execute.before` hooks, the
+native session directory lookup, and the separate TUI's slots, dialogs, toasts,
+command palette and lifecycle. The seven `/ctx-*` metadata entries have empty
+prompt templates. The pre-execution hook always throws after handling an MC
+command: this pinned host has no `handled` return flag. That throw prevents its
+subsequent `prompt()` and history insertion; the headless response contains the
+UI result or precise refusal, not an LLM request. Native UI entries never append
+chat messages, call tools, or use `harness.deliver`.
+
+The **15-name RPC facade and named action channel are the bridge's own IPC**, not
+OpenCode server RPC registration APIs. `mc-ui/ipc.mjs` runs a loopback server with
+a random per-launch bearer secret, published only in a 0600 discovery file under
+a 0700 launch-state directory. No secret is in a URL. Discovery asks each
+candidate about the exact native session and rejects ambiguous ownership. The
+TUI uses native `sidebar_content`, OpenTUI's host runtime registry, and native
+alert/select/prompt dialogs to present `show-status`, `recomp`, `flush`, `embed`
+and `result-dialog` actions. Controls remain discoverable through the native
+Magic Context controls palette entry; unsupported buttons have reasons and are
+disabled. Native presentation failures are returned, never counted as shown or
+silently retried through model history. With no attached native client, formatted
+text goes to the server's UI stderr and the command's typed HTTP result/refusal.
+
+Only the authenticated module UI endpoints are used for MC data. Binding is
+fetched after native session admission and revalidated on actions/events; native
+session directory wins over startup cwd. Equivalent real paths are accepted,
+not a different directory. Reads preserve provenance and all JSON fields and
+sentinels; unknown, disabled, paused and stale last-known state have different
+headings. Session/scope/project/lineage changes invalidate local confirmations;
+Magic Context's opaque token binds rescore confirmation to the preview's history
+source generation, compartments, protected tail and admitted session generations.
+
+Push is authenticated NDJSON, resumed from the last **acknowledged** sequence.
+Event IDs deduplicate replay, including retry after a lost acknowledgement.
+Receipts follow actual native display (or headless text write), never receipt of
+socket bytes. Events for an older session/scope epoch/project/lineage generation,
+and events withdrawn by their sender, are suppressed. Disconnect marks
+reads stale; gaps resync canonical reads/jobs and announce unknown missing
+outcomes without making up a completion. Stream and command capacity do not hold
+the model-send gate.
+
+Flush first displays `flush queued: N pending`. A single named `handoffFlush`
+boundary forwards `mc.flush_handoff {job_id,obligations}` to MC's adapter, without
+editing any host request. Job reconciliation displays only the actual `drained`
+count (which may differ from pending), or `superseded`. The synchronous
+`Admission::Completed` tag completes admission, **not** the flush job.
+
+### Deliberate limitations before rollout
+
+- Dream, full/partial recomp and wrapup refuse by name; no legacy fallback starts
+  work. Debug memory and heap are unsupported. Real MC capability conformance is
+  still required before enabling this fake-backed UI lane.
+- This host integration advertises **no persisted chat-result capability**. All
+  native results use dialogs/text, never ordinary chat. Dedup/cursor state is
+  launch-process-local; durable unacknowledged custody remains in the module.
+  A bridge crash between ephemeral display and ack can replay that display; no
+  crash-proof native-result persistence or exactly-once toast claim is made.
+- `toast-duration` uses the finite 5000 ms fallback. Release metadata comes from
+  cached negotiation. `mark-announced` explicitly refuses until the module
+  exposes the shared atomic seen-version state; this bridge does not invent a
+  host-local dismissal file or touch MC's database.
+- The pinned TUI compatibility loader may warn when it probes the server-only
+  function entry as an object. The separate `{tui}` entry still renders its native
+  sidebar and result; the live attached test requires terminal-rendered result
+  bytes and a shown receipt, rather than treating plugin load as presentation.
+
+### UI verification
+
+The CI Node suite also needs these two enumerated paths:
+`opencode-plugin/thalamus/test/mc-ui.test.mjs` and
+`opencode-plugin/thalamus/mc-ui/grammar.test.mjs`. `check.mjs` includes their syntax
+and all UI implementation files. Run the CI suite plus these paths, not a bare
+package runner. The fake-backed tests exercise authenticated HTTP module shapes,
+attached native IPC receipts, headless output, routing/parser refusals, native
+failure, replay/currentness, source-bound confirmation and pending/drained flush.
+Rust tests exercise the real module binding/request/stream/ack endpoints and the
+fake adapter hand-off.
+
+The optional local-only proof runs a pinned host with isolated HOME/XDG/config,
+fresh loopback ports, a fake HTTP module and fake model, and captures the next
+serialized provider request without reading operator sessions or configuration:
+
+```sh
+python3 opencode-plugin/thalamus/test/mc-ui-live.py
+```
+
+The attached test requires PTY access (worker native sandboxes may deny it). It
+waits for the authenticated native attachment before publishing a completion,
+then requires both rendered terminal result bytes and the module's shown receipt.
+The headless test submits all seven commands, checks zero provider calls, then
+checks the next genuine provider request excludes command/result bytes. Retained
+fake-only evidence is under `.cortexkit/internal-docs/research/mc-ui-live/`, outside
+regenerable build output. No paid provider or operator config is used.

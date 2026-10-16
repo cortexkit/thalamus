@@ -34,6 +34,7 @@ pub enum Operation {
     Rescore,
     Wrapup,
     Flush,
+    FlushHandoff,
     Dream,
     Embed,
     JobRead,
@@ -56,6 +57,7 @@ pub const OPERATIONS: &[(Operation, &str)] = &[
     (Operation::Rescore, "mc.rescore"),
     (Operation::Wrapup, "mc.wrapup"),
     (Operation::Flush, "mc.flush"),
+    (Operation::FlushHandoff, "mc.flush_handoff"),
     (Operation::Dream, "mc.dream"),
     (Operation::Embed, "mc.embed"),
     (Operation::JobRead, "mc.job_read"),
@@ -282,6 +284,9 @@ pub enum Admission {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum JobState {
+    Armed,
+    Drained { count: u64 },
+    Superseded,
     Queued,
     Running { progress: Option<Value> },
     PauseRequested,

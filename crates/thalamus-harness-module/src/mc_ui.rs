@@ -120,6 +120,7 @@ fn mutation(op: Operation) -> bool {
             | Operation::Rescore
             | Operation::Wrapup
             | Operation::Flush
+            | Operation::FlushHandoff
             | Operation::Dream
             | Operation::Embed
             | Operation::JobCancel

@@ -112,7 +112,7 @@ fn error_vocabulary_and_versions_are_fenced() {
     assert!(serde_json::from_str::<Version>("\"2\"").is_err());
     assert!(serde_json::from_str::<Version>("1").is_err());
     let mut names = std::collections::BTreeSet::new();
-    assert_eq!(OPERATIONS.len(), 17);
+    assert_eq!(OPERATIONS.len(), 18);
     for (op, name) in OPERATIONS {
         assert!(names.insert(name));
         assert_eq!(
@@ -254,12 +254,82 @@ fn fake_runner_refusals_are_by_name_and_flush_arms_refresh() {
     };
     assert_eq!(
         value,
-        json!({"queued_drops_processed":3,"refresh_armed":{"history":true,"system":true,"materialization":true}})
+        json!({"pending":{"count":3,"tag_ids":["tag-1","tag-2","tag-3"]},"job_id":"job-1","obligations":["materialize","history_refresh","system_refresh"]})
     );
+    assert_eq!(
+        mc.request(&req),
+        Reply::Admission(Admission::Completed {
+            value: value.clone()
+        })
+    );
+    let mut lookup = request(Operation::JobRead);
+    lookup.params = json!({"job_id":value["job_id"]});
+    for _ in 0..2 {
+        assert!(matches!(
+            mc.request(&lookup),
+            Reply::Job(Some(Job {
+                state: JobState::Armed,
+                ..
+            }))
+        ));
+    }
+    let mut handoff = request(Operation::FlushHandoff);
+    handoff.params = json!({"job_id":value["job_id"],"obligations":[]});
+    assert!(matches!(
+        mc.request(&handoff),
+        Reply::Admission(Admission::Refusal { .. })
+    ));
+    handoff.params["obligations"] = value["obligations"].clone();
+    assert!(matches!(
+        mc.request(&handoff),
+        Reply::Admission(Admission::Completed { .. })
+    ));
+    assert!(matches!(
+        mc.request(&lookup),
+        Reply::Job(Some(Job {
+            state: JobState::Armed,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        mc.request(&lookup),
+        Reply::Job(Some(Job {
+            state: JobState::Drained { count: 3 },
+            ..
+        }))
+    ));
     req.params = json!({"compaction_off":true});
     assert!(matches!(
         mc.request(&req),
         Reply::Admission(Admission::NoOp { .. })
+    ));
+}
+
+#[test]
+fn fake_new_flush_supersedes_armed_job_without_duplicate_readmitting() {
+    let mc = FakeMc::default();
+    let mut first = request(Operation::Flush);
+    let original = mc.request(&first);
+    first.command_id = Some("command-2".into());
+    mc.request(&first);
+    first.command_id = Some("command-1".into());
+    assert_eq!(mc.request(&first), original);
+    let mut lookup = request(Operation::JobRead);
+    lookup.params = json!({"command_id":"command-1"});
+    assert!(matches!(
+        mc.request(&lookup),
+        Reply::Job(Some(Job {
+            state: JobState::Superseded,
+            ..
+        }))
+    ));
+    lookup.params = json!({"command_id":"command-2"});
+    assert!(matches!(
+        mc.request(&lookup),
+        Reply::Job(Some(Job {
+            state: JobState::Armed,
+            ..
+        }))
     ));
 }
 

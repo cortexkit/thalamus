@@ -89,6 +89,8 @@ pub struct BridgeLaunch {
     pub providers: serde_json::Value,
     pub magic_context: Option<MagicContextLaunch>,
     pub native_tools: bool,
+    /// Enables the bridge-owned UI facade and the separate OpenCode 1 TUI plugin.
+    pub mc_ui: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name. Must be empty on V1, which has no such switch.
     pub disabled_builtins: Vec<String>,
@@ -770,7 +772,11 @@ fn launch_settings(
             settings[key] = value.clone();
         }
     }
-    settings["plugin"] = serde_json::json!([file_uri(&plugin)?]);
+    settings["plugin"] = if launch.mc_ui && lane == HostLane::V1 {
+        serde_json::json!([[file_uri(&plugin)?, {"mcUi":true}]])
+    } else {
+        serde_json::json!([file_uri(&plugin)?])
+    };
     if lane == HostLane::V2 {
         if launch.own_compaction {
             settings["compaction"] = serde_json::json!({"auto": false});
@@ -861,6 +867,23 @@ fn prepare_spawn_inner(
         serde_json::to_writer(&mut file, &settings)
             .map_err(|e| HostError::Health(e.to_string()))?;
         file.sync_all()?;
+        if lane == HostLane::V1 && bridge.as_ref().is_some_and(|b| b.mc_ui) {
+            let plugin = fs::canonicalize(&bridge.as_ref().unwrap().plugin)?;
+            let tui = plugin
+                .parent()
+                .ok_or_else(|| HostError::InvalidLaunch("UI plugin has no parent".into()))?
+                .join("mc-ui/tui.mjs");
+            fs::read(&tui)?;
+            let mut file = private_file(&state_dir.join("tui.json"))?;
+            serde_json::to_writer(
+                &mut file,
+                &serde_json::json!({"plugin":[[file_uri(&tui)?, {
+                    "enabled":true, "stateRoot":state_dir.join("state/thalamus/mc-ui")
+                }]]}),
+            )
+            .map_err(|e| HostError::Health(e.to_string()))?;
+            file.sync_all()?;
+        }
         let token_fd = bridge
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
@@ -913,6 +936,9 @@ fn prepare_spawn_inner(
             .env("XDG_CACHE_HOME", state_dir.join("cache"))
             .env("OPENCODE_CONFIG", config_path)
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+        if lane == HostLane::V1 && bridge.as_ref().is_some_and(|b| b.mc_ui) {
+            command.env("OPENCODE_TUI_CONFIG", state_dir.join("tui.json"));
+        }
         match lane {
             HostLane::V1 => {
                 command

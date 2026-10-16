@@ -7458,3 +7458,70 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode::tests::ui_uses_existing_leased_store_without_creating_another_database"]
 expect_message = "UI migrations were not applied to the existing module store"
+
+
+[[control]]
+id = "opencode-mc-ui-ack-after-presentation"
+guards = "Receiving event bytes cannot acknowledge native presentation."
+file = "opencode-plugin/thalamus/mc-ui/controller.mjs"
+old = '    const event = push.value;'
+new = '''    const event = push.value;
+    await transport.ack(binding.target.session, {event_id:event.event_id, sequence:event.sequence, outcome:"shown"}); // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["ack waits for native presentation"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-mc-ui-command-model-fence"
+guards = "The command interceptor stops the host before prompt and history insertion."
+file = "opencode-plugin/thalamus/mc-ui/controller.mjs"
+old = '      throw uiError("command_handled", `Magic Context UI only: ${JSON.stringify(result)}`);'
+new = '      return; // NON-VACUITY BREAK: continue into the host prompt path'
+test_file = "opencode-plugin/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["seven UI commands stop before any model request or history write"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-mc-ui-flush-pending-not-done"
+guards = "The synchronous flush reply is pending, not drained success."
+file = "opencode-plugin/thalamus/mc-ui/controller.mjs"
+old = '`flush queued: ${value.pending.count} pending`'
+new = '`flushed: ${value.pending.count}` /* NON-VACUITY BREAK */'
+test_file = "opencode-plugin/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["flush reports pending then only the job drained count"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-mc-ui-old-epoch-not-shown"
+guards = "Native display refuses old epoch events even when the stream offers them."
+file = "opencode-plugin/thalamus/mc-ui/controller.mjs"
+old = '      if (!sameTarget(event.target, bound.target) || event.kind === "withdrawn") {'
+new = '      if (false && !sameTarget(event.target, bound.target) || event.kind === "withdrawn") { // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["old epoch and withdrawn completions are suppressed never shown"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-mc-ui-gaps-never-started"
+guards = "Unimplemented dream, recomp and wrapup controllers never claim started."
+file = "opencode-plugin/thalamus/mc-ui/controller.mjs"
+old = '      throw uiError("unsupported_ui_capability", `${command.command}: MC runner/control plane unavailable (not started)`);'
+new = '      return {result:"accepted", job_id:"started"}; // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/mc-ui.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/mc-ui.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["gap commands refuse by name without reporting started"]
+timeout_s = 60
