@@ -62,7 +62,7 @@ fn admitted(launch: &Mutex<LaunchState>) -> Result<Arc<mc_ui::Session>, UiError>
 
 pub(super) async fn exchange(
     launch: &Arc<Mutex<LaunchState>>,
-    request: Request<Incoming>,
+    request: Request<&mut upload::Upload>,
 ) -> Response<ResponseBody> {
     if !launch.lock().ok().is_some_and(|l| l.ui_workers.is_some()) {
         return full(StatusCode::NOT_FOUND, json!({"error":"unknown_route"}));
@@ -120,6 +120,8 @@ pub(super) async fn exchange(
                 "resume cursor ahead of module",
             ));
         }
+        // Event streams have no collected request body on their success path.
+        drop(request.into_body().take());
         return open_stream(session);
     }
     if request.method() != "POST"
@@ -138,7 +140,7 @@ pub(super) async fn exchange(
     let started = crate::now().0;
     let body = match tokio::time::timeout(
         Duration::from_secs(1),
-        Limited::new(request.into_body(), mc_ui::MAX_BYTES).collect(),
+        Limited::new(request.into_body().take(), mc_ui::MAX_BYTES).collect(),
     )
     .await
     {

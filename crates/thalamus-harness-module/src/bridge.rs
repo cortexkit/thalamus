@@ -353,6 +353,16 @@ async fn exchange(
     state: Arc<State>,
     request: Request<Incoming>,
 ) -> Result<Response<ResponseBody>, std::convert::Infallible> {
+    let (parts, body) = request.into_parts();
+    let mut upload = upload::Upload::new(&parts, body);
+    let reply = dispatch(state, Request::from_parts(parts, &mut upload)).await;
+    Ok(upload.respond(reply).await)
+}
+
+async fn dispatch(
+    state: Arc<State>,
+    request: Request<&mut upload::Upload>,
+) -> Response<ResponseBody> {
     let denied = || response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
     let token = request
         .headers()
@@ -361,13 +371,13 @@ async fn exchange(
         .and_then(|h| h.strip_prefix("Bearer "));
     let launch = token.and_then(|token| state.launches.lock().ok()?.get(token).cloned());
     let Some(launch) = launch else {
-        return Ok(denied().map(BodyExt::boxed));
+        return denied().map(BodyExt::boxed);
     };
     if request.uri().path().starts_with("/bridge/v2/ui/") {
-        return Ok(ui::exchange(&launch, request).await);
+        return ui::exchange(&launch, request).await;
     }
     if request.uri().path().starts_with("/bridge/v2/mc/") {
-        return Ok(mc_exchange(&launch, request).await.map(BodyExt::boxed));
+        return mc_exchange(&launch, request).await.map(BodyExt::boxed);
     }
     if request.method() != "POST"
         || request
@@ -376,41 +386,37 @@ async fn exchange(
             .and_then(|h| h.to_str().ok())
             != Some("application/json")
     {
-        return Ok(
-            response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}))
-                .map(BodyExt::boxed),
-        );
+        return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}))
+            .map(BodyExt::boxed);
     }
     let path = request.uri().path().to_owned();
     let body = tokio::time::timeout(
         Duration::from_secs(1),
-        Limited::new(request.into_body(), LIMIT).collect(),
+        Limited::new(request.into_body().take(), LIMIT).collect(),
     )
     .await;
     let value: Value = match body {
         Ok(Ok(body)) => match serde_json::from_slice(&body.to_bytes()) {
             Ok(value) => value,
             Err(_) => {
-                return Ok(
-                    response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}))
-                        .map(BodyExt::boxed),
-                )
+                return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}))
+                    .map(BodyExt::boxed)
             }
         },
         _ => {
-            return Ok(
-                response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error":"body_limit"}))
-                    .map(BodyExt::boxed),
-            )
+            return response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error":"body_limit"}))
+                .map(BodyExt::boxed)
         }
     };
     if path.starts_with("/bridge/v2/native-tools/") {
-        return Ok(native_exchange(&launch, &path, value)
+        return native_exchange(&launch, &path, value)
             .await
-            .map(BodyExt::boxed));
+            .map(BodyExt::boxed);
     }
-    Ok(handle(&state, &launch, &path, value).map(BodyExt::boxed))
+    handle(&state, &launch, &path, value).map(BodyExt::boxed)
 }
+
+mod upload;
 
 #[path = "bridge/mc.rs"]
 mod mc;

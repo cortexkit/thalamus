@@ -11,7 +11,7 @@ fn unavailable(reason: &'static str) -> Response<Full<Bytes>> {
 /// Metadata lives in headers so even non-UTF-8 MC envelopes stay opaque.
 pub(super) async fn exchange(
     launch: &Mutex<LaunchState>,
-    request: Request<Incoming>,
+    request: Request<&mut upload::Upload>,
 ) -> Response<Full<Bytes>> {
     let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
     let (Some(session), Some(id)) = (
@@ -73,7 +73,7 @@ pub(super) async fn exchange(
     let id = id.to_owned();
     let body = tokio::time::timeout_at(
         deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)),
-        Limited::new(request.into_body(), MAX_BYTES).collect(),
+        Limited::new(request.into_body().take(), MAX_BYTES).collect(),
     )
     .await;
     let bytes = match body {

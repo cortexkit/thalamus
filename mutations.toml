@@ -7590,3 +7590,32 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/mc-ui.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["Pi flush reports pending then drained only after adapter handoff and job read"]
+
+[[control]]
+id = "bridge-refusal-reads-upload-before-response"
+guards = "Every bridge refusal consumes its bounded opaque upload before replying; withholding uploads for five seconds exposes a skipped shared drain on every platform"
+file = "crates/thalamus-harness-module/src/bridge/mc.rs"
+old = '''            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));'''
+new = '''            drop(request.into_body().take()); // NON-VACUITY BREAK: bypass the shared refused-upload drain
+            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));'''
+test_file = "crates/thalamus-harness-module/src/bridge/upload/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::upload::tests::refusals_read_upload_before_response"]
+expect_message = "early refusal was sent before upload completed: mc-not-admitted"
+
+[[control]]
+id = "bridge-refusal-no-reset-on-macos"
+guards = "On macOS closing a refused MC request with unread upload bytes resets the connection instead of delivering the complete unchanged 401 response"
+file = "crates/thalamus-harness-module/src/bridge/mc.rs"
+old = '''            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));'''
+new = '''            drop(request.into_body().take()); // NON-VACUITY BREAK: bypass the shared refused-upload drain
+            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));'''
+test_file = "crates/thalamus-harness-module/src/bridge/upload/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["macos"]
+expect_red = ["bridge::upload::tests::refused_upload_preserves_response_without_reset"]
+expect_message = "Connection reset by peer"
