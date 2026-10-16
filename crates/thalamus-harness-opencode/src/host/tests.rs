@@ -950,7 +950,9 @@ async fn v1_mc_ui_opt_in_writes_both_private_plugin_entries() {
         serde_json::from_slice(&fs::read(state_dir.join("tui.json")).unwrap()).unwrap();
     assert_eq!(
         settings["plugin"],
-        serde_json::json!([[file_uri(&tui).unwrap(), {"enabled":true, "stateRoot":state_dir.join("state/thalamus/mc-ui")}]])
+        // The host writes resolved plugin paths, as for the server entry above; macOS
+        // spells the temporary folder both /var/... and /private/var/....
+        serde_json::json!([[file_uri(&fs::canonicalize(&tui).unwrap()).unwrap(), {"enabled":true, "stateRoot":state_dir.join("state/thalamus/mc-ui")}]])
     );
     assert_eq!(
         fs::metadata(state_dir.join("tui.json"))
