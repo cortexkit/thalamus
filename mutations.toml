@@ -6395,17 +6395,17 @@ select = "expected"
 expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::served_wire_message_admits_its_own_identity_not_original_mid"]
 
 [[control]]
-id = "cc-single-provider-empty-declare-composition"
-guards = "The single-provider declare sends an empty composition rather than inventing a prepend provider."
+id = "cc-single-provider-declare-compaction-owner"
+guards = "The single-provider declare and setup both name Magic Context as compaction owner."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = ".with_composition(Map::new())"
-new = '.with_composition(Map::from_iter([("prepend".into(), Value::Bool(true))])) /* NON-VACUITY BREAK */'
+old = ".with_composition(magic_context_composition(&lane.module_id))"
+new = ".with_composition(Map::new()) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::declare_has_empty_composition_for_single_provider"]
+expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::declare_and_setup_name_magic_context_as_compaction_owner"]
 
 [[control]]
 id = "cc-status-lineage-service-watermark"

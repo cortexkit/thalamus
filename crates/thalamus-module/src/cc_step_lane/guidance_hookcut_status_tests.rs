@@ -145,19 +145,23 @@ async fn served_wire_message_admits_its_own_identity_not_original_mid() {
 }
 
 #[tokio::test]
-async fn declare_has_empty_composition_for_single_provider() {
+async fn declare_and_setup_name_magic_context_as_compaction_owner() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let rig = rig().await;
         assert!(rig
             .turn(r#"[{"role":"user","content":"hello"}]"#)
             .await
             .starts_with("HTTP/1.1 200"));
-        let requests = rig.mc.declares.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0]["composition"], json!({}));
+        let composition = json!({"compaction": {"provider": "magic-context"}});
+        let declarations = rig.mc.declares.lock().unwrap();
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0]["composition"], composition);
+        let setups = rig.mc.setup_requests.lock().unwrap();
+        assert_eq!(setups.len(), 1);
+        assert_eq!(setups[0]["composition"], composition);
     })
     .await
-    .expect("single-provider declaration completed");
+    .expect("single-provider declaration and setup completed");
 }
 
 async fn proxy_status(rig: &Rig) -> Value {

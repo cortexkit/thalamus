@@ -45,6 +45,14 @@ pub(super) fn request_id(prefix: &str) -> String {
     )
 }
 
+fn magic_context_composition(module_id: &str) -> Map<String, Value> {
+    let mut compaction = Map::new();
+    compaction.insert("provider".into(), Value::String(module_id.to_string()));
+    let mut composition = Map::new();
+    composition.insert("compaction".into(), Value::Object(compaction));
+    composition
+}
+
 fn sha256(bytes: &[u8]) -> String {
     compaction::view::sha256(bytes)
 }
@@ -1160,7 +1168,7 @@ async fn client_for(
     client
         .declare(
             transform::subscription::DeclareRequest::new(params)
-                .with_composition(Map::new())
+                .with_composition(magic_context_composition(&lane.module_id))
                 .with_claude_code(lane.expected_bundle.clone()),
             context.session.clone(),
             lane.budgets.attach,
