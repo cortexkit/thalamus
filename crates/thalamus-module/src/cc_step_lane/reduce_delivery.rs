@@ -35,31 +35,27 @@ impl Queue {
             while let Some(work) = receiver.recv().await {
                 for call in work.calls {
                     let result = match &work.client {
-                        Some(client) => match tokio::time::timeout(
-                            crate::reduce_client::ATTEMPT_TIMEOUT,
-                            client.lock(),
-                        )
-                        .await
-                        {
-                            Ok(mut client) => {
-                                let id = (client.reduce_route_key(), call.tool_use_id.clone());
-                                if delivered.contains(&id) {
-                                    Ok(crate::step_contract::reduce::ReduceReply {
-                                        duplicate: true,
-                                        ..Default::default()
-                                    })
-                                } else if delivered.len() >= 65_536 {
-                                    Err("step_reduce_delivery_ids_full".into())
-                                } else {
-                                    let reply = client.reduce(&call, &stats).await;
-                                    if reply.is_ok() {
-                                        delivered.insert(id);
-                                    }
-                                    reply
+                        Some(client) => {
+                            let route = {
+                                let client = client.lock().await;
+                                client.reduce_route()
+                            };
+                            let id = (route.key.clone(), call.tool_use_id.clone());
+                            if delivered.contains(&id) {
+                                Ok(crate::step_contract::reduce::ReduceReply {
+                                    duplicate: true,
+                                    ..Default::default()
+                                })
+                            } else if delivered.len() >= 65_536 {
+                                Err("step_reduce_delivery_ids_full".into())
+                            } else {
+                                let reply = route.reduce(&call, &stats).await;
+                                if reply.is_ok() {
+                                    delivered.insert(id);
                                 }
+                                reply
                             }
-                            Err(_) => Err("step_reduce_client_busy".into()),
-                        },
+                        }
                         None => Err("step_reduce_client_missing".into()),
                     };
                     match result {

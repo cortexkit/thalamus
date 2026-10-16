@@ -7637,7 +7637,7 @@ id = "cc-step-reduce-uses-facade-not-append"
 guards = "Step-lane reductions use ctx_reduce, never the full-array tag table."
 file = "crates/thalamus-module/src/step_contract/reduce.rs"
 old = '"name": "ctx_reduce", "arguments": { "drop": call.drop_ranges_raw }'
-new = '"method": "agent_drops.append", "v": 1, "session_id": self.session, "command_id": call.tool_use_id, "drop": call.drop_ranges_raw /* NON-VACUITY BREAK */'
+new = '"method": "agent_drops.append", "v": 1, "session_id": serde_json::to_value(&self.bind).unwrap()["session"], "command_id": call.tool_use_id, "drop": call.drop_ranges_raw /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/cc_step_lane/reduce_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -7673,6 +7673,27 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_uses_same_route_and_exact_string_across_lineage_switch"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-reduce-releases-client-before-delivery"
+guards = "An in-flight reduction must release the serving StepClient mutex so the same lineage's next turn can complete its step."
+file = "crates/thalamus-module/src/cc_step_lane/reduce_delivery.rs"
+old = '''let route = {
+                                let client = client.lock().await;
+                                client.reduce_route()
+                            };'''
+new = '''let (route, _retained_client) = {
+                                let client = client.lock().await;
+                                (client.reduce_route(), client)
+                            }; /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/reduce_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_in_flight_does_not_block_next_turn"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

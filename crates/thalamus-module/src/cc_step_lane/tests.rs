@@ -109,6 +109,7 @@ enum StepScript {
 struct FakeMc {
     route_calls: Mutex<Vec<(Value, Value, Value)>>,
     reduce_replies: Mutex<VecDeque<Result<Value, CallError>>>,
+    reduce_gate: Mutex<Option<ReduceGate>>,
     selected_bundle: Option<Value>,
     setup_descends_from: Mutex<Option<bool>>,
     script: Mutex<VecDeque<StepScript>>,
@@ -147,6 +148,11 @@ enum HookFailure {
 }
 
 struct CallGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct ReduceGate {
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -410,6 +416,11 @@ impl StepTransport for FakeMc {
             return Ok(br#"{"ok":true,"queued":1}"#.to_vec());
         }
         if op["name"] == "ctx_reduce" {
+            let gate = self.reduce_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.await;
+            }
             let reply = self.reduce_replies.lock().unwrap().pop_front()
                 .unwrap_or_else(|| Ok(json!({"content":[{"type":"text","text":"2 tags stamped. tags 99 not found."}],"isError":false})));
             if matches!(&reply, Ok(reply) if reply["lose_reply"] == true) {

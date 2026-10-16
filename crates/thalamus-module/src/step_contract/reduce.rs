@@ -2,10 +2,12 @@
 //! setup, hooks and step. A separate binding has no frozen provider generation and
 //! cannot identify the same tagged blocks.
 
-use super::StepClient;
+use super::{StepClient, StepTransport};
 use crate::reduce_client::{retry_delay, retryable, ATTEMPT_TIMEOUT, MAX_ATTEMPTS};
 use serde::Deserialize;
+use std::sync::Arc;
 use subc_client_rs::CallOptions;
+use subc_protocol::{BindIdentity, RouteTarget};
 use thalamus_core::{ReduceCall, ReduceStats};
 
 #[derive(Debug, Default)]
@@ -17,12 +19,29 @@ pub(crate) struct ReduceReply {
 }
 
 impl StepClient {
-    pub(crate) fn reduce_route_key(&self) -> Vec<u8> {
-        serde_json::to_vec(&(&self.target, &self.bind)).expect("route identity is serializable")
+    /// Copy the admitted route so reduction retries never retain the mutex needed
+    /// by this conversation's hooks and next step.
+    pub(crate) fn reduce_route(&self) -> ReduceRoute {
+        ReduceRoute {
+            transport: Arc::clone(&self.transport),
+            target: self.target.clone(),
+            bind: Clone::clone(&self.bind),
+            key: serde_json::to_vec(&(&self.target, &self.bind))
+                .expect("route identity is serializable"),
+        }
     }
+}
 
+pub(crate) struct ReduceRoute {
+    transport: Arc<dyn StepTransport>,
+    target: RouteTarget,
+    bind: BindIdentity,
+    pub key: Vec<u8>,
+}
+
+impl ReduceRoute {
     pub(crate) async fn reduce(
-        &mut self,
+        &self,
         call: &ReduceCall,
         stats: &ReduceStats,
     ) -> Result<ReduceReply, String> {

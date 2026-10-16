@@ -249,3 +249,76 @@ async fn step_drop_delivery_is_bounded_and_nonblocking() {
         Err(thalamus_core::ReduceQueueError::Full)
     );
 }
+
+#[tokio::test]
+async fn step_drop_in_flight_does_not_block_next_turn() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    completion_tests::completed(&rig).await;
+    let (lineage, client) = rig
+        .inner
+        .clients
+        .lock()
+        .unwrap()
+        .iter()
+        .next()
+        .map(|(lineage, client)| (lineage.clone(), Arc::clone(client)))
+        .unwrap();
+    let original_step = rig.mc.statuses.lock().unwrap().last().unwrap().clone();
+    let (entered, in_flight) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *rig.mc.reduce_gate.lock().unwrap() = Some(ReduceGate {
+        entered,
+        release: gate,
+    });
+    let sink = rig
+        .inner
+        .reduce_queue
+        .capture(lineage.clone(), Some(client));
+    sink.0
+        .try_enqueue(
+            "step-session".into(),
+            vec![ReduceCall {
+                tool_use_id: "toolu_in_flight".into(),
+                drop_ranges_raw: "3,4".into(),
+            }],
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), in_flight)
+        .await
+        .expect("facade delivery started")
+        .unwrap();
+    assert_eq!(rig.reduce_stats.snapshot().resolved, 0);
+
+    let response = tokio::time::timeout(Duration::from_secs(5), rig.turn(HELLO_NEXT))
+        .await
+        .expect("an in-flight reduction must not block the next turn");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let steps = rig.mc.statuses.lock().unwrap().clone();
+    assert_eq!(
+        steps.len(),
+        2,
+        "the next turn must complete its step before releasing the drop"
+    );
+    assert_eq!(steps[1]["lineage_id"], original_step["lineage_id"]);
+    assert_eq!(steps[1]["session"], original_step["session"]);
+    assert_eq!(rig.inner.clients.lock().unwrap().len(), 1);
+    assert!(rig.inner.clients.lock().unwrap().contains_key(&lineage));
+    assert_eq!(
+        rig.reduce_stats.snapshot().resolved,
+        0,
+        "drop remains in flight"
+    );
+
+    release.send(()).unwrap();
+    resolved(&rig, 1).await;
+    let stats = rig.reduce_stats.snapshot();
+    assert_eq!(
+        (
+            stats.step_delivered,
+            stats.step_tags_acknowledged,
+            stats.enqueue_failed
+        ),
+        (1, 2, 0)
+    );
+}
