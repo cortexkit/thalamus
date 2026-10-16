@@ -2909,6 +2909,26 @@ expect_red = ["mcp::tests::unknown_tool_use_is_refused_after_bounded_wait"]
 expect_message = "unattributable calls must be refused"
 
 [[control]]
+id = "claude-mcp-shutdown-closes-listener"
+guards = "Shutting down an MCP server stops that server from answering requests for its session."
+file = "crates/thalamus-harness-claude/src/mcp.rs"
+old = '''    pub async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }'''
+new = '''    pub async fn shutdown(self) {
+        std::mem::forget(self); // NON-VACUITY BREAK: leave the listener task running.
+    }'''
+test_file = "crates/thalamus-harness-claude/src/mcp/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["mcp::tests::sessions_are_independent_and_shutdown_closes_listener"]
+expect_message = "shutdown server answered with status"
+
+[[control]]
 id = "credential-dummy-key-stripped"
 guards = "Registered OAuth requests remove every incoming API key, including the harness dummy"
 file = "crates/thalamus-core/src/upstream_credential/headers.rs"

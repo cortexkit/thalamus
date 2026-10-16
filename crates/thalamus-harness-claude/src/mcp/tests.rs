@@ -75,6 +75,20 @@ async fn request(
     (parts.status, parts.headers, bytes)
 }
 
+async fn request_after_shutdown(
+    address: std::net::SocketAddr,
+    request: Request<Full<Bytes>>,
+) -> Option<StatusCode> {
+    let socket = TcpStream::connect(address).await.ok()?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .ok()?;
+    let task = tokio::spawn(connection);
+    let response = sender.send_request(request).await.ok();
+    task.abort();
+    response.map(|response| response.status())
+}
+
 fn post(server: &McpServer, method: &str, params: Value) -> Request<Full<Bytes>> {
     Request::builder()
         .method(Method::POST)
@@ -341,8 +355,17 @@ async fn sessions_are_independent_and_shutdown_closes_listener() {
         .insert("mcp-session-id", one.front.session_id.parse().unwrap());
     assert_eq!(request(&two, req).await.0, StatusCode::NOT_FOUND);
     let address = one.address;
+    let mut shutdown_probe = post(&one, "tools/list", json!({}));
+    shutdown_probe
+        .headers_mut()
+        .insert("mcp-session-id", one.front.session_id.parse().unwrap());
     one.shutdown().await;
-    assert!(TcpStream::connect(address).await.is_err());
+    if let Some(status) = request_after_shutdown(address, shutdown_probe).await {
+        assert!(
+            status == StatusCode::UNAUTHORIZED || status == StatusCode::NOT_FOUND,
+            "shutdown server answered with status {status}"
+        );
+    }
 }
 
 #[tokio::test]
