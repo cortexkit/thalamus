@@ -586,7 +586,7 @@ class DropCheck(unittest.TestCase):
 import {markerDropCall, startFakeProvider} from PROVIDER;
 const marker = 'marker-0123456789abcdefXYZ';
 const name = 'mcp__different__magic-context_ctx_reduce';
-const body = {tools: [{name}], messages: [{role: 'user', content: [
+const body = {tools: [{name: 'Read'}, {name}], messages: [{role: 'user', content: [
   {type: 'text', text: '§999§ decoy'},
   {type: 'tool_result', content: [{type: 'text', text: '§19§ ' + marker}]}]}]};
 const found = markerDropCall(body, marker);
@@ -608,11 +608,14 @@ try {
   };
   const reminder = {type: 'text', text: '§999§ <system-reminder>fixture</system-reminder>'};
   const read = await ask({messages: [{role: 'user', content: [
-    {type: 'text', text: 'LIVE_STEP_CHECK_READ'}, reminder]}]});
+    {type: 'text', text: 'LIVE_STEP_CHECK_READ'}, reminder]}], tools: body.tools});
+  body.messages[0].content[1].tool_use_id = read[0].id;
+  const continued = await ask(body);
   body.messages.push({role: 'user', content: [{type: 'text', text: 'LIVE_DROP_CHECK_DROP'}, reminder]});
   const reduced = await ask(body);
   const after = await ask(body);
-  console.log(JSON.stringify({found, rejected, read: read[0].name, reduced: reduced[0], after: after[0].type}));
+  console.log(JSON.stringify({found, rejected, read: read[0].name, continued: continued[0].type,
+    reduced: reduced[0], after: after[0].type}));
 } finally { await provider.close(); }
 '''.replace('PROVIDER', json.dumps((check.HERE / 'fake_provider.mjs').as_uri()))
         result = subprocess.run(['node', '--input-type=module', '-e', program],
@@ -621,9 +624,82 @@ try {
         self.assertEqual(found['found'], {'name': 'mcp__different__magic-context_ctx_reduce', 'input': {'drop': '19'}})
         self.assertEqual(found['rejected'], 3)
         self.assertEqual(found['read'], 'Read')
+        self.assertEqual(found['continued'], 'thinking')
         self.assertEqual(found['reduced']['name'], found['found']['name'])
         self.assertEqual(found['reduced']['input'], {'drop': '19'})
         self.assertEqual(found['after'], 'thinking')
+
+    def test_fake_drop_scenario_reads_before_reducing_with_recorded_system_tail(self):
+        program = '''
+import assert from 'node:assert/strict';
+import {readFileSync, writeFileSync, mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {startFakeProvider} from PROVIDER;
+const shapes = JSON.parse(readFileSync(SHAPES));
+const root = mkdtempSync(join(tmpdir(), 'cc-drop-shape-'));
+const filePath = join(root, 'tiny.txt');
+const marker = 'synthetic-marker-for-read';
+writeFileSync(filePath, marker);
+let checked = 0;
+try {
+  for (const roles of [shapes.marker_turn_forwarded_roles, shapes.live_hook_request_tail_roles]) {
+    const readName = 'Read';
+    const dropName = 'mcp__subc__magic-context_ctx_reduce';
+    const tools = [{name: readName, input_schema: {type: 'object', properties: {file_path: {type: 'string'}}, required: ['file_path']}},
+      {name: dropName, input_schema: {type: 'object', properties: {drop: {type: 'string'}}, required: ['drop']}}];
+    const messages = roles.map(role => ({role, content: [{type: 'text', text: 'synthetic context'}]}));
+    const prompt = [...messages].reverse().find(m => m.role === 'user');
+    prompt.content = [{type: 'text', text: '§1§ LIVE_STEP_CHECK_READ: read tiny.txt'}];
+    const provider = await startFakeProvider({liveStep: {filePath, marker}});
+    const ask = async () => {
+      const r = await fetch(provider.url + '/v1/messages', {method: 'POST', body: JSON.stringify({tools, messages, stream: true})});
+      const raw = await r.text();
+      assert.equal(r.status, 200);
+      const events = raw.split('\\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
+      const content = [];
+      for (const e of events) {
+        if (e.type === 'content_block_start') content[e.index] = {...e.content_block};
+        if (e.type === 'content_block_delta' && e.delta.type === 'input_json_delta') {
+          content[e.index].input = JSON.parse(e.delta.partial_json);
+        }
+      }
+      return {content, stop: events.find(e => e.type === 'message_delta').delta.stop_reason};
+    };
+    try {
+      const first = await ask();
+      assert.equal(first.stop, 'tool_use');
+      assert.equal(first.content[0].name, tools[0].name);
+      assert.equal(first.content[0].input.file_path, filePath);
+      const premature = await fetch(provider.url + '/v1/messages', {method: 'POST', body: JSON.stringify({tools, messages})});
+      assert.equal(premature.status, 422);
+      assert.equal((await premature.json()).error.type, 'missing_marker_read_result');
+      const readResult = readFileSync(first.content[0].input.file_path, 'utf8');
+      assert.equal(readResult, marker);
+      messages.splice(-1, 0, {role: 'assistant', content: first.content},
+        {role: 'user', content: [{type: 'tool_result', tool_use_id: first.content[0].id,
+          content: [{type: 'text', text: '§19§ ' + readResult}]}]});
+      const continuation = await ask();
+      assert.equal(continuation.stop, 'end_turn');
+      assert.ok(continuation.content.some(b => b.type === 'text'));
+      assert.ok(!continuation.content.some(b => b.type === 'tool_use'));
+      messages.splice(-1, 0, {role: 'assistant', content: continuation.content},
+        {role: 'user', content: [{type: 'text', text: '§20§ LIVE_DROP_CHECK_DROP: drop the tagged Read result'}]});
+      const dropped = await ask();
+      assert.equal(dropped.stop, 'tool_use');
+      assert.equal(dropped.content[0].name, tools[1].name);
+      assert.deepEqual(dropped.content[0].input, {drop: '19'});
+      checked++;
+    } finally { await provider.close(); }
+  }
+} finally { rmSync(root, {recursive: true, force: true}); }
+console.log(JSON.stringify({checked}));
+'''.replace('PROVIDER', json.dumps((check.HERE / 'fake_provider.mjs').as_uri())).replace(
+            'SHAPES', json.dumps(str(check.HERE / 'drop_request_shapes.json')))
+        result = subprocess.run(['node', '--input-type=module', '-e', program],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'checked': 2})
 
 
 if __name__ == '__main__':

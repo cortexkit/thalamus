@@ -72,7 +72,8 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
   let counter = 0
   const holds = new Set()
   const tooLongRefused = new Set()
-  let markerRead = false
+  let markerRead = null
+  let markerReadObserved = false
   let markerDropped = false
 
   function respondMessage(res, body, req, record) {
@@ -125,11 +126,29 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
         .filter((b) => b.type === 'tool_use')
       const read = calls.find((b) => b.name === 'Read')
       const reduced = calls.some((b) => b.name === 'mcp__subc__magic-context_ctx_reduce')
-      if (liveStep.marker && !markerRead && /LIVE_STEP_CHECK_READ/.test(allText)) {
-        markerRead = true
-        content = [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: liveStep.filePath } }]
+      // The gateway can put a system message after the user's prompt or tool result.
+      // Scenario dispatch must inspect the newest user, not the last array element.
+      const scenarioUser = [...messages].reverse().find((m) => m.role === 'user')
+      const scenarioText = textBlocks(scenarioUser).join('\n')
+      const result = messages.flatMap((m) => Array.isArray(m.content) ? m.content : [])
+        .find((b) => b.type === 'tool_result' && b.tool_use_id === markerRead)
+      if (liveStep.marker && result && JSON.stringify(result).includes(liveStep.marker)) markerReadObserved = true
+      if (liveStep.marker && markerRead && !markerReadObserved) {
+        res.writeHead(422, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'missing_marker_read_result' } }))
+        return
+      }
+      if (liveStep.marker && !markerRead && /LIVE_STEP_CHECK_READ/.test(scenarioText)) {
+        const tools = (body.tools ?? []).filter((t) => t.name === 'Read')
+        if (tools.length !== 1) {
+          res.writeHead(422, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ type: 'error', error: { type: 'missing_read_tool' } }))
+          return
+        }
+        markerRead = toolId
+        content = [{ type: 'tool_use', id: toolId, name: tools[0].name, input: { file_path: liveStep.filePath } }]
         stop = 'tool_use'
-      } else if (liveStep.marker && !markerDropped && /LIVE_DROP_CHECK_DROP/.test(allText)) {
+      } else if (liveStep.marker && !markerDropped && /LIVE_DROP_CHECK_DROP/.test(scenarioText)) {
         try {
           content = [{ type: 'tool_use', id: toolId, ...markerDropCall(body, liveStep.marker) }]
           markerDropped = true

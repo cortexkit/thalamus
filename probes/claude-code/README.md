@@ -219,6 +219,25 @@ in assistant prose. Both modes then send five substantial ordinary context notes
 with up to six additional notes if needed to reach a rewriting pass (13 turns
 maximum). There is no synthetic usage inflation or policy override.
 
+The fake selects the newest **user-role** message even when the gateway appends a
+system-role message. It emits the Read tool declared in that request, with the
+absolute scratch file path supplied by the probe, and waits for the correlated
+marker-bearing tool result before returning text. The drop-turn tag lookup then
+examines that Read result. `drop_request_shapes.json` retains only recorded role
+orders; the streaming regression test supplies synthetic text, executes the
+requested file read, sends its result back, and checks the subsequent drop call.
+
+The first Mac attempt measured one `compaction_message` on turn 1, before any
+marker read or filler, followed by twelve `noop` answers at `usable_soft=24000`.
+That is **not** evidence that filler reaches a rewriting pass. Later stored token
+estimates were only 32–63; the fake currently reports 50 input tokens, not measured
+provider usage. Fixing dispatch should first establish a real Read and a queued
+drop, but filler alone is not expected to guarantee application under that usage
+feedback. Rerun the fake command above and inspect the post-enqueue step answers;
+if they remain `noop`, the bounded check must still fail rather than claim a drop
+was applied. Neither the policy floor nor the usage counter is overridden to
+manufacture a successful result.
+
 Success requires all of the following:
 
 * A model call names the observed marker tag; gateway counter deltas show positive
@@ -274,7 +293,7 @@ python3 -m unittest discover -s probes/cc_step_replay -p 'test_*.py' -v
 ckdev-mutate check
 ```
 
-Expected at this revision: discovery ends with `Ran 39 tests` / `OK` and
+Expected at this revision: discovery ends with `Ran 40 tests` / `OK` and
 `Ran 113 tests` / `OK`, respectively. `ckdev-mutate check` exits 0 with
 `Catalogue anchors checked; verified 432 rows; 50 rows not verified`. The latter
 are platform-specific rows or command rows without a `list_command`, including
