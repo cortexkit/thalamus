@@ -3,6 +3,7 @@ import gzip
 import http.client
 import http.server
 import json
+import re
 import os
 from pathlib import Path
 import sqlite3
@@ -524,7 +525,13 @@ class DropCheck(unittest.TestCase):
         self.assertEqual(len(prompts), 2 + 5 + 6)
         self.assertIn('LIVE_DROP_CHECK_DROP', prompts[1])
         self.assertGreater(sum(len(p.split()) for p in prompts[2:7]), 5000)
-        self.assertTrue(all('do not use tools' in p for p in prompts[2:]))
+        # The first fillers each read one harmless file, so the marker read ages out of
+        # the three protected newest tool-call groups; the rest use no tools.
+        reads = prompts[2:2 + drop.FILLER_READS]
+        self.assertGreaterEqual(drop.FILLER_READS, 3)
+        self.assertEqual([drop.filler_file(n) for n in range(1, drop.FILLER_READS + 1)],
+                         [re.search(r'read only the file (\S+) once', p).group(1) for p in reads])
+        self.assertTrue(all('do not use tools' in p for p in prompts[2 + drop.FILLER_READS:]))
 
     def test_live_runner_stops_after_five_fillers_or_six_extra_turns(self):
         for applied, expected_turns, expected_exit in ((True, 7, 0), (False, 13, 1)):

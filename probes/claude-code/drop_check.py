@@ -13,6 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cc_step_replay'))
 from replay import parse_spans, signed_blocks  # noqa: E402
 
 FILLER_TURNS = 5
+# Magic Context protects the newest three tool-call groups from drops, so the marker read
+# must be followed by at least three more tool calls before a rewriting pass can apply
+# the drop. The first filler turns each read one harmless file to age it out.
+FILLER_READS = 4
 MAX_EXTRA_TURNS = 6
 UNAVAILABLE = 'unavailable'
 
@@ -150,11 +154,18 @@ def gateway_step_snapshot(current):
             'last_status_request_tokens': numeric(estimate.get('request_tokens'))}
 
 
+def filler_file(number):
+    return 'filler-%d.txt' % number
+
+
 def filler_prompt(number):
     # Many short, distinct words exceed the reduced protected window without relying
     # on a provider's synthetic usage counter or a test-only policy override.
     text = ' '.join('garden pebble willow meadow lantern river orchard %d %d.' % (number, n)
                     for n in range(180))
+    if number <= FILLER_READS:
+        return ('Ordinary context note %d. %s LIVE_DROP_FILLER_READ: read only the file %s once, '
+                'then acknowledge briefly; use no other tool.' % (number, text, filler_file(number)))
     return 'Ordinary context note %d. %s Acknowledge briefly; do not use tools.' % (number, text)
 
 

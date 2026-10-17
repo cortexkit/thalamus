@@ -26,7 +26,7 @@ from replay import (active_lineage, decision_rows, read_mc_session_status,
 from ctx_reduce_mcp import SCHEMA, WIRE_NAME  # noqa: E402
 from g8 import finish_run, ObservationRelay, Violation  # noqa: E402
 from privacy_relay import PrivacyRelay  # noqa: E402
-from drop_check import (assess_drop, FILLER_TURNS, MAX_EXTRA_TURNS,
+from drop_check import (assess_drop, FILLER_TURNS, FILLER_READS, filler_file, MAX_EXTRA_TURNS,
                         gateway_step_snapshot, mc_summary, measure_drop_exchange, scenario_prompts)  # noqa: E402
 from failure_evidence import log_redactor, retain_failure_logs  # noqa: E402
 
@@ -433,6 +433,13 @@ def run(args):
         if drop_check:
             assert marker is not None
             (project / 'tiny.txt').write_text('Private reduction marker: ' + marker + '\n')
+            for number in range(1, FILLER_READS + 1):
+                # Magic Context frees a message from its protection window only after
+                # enough newer tool output, measured in tokens. About 3 KB per file keeps
+                # four reads well above that floor at the reduced test geometry.
+                (project / filler_file(number)).write_text(''.join(
+                    'Harmless filler file %d, line %d: garden pebble willow meadow lantern.\n'
+                    % (number, line) for line in range(45)))
         if g8:
             (project / 'notes.txt').write_text('red green blue\nThese are harmless fixture colors.\n')
         # An exclusive scratch cwd lets us remove only this run's persisted transcript.

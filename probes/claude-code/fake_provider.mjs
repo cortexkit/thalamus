@@ -164,6 +164,14 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
           res.end(JSON.stringify({ type: 'error', error: { type: 'missing_rendered_tag' } }))
           return
         }
+      } else if (liveStep.marker && /LIVE_DROP_FILLER_READ/.test(scenarioText)
+          && !calls.some((b) => b.input?.file_path?.endsWith('/' + /read only the file (\S+) once/.exec(scenarioText)?.[1]))) {
+        // A filler turn reads its one named file, so the marker read ages out of the
+        // protected newest tool-call groups before Magic Context can apply the drop.
+        const name = /read only the file (\S+) once/.exec(scenarioText)[1]
+        content = [{ type: 'tool_use', id: toolId, name: 'Read',
+          input: { file_path: liveStep.filePath.replace(/[^/]+$/, name) } }]
+        stop = 'tool_use'
       } else if (!liveStep.marker && !read && /LIVE_STEP_CHECK_READ/.test(JSON.stringify(messages))) {
         content = [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: liveStep.filePath } }]
         stop = 'tool_use'
