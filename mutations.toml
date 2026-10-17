@@ -9266,7 +9266,7 @@ old = '''
     r#"{"entry_id":"thalamus-harness/user-bridge","class":"excluded","mechanism":"filetree","#,'''
 new = '''
 
-    r#"{"entry_id":"thalamus-harness/user-bridge","class":"portable","mechanism":"filetree","# /* NON-VACUITY BREAK: make the secret capturable */'''
+    r#"{"entry_id":"thalamus-harness/user-bridge","class":"portable","mechanism":"filetree","#, /* NON-VACUITY BREAK: make the secret capturable */'''
 test_file = "crates/thalamus-harness-module/src/engram_catalog.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
