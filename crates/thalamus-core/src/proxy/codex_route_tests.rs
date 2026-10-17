@@ -840,6 +840,33 @@ async fn claude_code_requests_never_reach_chatgpt_and_codex_identity_never_reach
     let _ = &rig.gateway;
 }
 
+/// Nothing under the `/codex/` prefix may reach the Anthropic upstream, even a request
+/// that carries no Codex identity at all and would pass through on any other path.
+#[tokio::test]
+async fn codex_prefix_never_reaches_anthropic_even_without_codex_identity() {
+    for setup in [Setup::Ready, Setup::LaneOff, Setup::NoGatewayCredentials] {
+        let mut rig = Rig::new(setup).await;
+        let port = rig.spawn().await;
+        for path in [
+            "/codex",
+            "/codex/",
+            "/codex/v1/responses",
+            "/codex/v1/messages",
+        ] {
+            let mut plain = Wire::turn();
+            plain.path = path.into();
+            plain.headers = vec![("content-type".into(), "application/json".into())];
+            let response = plain.send(port).await;
+            assert!(
+                matches!(status_of(&response), 404 | 503),
+                "{setup:?} {path}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+        assert_eq!(rig.counts(), (0, 0), "{setup:?}: a /codex/ request was forwarded");
+    }
+}
+
 #[test]
 fn codex_upstream_base_urls_parse_strictly() {
     let chatgpt = CodexUpstream::default();

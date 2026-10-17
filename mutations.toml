@@ -8875,3 +8875,75 @@ target = "--lib"
 expect_red = ["user_bridge::tests::only_the_operator_and_prefrontal_core_may_manage_enrollments", "user_bridge::tests::the_wire_loop_passes_the_daemon_stamped_principal"]
 expect_message = "magic-context"
 select = "expected"
+
+[[control]]
+id = "codex-lane-body-forwarded-byte-identical"
+guards = "The Codex lane forwards the exact body bytes Codex sent; the gate parses a copy and never re-serializes what goes upstream."
+file = "crates/thalamus-core/src/proxy/codex.rs"
+old = ".body(Full::new(body))"
+new = ".body(Full::new(Bytes::from(serde_json::to_vec(&serde_json::from_slice::<Value>(&body).unwrap_or_default()).unwrap_or_default()))) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/proxy/codex_route_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::codex_route_tests::codex_turn_reaches_only_chatgpt_with_exact_body_and_planned_header_diff"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::codex_route_tests"
+
+[[control]]
+id = "codex-prefix-never-falls-through-to-anthropic"
+guards = "Requests under /codex/ are decided by the Codex lane first and never reach the Anthropic upstream."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "if codex::is_codex_path(req.uri().path()) {"
+new = "if false && codex::is_codex_path(req.uri().path()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy/codex_route_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::codex_route_tests::codex_prefix_never_reaches_anthropic_even_without_codex_identity", "proxy::tests::codex_route_tests::codex_refusals_answer_locally_and_reach_no_upstream", "proxy::tests::codex_route_tests::codex_turn_reaches_only_chatgpt_with_exact_body_and_planned_header_diff"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::codex_route_tests"
+
+[[control]]
+id = "codex-dummy-key-never-forwarded"
+guards = "The Codex harness's placeholder bearer is removed before the access token is attached, so it never reaches the ChatGPT backend."
+file = "crates/thalamus-core/src/upstream_credential/headers.rs"
+old = 'if kept.contains_key(name) && !matches!(name.as_str(), "authorization" | "x-api-key") {'
+new = "if kept.contains_key(name) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy/codex_route_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::codex_route_tests::codex_turn_reaches_only_chatgpt_with_exact_body_and_planned_header_diff", "proxy::tests::codex_route_tests::codex_local_compaction_is_forwarded_like_a_turn", "upstream_credential::codex_tests::codex_outbound_headers_strip_the_dummy_and_attach_one_access_token"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "codex"
+
+[[control]]
+id = "codex-live-thread-holder-is-never-taken-over"
+guards = "Only a thread whose registration has ended may be bound by a new registration; a live holder keeps its thread."
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = "if !holder.registration.ended(now) || holder.registration.owner != owner {"
+new = "if holder.registration.owner != owner { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/upstream_credential/codex_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["upstream_credential::codex_tests::codex_ended_holder_thread_is_taken_over_and_old_token_stays_refused", "upstream_credential::codex_tests::codex_rebind_and_reuse_are_refused", "upstream_credential::codex_tests::codex_takeover_racing_a_renewal_has_exactly_one_winner"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "upstream_credential::codex_tests"
