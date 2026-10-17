@@ -8811,10 +8811,10 @@ id = "pi-mc-late-pass-never-applied"
 guards = "A Magic Context pass that settles after Pi aborted the step is discarded: its view is not served and its receipt is never completed."
 file = "pi-extension/thalamus/magic-context.mjs"
 old = '''          const view = await Promise.race([
-            Promise.resolve().then(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })),
+            serial(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })),
             stop,
           ]);'''
-new = '''          const view = await Promise.resolve().then(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })); // NON-VACUITY BREAK: wait out an abort'''
+new = '''          const view = await serial(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })); // NON-VACUITY BREAK: wait out an abort'''
 test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
