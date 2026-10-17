@@ -25,9 +25,8 @@ env:
   CARGO_TERM_COLOR: always
   CK_MUTATE_REV: be120e9254c4972191b39b2e6814987918206afc
 
-# Jobs run on Avrea's hosted runners (images built from GitHub's own runner images),
-# pinned to Ubuntu 24.04 like the GitHub-hosted runners they replace, so a runner image
-# rollout can't change the toolchain under a gate.
+# Jobs run on GitHub-hosted runners pinned to Ubuntu 24.04, so a runner image rollout
+# can't change the toolchain under a gate.
 jobs:
   # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
   # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
@@ -35,7 +34,7 @@ jobs:
   # development platform (local cargo test + clippy).
   test:
     name: Test (ubuntu)
-    runs-on: avrea-ubuntu-24.04-4-vcpu
+    runs-on: ubuntu-24.04
     # A stalled step otherwise runs until the platform's own six-hour default, burning
     # runner time and leaving a red mark that says nothing about what stopped. The
     # integration slice carries its own per-test cap, but the unit and binary tests run
@@ -136,7 +135,7 @@ jobs:
       # cache hit. The command deliberately matches the one the test runs, so both
       # resolve identically and share the same artifacts.
       # The subc daemon refuses to publish its connection file under a directory another
-      # user could write to. Avrea's runner image ships ~/.local/share group-writable (0775),
+      # user could write to. Some runner images ship ~/.local/share group-writable (0775),
       # which a real home never is, and the real-daemon tests keep their runs below it.
       - name: Make the runner's data home owner-writable only
         run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
@@ -229,7 +228,7 @@ jobs:
   # Always validate anchors and exact guarding test names. A stale catalogue
   # must fail even on a change that selects no rows for the diff replay.
   mutation-check:
-    runs-on: avrea-ubuntu-24.04-4-vcpu
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
@@ -272,7 +271,7 @@ jobs:
        (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: mutation-check
-    runs-on: avrea-ubuntu-24.04-8-vcpu
+    runs-on: ubuntu-24.04
     # The daemon-close row's guarding test starts a real subconscious daemon, which it
     # builds from the checkout this names (the same value the real-daemon step in the
     # test job passes). Set for the whole job because every replay step below can select
@@ -329,7 +328,7 @@ jobs:
       # local `ckdev-mutate check` would then need the subconscious checkout, for an
       # artifact no thalamus mutation can change.
       # The subc daemon refuses to publish its connection file under a directory another
-      # user could write to. Avrea's runner image ships ~/.local/share group-writable (0775),
+      # user could write to. Some runner images ship ~/.local/share group-writable (0775),
       # which a real home never is, and the real-daemon tests keep their runs below it.
       - name: Make the runner's data home owner-writable only
         run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
