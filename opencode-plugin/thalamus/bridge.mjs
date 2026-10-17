@@ -5,6 +5,7 @@ import { resolvedModel } from "./mc-host-facts.mjs";
 import { MC_CONSUMES_UNOBSERVED_TOOLS } from "./mc-marker.mjs";
 import { nativeTools } from "./native-tools.mjs";
 import { createHistorianExecutor, createHistorianHost, historianConfig } from "./historian.mjs";
+import { createDreamerLane } from "./dreamer.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -27,7 +28,7 @@ function eventSession(event) {
     : props?.sessionID ?? props?.info?.sessionID ?? props?.part?.sessionID;
 }
 
-export function createBridge({ env = process.env, openCodeClient, directory, now = () => performance.now(), loadMagicContext = loadPinnedAdapter,
+export function createBridge({ env = process.env, openCodeClient, directory, dreamer: dreamerEnabled = false, now = () => performance.now(), loadMagicContext = loadPinnedAdapter,
   consumesUnobservedTools = MC_CONSUMES_UNOBSERVED_TOOLS, report = (entry) => {
   process.stderr.write(JSON.stringify(entry) + "\n");
 } } = {}) {
@@ -48,6 +49,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
   const historian = createHistorianExecutor({ client: openCodeClient, directory });
   const historianInstance = randomUUID();
   const material = createMaterialTracker();
+  const dreamer = createDreamerLane({ enabled: dreamerEnabled, client: openCodeClient, directory });
   const factTasks = new Set();
   function hostFact(sessionID, operation) {
     const task = Promise.resolve().then(async () => {
@@ -82,7 +84,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       state.pending = (async () => {
         const reply = await exchange(settings, "/bridge/v2/admit", {
           ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
-           opencode_version: settings.version, capabilities: { ...CAPABILITIES, ...(nativeReady ? { native_tools: true } : {}), ...(historian.capable ? { historian_host: true } : {}) },
+           opencode_version: settings.version, capabilities: { ...CAPABILITIES, ...(nativeReady ? { native_tools: true } : {}), ...(historian.capable ? { historian_host: true } : {}), ...(dreamer.capable ? { dreamer_host: true } : {}) },
         }, now() + DEADLINE_MS, now);
         if (reply.decision === "prepare") {
           const binding = reply.magic_context;
@@ -119,6 +121,10 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
             return result.command;
           } });
           state.historian.start();
+        }
+        if (reply.dreamer === true && dreamer.capable && !state.dreamer) {
+          state.dreamer = dreamer.host((path, body) => exchange(settings, path, { ...envelope(sessionID), ...body }, now() + 15_000, now));
+          state.dreamer.start();
         }
       })().finally(() => { state.pending = null; });
     }
@@ -205,11 +211,13 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
   }
 
   const hooks = {
-    async config(config) { historianConfig(config); },
+    async config(config) { historianConfig(config); dreamer.config(config); },
+    ...(dreamer.tools ? { tool: dreamer.tools } : {}),
     event(input) {
       const event = input?.event;
       const sessionID = eventSession(event);
       if (historian.children.has(sessionID) || event?.properties?.info?.title?.startsWith("thalamus-historian:")) return;
+      if (dreamer.owns(sessionID, event)) return;
       if (event?.type === "session.created") startAdmission(sessionID);
       // Title state decides whether OpenCode may still send a title request.
       if (event?.type === "session.created" || event?.type === "session.updated") material.info(event.properties?.info);
@@ -227,6 +235,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
         sessions.delete(sessionID);
         material.forget(sessionID);
         void state?.historian?.stop();
+        void state?.dreamer?.stop();
         void Promise.resolve().then(() => state?.lane?.dispose()).catch(() => {
           diagnostic("THALAMUS_MC_DISPOSE_FAILED", "session.deleted", undefined, "dispose_failed");
         });
@@ -234,7 +243,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       observe("event", sessionID, { event }, after);
     },
     "chat.message"(input, output) {
-      if (historian.children.has(input?.sessionID)) return;
+      if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
       material.message(input?.sessionID);
       startAdmission(input?.sessionID);
       observe("chat.message", input?.sessionID, { input, output });
@@ -282,6 +291,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       // Take this step's tool definitions before any await, for every session.
       const definitions = material.rotate(output?.messages?.[0]?.info?.sessionID);
       if (output?.messages?.length && output.messages.every((m) => historian.children.has(m.info?.sessionID))) return;
+      if (dreamer.ownsMessages(output?.messages)) return dreamer.step(output.messages);
       return gate("experimental.chat.messages.transform", "THALAMUS_MODEL_SEND_REFUSED", () => {
         const messages = output?.messages;
         if (!Array.isArray(messages) || !messages.length) throw failure("invalid_identity");
@@ -315,6 +325,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
     },
     async "experimental.session.compacting"(input) {
       if (historian.children.has(input?.sessionID)) throw failure("THALAMUS_HISTORIAN_COMPACTION_REFUSED");
+      if (dreamer.owns(input?.sessionID)) throw failure("THALAMUS_DREAMER_COMPACTION_REFUSED");
       if (!env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER && !sessions.get(input?.sessionID)?.lane) return;
       // Native summarization would replace history outside Magic Context's record.
       // Refuse it while the selected provider owns the conversation.
@@ -328,6 +339,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
     },
     "tool.execute.before"(input, output) {
       if (historian.children.has(input?.sessionID)) throw failure("THALAMUS_HISTORIAN_TOOL_REFUSED");
+      if (dreamer.owns(input?.sessionID)) return dreamer.fence(input);
       return gate("tool.execute.before", "THALAMUS_TOOL_REFUSED", () => {
         if (!output?.args || typeof output.args !== "object" || Array.isArray(output.args)) {
           throw failure("invalid_payload");
@@ -339,7 +351,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       }, (_sessionID, state) => state.lane?.facts.beforeTool(input, output));
     },
     "tool.execute.after"(input, output) {
-      if (historian.children.has(input?.sessionID)) return;
+      if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
       observe("tool.execute.after", input?.sessionID, { input, output });
       void hostFact(input?.sessionID, (facts) => facts.afterTool(input));
     },
@@ -362,7 +374,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
         const lane = await nativeTools({ settings, env, now, admit: (sessionID) => admit(sessionID, now() + DEADLINE_MS) });
         if (lane) {
           const { "tool.definition": define, ...rest } = lane;
-          Object.assign(hooks, rest, {
+          Object.assign(hooks, rest, dreamer.tools ? { tool: { ...rest.tool, ...dreamer.tools } } : {}, {
             "tool.definition"(input, output) {
               define(input, output);
               // The native handler has just set a fresh schema object for its

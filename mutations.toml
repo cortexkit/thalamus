@@ -8417,3 +8417,58 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode_rows::tests::activation::exclusive_activation_blocks_new_connection_write"]
 expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "harness-dreamer-extra-tool"
+guards = "A dreamer tool call outside the attempt's descriptor and the claimant's routable MC tools never reaches Magic Context."
+file = "crates/thalamus-harness-module/src/mc_dreamer.rs"
+old = '''        if !admitted {
+            return Ok(refused("tool_not_admitted"));'''
+new = '''        if !admitted && false { // NON-VACUITY BREAK: allow an extra tool
+            return Ok(refused("tool_not_admitted"));'''
+test_file = "crates/thalamus-harness-module/src/mc_dreamer/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_dreamer::tests::tools_outside_the_descriptor_never_reach_mc"]
+
+[[control]]
+id = "harness-dreamer-stale-credential"
+guards = "A dreamer report or tool call naming another entry, child or plugin instance is refused without reaching Magic Context."
+file = "crates/thalamus-harness-module/src/mc_dreamer.rs"
+old = '''            current
+                && active.claim.credential.entry_id == target.entry_id
+                && active.claim.host_child.as_deref() == Some(target.host_child_id)'''
+new = '''            true // NON-VACUITY BREAK: accept a stale credential'''
+test_file = "crates/thalamus-harness-module/src/mc_dreamer/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_dreamer::tests::stale_attempt_identity_is_refused_without_reaching_mc"]
+
+[[control]]
+id = "harness-dreamer-restart-retirement"
+guards = "A restarted module retires the journaled dream child before polling or claiming more work."
+file = "crates/thalamus-harness-module/src/mc_dreamer.rs"
+old = '.unfinished(&binding)?'
+new = '.unfinished(&binding)?.filter(|_| false) /* NON-VACUITY BREAK: skip retiring on restart */'
+test_file = "crates/thalamus-harness-module/src/mc_dreamer/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_dreamer::tests::restart_retires_live_child_before_new_claim", "mc_dreamer::tests::restart_before_child_ack_retires_by_title_and_returns_unstarted_attempt"]
+
+[[control]]
+id = "opencode-dreamer-extra-tool"
+guards = "A dreamer child's tool map and tool fence admit only the MC tools this plugin routes, whatever the descriptor names."
+file = "opencode-plugin/thalamus/dreamer.mjs"
+old = 'const allowedOf = (names) => (Array.isArray(names) ? names : []).filter((name) => MC_TOOLS.includes(name));'
+new = 'const allowedOf = (names) => (Array.isArray(names) ? names : []).filter(() => true); // NON-VACUITY BREAK: allow an extra tool'
+test_file = "opencode-plugin/thalamus/test/dreamer.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/dreamer.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["dreamer child tools are exactly the descriptor's MC tools", "the fence refuses every other tool from a dreamer child"]

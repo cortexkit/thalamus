@@ -61,6 +61,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-omp host::tests::real_omp_private_host",
     # THALAMUS_OPENCODE_BIN (1.18.35), python3: private hidden historian child, fake MC and model.
     "thalamus-harness-module opencode::tests::historian_live::real_opencode_historian_claim",
+    # THALAMUS_OPENCODE_BIN (1.18.35), python3: private hidden dreamer child confined to
+    # ctx_memory, fake MC and model.
+    "thalamus-harness-module opencode::tests::dreamer_live::real_opencode_dreamer_claim",
     # THALAMUS_CODEX_BIN: pinned codex-cli 0.144.0 with fresh HOME/CODEX_HOME/XDG;
     # loopback fake Responses provider, no operator auth or provider quota.
     "thalamus-harness-codex host::tests::real_codex_private_host",

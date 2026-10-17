@@ -1,4 +1,6 @@
 use super::*;
+#[path = "mc_dreamer/live.rs"]
+mod dreamer_live;
 #[path = "mc_historian/live.rs"]
 mod historian_live;
 #[path = "lane_tests.rs"]
