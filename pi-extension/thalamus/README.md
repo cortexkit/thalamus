@@ -97,6 +97,17 @@ gate failure (module absent, module dying mid-session, deny, timeout, dropped co
 malformed, oversized and HTTP-error replies, and the bridge's own exception in each fence), the
 tool gate, the token's absence from the model's shell, the notice row's exact bytes and
 `details`, and the compaction veto.
+
+Its Magic Context phase loads the lane with a **recording stand-in** for MC's Pi adapter, not
+MC: it serves the bound messages unchanged and records what the extension hands it. Against real
+Pi it checks that the `system_prompt` fact is the system text the provider received, that each
+`provider_response` fact carries the provider's own meters and finish reason, that a response
+with no provider usage sends none, that the marker material is the received request's system
+and tools (none unobserved; the four registered tools Pi does not send are not named), that no
+marker is asked for without an applied view, and that with one the compaction lands complete in
+Pi's journal and the next request is built from it. It does **not** exercise Magic Context's own
+Pi adapter, marker owner or fit check; a run against MC's real adapter and ck-mc is separate
+work.
 # Magic Context UI surfaces (default off)
 
 When explicitly enabled, the UI controller registers `/ctx-status`, `/ctx-recomp`, `/ctx-rescore`,

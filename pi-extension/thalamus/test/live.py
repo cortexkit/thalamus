@@ -31,8 +31,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 EXTENSION = HERE.parent
 ROOT = HERE.parents[2]
-sys.path.insert(0, str(ROOT / "probes" / "pi"))
+# probes/opencode has its own mock_provider.py and probe.py; probes/pi must come first so those
+# names resolve to the Pi ones. Only process_guard is taken from probes/opencode.
 sys.path.insert(0, str(ROOT / "probes" / "opencode"))
+sys.path.insert(0, str(ROOT / "probes" / "pi"))
 from mock_provider import Mock  # noqa: E402
 from probe import Rpc, operator_fingerprint, text_of  # noqa: E402
 from process_guard import ProcessGroupManager, ensure_private_port  # type: ignore[reportMissingImports]  # noqa: E402
@@ -76,6 +78,19 @@ class EnvMock(Mock):
             self.end_headers()
             self.wfile.write(("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n" % (json.dumps(chunk), json.dumps(end))).encode())
             return
+        if users and "NO_USAGE" in text_of(users[-1]):
+            # A provider that reports no usage: Pi keeps its all-zero default for the response.
+            with Mock.lock:
+                Mock.requests.append({"path": self.path, "body": body})
+            chunk = {"id": "chatcmpl-nousage", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": "PROBE_DONE"}, "finish_reason": None}]}
+            end = {"id": "chatcmpl-nousage", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n" % (json.dumps(chunk), json.dumps(end))).encode())
+            return
         self.rfile = io.BytesIO(raw)
         super().do_POST()
 
@@ -100,6 +115,8 @@ class Module(BaseHTTPRequestHandler):
     calls = []
     modes = {}
     notices = {}
+    # Session id -> Magic Context binding the admission reply hands out (decision "prepare").
+    mc_bindings = {}
     lock = threading.Lock()
 
     def log_message(self, format, *args):
@@ -141,7 +158,9 @@ class Module(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(dict(envelope, decision="allow", padding="x" * 1_048_577)).encode())
         if mode == "http_error":
             return self._send(500, json.dumps(dict(envelope, decision="allow")).encode())
-        if self.path == "/bridge/v2/admit":
+        if self.path == "/bridge/v2/admit" and body.get("session_id") in Module.mc_bindings:
+            reply = dict(envelope, decision="prepare", magic_context=Module.mc_bindings[body["session_id"]])
+        elif self.path == "/bridge/v2/admit":
             reply = dict(envelope, decision="allow", magic_context=None)
         elif self.path == "/bridge/v2/observe":
             reply = dict(envelope, accepted=True)
@@ -203,6 +222,8 @@ class Scratch:
         # The module stages the extension directory; copying it here does the same, without tests.
         self.extension = self.root / "extension"
         shutil.copytree(EXTENSION, self.extension, ignore=shutil.ignore_patterns("test"))
+        # index.mjs imports its sibling ../mc-ui, which the module stages next to it.
+        shutil.copytree(EXTENSION.parent / "mc-ui", self.root / "mc-ui", ignore=shutil.ignore_patterns("*.test.mjs"))
         self.sabotage = self.root / "sabotage.mjs"
         shutil.copyfile(HERE / "fixtures" / "sabotage.mjs", self.sabotage)
         (self.agent / "models.json").write_text(json.dumps({"providers": {"probe": {
@@ -234,9 +255,9 @@ class Scratch:
 class Pi:
     """One owned Pi process in its own process group, with the bridge token on TOKEN_FD."""
 
-    def __init__(self, scratch, label, bridge_url, token, sabotage=False, extra_env=None):
+    def __init__(self, scratch, label, bridge_url, token, sabotage=False, extra_env=None, session_id=None):
         self.scratch = scratch
-        self.session_id = "thalamus-live-%s-%s" % (label, secrets.token_hex(4))
+        self.session_id = session_id or "thalamus-live-%s-%s" % (label, secrets.token_hex(4))
         self.stderr_path = scratch.root / ("%s.stderr" % label)
         self.stderr = self.stderr_path.open("wb")
         argv = [str(scratch.pi), "--mode", "rpc", "--session-dir", str(scratch.sessions),
@@ -349,6 +370,162 @@ def phase_compaction_owned(scratch, url, token):
         print("MANUAL_COMPACT", json.dumps({k: compact.get(k) for k in ("success", "error")}), flush=True)
         check("COMPACTION_CANCELLED_WHILE_MC_OWNS_HISTORY", compact.get("success") is False
               and "cancel" in str(compact.get("error", "")).lower() and provider_requests() == before)
+    finally:
+        pi.stop()
+
+
+# A recording stand-in for Magic Context's Pi adapter (`createPiBridgeAdapter` from
+# `@cortexkit/pi-magic-context/host-runner`), with every method the extension's lane calls. It
+# does NOT run Magic Context's own adapter logic: it serves the bound messages unchanged,
+# records each host fact, usage binding and marker request in records.jsonl, and, when
+# control.json says the view is applied and a cut is wanted, does what MC's Pi marker owner
+# does: it reloads the journal through the extension's owner and appends one compaction that
+# keeps the newest user message. The phase therefore checks the extension's side (facts,
+# material and the journal write) against what real Pi sends and stores, nothing of MC's.
+MC_STUB = r'''
+import { appendFileSync, readFileSync } from "node:fs";
+const file = (name) => new URL(name, import.meta.url);
+const record = (entry) => appendFileSync(file("records.jsonl"), JSON.stringify(entry) + "\n");
+const control = () => JSON.parse(readFileSync(file("control.json"), "utf8"));
+const APPLIED = { last_applied: { compaction_id: "live-view", version: 1, range: { from: 0, to: 1 } }, coverage: { ordinal: 1, end_mid: "live-covered" } };
+export async function createPiBridgeAdapter(options) {
+  if (!options.transport) throw new Error("direct ck-mc connection attempted");
+  let runs = 0;
+  let current;
+  return {
+    async run(input) {
+      runs++;
+      current = { lineage_id: "live-lineage", request_id: "live-request-" + runs, delivery: "pending", ...(control().applied ? APPLIED : {}) };
+      record({ kind: "run", request_id: current.request_id, ids: input.messages.map((m) => m.id), types: input.messages.map((m) => m.type) });
+      return { kind: "ordinary", receipt: current, messages: input.messages };
+    },
+    receipt: () => current,
+    isFallbackAdmissible: () => ({ admissible: false, reason: "covered_range_changed", detail: "live stand-in" }),
+    completeRequest(id, requestId, response) { record({ kind: "complete", requestId, response }); current = { ...current, delivery: "clean" }; return current; },
+    async recordHostFact(fact) { record({ kind: "fact", fact }); return { accepted: true }; },
+    recordProviderUsage(id, usage) { record({ kind: "usage", inputTokens: usage.inputTokens, model: usage.model, ids: usage.messages.map((m) => m.id) }); },
+    advanceNativeMarker(id, receipt, inputs) {
+      record({ kind: "marker", request_id: receipt.request_id, material: inputs.material ?? null, model: inputs.model, contextWindow: inputs.contextWindow });
+      if (!control().cut) return { kind: "deferred", reason: "no-pending-target" };
+      const snapshot = options.reloadSession(id);
+      const kept = snapshot.readBranchEntries().filter((e) => e.type === "message" && e.message?.role === "user").at(-1);
+      const compactionId = snapshot.appendCompaction("LIVE_MC_SUMMARY of the covered turns", kept.id, 123, { source: "magic-context", lastCompactedOrdinal: 1 }, true);
+      record({ kind: "cut", compactionId, firstKeptEntryId: kept.id });
+      return { kind: "applied", compactionId };
+    },
+    async dispose() {},
+  };
+}
+'''
+
+
+def phase_mc_facts(scratch, url, token):
+    """Host facts, request material and the native marker against what real Pi sends and stores."""
+    stub = scratch.root / "mc-stub"
+    stub.mkdir()
+    (stub / "host-runner.mjs").write_text(MC_STUB)
+    records = stub / "records.jsonl"
+    records.write_text("")
+
+    def control(applied, cut):
+        (stub / "control.json").write_text(json.dumps({"applied": applied, "cut": cut}))
+
+    def recorded(kind, since=0):
+        return [r for r in map(json.loads, records.read_text().splitlines()[since:]) if r["kind"] == kind]
+
+    def line_count():
+        return len(records.read_text().splitlines())
+
+    def sent_system(index):
+        return [m["content"] for m in provider_request(index)["body"]["messages"] if m.get("role") in ("system", "developer")]
+
+    def sent_tools(index):
+        return [{"name": t["function"]["name"], "description": t["function"].get("description", ""),
+                 "inputSchema": t["function"].get("parameters", {})} for t in provider_request(index)["body"].get("tools", [])]
+
+    session = "thalamus-live-mcfacts-%s" % secrets.token_hex(4)
+    paths = {name: str(scratch.root / "mc" / name) for name in ("store", "magic-context.jsonc", "subc.json")}
+    Module.mc_bindings[session] = {
+        "enabled": True, "session": session, "harness": "pi", "serializer_profile": "pi", "observation": "answer",
+        "project_root": str(scratch.work), "host_runner": str(stub / "host-runner.mjs"), "storage_dir": paths["store"],
+        "config_path": paths["magic-context.jsonc"], "subc": {"connection_file": paths["subc.json"]},
+    }
+    control(False, False)
+    pi = Pi(scratch, "mcfacts", url, token, session_id=session,
+            extra_env={"THALAMUS_MAGIC_CONTEXT_HOST_RUNNER": str(stub / "host-runner.mjs")})
+    try:
+        pi.ready()
+        # 1. A tool turn (two provider requests) with no applied view.
+        _, settled, reqs, _ = pi.turn("TOOL_TURN LIVE_MC_COVERED_TURN")
+        check("MC_FACTS_TURN_SERVED", settled is not None and len(reqs) == 2 and not settled.get("aborted"))
+        facts = [r["fact"] for r in recorded("fact")]
+        systems = [f for f in facts if f["kind"] == "system_prompt"]
+        responses = [f for f in facts if f["kind"] == "provider_response"]
+        print("MC_FACTS", json.dumps({"system_prompt": len(systems), "provider_response": [
+            {k: f.get(k) for k in ("requestId", "finishReason", "outcome", "usage", "contextWindow")} for f in responses]}), flush=True)
+        check("MC_SYSTEM_FACT_IS_THE_SENT_SYSTEM", len(systems) == 2 and len(reqs) == 2
+              and all(systems[i]["system"] == sent_system(reqs[i]) for i in range(2)) and all(f["system"] for f in systems))
+        check("MC_RESPONSE_FACT_MATCHES_PROVIDER_USAGE", len(responses) == 2
+              and [f["finishReason"] for f in responses] == ["tool_calls", "stop"]
+              and all(f["outcome"] == "success" and f["contextWindow"] == 32768 - 1024 for f in responses)
+              # The mock reports prompt_tokens 11 and completion_tokens 2 with nothing cached.
+              and all(f.get("usage") == {"input": 11, "cacheRead": 0, "cacheWrite": 0, "output": 2} for f in responses)
+              and [f["requestId"] for f in responses] == [r["request_id"] for r in recorded("run")])
+        check("MC_DELIVERY_ACKNOWLEDGED", [c["requestId"] for c in recorded("complete")] == [f["requestId"] for f in responses])
+        check("MC_USAGE_BOUND_TO_SERVED_MESSAGES", [u["inputTokens"] for u in recorded("usage")] == [11, 11])
+        check("MC_MARKER_WAITS_WITHOUT_APPLIED_VIEW", recorded("marker") == [] and recorded("cut") == []
+              and not [e for e in pi.rpc.send({"type": "get_entries"})["data"]["entries"] if e.get("type") == "compaction"])
+        check("MC_NO_TODO_FACT", all(f["kind"] != "todowrite" for f in facts))
+
+        # 2. A provider that reports no usage: the fact carries none and nothing is bound.
+        mark = line_count()
+        _, settled, reqs, _ = pi.turn("NO_USAGE LIVE_MC_ZERO_USAGE")
+        zero = [r["fact"] for r in recorded("fact", mark) if r["fact"]["kind"] == "provider_response"]
+        print("MC_ZERO_USAGE_FACT", json.dumps(zero), flush=True)
+        check("MC_ZERO_USAGE_NEVER_SENT", settled is not None and len(reqs) == 1 and len(zero) == 1
+              and "usage" not in zero[0] and zero[0]["outcome"] == "success" and recorded("usage", mark) == [])
+
+        # 3. An applied covering view: the marker gets the request's exact material and one
+        # complete compaction lands in Pi's journal.
+        control(True, True)
+        mark = line_count()
+        _, settled, reqs, _ = pi.turn("LIVE_MC_CUT_TURN")
+        markers = recorded("marker", mark)
+        cuts = recorded("cut", mark)
+        material = markers[0]["material"] if markers else None
+        print("MC_MARKER", json.dumps({"markers": len(markers), "tools": [t["name"] for t in (material or {}).get("tools", [])],
+                                       "unobserved_tools": (material or {}).get("unobserved_tools"), "cuts": cuts}), flush=True)
+        registered = {"read", "bash", "powershell", "edit", "write", "grep", "find", "ls"}
+        sent = {t["name"] for t in sent_tools(reqs[0])} if reqs else set()
+        check("MC_MATERIAL_IS_THE_SENT_REQUEST", settled is not None and len(reqs) == 1 and len(markers) == 1 and material is not None
+              and material["system"] == sent_system(reqs[0]) and material["tools"] == sent_tools(reqs[0])
+              and markers[0]["model"] == "probe/probe" and markers[0]["contextWindow"] == 32768 - 1024)
+        check("MC_UNOBSERVED_TOOLS_ARE_EXACTLY_THE_UNCOUNTABLE_SENT_ONES", material is not None and material["unobserved_tools"] == []
+              and sent < registered and not (registered - sent) & {t["name"] for t in material["tools"]})
+        compactions = [e for e in pi.rpc.send({"type": "get_entries"})["data"]["entries"] if e.get("type") == "compaction"]
+        print("MC_COMPACTION_ENTRIES", json.dumps(compactions), flush=True)
+        check("MC_MARKER_WRITES_ONE_COMPLETE_ENTRY", len(cuts) == 1 and len(compactions) == 1
+              and compactions[0].get("id") == cuts[0]["compactionId"]
+              and compactions[0].get("summary") == "LIVE_MC_SUMMARY of the covered turns"
+              and compactions[0].get("firstKeptEntryId") == cuts[0]["firstKeptEntryId"]
+              and compactions[0].get("tokensBefore") == 123 and compactions[0].get("fromHook") is True
+              and compactions[0].get("details") == {"source": "magic-context", "lastCompactedOrdinal": 1})
+
+        # 4. The next request is built from Pi's compaction: summary in, covered turns out, and
+        # the bridge binds the compaction instead of refusing the step.
+        control(False, False)
+        mark = line_count()
+        _, settled, reqs, _ = pi.turn("LIVE_MC_AFTER_CUT")
+        wire = json.dumps(provider_request(reqs[0])["body"]["messages"]) if reqs else ""
+        runs = recorded("run", mark)
+        print("MC_AFTER_CUT", json.dumps({"requests": len(reqs), "runs": runs}), flush=True)
+        check("MC_NEXT_REQUEST_CARRIES_THE_CUT", settled is not None and len(reqs) == 1 and not settled.get("aborted")
+              and "LIVE_MC_SUMMARY of the covered turns" in wire and "LIVE_MC_CUT_TURN" in wire
+              and "LIVE_MC_COVERED_TURN" not in wire and "LIVE_MC_ZERO_USAGE" not in wire
+              and len(runs) == 1 and runs[0]["types"][0] == "compaction")
+        stderr = pi.stderr_text()
+        check("MC_FACTS_NO_LANE_FAILURE_REPORTED", "THALAMUS_MODEL_SEND_REFUSED" not in stderr
+              and "THALAMUS_MC_DISPATCH_FAILED" not in stderr and token not in stderr)
     finally:
         pi.stop()
 
@@ -496,6 +673,7 @@ def main():
         modules.append(serve(Module))
         url = "http://127.0.0.1:%d" % modules[-1].server_port
         phase_compaction_owned(scratch, url, token)
+        phase_mc_facts(scratch, url, token)
         phase_main(scratch, url, token, modules[-1])
         print("MODEL_REQUESTS_TOTAL", provider_requests(), flush=True)
     finally:
