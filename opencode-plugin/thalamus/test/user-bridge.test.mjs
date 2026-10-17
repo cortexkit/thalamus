@@ -363,3 +363,103 @@ test("the user entry never reads the launch token and exports one plugin", async
   assert.deepEqual(output, before);
   assert.equal(globalThis[Symbol.for("thalamus.bridge.inheritedToken")]?.has(999998), false);
 });
+
+// A fake module whose historian check-in hands out one historian run for the
+// session, then idles; plus an OpenCode client that records, at the moment the
+// child is prompted, what the shared marker Map held for the child. The prompt
+// is held until the test calls `release`, so the run is still active meanwhile.
+async function historianFixture(t, { session, child, handOut = Promise.resolve() }) {
+  const requests = [];
+  let handedOut = false;
+  const service = await httpServer(async (request, response, body) => {
+    requests.push({ path: request.url, body });
+    if (request.url === "/bridge/v2/user/admit") {
+      return json(response, { decision: "bridged", session_token: `tok-${body.session}`, binding: bindingFor(body.session) });
+    }
+    const envelope = { protocol_version: 2, request_id: body?.request_id };
+    if (request.url === "/bridge/v2/historian/check-in") {
+      const run = !handedOut && body.event === undefined;
+      if (run) { handedOut = true; await handOut; }
+      return json(response, { ...envelope, command: run ? {
+        kind: "run", deadline_ms: Date.now() + 10_000,
+        claim: { run_id: "run-1", attempt: 1, token: "claim", session_id: session, prompt: { system: "s", user: "u" },
+          model_chain: ["fake/model"], await_budget_ms: 10_000, historian_timeout_ms: 5_000 },
+      } : { kind: "idle" } });
+    }
+    json(response, { ...envelope, decision: "allow" });
+  });
+  t.after(() => service.close());
+  const calls = [];
+  let prompted, retired, release;
+  const promptSeen = new Promise((resolve) => { prompted = resolve; });
+  const retiredSeen = new Promise((resolve) => { retired = resolve; });
+  const released = new Promise((resolve) => { release = resolve; });
+  const client = { session: Object.fromEntries(["create", "promptAsync", "status", "messages", "abort", "delete", "list"].map((method) => [method, async (request) => {
+    calls.push(method);
+    if (method === "create") return { data: { id: child } };
+    if (method === "promptAsync") { prompted({ marker: marker(child) }); await released; }
+    if (method === "status") return { data: { [child]: { type: "idle" } } };
+    if (method === "messages") return { data: [{ info: { role: "assistant", finish: "stop", time: { completed: 1 } }, parts: [{ type: "text", text: "summary" }] }] };
+    if (method === "list") return { data: [] };
+    if (method === "delete") retired();
+    return { data: true };
+  }])) };
+  return { service, requests, client, calls, promptSeen, retiredSeen, release };
+}
+
+function historianPlugin(t, { dir, client, session }) {
+  const report = () => {};
+  const user = createUserBridge({ directory: PROJECT, opencodeVersion: "1.18.35", report, files: createUserFiles({ dir, report }) });
+  const bridge = createBridge({ directory: PROJECT, openCodeClient: client, user, loadMagicContext: async () => adapter(), report });
+  const hooks = userHooks(bridge, user);
+  // Deleting the parent stops its historian host's check-in loop.
+  const stop = () => hooks.event({ event: { type: "session.deleted", properties: { info: { id: session } } } });
+  return { hooks, bridge, stop };
+}
+
+test("a historian child is marked as Thalamus-owned before its first prompt", async (t) => {
+  const session = sessionId("parent");
+  const child = sessionId("child");
+  const f = await historianFixture(t, { session, child });
+  const files = await dataDir(t, { url: f.service.url, sessions: { [session]: {} } });
+  const { hooks, bridge, stop } = historianPlugin(t, { dir: files.dir, client: f.client, session });
+  t.after(() => { f.release(); stop(); });
+  await hooks["experimental.chat.messages.transform"]({}, history(session));
+  const seen = await f.promptSeen;
+  assert.deepEqual(seen.marker, { product: "thalamus", version: PLUGIN_VERSION, role: "historian-child" });
+  // While its run is active the child keeps the bridge's own child handling.
+  assert.throws(() => hooks["tool.execute.before"]({ sessionID: child, tool: "bash", callID: "c" }, { args: {} }),
+    { code: "THALAMUS_HISTORIAN_TOOL_REFUSED" });
+  f.release();
+  await f.retiredSeen;
+  assert(!f.requests.some((r) => r.path === "/bridge/v2/user/admit" && r.body.session === child), "the child was admitted as a user session");
+  // After retirement the child still is not a user session: its hooks do nothing.
+  const output = history(child);
+  await hooks["experimental.chat.messages.transform"]({}, output);
+  assert.deepEqual(output, history(child));
+  assert.equal(marker(child).role, "historian-child");
+  stop();
+  await bridge.idle();
+});
+
+test("a historian child that cannot be marked is retired without a prompt", async (t) => {
+  const session = sessionId("parent_nomark");
+  const child = sessionId("child_nomark");
+  let handOut;
+  const f = await historianFixture(t, { session, child, handOut: new Promise((resolve) => { handOut = resolve; }) });
+  const files = await dataDir(t, { url: f.service.url, sessions: { [session]: {} } });
+  const saved = globalThis[BRIDGED_SESSIONS];
+  const { hooks, bridge, stop } = historianPlugin(t, { dir: files.dir, client: f.client, session });
+  t.after(() => { globalThis[BRIDGED_SESSIONS] = saved; f.release(); handOut(); stop(); });
+  // The parent is marked and admitted; the shared Map is replaced before the
+  // historian host's first check-in can return its run.
+  await hooks["experimental.chat.messages.transform"]({}, history(session));
+  globalThis[BRIDGED_SESSIONS] = Object.freeze({ not: "a map" });
+  handOut();
+  await f.retiredSeen;
+  assert.deepEqual(f.calls.filter((m) => ["create", "promptAsync", "abort", "delete"].includes(m)), ["create", "abort", "delete"]);
+  // Restore the Map so deleting the parent can stop its historian host.
+  globalThis[BRIDGED_SESSIONS] = saved;
+  stop();
+  await bridge.idle();
+});

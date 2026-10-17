@@ -155,7 +155,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
         }
         state.admitted = true;
         if (reply.historian === true && historian.capable && !state.historian) {
-          const executor = createHistorianExecutor({ client: openCodeClient, directory: state.directory, children: historian.children });
+          const executor = createHistorianExecutor({ client: openCodeClient, directory: state.directory, children: historian.children, onChild: user?.markChild });
           state.historian = createHistorianHost({ executor, send: async (event) => {
             const result = await exchange(link, "/bridge/v2/historian/check-in", { ...envelope(sessionID), host_instance: historianInstance, event }, now() + 15_000, now);
             return result.command;

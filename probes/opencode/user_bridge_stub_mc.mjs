@@ -11,6 +11,10 @@ const marked = (session) => {
   const map = globalThis[MARKER];
   return map instanceof Map && map.get(session)?.product === "thalamus";
 };
+const role = (session) => {
+  const map = globalThis[MARKER];
+  return map instanceof Map ? map.get(session)?.role ?? null : null;
+};
 // The same session lookup Thalamus's bridge uses for `event` payloads.
 const eventSession = (event) => {
   const props = event?.properties;
@@ -24,7 +28,7 @@ function hook(name, sessionOf) {
     const session = sessionOf(input, output);
     if (typeof session !== "string") return;
     const standDown = marked(session);
-    record({ hook: name, session, marker: standDown, acted: !standDown });
+    record({ hook: name, session, marker: standDown, role: role(session), acted: !standDown });
   };
 }
 

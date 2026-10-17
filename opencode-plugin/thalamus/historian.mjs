@@ -29,7 +29,13 @@ export function historianConfig(config) {
   };
 }
 
-export function createHistorianExecutor({ client, directory, children = new Set(), pause = sleep }) {
+// `onChild(id)` runs synchronously the moment this executor takes ownership of
+// a child session: right after creating it (before it is opened or prompted)
+// and for leftover children found during reconciliation. In a user-started
+// OpenCode server it marks the child as Thalamus-owned so Magic Context's own
+// plugin leaves it alone. A throw for a newly created child abandons the run
+// before any prompt, and the child is retired.
+export function createHistorianExecutor({ client, directory, children = new Set(), pause = sleep, onChild }) {
   const session = client?.session;
   const capable = ["create", "promptAsync", "status", "messages", "abort", "delete", "list"].every((method) => typeof session?.[method] === "function");
   const request = (id) => ({ path: { id }, query: { directory } });
@@ -66,7 +72,12 @@ export function createHistorianExecutor({ client, directory, children = new Set(
     if (!Array.isArray(listed)) throw new Error("historian child list unavailable");
     const ids = new Set(listed.filter((s) => s.parentID === parentID && s.title === titleOf(identity)).map((s) => s.id));
     if (childID && listed.some((s) => s.id === childID && s.parentID === parentID)) ids.add(childID);
-    for (const id of ids) { children.add(id); await retire(id); }
+    for (const id of ids) {
+      children.add(id);
+      // Marking is best effort here: the leftover child is retired either way.
+      try { onChild?.(id); } catch { /* retire regardless */ }
+      await retire(id);
+    }
   }
   async function run(claim, opened, signal, runDeadline) {
     const invocations = [];
@@ -92,6 +103,7 @@ export function createHistorianExecutor({ client, directory, children = new Set(
             if (!id) throw new Error("historian child missing");
             children.add(id);
             known.set(id, claim.session_id);
+            onChild?.(id);
             // The module must durably record the child before it can send a prompt.
             await opened(id);
           }

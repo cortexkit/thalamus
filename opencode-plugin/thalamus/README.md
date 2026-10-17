@@ -116,6 +116,12 @@ output unchanged and sends nothing.
   plugin's hook in config order and awaits it (`plugin/index.ts:284-297`); it
   calls `event` hooks in order without awaiting them (`:255-262`). A value
   there that is not a `Map` refuses the session's step.
+- **Historian children.** Each hidden historian child session this plugin
+  creates is marked as `{product:"thalamus", version, role:"historian-child"}`
+  right after creation, before its first prompt, so Magic Context's plugin
+  stands down for it too. Children keep the bridge's existing child handling
+  and are never admitted as user sessions. If the marker cannot be set, the
+  run is abandoned and the child is retired unprompted.
 - **Sticky.** Once marked, a session stays bridged until OpenCode exits, even
   if it is removed from `enrolled.json`, so it never moves back to Magic
   Context's plugin mid-life.

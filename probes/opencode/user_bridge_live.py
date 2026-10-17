@@ -10,6 +10,9 @@ Two sessions are opened and one is enrolled. The probe asserts that:
   - the enrolled session went through the module relay and the stub stood down;
   - the other session went through the stub, with no module traffic for it;
   - the provider got one request per session;
+  - a historian run for the enrolled session creates a hidden child session
+    that is marked as Thalamus-owned before its first prompt, so the stub
+    stands down for it too;
   - after the fake module is killed, the enrolled session's next step is
     refused while the other session still runs.
 
@@ -58,6 +61,9 @@ class FakeModule(ThreadingHTTPServer):
         self.tokens = {}
         self.requests = []
         self.lock = threading.Lock()
+        # Set by the probe to hand out one historian run on the next check-in.
+        self.historian_claim = None
+        self.historian_events = []
 
 
 class FakeModuleHandler(BaseHTTPRequestHandler):
@@ -102,7 +108,14 @@ class FakeModuleHandler(BaseHTTPRequestHandler):
         if self.path == "/bridge/v2/magic-context/ready":
             return self.reply(200, {**envelope, "decision": "allow"})
         if self.path == "/bridge/v2/historian/check-in":
-            return self.reply(200, {**envelope, "command": {"kind": "idle"}})
+            event = body.get("event")
+            if event is not None:
+                server.historian_events.append(event)
+            claim, command = server.historian_claim, {"kind": "idle"}
+            if event is None and claim is not None and claim["session_id"] == session:
+                server.historian_claim = None
+                command = {"kind": "run", "claim": claim, "deadline_ms": int(time.time() * 1000) + 60_000}
+            return self.reply(200, {**envelope, "command": command})
         return self.reply(404, {"error": "not in the user-mode request set"})
 
 
@@ -263,6 +276,37 @@ class Probe:
     def module_requests(self, session):
         return [] if self.module is None else [r for r in self.module.requests if r["session"] == session]
 
+    def historian_child(self, session):
+        """Hand out one historian run and check the stub stood down for its hidden child."""
+        before = len(self.provider_requests("HISTORIAN_PROBE_PROMPT"))
+        self.module.historian_claim = {
+            "run_id": "probe-run", "attempt": 1, "token": secrets.token_hex(8), "session_id": session,
+            "prompt": {"system": "Probe historian system", "user": "HISTORIAN_PROBE_PROMPT"},
+            "model_chain": ["probe/probe"], "await_budget_ms": 60_000, "historian_timeout_ms": 30_000}
+        deadline = time.monotonic() + 60
+        result = None
+        while time.monotonic() < deadline and result is None:
+            result = next((e for e in self.module.historian_events if e.get("kind") == "result"), None)
+            time.sleep(0.1)
+        self.check(result is not None, "the historian run reported its result to the module")
+        self.check("output" in result.get("report", {}), "the historian run completed with output")
+        opened = next(e for e in self.module.historian_events if e.get("kind") == "opened")
+        child = opened["child_id"]
+        self.check(len(self.provider_requests("HISTORIAN_PROBE_PROMPT")) == before + 1, "provider got one historian request")
+        stub_child = self.stub_entries(child)
+        self.check(any(e["hook"] == "experimental.chat.messages.transform" for e in stub_child),
+                   "the stub's step hook was reached for the historian child")
+        prompt_hooks = [e for e in stub_child if e["hook"] != "event"]
+        self.check(prompt_hooks and all(e["marker"] and e["role"] == "historian-child" and not e["acted"] for e in prompt_hooks),
+                   "the stub saw the historian-child marker and stood down on every prompt-time hook of the child (%d calls)" % len(prompt_hooks))
+        # Only events emitted while OpenCode was still creating the child (before
+        # the create call returned and the child was marked) may predate the mark.
+        first = next(i for i, e in enumerate(stub_child) if e["marker"])
+        self.check(all(e["hook"] == "event" for e in stub_child[:first]) and all(e["marker"] and not e["acted"] for e in stub_child[first:]),
+                   "once marked, the child stayed marked for every stub call (%d unmarked creation events first)" % first)
+        self.check(self.module_requests(child) == [], "the child was never admitted or relayed as a user session")
+        print("stub calls for the historian child:", json.dumps([[e["hook"], e["marker"]] for e in stub_child]), flush=True)
+
     def run(self):
         self.setup()
         enrolled = self.open_session("Enrolled user-bridge session")
@@ -301,6 +345,7 @@ class Probe:
             for path in paths:
                 counts[path] = counts.get(path, 0) + 1
             print("module requests for the enrolled session:", json.dumps(counts, sort_keys=True), flush=True)
+            self.historian_child(enrolled)
 
         if self.module is not None or self.args.stop_module_cmd:
             if self.module is not None:

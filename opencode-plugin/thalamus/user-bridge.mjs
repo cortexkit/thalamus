@@ -15,6 +15,9 @@
 // reads that Map and stands down for the session. Once marked, a session stays
 // bridged until this OpenCode process exits, even if it is later removed from
 // enrolled.json, so it never moves back to Magic Context's plugin mid-life.
+// Hidden historian child sessions this plugin creates are marked the same way,
+// with role:"historian-child", as soon as they exist and before their first
+// prompt; they are never classified or admitted as user sessions.
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
@@ -159,14 +162,29 @@ export function createUserFiles({ dir, report = () => {} }) {
  * be told to stand down, so the session's step must not run.
  */
 export function markBridged(sessionID) {
+  setMarker(sessionID, Object.freeze({ product: "thalamus", version: PLUGIN_VERSION }));
+  ((globalThis[MARKED] ??= new Set())).add(sessionID);
+}
+
+/**
+ * Marks a hidden historian child session this plugin created, so Magic
+ * Context's plugin stands down for it as well. Children are not added to this
+ * process's set of bridged user sessions: they are never classified or
+ * admitted as user sessions and keep the bridge's own child handling.
+ */
+export function markHistorianChild(sessionID) {
+  setMarker(sessionID, Object.freeze({ product: "thalamus", version: PLUGIN_VERSION, role: "historian-child" }));
+}
+
+function setMarker(sessionID, value) {
+  if (typeof sessionID !== "string" || !sessionID) throw failure("invalid_identity");
   let map = globalThis[BRIDGED_SESSIONS];
   if (map === undefined) map = globalThis[BRIDGED_SESSIONS] = new Map();
   if (!(map instanceof Map)) throw failure("bridged_sessions_marker_unavailable");
   const entry = map.get(sessionID);
-  if (entry?.product !== "thalamus" || entry.version !== PLUGIN_VERSION) {
-    map.set(sessionID, Object.freeze({ product: "thalamus", version: PLUGIN_VERSION }));
+  if (entry?.product !== value.product || entry.version !== value.version || entry.role !== value.role) {
+    map.set(sessionID, value);
   }
-  ((globalThis[MARKED] ??= new Set())).add(sessionID);
 }
 
 // OpenCode's version is a build constant inside the host, not visible to
@@ -197,6 +215,9 @@ export function createUserBridge({ env = process.env, directory, client, opencod
 
   return {
     files,
+    // Given to the historian executor as `onChild`, so each hidden child
+    // session it creates is marked Thalamus-owned before its first prompt.
+    markChild: markHistorianChild,
     /**
      * "skip" for a session this plugin must leave alone; "bridged" after the
      * session has been marked. Throws a named refusal when the session is
