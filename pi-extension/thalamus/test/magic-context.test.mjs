@@ -142,6 +142,7 @@ export async function createPiBridgeAdapter(options) {
   const stub = globalThis.piMcStub;
   stub.options = options;
   if (!options.transport) throw new Error("direct ck-mc connection attempted");
+  stub.created++;
   return {
     async run(input) {
       stub.runs.push(input);
@@ -172,7 +173,7 @@ async function stubRunner(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "host-runner.mjs");
   await writeFile(file, STUB);
-  globalThis.piMcStub = { runs: [], fallbacks: [], completions: [], results: 0, disposed: 0, deadline: 2_000, fallback: { admissible: false, reason: "covered_range_changed" } };
+  globalThis.piMcStub = { runs: [], fallbacks: [], completions: [], results: 0, created: 0, disposed: 0, deadline: 2_000, fallback: { admissible: false, reason: "covered_range_changed" } };
   return { file, stub: globalThis.piMcStub };
 }
 
@@ -192,7 +193,7 @@ async function lane(t, mc, { journal = fakeJournal() } = {}) {
   t.after(async () => {
     await pi.emit("session_shutdown", { reason: "quit" });
     await bridge.idle();
-    if (stub.options) await waitFor(() => stub.disposed === 1, "the lane's disposal");
+    await waitFor(() => stub.disposed === stub.created, "the lane's disposal");
     await new Promise(setImmediate);
   });
   if (!journal.entries.length) journal.appendMessage(user("Bridged question."));
@@ -301,12 +302,11 @@ test("aborting Pi's step cancels the relay call by name with no result applied",
 });
 
 test("a pass that settles after Pi aborted the step publishes no receipt", async (t) => {
-  let entered;
+  let entered = false;
   const { pi, stub, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
-  const started = new Promise((resolve) => { entered = resolve; });
-  stub.gate = () => { entered(); return new Promise((resolve) => setTimeout(resolve, 50)); };
+  stub.gate = () => { entered = true; return new Promise((resolve) => setTimeout(resolve, 50)); };
   const pending = step();
-  await started;
+  await waitFor(() => entered, "the pass to reach its last stage");
   pi.abortStep();
   assert.equal((await pending).sent, false);
   await waitFor(() => stub.results === 1, "the late pass");
