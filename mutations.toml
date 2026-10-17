@@ -8155,16 +8155,16 @@ timeout_s = 30
 
 [[control]]
 id = "opencode1-mc-material-complete-tool-set"
-guards = "OpenCode 1 marker material is omitted, never sent as a partial tool set, when any tool the request carries has a schema the hooks cannot show."
+guards = "OpenCode 1 marker material never sends a partial tool-name set: every carried tool whose sent schema is not observable is named in unobserved_tools."
 file = "opencode-plugin/thalamus/mc-material.mjs"
-old = '''    if (owned === undefined || output?.jsonSchema !== owned || typeof output.description !== "string") return;'''
-new = '''    if (owned === undefined || output?.jsonSchema !== owned || typeof output.description !== "string") continue; // NON-VACUITY BREAK: drop an unobservable tool and send the rest'''
+old = '''    unobserved.push(id);'''
+new = '''    // NON-VACUITY BREAK: drop an unobserved tool's name and send the rest'''
 test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
-expect_red = ["one unobservable tool schema omits the request material"]
-expect_message = "partial tool material reached MC"
+expect_red = ["with unobserved_tools counted, a built-in-carrying request names its built-ins and keeps only exact schemas"]
+expect_message = "an unobserved tool's name is missing"
 timeout_s = 30
 
 [[control]]

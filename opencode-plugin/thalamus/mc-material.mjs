@@ -2,8 +2,9 @@
 // carries, so Magic Context (MC) can count them before it moves the native
 // compaction marker. This file never estimates tokens: MC counts the raw
 // strings and schemas. Every rule fails closed. If the request's final system
-// strings, or the description and JSON schema of any tool it carries, cannot
-// be observed, `requestMaterial` returns undefined and the marker waits.
+// strings or its complete set of tool names cannot be known, `requestMaterial`
+// returns undefined and the marker waits. A tool whose name is known but whose
+// sent definition is not observable is listed by name in `unobserved_tools`.
 //
 // Hook order for one model step, OpenCode v1.18.35 (paths below
 // packages/opencode/src):
@@ -215,29 +216,71 @@ export function createMaterialTracker() {
   };
 }
 
-// OpenCode changes some requests' tools after `tool.definition` has run, so the
-// hook output no longer matches what is sent. session/tools.ts:98 passes each
-// registry schema through ProviderTransform.schema, which adds, removes or
-// rewrites schema keywords for these models (provider/transform.ts:1575-1713).
-// session/llm/request.ts:152-158 adds `strict:false` to every tool for the
-// OpenAI-family packages, and request.ts:159-175 can add a whole `_noop` tool
-// for GitHub Copilot.
-function changesToolsAfterHooks(model) {
-  const npm = model?.api?.npm;
-  const api = model?.api?.id;
-  const provider = model?.providerID;
-  if (typeof npm !== "string" || typeof api !== "string" || typeof provider !== "string") return true;
+// OpenCode changes some requests' tool definitions after `tool.definition` has
+// run, so no hook sees what is sent, although the tool names stay the same.
+// session/tools.ts:98 passes each registry schema through
+// ProviderTransform.schema, which adds, removes or rewrites schema keywords for
+// these models (provider/transform.ts:1575-1713), and session/llm/request.ts:152-158
+// adds `strict:false` to every tool for the OpenAI-family packages. Every tool
+// of such a request is therefore listed by name only.
+function rewritesToolDefinitions(model) {
+  const npm = model.api.npm;
+  const api = model.api.id;
+  const provider = model.providerID;
   return ["@ai-sdk/openai", "@ai-sdk/azure", "@ai-sdk/amazon-bedrock/mantle"].includes(npm) ||
     provider === "moonshotai" || api.toLowerCase().includes("kimi") ||
-    provider === "google" || api.includes("gemini") || provider.includes("github-copilot");
+    provider === "google" || api.includes("gemini");
+}
+
+// OpenCode's wildcard match for permission rules (packages/core/src/util/wildcard.ts:3-14).
+function wildcard(input, pattern) {
+  const normalized = input.replaceAll("\\", "/");
+  let escaped = pattern.replaceAll("\\", "/").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  if (escaped.endsWith(" .*")) escaped = escaped.slice(0, -3) + "( .*)?";
+  return new RegExp("^" + escaped + "$", process.platform === "win32" ? "si" : "s").test(normalized);
+}
+
+// Permission.disabled (permission/index.ts:204-213): the last rule whose
+// permission matches the tool's permission name decides; only a deny for
+// pattern "*" removes the tool from the request.
+function permissionDisabled(tool, ruleset) {
+  const permission = ["edit", "write", "apply_patch"].includes(tool) ? "edit" :
+    ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"].includes(tool) ? "read" : tool;
+  const rule = ruleset.findLast((candidate) => wildcard(permission, candidate.permission));
+  return rule?.pattern === "*" && rule.action === "deny";
+}
+
+const ruleset = (value) => Array.isArray(value) && value.every((rule) => plain(rule) &&
+  typeof rule.permission === "string" && typeof rule.pattern === "string" && ["allow", "ask", "deny"].includes(rule.action));
+
+// request.ts:210-216 removes tools denied by the merged agent and session
+// permission rules. The request uses the step's agent (session/prompt.ts:1170)
+// and session (prompt.ts:1086, 1275); both are read back through the SDK here.
+// Unreadable or unexpected rule shapes give no ruleset, and the material is omitted.
+async function requestRuleset(client, sessionID, agentName) {
+  if (typeof client?.app?.agents !== "function" || typeof client?.session?.get !== "function") return;
+  try {
+    const [agents, session] = await Promise.all([
+      client.app.agents().then((response) => response?.data),
+      client.session.get({ path: { id: sessionID } }).then((response) => response?.data),
+    ]);
+    const agent = Array.isArray(agents) ? agents.find((candidate) => candidate?.name === agentName) : undefined;
+    if (!agent || !ruleset(agent.permission) || !plain(session) ||
+        (session.permission !== undefined && !ruleset(session.permission))) return;
+    return [...agent.permission, ...(session.permission ?? [])];
+  } catch {
+    return undefined;
+  }
 }
 
 // MCP tools and MCP resource tools are added to the request directly, without
-// passing through `tool.definition` (session/tools.ts:136-387 and 390-489), so
-// the recorded definitions cannot list them. Such tools need an MCP client, and
+// passing through `tool.definition` (session/tools.ts:136-387 and 390-489), and
+// no OpenCode surface lists the names they are sent under: /experimental/tool
+// covers registry tools only (server/routes/instance/httpapi/handlers/experimental.ts:94-104)
+// and /mcp reports server status only. Such tools need an MCP client, and
 // clients exist only for servers that MCP.status lists (every configured or
 // dynamically added server, mcp/index.ts:591-608). An empty status therefore
-// means the request carries no MCP tool.
+// means the request carries no MCP tool; any listed server omits the material.
 async function withoutMcp(client) {
   if (typeof client?.mcp?.status !== "function") return false;
   try {
@@ -248,41 +291,68 @@ async function withoutMcp(client) {
   }
 }
 
-/** Returns `{system, tools}` for one model request, or undefined when any part cannot be observed. */
-export async function requestMaterial({ claim, system, input }, client) {
+/**
+ * Returns `{system, tools, unobserved_tools}` for one model request, or
+ * undefined when its system strings or its complete tool-name set cannot be known.
+ *
+ * MC bounds the envelope of a request from a completed provider_response of an
+ * earlier request with the same model, the same system digest and the same
+ * sorted tool-name set, counting `tools` and `unobserved_tools` together. The
+ * names must therefore be exactly the names on the wire: a name too many or too
+ * few lets a reading from a different envelope stand in for this one.
+ * `tools` holds only definitions whose sent schema is provably this plugin's;
+ * every other carried tool is named in `unobserved_tools`, never in both.
+ *
+ * `unobservedTools` says whether the loaded MC counts `unobserved_tools`. Until
+ * it does, a request with any unobserved tool omits the material.
+ */
+export async function requestMaterial({ claim, system, input }, client, { unobservedTools = false } = {}) {
   const user = input?.message;
+  const model = input?.model;
   if (!claim?.attributed || typeof claim.agent !== "string" || claim.agent !== input.agent ||
       typeof claim.userID !== "string" || claim.userID !== user?.id) return;
   if (!Array.isArray(system) || !system.every((text) => typeof text === "string")) return;
+  if (typeof model?.api?.npm !== "string" || typeof model.api.id !== "string" || typeof model.providerID !== "string") return;
   // Structured output adds a StructuredOutput tool that never passes through
-  // `tool.definition` (session/prompt.ts:1243-1249), so the set would be partial.
-  if (user.format?.type === "json_schema" || changesToolsAfterHooks(input.model)) return;
+  // `tool.definition` (session/prompt.ts:1243-1249). GitHub Copilot can add a
+  // `_noop` tool depending on the converted history (request.ts:159-175).
+  if (user.format?.type === "json_schema" || model.providerID.includes("github-copilot")) return;
+  const rules = claim.definitions.length ? await requestRuleset(client, input.sessionID, input.agent) : [];
+  if (!rules) return;
+  const rewritten = rewritesToolDefinitions(model);
   const tools = [];
+  const unobserved = [];
   for (const { id, output, owned } of claim.definitions) {
-    // A tool the user message disables is not sent (request.ts:210-216). Tools
-    // removed by permissions are not visible here and stay listed; MC then
-    // counts a tool the request lacks, which can only raise its estimate.
-    if (user.tools?.[id] === false) continue;
-    // After all hooks ran, OpenCode appends the subagent list to `task` and the
-    // MCP catalogue to `execute` (registry.ts:325-331); the hook never sees it.
-    if (SUFFIXED_TOOLS.has(id)) return;
+    // Tools the user message disables or a permission denies are not sent.
+    if (user.tools?.[id] === false || permissionDisabled(id, rules)) continue;
     // Only schemas this plugin set are provably the ones OpenCode sends.
     // registry.ts:319-322 ignores a hook's jsonSchema when another plugin
     // replaced `parameters` but left the original jsonSchema, and built-in
     // tools carry only an Effect schema (tool/json-schema.ts:24-26). This
     // plugin's handler always sets a fresh object, which OpenCode then uses.
-    if (owned === undefined || output?.jsonSchema !== owned || typeof output.description !== "string") return;
+    // After all hooks ran, OpenCode appends the subagent list to `task` and the
+    // MCP catalogue to `execute` (registry.ts:325-331); the hook never sees it.
     let inputSchema;
-    try {
-      inputSchema = JSON.parse(JSON.stringify(owned));
-    } catch {
-      return;
+    if (!rewritten && !SUFFIXED_TOOLS.has(id) && owned !== undefined && output?.jsonSchema === owned &&
+        typeof output.description === "string") {
+      try {
+        inputSchema = JSON.parse(JSON.stringify(owned));
+      } catch {
+        inputSchema = undefined;
+      }
     }
-    if (!plain(inputSchema)) return;
-    tools.push({ name: id, description: output.description, inputSchema });
+    if (plain(inputSchema)) {
+      tools.push({ name: id, description: output.description, inputSchema });
+      continue;
+    }
+    // Until the loaded MC counts unobserved tools, one such tool omits the material.
+    if (!unobservedTools) return;
+    unobserved.push(id);
   }
   if (!(await withoutMcp(client))) return;
-  // The request carries tools sorted by name (request.ts:184).
+  // The request carries tools sorted by name (request.ts:184). Names are
+  // sorted by code unit so the set does not depend on the process locale; the
+  // tool IDs are already unique (a repeated ID leaves the claim unattributed).
   tools.sort((a, b) => a.name.localeCompare(b.name));
-  return { system, tools };
+  return { system, tools, unobserved_tools: [...new Set(unobserved)].sort() };
 }

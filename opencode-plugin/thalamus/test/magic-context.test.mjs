@@ -447,7 +447,7 @@ test("MC bridge always injects relay and never opens a direct connection on refu
 });
 
 const appliedReceipt = () => ({ request_id: "request-current", delivery: "pending", lineage_id: "lineage-current", served_through_ordinal: 0, unserved_subjects: [], last_applied: { compaction_id: "compaction-current", version: 3, range: { from: 1, to: 4 } }, coverage: { end_mid: "msg_test", ordinal: 2 } });
-const markerInputs = () => ({ messages: history().messages, model: "probe/probe", contextWindow: 32000, material: { system: ["actual system"], tools: [] } });
+const markerInputs = () => ({ messages: history().messages, model: "probe/probe", contextWindow: 32000, material: { system: ["actual system"], tools: [], unobserved_tools: [] } });
 
 test("native marker requires a durable applied covering receipt", async () => {
   assert.equal(MAGIC_CONTEXT_REV, "46688430740a04ab30cbc33b0edc83d448fd53bb");
@@ -488,10 +488,19 @@ test("native marker waits for every missing envelope input and optional writer f
     const inputs = markerInputs(); delete inputs[key];
     assert.equal((await advanceMarker(fake, "ses_test", receipt, inputs)).kind, "deferred", key);
   }
-  for (const material of [{ system: ["actual system"] }, { tools: [] }, { system: [1], tools: [] },
-    { system: [], tools: [{ name: "read", description: "read" }] }]) {
-    assert.equal((await advanceMarker(fake, "ses_test", receipt, { ...markerInputs(), material })).kind, "deferred", JSON.stringify(material));
+  const read = { name: "read", description: "read", inputSchema: { type: "object" } };
+  for (const material of [{ system: ["actual system"], unobserved_tools: [] }, { tools: [], unobserved_tools: [] }, { system: [1], tools: [], unobserved_tools: [] },
+    { system: [], tools: [{ name: "read", description: "read" }], unobserved_tools: [] }, { system: [], tools: [] },
+    { system: [], tools: [], unobserved_tools: ["read", "glob"] }, { system: [], tools: [], unobserved_tools: ["glob", "glob"] },
+    { system: [], tools: [read], unobserved_tools: ["read"] }]) {
+    assert.equal((await advanceMarker(fake, "ses_test", receipt, { ...markerInputs(), material }, true)).kind, "deferred", JSON.stringify(material));
   }
+  // While the pinned MC ignores unobserved_tools, a material naming one never reaches it.
+  const unobserved = { ...markerInputs(), material: { system: [], tools: [read], unobserved_tools: ["glob"] } };
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved)).kind, "deferred");
+  fake.advanceNativeMarker = async () => ({ kind: "applied" });
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved, true)).kind, "applied");
+  fake.advanceNativeMarker = () => assert.fail("incomplete evidence reached MC");
   fake.advanceNativeMarker = () => { throw Error("optional writer unavailable"); };
   assert.equal((await advanceMarker(fake, "ses_test", receipt, markerInputs())).kind, "deferred");
   const lane = magicContextLane(adapter({ run: async ({ messages }) => ({ messages, kind: "ordinary", receipt }), receipt: () => receipt,
@@ -650,9 +659,15 @@ const nativeCatalog = [
 const requestModel = { ...factModel, api: { npm: "@ai-sdk/anthropic", id: "probe" } };
 const stepUser = { id: "msg_test", sessionID: "ses_test", role: "user", agent: "build", time: { created: 1 } };
 const stepHistory = () => ({ messages: [{ info: { ...stepUser }, parts: [{ type: "text", text: "PRIVATE_HISTORY" }] }] });
-const noMcp = { mcp: { status: async () => ({ data: {} }) } };
+// The SDK surfaces the material reads: MCP status and the step's permission rules.
+const hostClient = ({ mcp = {}, agentPermission = [{ permission: "*", pattern: "*", action: "allow" }], sessionPermission } = {}) => ({
+  mcp: { status: async () => ({ data: mcp }) },
+  app: { agents: async () => ({ data: [{ name: "build", permission: agentPermission }] }) },
+  session: { get: async () => ({ data: { id: "ses_test", ...(sessionPermission ? { permission: sessionPermission } : {}) } }) },
+});
+const noMcp = hostClient();
 
-async function materialBridge(t, { native = true } = {}) {
+async function materialBridge(t, { native = true, unobserved = false, client = noMcp } = {}) {
   const module = await fakeModule((request) => request.url.endsWith("/catalog")
     ? { catalog: { owner: "aft", tools: nativeCatalog, fallback_ms: 120_000, relay_margin_ms: 10 } }
     : request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: binding } : {});
@@ -663,7 +678,7 @@ async function materialBridge(t, { native = true } = {}) {
   const reports = [];
   // The launcher names MC's host runner whenever MC is configured for the launch.
   const env = { ...envFor(module.url), THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: binding.host_runner, ...(native ? { THALAMUS_NATIVE_TOOLS: "true" } : {}) };
-  const bridge = createBridge({ env, report: (entry) => reports.push(entry), openCodeClient: noMcp,
+  const bridge = createBridge({ env, report: (entry) => reports.push(entry), openCodeClient: client, consumesUnobservedTools: unobserved,
     loadMagicContext: async () => adapter({
       run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary", receipt }),
       receipt: () => receipt,
@@ -674,7 +689,7 @@ async function materialBridge(t, { native = true } = {}) {
   return { bridge, markers, facts, reports };
 }
 
-async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {}, attempts = 1 } = {}) {
+async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {}, attempts = 1, model = requestModel } = {}) {
   bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
   // OpenCode's registry passes every tool, in its own order, through the hook.
@@ -687,10 +702,10 @@ async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: f
   // A provider retry reruns the request hooks without a new messages pass.
   for (let attempt = 0; attempt < attempts; attempt++) {
     const output = { system: ["host system", "instructions"] };
-    await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, output);
+    await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model }, output);
     // A plugin after this one, or OpenCode's own fold, may still change the array in place.
     afterSystem(output.system);
-    await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: { ...stepUser, ...user } }, {});
+    await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model, provider: {}, message: { ...stepUser, ...user } }, {});
   }
   bridge.hooks.event({ event: responseEvent(responseInfo()) });
   await bridge.idle();
@@ -709,11 +724,11 @@ test("marker material carries the final system strings and every carried tool in
   // the disabled built-in is not carried and so is not listed.
   assert.deepEqual(inputs, { messages: stepHistory().messages, model: "probe/probe", contextWindow: 32000, material: {
     system: ["host system", "instructions", "appended by a later plugin"],
-    tools: [nativeMaterial(nativeCatalog[1]), nativeMaterial(nativeCatalog[0])],
+    tools: [nativeMaterial(nativeCatalog[1]), nativeMaterial(nativeCatalog[0])], unobserved_tools: [],
   } });
 });
 
-test("one unobservable tool schema omits the request material", async (t) => {
+test("while MC ignores unobserved_tools, one unobservable tool schema omits the request material", async (t) => {
   for (const step of [
     // A built-in tool carries only OpenCode's internal schema object.
     { user: {} },
@@ -729,13 +744,32 @@ test("one unobservable tool schema omits the request material", async (t) => {
   }
 });
 
+test("with unobserved_tools counted, a built-in-carrying request names its built-ins and keeps only exact schemas", async (t) => {
+  // A session rule denies webfetch and the user message disables grep, so neither is sent.
+  const client = hostClient({ sessionPermission: [{ permission: "webfetch", pattern: "*", action: "deny" }] });
+  const { bridge, markers, facts } = await materialBridge(t, { unobserved: true, client });
+  await modelStep(bridge, { builtin: ["task", "glob", "webfetch", "grep"], user: { tools: { grep: false } } });
+  assert.equal(markers.length, 1, "built-in-carrying material did not reach MC");
+  const { material } = markers[0][2];
+  assert.deepEqual(material, { system: ["host system", "instructions"], tools: [nativeMaterial(nativeCatalog[1]), nativeMaterial(nativeCatalog[0])],
+    unobserved_tools: ["glob", "task"] }, "an unobserved tool's name is missing");
+  assert.strictEqual(facts.find((fact) => fact.kind === "provider_response").material, material);
+  // OpenCode rewrites every tool schema for OpenAI-family packages, so all
+  // tools, the native ones included, are named only.
+  const openai = await materialBridge(t, { unobserved: true });
+  await modelStep(openai.bridge, { builtin: ["glob"], user: {}, model: { ...requestModel, api: { npm: "@ai-sdk/openai", id: "gpt-5" } } });
+  assert.deepEqual(openai.markers[0][2].material, { system: ["host system", "instructions"], tools: [], unobserved_tools: ["bash", "glob", "read"] },
+    "an unobserved tool's name is missing");
+  assert.strictEqual(openai.facts.find((fact) => fact.kind === "provider_response").material, openai.markers[0][2].material);
+});
+
 test("a request without tools sends an explicit empty tool list", async (t) => {
   // With native tools off, MC's launch still records the registry's pass.
   for (const native of [true, false]) {
     const { bridge, markers } = await materialBridge(t, { native });
     await modelStep(bridge, { user: { tools: { glob: false, read: false, bash: false } } });
     assert.equal(markers.length, 1, `native=${native}`);
-    assert.deepEqual(markers[0][2].material, { system: ["host system", "instructions"], tools: [] });
+    assert.deepEqual(markers[0][2].material, { system: ["host system", "instructions"], tools: [], unobserved_tools: [] });
   }
 });
 
@@ -768,11 +802,11 @@ async function trackedMaterial(change = {}) {
   change.beforeSystem?.(tracker);
   for (let i = 0; i < (change.systems ?? 1); i++) tracker.system("ses_test", { system: ["host system"] });
   const step = tracker.request({ sessionID: "ses_test", agent: "build", model: change.model ?? requestModel, message: { ...stepUser, ...change.user } });
-  return step && requestMaterial(step, change.client ?? noMcp);
+  return step && requestMaterial(step, change.client ?? noMcp, { unobservedTools: change.unobserved ?? false });
 }
 
 test("material is omitted when the request may carry anything the hooks cannot see", async () => {
-  assert.deepEqual(await trackedMaterial(), { system: ["host system"], tools: [{ name: "read", description: "read description", inputSchema: { type: "object", properties: {} } }] });
+  assert.deepEqual(await trackedMaterial(), { system: ["host system"], tools: [{ name: "read", description: "read description", inputSchema: { type: "object", properties: {} } }], unobserved_tools: [] });
   // The forked title request reuses the session ID; run before the step's own
   // system hook, it does not take that request's material.
   const title = (tracker) => { tracker.system("ses_test", { system: ["title prompt"] }); tracker.request({ sessionID: "ses_test", agent: "title", message: stepUser }); };
@@ -786,9 +820,15 @@ test("material is omitted when the request may carry anything the hooks cannot s
     "the title request overlaps the step": { beforeSystem: (tracker) => tracker.system("ses_test", { system: ["title prompt"] }) },
     "the system hook did not run for this request": { systems: 0 },
     "chat.params is for another user message": { user: { id: "msg_other" } },
+    // While MC ignores unobserved_tools, any tool named only there omits the material.
     "a description is appended after the hook": { definitions: [ownedTool("task")] },
-    "an MCP server is present": { client: { mcp: { status: async () => ({ data: { docs: { status: "failed" } } }) } } },
-    "MCP status is unavailable": { client: {} },
+    // MCP tool names are not knowable, so counting unobserved tools does not help.
+    "an MCP server is present": { unobserved: true, client: hostClient({ mcp: { docs: { status: "failed" } } }) },
+    "MCP status is unavailable": { unobserved: true, client: { ...hostClient(), mcp: undefined } },
+    "the step's permission rules are unreadable": { unobserved: true, client: { mcp: noMcp.mcp } },
+    "a permission rule has an unknown shape": { unobserved: true, client: hostClient({ agentPermission: { "*": "allow" } }) },
+    "GitHub Copilot may add a tool": { unobserved: true, model: { ...requestModel, providerID: "github-copilot" } },
+    "the model's package is unknown": { unobserved: true, model: factModel },
     "a structured-output tool is added": { user: { format: { type: "json_schema", schema: {} } } },
     "the provider rewrites tool schemas": { model: { ...requestModel, api: { npm: "@ai-sdk/openai", id: "gpt-5" } } },
     "Gemini schemas are rewritten": { model: { ...requestModel, api: { npm: "@ai-sdk/anthropic", id: "gemini-3" } } },

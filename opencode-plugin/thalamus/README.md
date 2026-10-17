@@ -214,9 +214,13 @@ The released receipt/host-fact shapes, native marker admission and the OpenCode 
 request material are documented in
 [`docs/harness-bridge-protocol.md`](../../docs/harness-bridge-protocol.md).
 **Native markers advance only with complete material:** the plugin sends MC the
-request's final system strings and every carried tool definition, and omits the
-material when any part cannot be observed. Requests that carry OpenCode's
-built-in tools always omit it, so their markers defer. The live probe below
+request's final system strings, the exact definitions of AFT native tools, and
+in `unobserved_tools` the exact names of every other carried tool. It omits the
+material when the system strings or the complete tool-name set cannot be known.
+MC at the current pin does not count `unobserved_tools`, so
+`MC_CONSUMES_UNOBSERVED_TOOLS` in `mc-marker.mjs` stays `false`. Until it is
+flipped with a repin, requests that carry OpenCode's built-in tools omit the
+material and their markers defer. The live probe below
 checks host facts and the material, not a crossing-fold cut.
 
 ### Local real-module proof
@@ -289,7 +293,7 @@ MC host facts: system_prompt and provider_response accepted; completion receipts
 MC native marker: deferred; material omitted while built-in tools are carried; fold advancement NOT exercised
 MC relay deadline: named deadline; failed provider sends=0; late results not applied
 MC relay abort: named aborted; failed provider sends=0; late results not applied
-MC request material: usage fact carried the provider's exact system strings and tools=[]; fold advancement NOT exercised
+MC request material: usage fact carried the provider's exact system strings, tools=[] and unobserved_tools=[]; fold advancement NOT exercised
 MC stopped: relay_unavailable; provider sends=0; no direct fallback
 OpenCode 1.18.35 port 9999: unchanged before/after
 1 real module/MC/OpenCode relay end-to-end flow passed

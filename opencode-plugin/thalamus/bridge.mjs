@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { loadPinnedAdapter, magicContextLane, mcFailureCode } from "./magic-context.mjs";
 import { createMaterialTracker, requestMaterial, sideRequest } from "./mc-material.mjs";
 import { resolvedModel } from "./mc-host-facts.mjs";
+import { MC_CONSUMES_UNOBSERVED_TOOLS } from "./mc-marker.mjs";
 import { nativeTools } from "./native-tools.mjs";
 import { createHistorianExecutor, createHistorianHost, historianConfig } from "./historian.mjs";
 import {
@@ -26,7 +27,8 @@ function eventSession(event) {
     : props?.sessionID ?? props?.info?.sessionID ?? props?.part?.sessionID;
 }
 
-export function createBridge({ env = process.env, openCodeClient, directory, now = () => performance.now(), loadMagicContext = loadPinnedAdapter, report = (entry) => {
+export function createBridge({ env = process.env, openCodeClient, directory, now = () => performance.now(), loadMagicContext = loadPinnedAdapter,
+  consumesUnobservedTools = MC_CONSUMES_UNOBSERVED_TOOLS, report = (entry) => {
   process.stderr.write(JSON.stringify(entry) + "\n");
 } } = {}) {
   let settings;
@@ -89,7 +91,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
           let reason = null;
           let versionMismatch;
           try {
-            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings }), { now, openCodeClient, report });
+            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings }), { now, openCodeClient, report, consumesUnobservedTools });
           } catch (error) {
             if (error?.code === "store_version_mismatch" && Number.isSafeInteger(error.found) && error.found >= 0 && Number.isSafeInteger(error.expected) && error.expected >= 0) {
               reason = "store_version_mismatch";
@@ -256,7 +258,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
           await facts.request(undefined, async () => {});
           return;
         }
-        const envelope = await requestMaterial(step, openCodeClient);
+        const envelope = await requestMaterial(step, openCodeClient, { unobservedTools: consumesUnobservedTools });
         const resolved = resolvedModel(input.model);
         const marker = await lane.advance(input.sessionID, {
           messages: step.claim.messages,

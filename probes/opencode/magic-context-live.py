@@ -198,7 +198,7 @@ import {{appendFileSync, readFileSync}} from "node:fs";
 import {{createHash}} from "node:crypto";
 const log = (entry) => appendFileSync({json.dumps(str(self.root / "relay.jsonl"))}, JSON.stringify(entry)+"\\n", {{mode:0o600}});
 // Evidence keeps a digest of the system strings and the tool names, not their text.
-const summary = (material) => material ? {{system_sha256: createHash("sha256").update(JSON.stringify(material.system)).digest("hex"), tools: material.tools.map((tool) => tool.name)}} : null;
+const summary = (material) => material ? {{system_sha256: createHash("sha256").update(JSON.stringify(material.system)).digest("hex"), tools: material.tools.map((tool) => tool.name), unobserved_tools: material.unobserved_tools}} : null;
 const originalFetch = globalThis.fetch;
 globalThis.fetch = (url, opts) => {{
   if (String(url).endsWith("/mc/cancel")) log({{cancel: opts.headers["x-thalamus-request-id"]}});
@@ -289,9 +289,10 @@ export async function createBridgeAdapter(options) {{
                 assert usage["input"] + usage["cacheRead"] + usage["cacheWrite"] > 0, "zero usage fact"
         assert all(event["published"]["delivery"] == "pending" for event in self.events() if "published" in event)
         print("MC host facts: system_prompt and provider_response accepted; completion receipts=0", flush=True)
-        # Built-in tools carry only OpenCode's internal schema objects, so these
-        # requests' material is not observable. The plugin must send none: no
-        # marker attempt reaches MC and no usage fact carries material.
+        # Built-in tools carry only OpenCode's internal schema objects, so they
+        # could be named only in unobserved_tools, which the pinned MC does not
+        # count (MC_CONSUMES_UNOBSERVED_TOOLS in mc-marker.mjs). The plugin must
+        # send no material: no marker attempt reaches MC and no usage fact carries it.
         assert not any(event.get("native_marker") or event.get("material") for event in self.events()), "material sent for a request carrying built-in tools"
         print("MC native marker: deferred; material omitted while built-in tools are carried; fold advancement NOT exercised", flush=True)
         frozen = self.frozen()
@@ -347,11 +348,11 @@ export async function createBridgeAdapter(options) {{
         system = [message["content"] for message in body["messages"] if message.get("role") == "system"]
         assert system and all(isinstance(text, str) for text in system), system
         # Same bytes as JSON.stringify in the adapter wrapper's digest.
-        expected = {"system_sha256": hashlib.sha256(json.dumps(system, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(), "tools": []}
+        expected = {"system_sha256": hashlib.sha256(json.dumps(system, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(), "tools": [], "unobserved_tools": []}
         until(lambda: any(event.get("host_fact") == "provider_response" and event.get("material") for event in self.events()[before:]), "usage fact with material")
         fact = next(event for event in self.events()[before:] if event.get("host_fact") == "provider_response" and event.get("material"))
         assert fact["material"] == expected, (fact, expected)
-        print("MC request material: usage fact carried the provider's exact system strings and tools=[]; fold advancement NOT exercised", flush=True)
+        print("MC request material: usage fact carried the provider's exact system strings, tools=[] and unobserved_tools=[]; fold advancement NOT exercised", flush=True)
 
     def close(self):
         if getattr(self, "closed", False):

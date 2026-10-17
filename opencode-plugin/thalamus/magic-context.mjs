@@ -3,7 +3,7 @@ import { isAbsolute, basename } from "node:path";
 import { failure, within } from "./transport.mjs";
 import { bridgeTransport } from "./mc-relay.mjs";
 import { createHostFacts } from "./mc-host-facts.mjs";
-import { advanceMarker } from "./mc-marker.mjs";
+import { advanceMarker, MC_CONSUMES_UNOBSERVED_TOOLS } from "./mc-marker.mjs";
 
 export const STEP_WATCHDOG_MS = 30_000;
 
@@ -49,7 +49,7 @@ export async function loadPinnedAdapter(binding, { openCodeClient, settings } = 
  * onOutcome notifications follow commit/publication without being awaited by run;
  * Magic Context drains them on dispose, and they never authorize publication.
  */
-export function magicContextLane(adapter, { now = () => performance.now(), openCodeClient, report } = {}) {
+export function magicContextLane(adapter, { now = () => performance.now(), openCodeClient, report, consumesUnobservedTools = MC_CONSUMES_UNOBSERVED_TOOLS } = {}) {
   for (const method of ["run", "isFallbackAdmissible", "recordProviderUsage"]) {
     if (typeof adapter?.[method] !== "function") throw failure("magic_context_invalid_adapter");
   }
@@ -104,7 +104,7 @@ export function magicContextLane(adapter, { now = () => performance.now(), openC
     async advance(sessionId, inputs) {
       let outcome = { kind: "deferred", reason: "native-marker-evidence-unavailable" };
       await facts.request(inputs?.material, async (receipt) => {
-        outcome = await advanceMarker(adapter, sessionId, receipt, inputs);
+        outcome = await advanceMarker(adapter, sessionId, receipt, inputs, consumesUnobservedTools);
       });
       return outcome;
     },
