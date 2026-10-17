@@ -372,8 +372,8 @@ class DropCheck(unittest.TestCase):
                 'exchange_id': number, 'drop': evidence, 'upstream_status': 200,
                 'refused_upstream_status': None, 'ctx_reduce_exact_surface': True}],
                 'mc_status': drop.mc_summary({'provider_session': 'private-session', 'mc': {
-                    'admission_tags': {'enabled': True, 'reason': 'enabled'}, 'tag_count': 20,
-                    'pending_drop_count': 1 if number in (2, 3) else 0}})})
+                    'admission_tags': {'enabled': True, 'reason': 'enabled'},
+                    'step_lane': {'queued_drops': {'total_count': 1 if number in (2, 3) else 0}}}})})
         return {'turns': turns, 'drop_check': {'counter_delta': {
             'intercepted': 1, 'queued': 1, 'resolved': 1, 'server_queued': 1}}}
 
@@ -426,12 +426,12 @@ class DropCheck(unittest.TestCase):
     def test_no_pending_drop_transition_is_not_application_evidence(self):
         report = self.report()
         for turn in report['turns']:
-            turn['mc_status']['pending_drop_count'] = 0
+            turn['mc_status']['step_lane_queued_drops'] = 0
         self.assertEqual(drop.assess_drop(report, final=True), (2, 'drop_mc_application_unconfirmed'))
 
     def test_missing_mc_evidence_and_disabled_tagging_do_not_pass(self):
         report = self.report()
-        report['turns'][0]['mc_status']['pending_drop_count'] = 'unavailable'
+        report['turns'][0]['mc_status']['step_lane_queued_drops'] = 'unavailable'
         self.assertEqual(drop.assess_drop(report, final=True), (2, 'drop_mc_evidence_unavailable'))
         report = self.report()
         report['turns'][0]['mc_status']['admission_tags'] = False
@@ -443,6 +443,8 @@ class DropCheck(unittest.TestCase):
             'admission_tags': {'enabled': True}, 'pending_drop_count': 1, 'tag_count': 4,
             'pass_trace': {'scheduler_history': ['private']}, 'step_lane': {'private': 'text'}}})
         self.assertEqual(status['pending_drop_count'], 1)
+        self.assertEqual(drop.mc_summary({'provider_session': 's', 'mc': {
+            'step_lane': {'queued_drops': {'total_count': 2}}}})['step_lane_queued_drops'], 2)
         self.assertEqual(status['protected_floor_and_provenance'], 'not reported by MC at this build')
         self.assertNotIn('private', json.dumps(status))
         self.assertNotIn('secret', json.dumps(status))
@@ -582,8 +584,8 @@ class DropCheck(unittest.TestCase):
 
                 def status(*unused):
                     return {'provider_session': 'secret', 'mc': {'admission_tags': {'enabled': True},
-                        'pending_drop_count': 1 if count[0] in (2, 3) or (not applied and count[0] >= 2) else 0,
-                        'tag_count': 20}}
+                        'step_lane': {'queued_drops': {'total_count':
+                            1 if count[0] in (2, 3) or (not applied and count[0] >= 2) else 0}}}}
 
                 def stop(*unused):
                     (private / 'runtime/subc-connection.json').unlink()

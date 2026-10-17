@@ -243,12 +243,14 @@ def assess_drop(report, final=False):
     statuses = [t['mc_status'] for t in turns if t.get('mc_status')]
     if not statuses or any(s['admission_tags'] is not True for s in statuses):
         return 2, 'drop_admission_tags_not_enabled'
-    if any(s[k] == UNAVAILABLE for s in statuses for k in ('pending_drop_count', 'tag_count')):
+    # Magic Context reports a step-lane conversation's queue under `step_lane`; its
+    # top-level pending and tag counts belong to the older path and are null here.
+    if any(s['step_lane_queued_drops'] == UNAVAILABLE for s in statuses):
         return 2, 'drop_mc_evidence_unavailable'
+    queued = lambda t: t['mc_status']['step_lane_queued_drops']
     drained_turns = [t['turn'] for index, t in enumerate(turns)
-                     if t['mc_status']['pending_drop_count'] == 0 and any(
-                         earlier['mc_status']['pending_drop_count'] >= 1 for earlier in turns[:index])]
+                     if queued(t) == 0 and any(queued(earlier) >= 1 for earlier in turns[:index])]
     proof['pending_drop_drained'] = first_absent in drained_turns if first_absent else bool(drained_turns)
-    if not proof['pending_drop_drained'] or statuses[-1]['tag_count'] <= 0:
+    if not proof['pending_drop_drained']:
         return 2, 'drop_mc_application_unconfirmed'
     return 0, None
