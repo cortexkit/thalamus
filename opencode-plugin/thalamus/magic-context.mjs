@@ -29,7 +29,7 @@ export async function loadPinnedAdapter(binding, { openCodeClient, settings } = 
     configPath: binding.config_path,
   });
   // Reject older adapters that cannot record host observations or validate native
-  // cuts. MC 46688430 host-runner/bridge-adapter.ts:167-210,308-327 provides these
+  // cuts. MC b058b08e host-runner/bridge-adapter.ts:146-204,298-325 provides these
   // APIs; host-runner/bridge-types.ts:27-37 keeps the constructor options unchanged.
   for (const method of ["run", "isFallbackAdmissible", "recordProviderUsage", "recordHostFact", "receipt", "advanceNativeMarker", "onOutcome", "dispose"]) {
     if (typeof adapter?.[method] !== "function") {

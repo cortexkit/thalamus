@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../bridge.mjs";
-import { advanceMarker, MAGIC_CONTEXT_REV } from "../mc-marker.mjs";
+import { advanceMarker, MAGIC_CONTEXT_REV, MC_CONSUMES_UNOBSERVED_TOOLS } from "../mc-marker.mjs";
 import { createHostFacts } from "../mc-host-facts.mjs";
 import { createMaterialTracker, requestMaterial } from "../mc-material.mjs";
 import { magicContextLane, loadPinnedAdapter, STEP_WATCHDOG_MS } from "../magic-context.mjs";
@@ -450,7 +450,9 @@ const appliedReceipt = () => ({ request_id: "request-current", delivery: "pendin
 const markerInputs = () => ({ messages: history().messages, model: "probe/probe", contextWindow: 32000, material: { system: ["actual system"], tools: [], unobserved_tools: [] } });
 
 test("native marker requires a durable applied covering receipt", async () => {
-  assert.equal(MAGIC_CONTEXT_REV, "46688430740a04ab30cbc33b0edc83d448fd53bb");
+  assert.equal(MAGIC_CONTEXT_REV, "b058b08e38099ff80c4076309d3ee5c50407be37");
+  // MC at this revision bounds unobserved tools from attributed provider usage.
+  assert.equal(MC_CONSUMES_UNOBSERVED_TOOLS, true);
   let calls = 0;
   let current;
   const fake = adapter({ receipt: () => current, advanceNativeMarker: async () => { calls++; return { kind: "applied" }; } });
@@ -495,11 +497,13 @@ test("native marker waits for every missing envelope input and optional writer f
     { system: [], tools: [read], unobserved_tools: ["read"] }]) {
     assert.equal((await advanceMarker(fake, "ses_test", receipt, { ...markerInputs(), material }, true)).kind, "deferred", JSON.stringify(material));
   }
-  // The pinned MC ignores `unobserved_tools`, so material that names any tool there is withheld from it.
+  // With the gate off, material that names any tool in `unobserved_tools` is withheld from MC.
   const unobserved = { ...markerInputs(), material: { system: [], tools: [read], unobserved_tools: ["glob"] } };
-  assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved)).kind, "deferred");
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved, false)).kind, "deferred");
   fake.advanceNativeMarker = async () => ({ kind: "applied" });
   assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved, true)).kind, "applied");
+  // The pinned MC counts unobserved tools, so the default gate passes the material on.
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved)).kind, "applied");
   fake.advanceNativeMarker = () => assert.fail("incomplete evidence reached MC");
   fake.advanceNativeMarker = () => { throw Error("optional writer unavailable"); };
   assert.equal((await advanceMarker(fake, "ses_test", receipt, markerInputs())).kind, "deferred");
@@ -667,7 +671,7 @@ const hostClient = ({ mcp = {}, agentPermission = [{ permission: "*", pattern: "
 });
 const noMcp = hostClient();
 
-async function materialBridge(t, { native = true, unobserved = false, client = noMcp } = {}) {
+async function materialBridge(t, { native = true, unobserved = MC_CONSUMES_UNOBSERVED_TOOLS, client = noMcp } = {}) {
   const module = await fakeModule((request) => request.url.endsWith("/catalog")
     ? { catalog: { owner: "aft", tools: nativeCatalog, fallback_ms: 120_000, relay_margin_ms: 10 } }
     : request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: binding } : {});
@@ -729,13 +733,14 @@ test("marker material carries the final system strings and every carried tool in
 });
 
 test("while MC ignores unobserved_tools, one unobservable tool schema omits the request material", async (t) => {
+  // This is the gate's off position; the pinned MC counts unobserved tools.
   for (const step of [
     // A built-in tool carries only OpenCode's internal schema object.
     { user: {} },
     // A later plugin replaced the schema this plugin set.
     { builtin: [], user: {}, afterOurs: (name, output) => { if (name === "bash") output.jsonSchema = { type: "object", properties: {} }; } },
   ]) {
-    const { bridge, markers, facts, reports } = await materialBridge(t);
+    const { bridge, markers, facts, reports } = await materialBridge(t, { unobserved: false });
     await modelStep(bridge, step);
     assert.equal(markers.length, 0, "partial tool material reached MC");
     assert.deepEqual(reports.find((entry) => entry.code === "THALAMUS_MC_MARKER"), { code: "THALAMUS_MC_MARKER", kind: "deferred", reason: "host-envelope-unavailable" });

@@ -29,7 +29,16 @@ from process_guard import command_points_into_runtime, process_identity  # noqa:
 # The plugin names its MC adapter revision once, in mc-marker.mjs; the staged
 # binary's --version must carry the same revision.
 MC_REV = re.search(r'^export const MAGIC_CONTEXT_REV = "([0-9a-f]{40})";$', (ROOT / "opencode-plugin/thalamus/mc-marker.mjs").read_text(), re.M).group(1)
-FIXTURE_SHA = "7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f"
+# MC at the pinned revision supplies this context.db fixture, already migrated
+# by its own migrations to the context fence below. A different staged fixture
+# must name its recorded digest in THALAMUS_MC_CONTEXT_FIXTURE_SHA256; the probe
+# never computes the expected value itself.
+FIXTURE_SHA = os.environ.get("THALAMUS_MC_CONTEXT_FIXTURE_SHA256", "fedd8cbe8ed1efc6eab01bfe18bd2b2eca7a7ea0558cddb6a37a3643f951b804")
+# MC's bridge opens only a store at exactly its context migration head
+# (LATEST_SUPPORTED_VERSION in storage-db.ts), and this plugin never lets it migrate.
+CONTEXT_FENCE = 102
+# storage-db.ts getPersistedSchemaVersion ignores fork migrations at or above this floor.
+FORK_MIGRATION_FLOOR = 10_000
 
 
 def required(name):
@@ -46,6 +55,7 @@ def check_inputs():
     mc_sha = os.environ["THALAMUS_MC_SHA256"]
     assert re.fullmatch(r"[0-9a-f]{64}", mc_sha), "set the staged MC build's expected SHA256"
     assert hashlib.sha256(binary.read_bytes()).hexdigest() == mc_sha, "ck-mc checksum mismatch"
+    assert re.fullmatch(r"[0-9a-f]{64}", FIXTURE_SHA), "THALAMUS_MC_CONTEXT_FIXTURE_SHA256 must be a SHA-256 digest"
     assert hashlib.sha256(fixture.read_bytes()).hexdigest() == FIXTURE_SHA, "fixture checksum mismatch"
     sums = (fixture.parent / "SHA256SUMS").read_text()
     assert mc_sha in sums and FIXTURE_SHA in sums, "staged SHA256SUMS mismatch"
@@ -53,7 +63,7 @@ def check_inputs():
     assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
     for name in ("THALAMUS_MC_HOST_RUNNER", "THALAMUS_OPENCODE_BIN", "THALAMUS_SUBC_BIN", "THALAMUS_HARNESS_BIN", "THALAMUS_SCOPE_FIXTURE_BIN"):
         required(name)
-    print("MC binary and v100 fixture: 2 SHA256 checks passed; daemon pin verified", flush=True)
+    print("MC binary and v" + str(CONTEXT_FENCE) + " fixture: 2 SHA256 checks passed; daemon pin verified", flush=True)
 
 
 def until(check, label, seconds=40):
@@ -102,7 +112,11 @@ class Flow:
         self.project = root / "project"
         subprocess.run(["git", "init", "--quiet", str(self.project)], check=True)
         self.store = root / "mc"
+        # Work only on this private copy: MC migrates any store it opens.
         shutil.copyfile(required("THALAMUS_MC_CONTEXT_FIXTURE"), self.store / "context.db")
+        with sqlite3.connect(self.store / "context.db") as db:
+            fence = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations WHERE version < ?", (FORK_MIGRATION_FLOOR,)).fetchone()[0]
+        assert fence == CONTEXT_FENCE, f"fixture context fence is {fence}, MC at the pin needs {CONTEXT_FENCE}"
         self.connection = root / "runtime/subc-connection.json"
         self.marker = "mcrelaymemory" + secrets.token_hex(10)
         seed = self.peer("seed", self.project, self.marker)
@@ -289,12 +303,25 @@ export async function createBridgeAdapter(options) {{
                 assert usage["input"] + usage["cacheRead"] + usage["cacheWrite"] > 0, "zero usage fact"
         assert all(event["published"]["delivery"] == "pending" for event in self.events() if "published" in event)
         print("MC host facts: system_prompt and provider_response accepted; completion receipts=0", flush=True)
-        # Built-in tools carry only OpenCode's internal schema objects, so they
-        # could be named only in unobserved_tools, which the pinned MC does not
-        # count (MC_CONSUMES_UNOBSERVED_TOOLS in mc-marker.mjs). The plugin must
-        # send no material: no marker attempt reaches MC and no usage fact carries it.
-        assert not any(event.get("native_marker") or event.get("material") for event in self.events()), "material sent for a request carrying built-in tools"
-        print("MC native marker: deferred; material omitted while built-in tools are carried; fold advancement NOT exercised", flush=True)
+        # Built-in tools carry only OpenCode's internal schema objects, so the
+        # plugin can name them only in unobserved_tools. The pinned MC bounds
+        # those from provider usage (MC_CONSUMES_UNOBSERVED_TOOLS in
+        # mc-marker.mjs), so the usage fact of a built-in-carrying request carries
+        # material naming every tool the provider received, none missing and
+        # none extra. A request whose material could not be known (for example a
+        # first step overlapped by OpenCode's title request) carries none, so at
+        # least one of the two steps must carry it. No compaction is applied in
+        # this flow, so the plugin's marker helper never reaches MC.
+        sent_names = [sorted(tool["function"]["name"] for tool in request["body"].get("tools") or []) for request in (first[0], second[0])]
+        assert all(sent_names), "a built-in-carrying request reached the provider without tools"
+        carried = [event["material"] for event in self.events() if event.get("host_fact") == "provider_response" and event.get("material")]
+        assert carried, "no usage fact carried material for a request carrying built-in tools"
+        for material in carried:
+            assert material["unobserved_tools"], ("built-in tools were not named as unobserved", material)
+            assert material["unobserved_tools"] == sorted(set(material["unobserved_tools"])), material
+            assert sorted(material["tools"] + material["unobserved_tools"]) in sent_names, ("material tool names differ from the provider request", material, sent_names)
+        assert not any(event.get("native_marker") for event in self.events()), "marker attempt reached MC without an applied compaction"
+        print("MC native marker: no attempt without an applied compaction; " + str(len(carried)) + " built-in-carrying usage facts named every sent tool; fold advancement NOT exercised", flush=True)
         frozen = self.frozen()
         assert frozen and any(json.loads(value).get("outcomes") for value in frozen.values()), "no durable MC hook outcomes"
         prefix = second[0]["body"]["messages"]

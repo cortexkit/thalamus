@@ -118,7 +118,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_HARNESS_BIN and THALAMUS_SCOPE_FIXTURE_BIN supply the adapter export,
     # binaries, store fixture and daemon source pin for the real MC relay test.
     # It checks memory delivery and fail-closed cancellation, deadline and outage.
-    # All launched binaries pass through ckdev_binary; checksummed schema-100 data
+    # All launched binaries pass through ckdev_binary; checksummed context-102 data
     # is copied to scratch. No operator store, daemon or OpenCode listener is used.
     "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",

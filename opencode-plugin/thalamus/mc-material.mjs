@@ -303,8 +303,8 @@ async function withoutMcp(client) {
  * `tools` holds only definitions whose sent schema is provably this plugin's;
  * every other carried tool is named in `unobserved_tools`, never in both.
  *
- * `unobservedTools` says whether the loaded MC counts `unobserved_tools`. Until
- * it does, a request with any unobserved tool omits the material.
+ * `unobservedTools` says whether the loaded MC counts `unobserved_tools`. When
+ * it is false, a request with any unobserved tool omits the material.
  */
 export async function requestMaterial({ claim, system, input }, client, { unobservedTools = false } = {}) {
   const user = input?.message;
@@ -345,7 +345,7 @@ export async function requestMaterial({ claim, system, input }, client, { unobse
       tools.push({ name: id, description: output.description, inputSchema });
       continue;
     }
-    // Until the loaded MC counts unobserved tools, one such tool omits the material.
+    // When the loaded MC does not count unobserved tools, one such tool omits the material.
     if (!unobservedTools) return;
     unobserved.push(id);
   }

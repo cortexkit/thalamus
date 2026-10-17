@@ -238,7 +238,7 @@ remaining expectations concern the record MC's adapter keeps of each step, and t
 record is kept by MC's public adapter, which this plugin loads rather than
 reimplements. The MC tests below, under
 `packages/plugin/src/hooks/magic-context/host-runner/` at MC commit
-`46688430740a04ab30cbc33b0edc83d448fd53bb`,
+`b058b08e38099ff80c4076309d3ee5c50407be37`,
 cover those expectations:
 
 | Obligation | MC source test |
@@ -249,6 +249,7 @@ cover those expectations:
 | Independent served and ingested cursors, exact ingest and receipts | `provider-client.test.ts`: `hooks carry committed high-water, burn list, part identity and final pass barrier with verbatim ingest`; `ordinary status sends only un-ingested content and never advances a durable cursor by itself`; `bootstrap continuation wait sends the next encoded page immediately, after durable acknowledgement` |
 | Structural/late/superseded replacement refusal; preserved coverage and last-not-applied | `record.test.ts`: `checks run in contract order and only applied coverage may move a marker`; `provider-client-review.test.ts`: `mismatched, superseded and duplicate step answers cannot apply a view` |
 | Accepted replacement plus frozen tail; coverage retains raw end-message ID and ordinal, not only a watermark | `record.test.ts`: `structural validator sees replacement plus frozen served tail, not live host bytes`; `opencode-adapter.test.ts`: `marker rows have no ordinal, hook or status slot; markers move only on applied views` |
+| Carrying-request receipt stays pending until a terminal clean HTTP 200 (`receipt-*` cases); this plugin never reports one, so OpenCode 1 receipts stay pending | `bridge-marker.test.ts`: `only terminal 200 clean stream advances served watermark including refusal stops`; `bridge-adapter.test.ts`: `applied bridge receipt round-trips and acknowledges only a clean carrying response` |
 | Pi branch/entry aliases | Not applicable: this is the OpenCode 1 lane; Pi alias projection remains in MC's Pi adapter. |
 
 These tests live in MC's repository; this repository does not replay every
@@ -263,10 +264,13 @@ request material are documented in
 request's final system strings, the exact definitions of AFT native tools, and
 in `unobserved_tools` the exact names of every other carried tool. It omits the
 material when the system strings or the complete tool-name set cannot be known.
-MC at the current pin does not count `unobserved_tools`, so
-`MC_CONSUMES_UNOBSERVED_TOOLS` in `mc-marker.mjs` stays `false`. Until it is
-flipped with a repin, requests that carry OpenCode's built-in tools omit the
-material and their markers defer. The live probe below
+MC at the current pin bounds the unobserved tools from provider usage: a native
+marker for a request that names any of them advances only after an earlier
+successful request with the same model, the same system strings and the same
+tool names (visible and unobserved) has reported its usage. So
+`MC_CONSUMES_UNOBSERVED_TOOLS` in `mc-marker.mjs` is `true`, and requests that
+carry OpenCode's built-in tools send their material with those tools named in
+`unobserved_tools`. The live probe below
 checks host facts and the material, not a crossing-fold cut.
 
 ### Local real-module proof
@@ -281,32 +285,41 @@ has authorized, listing the harness module as allowed to carry calls to MC. MC
 refuses the relay without it.
 Only the model is fake. No paid provider or operator state is used.
 
-Build MC on a Mac volume with enough free space (these are staging commands,
-not part of the Linux gate). `MC_ROOT` must be the clean 46688430 checkout,
-`MC_TARGET` an absolute build directory on that volume, `MC_STAGE` a private
-staging directory, and `MC_V100_FIXTURE` the already approved schema-100 fixture:
+MC supplies both inputs for its b058b08e pin, already staged and signed by its
+own staging helper: the test build `ckdev-mc.b058b08e` (`ck-mc 0.49.10 (b058b08e…)`)
+and its `context.db` fixture `ckdev-mc.b058b08e.context-v102.db`, which MC's own
+migrations at that revision brought to context migration 102. MC's bridge opens
+only a store at exactly that migration and this plugin never lets it migrate, so
+an older fixture cannot be used. `MC_SUPPLIED` is the directory MC staged them in
+and `MC_STAGE` a private staging directory. These are Mac commands, not part of
+the Linux gate:
 
 ```sh
-export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
-test "$(git -C "$MC_ROOT" rev-parse HEAD)" = 46688430740a04ab30cbc33b0edc83d448fd53bb
-(cd "$MC_ROOT" && bun install --frozen-lockfile && bun run --cwd packages/plugin build)
-MC_BUILD_SHA=46688430740a04ab30cbc33b0edc83d448fd53bb CARGO_TARGET_DIR="$MC_TARGET" \
-  cargo build --locked --release --manifest-path "$MC_ROOT/Cargo.toml" -p mc-module --bin ck-mc
-staged="$(cd "$MC_ROOT" && bun packages/e2e-tests/scripts/stage-executable.ts "$MC_TARGET/release/ck-mc" ckdev-mc ck-mc)"
-mkdir -p "$MC_STAGE" && chmod 700 "$MC_STAGE"
-cp "$staged" "$MC_STAGE/ckdev-mc"
-cp "$MC_V100_FIXTURE" "$MC_STAGE/context-v100.db"
+MC_SUPPLIED=/Users/sampleuser/Work/Projects/CortexKit-scratch/mc-b058b08e
+MC_STAGE="$(mktemp -d)" && chmod 700 "$MC_STAGE"
+cp "$MC_SUPPLIED/ckdev-mc.b058b08e" "$MC_STAGE/ckdev-mc"
+cp "$MC_SUPPLIED/ckdev-mc.b058b08e.context-v102.db" "$MC_STAGE/context-v102.db"
 "$MC_STAGE/ckdev-mc" --version
-(cd "$MC_STAGE" && shasum -a 256 ckdev-mc context-v100.db > SHA256SUMS)
+(cd "$MC_STAGE" && shasum -a 256 ckdev-mc context-v102.db > SHA256SUMS && cat SHA256SUMS)
+# The plugin loads MC's public host-runner export from a built checkout at the
+# same commit. The pinned checkout is read-only, so build a private clone of it.
+MC_ROOT="$MC_STAGE/magic-context"
+git clone --quiet /Users/sampleuser/Work/Projects/CortexKit-scratch/pins/magic-context-b058b08e "$MC_ROOT"
+git -C "$MC_ROOT" checkout --quiet --detach b058b08e38099ff80c4076309d3ee5c50407be37
+test "$(git -C "$MC_ROOT" rev-parse HEAD)" = b058b08e38099ff80c4076309d3ee5c50407be37
+(cd "$MC_ROOT" && bun install --frozen-lockfile && bun run --cwd packages/plugin build)
 ```
 
-Record that binary digest at staging time and supply it as
-`THALAMUS_MC_SHA256` to the later test; the test never computes its own expected
-checksum. The existing fixture digest stays pinned at
-`7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f`.
-The MC build does not generate this fixture or authorize opening a live store.
-MC's staging helper signs the copied binary with the required macOS test
-signature. No MC test build is bundled here.
+`--version` must name `b058b08e`. The test never computes its own expected
+checksums. The binary's digest recorded when MC staged it is supplied as
+`THALAMUS_MC_SHA256`:
+`a1402cee0fed2be755a14bf279b93046d5c0c3b9c6b279d167a9caee5d164489`. The probe
+pins the fixture digest
+`fedd8cbe8ed1efc6eab01bfe18bd2b2eca7a7ea0558cddb6a37a3643f951b804`, which
+`THALAMUS_MC_CONTEXT_FIXTURE_SHA256` overrides only for a different MC-staged
+fixture. The probe copies the fixture into private scratch and checks there that
+its context migration is exactly 102 before MC starts. The staged copy is never
+opened: MC migrates any store it opens. No MC test build is bundled here.
 
 Build the daemon from the pin into **this worktree's** build directory, and build
 the module and scope-owner fixture. Capture Cargo's actual paths rather than
@@ -314,10 +327,10 @@ assuming its configured target directory:
 
 ```sh
 export THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout at the pinned test-daemon commit>
-export THALAMUS_MC_HOST_RUNNER=<magic-context checkout at the pinned commit, built>/packages/plugin/dist/host-runner.js
-export THALAMUS_MC_BIN=<staged MC 46688430 test build directory>/ckdev-mc
-export THALAMUS_MC_SHA256=<independently recorded SHA256 from that staging run>
-export THALAMUS_MC_CONTEXT_FIXTURE=<staged MC test build directory>/context-v100.db
+export THALAMUS_MC_HOST_RUNNER="$MC_ROOT/packages/plugin/dist/host-runner.js"
+export THALAMUS_MC_BIN="$MC_STAGE/ckdev-mc"
+export THALAMUS_MC_SHA256=a1402cee0fed2be755a14bf279b93046d5c0c3b9c6b279d167a9caee5d164489
+export THALAMUS_MC_CONTEXT_FIXTURE="$MC_STAGE/context-v102.db"
 export THALAMUS_OPENCODE_BIN=<OpenCode 1.18.35 executable>
 export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
 export THALAMUS_SUBC_BIN="$(CARGO_TARGET_DIR="$PWD/target/local-subc" cargo build --locked --manifest-path "$THALAMUS_SUBCONSCIOUS_ROOT/Cargo.toml" --bin ck-subc --message-format=json | python3 -c 'import sys,json; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="ck-subc"))')"
@@ -336,7 +349,7 @@ Expected final output:
 ```text
 MC memory and transform: reached fake provider through real module; direct connections=0
 MC host facts: system_prompt and provider_response accepted; completion receipts=0
-MC native marker: deferred; material omitted while built-in tools are carried; fold advancement NOT exercised
+MC native marker: no attempt without an applied compaction; <N> built-in-carrying usage facts named every sent tool; fold advancement NOT exercised
 MC relay deadline: named deadline; failed provider sends=0; late results not applied
 MC relay abort: named aborted; failed provider sends=0; late results not applied
 MC request material: usage fact carried the provider's exact system strings, tools=[] and unobserved_tools=[]; fold advancement NOT exercised
@@ -346,9 +359,11 @@ OpenCode 1.18.35 port 9999: unchanged before/after
 ```
 
 The material prompt disables every registry tool, so that request's material is
-observable; earlier prompts carry built-in tools and must send none. No
-compaction is applied in this flow, so it is not a crossing-fold proof. This
-run has not yet been recorded at the 46688430 pin.
+observable with no tools at all. Earlier prompts carry built-in tools: their usage
+facts must name every tool the provider received, split between `tools` and
+`unobserved_tools`, with none missing. No compaction is applied in this flow, so
+it is not a crossing-fold proof and never exercises MC's usage-derived bound for
+unobserved tools. This run has not yet been recorded at the b058b08e pin.
 
 Deadline and abort controls suspend the real MC process mid-call; the module's
 real cancellation/deadline path is exercised. After resuming MC, the next model

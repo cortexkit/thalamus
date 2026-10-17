@@ -1,17 +1,22 @@
 // Magic Context (MC) proves its replacement covers source history and fits the next
 // request, then writes OpenCode's compaction boundary; this plugin never writes its database.
-// Public contract at MC 46688430: host-runner/bridge-types.ts:122-128 (marker inputs),
-// marker-envelope.ts:47-57 (material) and host-runner/bridge-adapter.ts:312-327, where
+// Public contract at MC b058b08e: host-runner/bridge-types.ts:124-131 (marker inputs),
+// marker-envelope.ts:59-72 (material) and host-runner/bridge-adapter.ts:312-325, where
 // MC counts the material itself and defers when it is absent or unusable.
-export const MAGIC_CONTEXT_REV = "46688430740a04ab30cbc33b0edc83d448fd53bb";
-// Whether the pinned MC counts `material.unobserved_tools`. At 46688430,
-// boundMarkerEnvelope (marker-envelope.ts:74-120) prices only `system` and
-// `tools` and ignores other keys, so it would price a request without its
-// unobserved tools and could admit a cut that does not fit. While this is
-// false, a request with any unobserved tool omits its material and the marker
-// defers. Set it to true only together with a repin to an MC revision whose
-// boundMarkerEnvelope consumes `unobserved_tools`.
-export const MC_CONSUMES_UNOBSERVED_TOOLS = false;
+export const MAGIC_CONTEXT_REV = "b058b08e38099ff80c4076309d3ee5c50407be37";
+// Whether the pinned MC counts `material.unobserved_tools`. At b058b08e,
+// boundMarkerEnvelope (marker-envelope.ts:181-213) still prices only `system`
+// and visible `tools`, but the marker no longer relies on it alone for unobserved
+// tools: advanceNativeMarker (host-runner/bridge-adapter.ts:315-325) defers unless
+// qualifyingMarkerEnvelopeUpper (marker-envelope.ts:316-339) finds an upper bound
+// from the provider usage of an earlier successful request that had the same model,
+// the same sorted names of every sent tool (visible and unobserved,
+// marker-envelope.ts:141-155), the same system strings and the same visible tool
+// definitions. Fallback admission uses the larger of that usage bound and the
+// visible count (host-runner/fallback-admissibility.ts:226-244). Turning this off
+// again makes a request with any unobserved tool omit its material, so its marker
+// defers.
+export const MC_CONSUMES_UNOBSERVED_TOOLS = true;
 
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const nonnegative = (value) => Number.isSafeInteger(value) && value >= 0;
