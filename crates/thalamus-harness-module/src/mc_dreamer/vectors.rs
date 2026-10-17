@@ -80,7 +80,7 @@ fn dream_claim_v1_frozen_vectors() {
         let method = request["method"].as_str().unwrap();
         let rebuilt = rebuild(request);
         if name == "version_refusal" {
-            // The claimant only ever speaks v1; this case proves MC refuses v2.
+            // This module only builds v1 requests; the case shows MC refuses v2.
             assert_eq!(request["v"], 2);
             let mut v1 = request.clone();
             v1["v"] = json!(1);
@@ -137,8 +137,9 @@ fn dream_claim_v1_frozen_vectors() {
     }
 }
 
-/// MC's restart fixture records the frozen horizon: the old child's absolute
-/// deadline plus the five-second grace, unchanged by a second restart.
+/// After an MC restart, MC withholds replacement work until the old child's
+/// absolute deadline plus five seconds of grace. The restart cases record that
+/// time, and a second restart does not move it.
 #[test]
 fn dream_claim_v1_restart_horizon_is_deadline_plus_grace() {
     let cases = cases();
@@ -187,7 +188,8 @@ fn declared_capabilities_offer_only_ctx_memory_without_filesystem_fence() {
         json!({"child_guard":true,"steps":true,"tokens":true,"stop":true,"retire":true,
             "task_tools":true,"filesystem_fence":false,"default_model":false,"tools":["ctx_memory"]})
     );
-    // The vector's claim shape is otherwise identical to ours.
+    // Apart from the capabilities, the claim this module sends equals the
+    // vector's `selected_attempt_claim` request.
     let vector = cases()
         .into_iter()
         .find(|c| c["name"] == "selected_attempt_claim")

@@ -25,8 +25,9 @@ const RPC_BUDGET: Duration = Duration::from_secs(3);
 /// MC runs task tools synchronously against its own store; keep the wait well
 /// inside the 15-second claim renewal window that heartbeats share this lock with.
 const TOOL_BUDGET: Duration = Duration::from_secs(8);
-/// Once an attempt is past its deadline by this much, MC's own bounded
-/// retirement owns any cleanup this module could not acknowledge.
+/// Once an attempt is this far past its deadline, the module stops trying to
+/// send MC the final cleanup acknowledgement. MC retires an unacknowledged
+/// attempt itself after its deadline, so giving up only frees this session.
 const ABANDON_AFTER_MS: i64 = 60_000;
 
 /// Lifecycle acknowledgements the plugin sends on its check-in.
