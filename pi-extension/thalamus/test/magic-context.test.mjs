@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import { createBridge } from "../bridge.mjs";
 import { createJournalOwner } from "../journal.mjs";
 import { bindEntries, hostSnapshot, loadPinnedPiAdapter, magicContextLoader, piMagicContextLane, stepTransport } from "../magic-context.mjs";
+import { providerResponseFact, providerUsage } from "../mc-host-facts.mjs";
+import { advanceMarker, completeMaterial } from "../mc-marker.mjs";
+import { requestMaterial } from "../mc-material.mjs";
 import { bridgeTransport } from "../mc-relay.mjs";
 import { SESSION, TOKEN, fakePi } from "./helpers.mjs";
 
@@ -456,7 +459,18 @@ test("context messages bind to their real journal entries or the step is refused
     assert.throws(() => bindEntries(sm, changed), { code: "magic_context_unbound_message" });
   }
   sm.appendCompaction("summary", question, 10);
-  assert.throws(() => bindEntries(sm, contextMessages(sm)), { code: "magic_context_journal_unsupported" });
+  // Pi 1.3.0 projects a compaction as its summary message followed by the kept entries
+  // (session-manager.js:200-229); the summary binds to the compaction entry itself.
+  const compaction = sm.getLeafId();
+  const summary = { role: "compactionSummary", summary: "summary", tokensBefore: 10, timestamp: 0 };
+  const kept = contextMessages(sm);
+  assert.deepEqual(bindEntries(sm, [summary, ...kept]).map((entry) => [entry.type, entry.id]),
+    [["compaction", compaction], ["message", question], ["custom_message", sm.entries[2].id]]);
+  assert.throws(() => bindEntries(sm, kept), { code: "magic_context_unbound_message" });
+  assert.throws(() => bindEntries(sm, [{ ...summary, summary: "other" }, ...kept]), { code: "magic_context_unbound_message" });
+  sm.entries.push({ type: "context_edit", id: "edit0001", parentId: sm.getLeafId(), targetId: question, replacement: null });
+  sm.branch("edit0001");
+  assert.throws(() => bindEntries(sm, [summary, ...kept]), { code: "magic_context_journal_unsupported" });
 });
 
 test("the host snapshot names the model, usable window, system bytes and full active tool definitions", () => {
@@ -507,4 +521,277 @@ test("the lane refuses a second pass while one is in flight", async () => {
   assert.deepEqual((await first).messages, [user("q")]);
   await lane.dispose();
   createJournalOwner("busy-session").release();
+});
+
+// ---------------------------------------------------------------------------------------------
+// Host facts and the native marker, from Pi 1.3.0's own event shapes. The fixture was recorded
+// from a real Pi 1.3.0 (`pi --mode print`) talking to probes/pi/mock_provider.py: for each
+// model step it holds the `context` event and host state, the `before_provider_request` body
+// (byte-identical to the body the provider received) and the assistant `message_end`.
+
+const RECORDED = JSON.parse(readFileSync(fileURLToPath(new URL("./fixtures/pi-1.3.0-request.json", import.meta.url)), "utf8"));
+const LINEAGE = "lineage-1";
+
+// A journal holding the recorded branch verbatim, with the fake journal's tree semantics.
+function recordedJournal(step, sessionId = SESSION) {
+  const sm = fakeJournal(sessionId);
+  for (const entry of structuredClone(step.context.branch)) sm.entries.push(entry);
+  sm.branch(sm.entries.at(-1).id);
+  return sm;
+}
+
+function recordedCtx(step, sm) {
+  return { sessionManager: sm, model: step.context.model, getSystemPrompt: () => step.context.systemPrompt };
+}
+
+const recordedPi = (step) => ({ getActiveTools: () => step.context.activeTools, getAllTools: () => structuredClone(step.context.allTools) });
+
+// A covering view Magic Context has durably applied, as its receipt records it.
+const APPLIED = { last_applied: { compaction_id: "view-1", version: 2, range: { from: 0, to: 1 } }, coverage: { ordinal: 1, end_mid: "covered" } };
+
+// An adapter standing in for Magic Context's Pi adapter with every method the lane uses. Its
+// marker owner behaves like MC's (bridge-marker-pi.ts): it reloads the journal through the
+// extension's owner and appends one compaction entry when asked.
+function factsAdapter({ options, receipt = {}, cut } = {}) {
+  const record = { runs: [], facts: [], usage: [], markers: [], completions: [] };
+  let current;
+  return {
+    record,
+    async run(input) {
+      record.runs.push(input);
+      current = { lineage_id: LINEAGE, request_id: `request-${record.runs.length}`, delivery: "pending", ...receipt };
+      return { kind: "ordinary", receipt: current, messages: input.messages };
+    },
+    isFallbackAdmissible: () => ({ admissible: false, reason: "covered_range_changed" }),
+    completeRequest(id, requestId, response) { record.completions.push({ id, requestId, response }); current = { ...current, delivery: "clean" }; return current; },
+    receipt: () => current,
+    async recordHostFact(fact) { record.facts.push(structuredClone(fact)); return { accepted: true }; },
+    recordProviderUsage(id, usage) { record.usage.push({ id, ...structuredClone(usage) }); },
+    advanceNativeMarker(id, given, inputs) {
+      record.markers.push({ id, receipt: structuredClone(given), inputs: structuredClone(inputs) });
+      if (!cut) return { kind: "deferred", reason: "no-pending-target" };
+      const snapshot = options.reloadSession(id);
+      const compactionId = snapshot.appendCompaction(cut.summary, cut.firstKeptEntryId(snapshot.readBranchEntries()), cut.tokensBefore,
+        { source: "magic-context", lastCompactedOrdinal: 1 }, true);
+      return { kind: "applied", compactionId };
+    },
+    async dispose() {},
+  };
+}
+
+// One recorded model step through the lane: the `context` pass, the module-allowed dispatch of
+// the recorded body and the recorded assistant `message_end`.
+async function recordedStep(lane, step, sm, { payload = step.before_provider_request.payload, message = step.message_end.message } = {}) {
+  const view = await lane.transform({ session: SESSION, messages: structuredClone(step.context.messages), ctx: recordedCtx(step, sm) });
+  lane.dispatched(SESSION, structuredClone(payload), recordedCtx(step, sm));
+  await lane.drain();
+  lane.complete(SESSION, structuredClone(message));
+  await lane.drain();
+  return view;
+}
+
+function recordedLane(t, step, adapterOptions) {
+  const owner = createJournalOwner(SESSION);
+  const adapter = factsAdapter({ ...adapterOptions, options: { reloadSession: (id) => owner.reload(id) } });
+  const reports = [];
+  const observedAt = step.message_end.message.timestamp + 1_000;
+  const lane = piMagicContextLane(adapter, owner, { pi: recordedPi(step), report: (code) => reports.push(code), now: () => observedAt });
+  t.after(() => lane.dispose());
+  return { lane, adapter, reports, observedAt };
+}
+
+test("the request material is the recorded body's system strings and exactly the tools it sends", () => {
+  const [step] = RECORDED.steps;
+  const { payload } = step.before_provider_request;
+  const material = requestMaterial("openai-completions", payload);
+  assert.deepEqual(material.system, payload.messages.filter((m) => m.role === "system").map((m) => m.content));
+  assert.deepEqual(material.tools, payload.tools.map(({ function: fn }) => ({ name: fn.name, description: fn.description, inputSchema: fn.parameters })));
+  assert.deepEqual(material.unobserved_tools, []);
+  // Pi registers eight tools and sends four (the active ones); the four it does not send are
+  // named nowhere.
+  const sent = payload.tools.map((tool) => tool.function.name);
+  assert.deepEqual(sent, step.context.activeTools);
+  const unsent = step.context.allTools.map((tool) => tool.name).filter((name) => !sent.includes(name));
+  assert.deepEqual(unsent, ["powershell", "grep", "find", "ls"]);
+  assert.ok(unsent.every((name) => !JSON.stringify(material).includes(`"${name}"`)), "a tool Pi does not send was named");
+  assert.equal(requestMaterial("anthropic-messages", payload), undefined, "a body with no reader produced material");
+  assert.equal(requestMaterial("openai-completions", { ...payload, tools: [{ type: "function" }] }), undefined);
+});
+
+test("unobserved_tools names exactly the sent tools whose definition cannot be counted", () => {
+  const { payload } = RECORDED.steps[0].before_provider_request;
+  // Pi sends a grammar-constrained tool as `custom` (pi-ai openai-completions.js:1133-1150) and
+  // anchors later tool additions on a system message (openai-completions.js:913-921).
+  const grammar = { type: "custom", custom: { name: "patch", description: "Apply a patch", format: { type: "grammar", grammar: { syntax: "lark", definition: "start: x" } } } };
+  const anchored = { type: "custom", custom: { name: "apply", format: { type: "text" } } };
+  const body = structuredClone(payload);
+  body.tools.push(grammar);
+  body.messages.push({ role: "system", tools: [anchored, { type: "function", function: { name: "late", description: "Late", parameters: { type: "object" } } }] });
+  const material = requestMaterial("openai-completions", body);
+  assert.deepEqual(material.unobserved_tools, ["apply", "patch"]);
+  assert.deepEqual(material.tools.map((tool) => tool.name), ["read", "bash", "edit", "write", "late"]);
+  assert.equal(completeMaterial(material), true);
+  body.tools.push(grammar);
+  assert.equal(requestMaterial("openai-completions", body), undefined, "a tool sent twice was accepted");
+});
+
+test("each host fact is built from the recorded Pi events", async (t) => {
+  const [step] = RECORDED.steps;
+  const sm = recordedJournal(step);
+  const { lane, adapter, observedAt } = recordedLane(t, step);
+  await recordedStep(lane, step, sm);
+  const message = step.message_end.message;
+  const scope = { sessionId: SESSION, lineageId: LINEAGE, model: { providerID: "probe", modelID: "probe" }, observedAt };
+  const system = step.before_provider_request.payload.messages[0].content;
+  assert.deepEqual(adapter.record.facts, [
+    { kind: "system_prompt", ...scope, system: [system] },
+    {
+      kind: "provider_response", ...scope, requestId: "request-1", completedAt: message.timestamp + message.durationMs,
+      finishReason: "tool_calls", outcome: "success", usage: { input: 11, cacheRead: 0, cacheWrite: 0, output: 2 }, contextWindow: 32_768 - 1_024,
+    },
+  ]);
+  assert.deepEqual(adapter.record.completions, [{ id: SESSION, requestId: "request-1", response: { status: 200, cleanEnd: true } }]);
+  assert.deepEqual(adapter.record.usage.map(({ envelope, ...rest }) => rest), [{
+    id: SESSION, messages: adapter.record.runs[0].messages, inputTokens: 11, model: "probe/probe",
+  }]);
+  assert.match(adapter.record.usage[0].envelope, /^[0-9a-f]{64}$/);
+  // No fact names a todo: Pi 1.3.0 has no todo surface.
+  assert.ok(adapter.record.facts.every((fact) => fact.kind !== "todowrite"));
+});
+
+test("a zero provider total is never sent as a usage reading", async (t) => {
+  const [step] = RECORDED.steps;
+  const recorded = step.message_end.message;
+  // Pi starts every response at all-zero usage and keeps it when the provider reports none.
+  const zero = { ...recorded.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+  assert.equal(providerUsage(zero), undefined);
+  assert.equal(providerUsage({ ...zero, output: 5 }), undefined, "output alone was sent as prompt usage");
+  assert.equal(providerUsage({ ...zero, cacheRead: 3 }).cacheRead, 3);
+  assert.equal(providerUsage(undefined), undefined);
+  const sm = recordedJournal(step);
+  const { lane, adapter } = recordedLane(t, step);
+  await recordedStep(lane, step, sm, { message: { ...recorded, usage: zero } });
+  const fact = adapter.record.facts.find((f) => f.kind === "provider_response");
+  assert.equal(fact.outcome, "success");
+  assert.equal("usage" in fact, false, "a zero reading was sent");
+  assert.deepEqual(adapter.record.usage, [], "a zero reading was bound to the request");
+});
+
+test("a failed or aborted response is reported with its outcome and no usage binding", () => {
+  const [step] = RECORDED.steps;
+  const published = { session: SESSION, receipt: { lineage_id: LINEAGE, request_id: "r" }, host: { model: { provider: "probe", id: "probe" }, contextWindow: 100 } };
+  const message = step.message_end.message;
+  const failed = providerResponseFact(published, { ...message, stopReason: "error", errorMessage: "400 PROBE_FAILURE" }, { observedAt: Date.now() });
+  assert.equal(failed.outcome, "failed");
+  assert.deepEqual(failed.error, { message: "400 PROBE_FAILURE" });
+  assert.equal(providerResponseFact(published, { ...message, stopReason: "aborted" }, { observedAt: Date.now() }).outcome, "aborted");
+  assert.equal(providerResponseFact(published, { ...message, model: "other" }, { observedAt: Date.now() }), undefined, "another model's response was attributed");
+  assert.equal(providerResponseFact(published, { ...message, stopReason: "deferred" }, { observedAt: Date.now() }), undefined);
+});
+
+test("the native marker waits without a durably applied covering view", async (t) => {
+  const [step] = RECORDED.steps;
+  const sm = recordedJournal(step);
+  const cut = { summary: "Covered history", tokensBefore: 40, firstKeptEntryId: (branch) => branch.at(-1).id };
+  const { lane, adapter } = recordedLane(t, step, { cut });
+  const before = sm.entries.length;
+  const view = await recordedStep(lane, step, sm);
+  assert.deepEqual(view.messages, step.context.messages, "the turn was not served");
+  assert.deepEqual(adapter.record.markers, [], "Magic Context was asked to cut without an applied view");
+  assert.equal(sm.entries.length, before, "a compaction entry was written without an applied view");
+});
+
+test("the native marker waits when any required value is missing and the turn is still served", async (t) => {
+  const [step] = RECORDED.steps;
+  const sm = recordedJournal(step);
+  const cut = { summary: "Covered history", tokensBefore: 40, firstKeptEntryId: (branch) => branch.at(-1).id };
+  const { lane, adapter } = recordedLane(t, step, { cut, receipt: APPLIED });
+  const before = sm.entries.length;
+  // A body with no reader leaves the material missing.
+  const view = await recordedStep(lane, step, sm, { payload: { model: "probe", system: "unread shape" } });
+  assert.deepEqual(view.messages, step.context.messages);
+  assert.deepEqual(adapter.record.markers, []);
+  assert.equal(sm.entries.length, before);
+  assert.equal(adapter.record.facts.some((fact) => fact.kind === "system_prompt"), false, "a system prompt was guessed");
+  const inputs = { messages: [{ id: "u1" }], model: "probe/probe", envelope: "e", contextWindow: 100, material: { system: [], tools: [], unobserved_tools: [] } };
+  for (const missing of ["messages", "model", "envelope", "contextWindow", "material"]) {
+    const outcome = await advanceMarker(adapter, SESSION, adapter.receipt(SESSION), { ...inputs, [missing]: undefined });
+    assert.equal(outcome.reason, "host-envelope-unavailable", missing);
+  }
+  assert.deepEqual(adapter.record.markers, [], "Magic Context was asked with an input missing");
+});
+
+test("the native marker writes one complete compaction entry once the covering view is applied", async (t) => {
+  const second = RECORDED.steps[1];
+  const sm = recordedJournal(second);
+  const cut = { summary: "Covered history", tokensBefore: 40, firstKeptEntryId: (branch) => branch.find((e) => e.message?.role === "assistant").id };
+  const { lane, adapter } = recordedLane(t, second, { cut, receipt: APPLIED });
+  const leaf = sm.getLeafId();
+  await recordedStep(lane, second, sm);
+  const [marker] = adapter.record.markers;
+  assert.equal(marker.receipt.request_id, "request-1");
+  assert.deepEqual(marker.inputs.material, requestMaterial("openai-completions", second.before_provider_request.payload));
+  assert.equal(marker.inputs.model, "probe/probe");
+  assert.equal(marker.inputs.contextWindow, 32_768 - 1_024);
+  assert.deepEqual(marker.inputs.messages.map((entry) => entry.id), adapter.record.runs[0].messages.map((entry) => entry.id));
+  const written = sm.entries.at(-1);
+  const kept = sm.entries.find((e) => e.message?.role === "assistant").id;
+  assert.deepEqual({ ...written, id: undefined }, {
+    type: "compaction", id: undefined, parentId: leaf, summary: "Covered history", firstKeptEntryId: kept, tokensBefore: 40,
+    details: { source: "magic-context", lastCompactedOrdinal: 1 }, fromHook: true,
+  });
+  assert.equal(sm.getLeafId(), written.id);
+  // The next step's context, as Pi projects it after the cut, binds the compaction as a marker.
+  const summary = { role: "compactionSummary", summary: "Covered history", tokensBefore: 40, timestamp: 0 };
+  const next = [summary, ...second.context.messages.slice(1)];
+  assert.deepEqual(bindEntries(sm, next).map((entry) => entry.type), ["compaction", "message", "message"]);
+});
+
+test("a compaction Pi would have to complete with a guess, or fail to write, leaves the branch unchanged", () => {
+  const sm = fakeJournal("cut-session");
+  const question = sm.appendMessage(user("question"));
+  sm.appendMessage(assistant("answer"));
+  const owner = createJournalOwner("cut-session");
+  try {
+    owner.attach(sm);
+    for (const args of [
+      ["summary", undefined, 10], ["", question, 10], ["summary", "not-on-branch", 10], ["summary", question, -1],
+      ["summary", question, 10, [1]], ["summary", question, 10, undefined, "yes"],
+    ]) {
+      const before = sm.entries.length;
+      assert.throws(() => owner.reload("cut-session").appendCompaction(...args), { code: "journal_compaction_incomplete" }, JSON.stringify(args));
+      assert.equal(sm.entries.length, before, `an incomplete compaction was written for ${JSON.stringify(args)}`);
+    }
+    // Pi adds the entry and moves the leaf before writing its line; a failed write goes back.
+    const leaf = sm.getLeafId();
+    const failing = { ...sm, appendCompaction(...args) { sm.appendCompaction(...args); throw new Error("ENOSPC"); } };
+    owner.attach(failing);
+    assert.throws(() => owner.reload("cut-session").appendCompaction("summary", question, 10), /ENOSPC/);
+    assert.equal(sm.getLeafId(), leaf, "the branch still runs through a compaction whose write failed");
+    owner.attach(sm);
+    const id = owner.reload("cut-session").appendCompaction("summary", question, 10, { source: "magic-context" }, true);
+    assert.equal(sm.getLeafId(), id);
+  } finally {
+    owner.release();
+  }
+});
+
+test("the bridge hands the allowed request body to the lane and serves the turn when observing it fails", async (t) => {
+  const module = await fakeModule(t, () => {});
+  const seen = [];
+  const lane = {
+    async transform({ messages }) { return { messages }; },
+    dispatched(session, payload) { seen.push({ session, payload: structuredClone(payload) }); throw new Error("observation failed"); },
+    async dispose() {},
+  };
+  const reports = [];
+  const pi = fakePi({ sessionManager: fakeJournal(), model: MODEL });
+  const bridge = createBridge({ settings: module.settings, magicContextOwnsHistory: true, report: (entry) => reports.push(entry), loadMagicContext: async () => lane });
+  bridge.register(pi.api);
+  const outcome = await pi.step([user("hello")]);
+  assert.equal(outcome.sent, true, "a failed observation stopped the turn");
+  assert.deepEqual(seen, [{ session: SESSION, payload: { model: "probe", messages: [user("hello")] } }]);
+  assert.ok(reports.some((entry) => entry.code === "THALAMUS_MC_DISPATCH_FAILED"));
+  await pi.emit("session_shutdown", { reason: "quit" });
+  await bridge.idle();
 });

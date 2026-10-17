@@ -218,18 +218,24 @@ export function createBridge({
     return result;
   }
 
-  async function dispatchGate(ctx) {
+  async function dispatchGate(event, ctx) {
     const step = allowedStep;
     allowedStep = null;
     const sessionID = identity(ctx.sessionManager.getSessionId());
     const stepID = step && step.sessionID === sessionID ? step.stepID : null;
     if (stepID === null) throw failure("no_recorded_allow");
     const deadline = now() + DEADLINE_MS;
-    await admit(sessionID, deadline);
+    const state = await admit(sessionID, deadline);
     const model = ctx.model;
     await hook(sessionID, "pi.before_provider_request", {
       step_id: stepID, provider: text(model?.provider), api: text(model?.api), model: text(model?.id),
     }, deadline);
+    // The send is allowed; what Magic Context learns from the body never changes that.
+    try {
+      state.lane?.dispatched?.(sessionID, event?.payload, ctx);
+    } catch {
+      diagnostic("THALAMUS_MC_DISPATCH_FAILED", "pi.before_provider_request", undefined, "dispatch_observation_failed");
+    }
   }
 
   async function toolGate(event, ctx) {
@@ -344,9 +350,9 @@ export function createBridge({
         return undefined;
       }
     },
-    async before_provider_request(_event, ctx) {
+    async before_provider_request(event, ctx) {
       try {
-        await dispatchGate(ctx);
+        await dispatchGate(event, ctx);
       } catch (cause) {
         try { ctx.abort(); } finally { refused(MODEL_REFUSED, "pi.before_provider_request", cause); }
       }

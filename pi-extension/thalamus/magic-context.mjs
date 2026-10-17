@@ -4,6 +4,9 @@ import { pathToFileURL } from "node:url";
 import { failure } from "./transport.mjs";
 import { bridgeTransport } from "./mc-relay.mjs";
 import { createJournalOwner } from "./journal.mjs";
+import { providerResponseFact, systemPromptFact } from "./mc-host-facts.mjs";
+import { advanceMarker } from "./mc-marker.mjs";
+import { requestMaterial } from "./mc-material.mjs";
 
 // Outer bound on one Magic Context pass. Magic Context's own budgets are shorter (5 s for an
 // ordinary step, 30 s for bootstrap or rebuild); this only catches a pass that never settles.
@@ -60,17 +63,34 @@ export async function loadPinnedPiAdapter(binding, { settings, journal, currentS
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+// Pi 1.3.0's compaction-aware entry list for the selected branch (`buildContextEntries`,
+// dist/core/session-manager.js:200-229): with a compaction on the branch, the newest one comes
+// first, then the entries before it from its `firstKeptEntryId` on (system messages left out),
+// then every entry after it. Older summarized entries are not in the model context.
+function contextEntries(branch) {
+  let cut = -1;
+  for (let i = 0; i < branch.length; i++) if (branch[i]?.type === "compaction") cut = i;
+  if (cut < 0) return branch;
+  const compaction = branch[cut];
+  const first = branch.slice(0, cut).findIndex((entry) => entry?.id === compaction.firstKeptEntryId);
+  const kept = first < 0 ? [] : branch.slice(first, cut).filter((entry) => !(entry?.type === "message" && entry.message?.role === "system"));
+  return [compaction, ...kept, ...branch.slice(cut + 1)];
+}
+
 // Binds each message of Pi's `context` event to its real journal entry, following Pi 1.3.0's
-// projection of the selected branch (`buildSessionProjection` in session-manager.ts): a
+// projection of the selected branch (`buildSessionProjection`, session-manager.js:256-280): a
 // `message` entry contributes its message unchanged, a `custom_message` entry a generated
-// `custom` message and a `branch_summary` entry a generated `branchSummary` message; system
-// messages are not in the event. Compaction and context-edit entries rewrite that projection,
-// so a branch holding one is refused rather than guessed at. Any message that does not line up
-// with its entry refuses the step: Magic Context must never see an anonymous message.
+// `custom` message, a `branch_summary` entry a generated `branchSummary` message and the
+// newest compaction a generated `compactionSummary` message, while an older compaction kept
+// inside the retained range contributes nothing; system messages are not in the event. A
+// compaction binds as an entry of type `compaction`, which Magic Context reads as Pi's native
+// marker rather than as conversation. Context-edit entries rewrite message content, so a
+// branch holding one is refused rather than guessed at. Any message that does not line up with
+// its entry refuses the step: Magic Context must never see an anonymous message.
 export function bindEntries(sessionManager, messages) {
   const branch = sessionManager.getBranch();
   if (!Array.isArray(branch) || !Array.isArray(messages)) throw failure("magic_context_unbound_message");
-  if (branch.some((entry) => entry?.type === "compaction" || entry?.type === "context_edit")) {
+  if (branch.some((entry) => entry?.type === "context_edit")) {
     throw failure("magic_context_journal_unsupported");
   }
   const entries = [];
@@ -79,7 +99,7 @@ export function bindEntries(sessionManager, messages) {
     if (index >= messages.length) throw failure("magic_context_unbound_message");
     return messages[index++];
   };
-  for (const entry of branch) {
+  for (const [position, entry] of contextEntries(branch).entries()) {
     if (typeof entry?.id !== "string" || !entry.id) throw failure("magic_context_unbound_message");
     const link = { type: entry.type, id: entry.id, parentId: entry.parentId ?? null };
     if (entry.type === "message") {
@@ -99,6 +119,15 @@ export function bindEntries(sessionManager, messages) {
     } else if (entry.type === "branch_summary" && entry.summary) {
       const message = next();
       if (message?.role !== "branchSummary" || message.summary !== entry.summary || message.fromId !== entry.fromId) {
+        throw failure("magic_context_unbound_message");
+      }
+      entries.push({ ...link, message });
+    } else if (entry.type === "compaction" && position === 0) {
+      // The summary message Pi generates for it (createCompactionSummaryMessage,
+      // dist/core/messages.js:48-55); its timestamp is derived from the entry's, so it is not
+      // compared.
+      const message = next();
+      if (message?.role !== "compactionSummary" || message.summary !== entry.summary || message.tokensBefore !== entry.tokensBefore) {
         throw failure("magic_context_unbound_message");
       }
       entries.push({ ...link, message });
@@ -171,41 +200,76 @@ function interrupted(signal) {
  * model step and resolves to the messages Pi sends. A relay failure (unavailable, deadline,
  * cancel), a pass Pi aborted and Magic Context's own fail-closed refusal all reject, and the
  * caller aborts the step; any other pass failure may still send the raw history, but only when
- * Magic Context admits that fallback. `complete` reports a cleanly finished provider response
- * so Magic Context can record the request as delivered.
+ * Magic Context admits that fallback.
+ *
+ * After a pass publishes a request, `dispatched` sees the body Pi sends for it: it reports the
+ * body's system strings as a host fact and asks Magic Context to move Pi's native compaction
+ * boundary with the body's system and tool material. `complete` sees the assistant message Pi
+ * finishes for it: a cleanly finished response is recorded as delivered, the provider's
+ * outcome and meters are reported as a host fact, and a successful response's meters are bound
+ * to the exact messages served. None of that can fail or delay the turn: a missing value means
+ * the fact or the marker is skipped, and a failed call is only reported.
  */
-export function piMagicContextLane(adapter, journal, { pi, report = () => {} } = {}) {
+export function piMagicContextLane(adapter, journal, { pi, report = () => {}, now = Date.now } = {}) {
   for (const method of ADAPTER_METHODS) {
     if (typeof adapter?.[method] !== "function") throw failure("magic_context_invalid_adapter");
   }
   let busy = false;
   let signal;
-  // The request ID of the receipt published for the step now waiting on its response.
-  let pending = null;
+  // The request the latest pass published and that is still waiting for its response: its
+  // receipt, the host snapshot and fit inputs of its step and the messages Magic Context served.
+  let published = null;
+  // Magic Context's adapter refuses a call for a session while another is running
+  // (bridge-adapter-pi.ts:86-89), so every adapter call after the first pass runs in this
+  // queue, one at a time and in the order the events arrived. An operation queued while the
+  // queue is empty starts at once, so a synchronous call still completes inside its event.
+  let tail = Promise.resolve();
+  let queued = 0;
+  function serial(operation, code) {
+    const run = () => {
+      try {
+        return Promise.resolve(operation());
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    };
+    const result = queued === 0 ? run() : tail.then(run);
+    queued++;
+    tail = result.then(() => {}, (error) => { if (code) report(mcFailureCode(error, code)); }).finally(() => { queued--; });
+    return result;
+  }
+  const can = (method) => typeof adapter[method] === "function";
   return {
     currentSignal: () => signal,
+    // Resolves once every queued adapter call has settled.
+    drain: () => tail,
     async transform({ session, messages, ctx }) {
       if (busy) throw failure("magic_context_step_in_flight");
       busy = true;
-      pending = null;
+      published = null;
       signal = ctx?.signal;
       let timer;
       try {
         journal.attach(ctx?.sessionManager);
         const entries = bindEntries(ctx.sessionManager, messages);
         const host = hostSnapshot(ctx, pi);
+        const inputs = fallbackInputs(entries, host);
         const stop = Promise.race([
           interrupted(signal),
           new Promise((_, reject) => { timer = setTimeout(() => reject(failure("deadline")), STEP_WATCHDOG_MS); }),
         ]);
         stop.catch(() => {});
         try {
+          // Queued behind the facts of the previous response, which Magic Context takes first.
           const view = await Promise.race([
-            Promise.resolve().then(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })),
+            serial(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })),
             stop,
           ]);
           const result = viewMessages(view?.messages);
-          if (typeof view?.receipt?.request_id === "string") pending = view.receipt.request_id;
+          const receipt = view?.receipt;
+          if (typeof receipt?.request_id === "string") {
+            published = { session, receipt, host, inputs, served: view.messages, dispatched: false };
+          }
           return { messages: result, kind: typeof view?.kind === "string" ? view.kind : "unknown" };
         } catch (error) {
           // A failed relay, a deadline, a cancel or Magic Context's explicit refusal never
@@ -213,7 +277,7 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {} } =
           if (error?.source === "relay" || error?.code === "EMERGENCY_FAIL_CLOSED" || error?.code === "aborted" || error?.code === "deadline") {
             throw error;
           }
-          const fallback = adapter.isFallbackAdmissible(session, fallbackInputs(entries, host));
+          const fallback = adapter.isFallbackAdmissible(session, inputs);
           if (fallback?.admissible !== true) {
             const refused = failure("magic_context_fallback_refused");
             refused.lastFailure = mcFailureCode(error);
@@ -227,21 +291,48 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {} } =
         busy = false;
       }
     },
+    // Called from `before_provider_request` once the module allowed the send, with the body Pi
+    // sends for the published request. Returns nothing; the body is never changed.
+    dispatched(session, payload, ctx) {
+      const step = published;
+      if (!step || step.dispatched || step.session !== session) return;
+      step.dispatched = true;
+      const material = requestMaterial(ctx?.model?.api ?? step.host.model.api, payload);
+      if (can("advanceNativeMarker")) {
+        const inputs = { ...step.inputs, ...(material ? { material } : {}) };
+        // The marker may append only while this request is still the one in flight: once Pi
+        // has finished its response, the next step's context can be built from the journal,
+        // and an entry appended after that would not match the messages that step carries.
+        serial(() => advanceMarker(adapter, session, step.receipt, inputs, () => published === step), "magic_context_marker_failed");
+      }
+      const fact = material && systemPromptFact(step, material.system, { observedAt: now() });
+      if (fact && can("recordHostFact")) serial(() => adapter.recordHostFact(fact), "magic_context_host_fact_failed");
+    },
     // Called with each assistant message Pi finishes. Only a response that ended with a normal
     // stop reason counts as delivered; an errored or aborted one leaves the receipt pending.
     complete(session, message) {
-      if (message?.role !== "assistant" || pending === null) return;
-      const requestId = pending;
-      pending = null;
-      if (!CLEAN_STOPS.has(message.stopReason) || message.errorMessage) return;
-      try {
-        adapter.completeRequest(session, requestId, { status: 200, cleanEnd: true });
-      } catch (error) {
-        report(mcFailureCode(error, "magic_context_complete_failed"));
+      if (message?.role !== "assistant" || published === null) return;
+      const step = published;
+      published = null;
+      const clean = CLEAN_STOPS.has(message.stopReason) && !message.errorMessage;
+      if (clean) {
+        serial(() => adapter.completeRequest(session, step.receipt.request_id, { status: 200, cleanEnd: true }), "magic_context_complete_failed");
+      }
+      const fact = providerResponseFact(step, message, { observedAt: now() });
+      if (fact && can("recordHostFact")) serial(() => adapter.recordHostFact(fact), "magic_context_host_fact_failed");
+      // Fallback admission may reuse these meters only for the exact messages and envelope
+      // they measured (MC b058b08e fallback-admissibility.ts:39-66).
+      const usage = fact?.outcome === "success" ? fact.usage : undefined;
+      if (clean && usage && can("recordProviderUsage")) {
+        serial(() => adapter.recordProviderUsage(session, {
+          messages: step.served, inputTokens: usage.input + usage.cacheRead + usage.cacheWrite,
+          model: step.inputs.model, envelope: step.inputs.envelope,
+        }), "magic_context_usage_failed");
       }
     },
     async dispose() {
       try {
+        await tail;
         await adapter.dispose();
       } finally {
         journal.release();
