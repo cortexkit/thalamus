@@ -41,13 +41,28 @@ impl Lane {
             ],
         }
     }
+    /// The capabilities a bridge without a Magic Context lane declares at admission.
     pub fn capabilities(self, native: bool) -> Value {
+        self.admission_capabilities(native, false)
+    }
+    /// The capabilities the bridge must declare at admission. `owns_history` is the launch's
+    /// Magic Context lane: on Pi the extension then also cancels Pi's own compaction and says
+    /// so with `compaction_veto`. The OpenCode lanes declare the same set either way.
+    pub fn admission_capabilities(self, native: bool, owns_history: bool) -> Value {
         let mut caps = serde_json::json!({"model_send_gate":true,"tool_gate":true,"observe_hooks":self.observe_hooks(),"history_transform":false,"magic_context":false,"native_tools":native});
         if self == Self::Pi {
             caps["dispatch_fence"] = Value::Bool(true);
-            caps["compaction_veto"] = Value::Bool(false);
+            caps["compaction_veto"] = Value::Bool(owns_history);
         }
         caps
+    }
+    /// The harness and serializer profile named in a Magic Context launch binding. The bridge
+    /// on each host refuses a binding made for another harness.
+    pub fn mc_binding(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pi => ("pi", "pi"),
+            Self::V1 | Self::V2 => ("opencode", "opencode-aisdk"),
+        }
     }
 }
 

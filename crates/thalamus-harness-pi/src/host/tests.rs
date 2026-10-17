@@ -56,6 +56,7 @@ impl Fixture {
             extension,
             url: "http://127.0.0.1:9/bridge".into(),
             token: random_hex(32),
+            magic_context_host_runner: None,
         };
         Self {
             _scratch: scratch,
@@ -523,6 +524,52 @@ async fn environment_is_built_from_scratch() {
         "Pi inherited or lost an environment variable"
     );
     host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn magic_context_host_runner_reaches_the_extension_only_with_compaction_off() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let runner = fixture.root.join("mc/host-runner.js");
+    let bridge = BridgeLaunch {
+        magic_context_host_runner: Some(runner.clone()),
+        ..fixture.bridge.clone()
+    };
+    let (host, _stdio) = super::start(
+        fixture.launch("with-mc"),
+        SessionStart::Open(new_session_id()),
+        bridge.clone(),
+    )
+    .await
+    .unwrap();
+    let mut host = TestHost(host);
+    let pid = host.record().process.pid;
+    fixture.captured(pid).await;
+    let env = fixture.env_of(pid).await;
+    assert_eq!(
+        env.get("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER")
+            .map(String::as_str),
+        runner.to_str()
+    );
+    host.shutdown().await.unwrap();
+    let mut compacting = fixture.launch("compacting");
+    compacting.magic_context_owns_history = false;
+    assert!(matches!(
+        super::start(compacting, SessionStart::Open(new_session_id()), bridge).await,
+        Err(HostError::InvalidLaunch(_))
+    ));
+    let relative = BridgeLaunch {
+        magic_context_host_runner: Some(PathBuf::from("mc/host-runner.js")),
+        ..fixture.bridge.clone()
+    };
+    assert!(matches!(
+        super::start(
+            fixture.launch("relative"),
+            SessionStart::Open(new_session_id()),
+            relative
+        )
+        .await,
+        Err(HostError::InvalidLaunch(_))
+    ));
 }
 
 #[tokio::test]
@@ -1297,6 +1344,7 @@ async fn live_owner(spec: OsString) {
         extension: root.join("bridge.mjs"),
         url: "http://127.0.0.1:9/bridge".into(),
         token: random_hex(32),
+        magic_context_host_runner: None,
     };
     let id = new_session_id();
     let (host, stdio) = super::start(config, SessionStart::Open(id.clone()), bridge)

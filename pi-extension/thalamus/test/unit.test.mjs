@@ -354,7 +354,7 @@ test("a supplied Magic Context lane publishes its view and its failure aborts", 
     dispose() { disposed.push(true); },
   };
   const { module, pi } = await setup(t, {
-    bridgeOptions: { loadMagicContext: async (binding) => (binding.harness === "pi" ? lane : null) },
+    bridgeOptions: { magicContextOwnsHistory: true, loadMagicContext: async (binding) => (binding.harness === "pi" ? lane : null) },
     decide: (request) => (request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: BINDING } : undefined),
   });
   const outcome = await pi.step();
@@ -365,6 +365,21 @@ test("a supplied Magic Context lane publishes its view and its failure aborts", 
   assert.equal((await pi.step()).sent, false);
   assert.equal(pi.providerRequests.length, 1);
   await pi.emit("session_shutdown", { reason: "quit" });
+});
+
+test("a Magic Context lane is refused when the launch does not say Magic Context owns history", async (t) => {
+  let loaded = 0;
+  const { module, pi } = await setup(t, {
+    bridgeOptions: { loadMagicContext: async () => { loaded++; return { transform: async ({ messages }) => ({ messages }) }; } },
+    decide: (request) => {
+      if (request.url === "/bridge/v2/admit") return { decision: "prepare", magic_context: BINDING };
+      if (request.url === "/bridge/v2/magic-context/ready") return { decision: "deny" };
+      return undefined;
+    },
+  });
+  assert.equal((await pi.step()).sent, false);
+  assert.equal(loaded, 0, "an adapter was loaded while Pi's own compaction stays on");
+  assert.equal(module.paths("/bridge/v2/magic-context/ready")[0].body.last_failure, "magic_context_history_not_owned");
 });
 
 test("a Magic Context binding for another harness or session is refused", async (t) => {

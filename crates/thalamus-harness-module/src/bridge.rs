@@ -578,7 +578,10 @@ fn handle(
     }
     match path {
         "/bridge/v2/admit" => {
-            let mut capabilities = launch.lane.capabilities(launch.native_tools.is_some());
+            let mut capabilities = launch.lane.admission_capabilities(
+                launch.native_tools.is_some(),
+                launch.magic_context.is_some(),
+            );
             let historian_host =
                 launch.lane == Lane::V1 && value["capabilities"]["historian_host"] == true;
             if historian_host {
@@ -615,7 +618,8 @@ fn handle(
                         && launch.dreamer_journal.is_some()
                 );
                 if let Some(mc) = &launch.magic_context {
-                    let binding = json!({"enabled":true,"session":session,"harness":"opencode","project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":"opencode-aisdk","observation":"answer"});
+                    let (harness, profile) = launch.lane.mc_binding();
+                    let binding = json!({"enabled":true,"session":session,"harness":harness,"project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":profile,"observation":"answer"});
                     launch.recorded = false;
                     reply["decision"] = json!("prepare");
                     reply["magic_context"] = binding;
@@ -1294,6 +1298,54 @@ mod lane_tests {
             )
             .await["decision"],
             "deny"
+        );
+    }
+    fn mc_launch() -> MagicContextLaunch {
+        MagicContextLaunch {
+            host_runner: "/scratch/host-runner.js".into(),
+            project_root: "/scratch/project".into(),
+            connection_file: "/scratch/subc.json".into(),
+            storage_dir: "/scratch/store".into(),
+            config_path: "/scratch/mc.jsonc".into(),
+        }
+    }
+    async fn prepare(lane: Lane, capabilities: Value) -> Value {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let launch = bridge.launch_with_magic_context(Some(mc_launch())).unwrap();
+        launch.state.lock().unwrap().lane = lane;
+        let mut request = body(lane);
+        request["capabilities"] = capabilities;
+        post(&bridge.url, &launch.token, "/bridge/v2/admit", request)
+            .await
+            .1
+    }
+    #[tokio::test]
+    async fn pi_magic_context_binding_names_pi_and_requires_the_compaction_veto() {
+        let prepared = prepare(Lane::Pi, Lane::Pi.admission_capabilities(false, true)).await;
+        assert_eq!(prepared["decision"], "prepare");
+        assert_eq!(prepared["magic_context"]["harness"], "pi");
+        assert_eq!(prepared["magic_context"]["serializer_profile"], "pi");
+        assert_eq!(prepared["magic_context"]["session"], "session_one");
+        // Magic Context owns this launch's history, so a Pi bridge that would not cancel Pi's
+        // own compaction is refused before any binding is handed out.
+        let without_veto = prepare(Lane::Pi, Lane::Pi.capabilities(false)).await;
+        assert_eq!(without_veto["decision"], "deny");
+        assert!(without_veto["magic_context"].is_null());
+    }
+    #[tokio::test]
+    async fn opencode_magic_context_binding_and_capabilities_are_unchanged() {
+        for lane in [Lane::V1, Lane::V2] {
+            assert_eq!(
+                lane.admission_capabilities(false, true),
+                lane.capabilities(false)
+            );
+        }
+        let prepared = prepare(Lane::V1, Lane::V1.capabilities(false)).await;
+        assert_eq!(prepared["decision"], "prepare");
+        // The OpenCode 1 binding, byte for byte as it was before Pi had a Magic Context lane.
+        assert_eq!(
+            prepared["magic_context"].to_string(),
+            json!({"enabled":true,"session":"session_one","harness":"opencode","project_root":"/scratch/project","host_runner":"/scratch/host-runner.js","storage_dir":"/scratch/store","config_path":"/scratch/mc.jsonc","subc":{"connection_file":"/scratch/subc.json"},"serializer_profile":"opencode-aisdk","observation":"answer"}).to_string()
         );
     }
     #[tokio::test]

@@ -124,6 +124,37 @@ mod relay_config_tests {
             "mc_lane_requires_relay"
         );
     }
+    #[test]
+    fn pi_mc_lane_requires_relay_before_extension_read() {
+        let pi = |relay: bool| -> super::Config {
+            serde_json::from_value(serde_json::json!({
+                "pi":{"executable":"/does-not-exist/pi","node":"/does-not-exist/node",
+                    "extension":"/does-not-exist/index.mjs","agent_dir_root":"/does-not-exist/agents",
+                    "provider":"probe","model":"probe","models":{},
+                    "mc_lane":{"enabled":true,"host_runner":"/does-not-exist/host-runner.js",
+                        "connection_file":"/does-not-exist/subc.json","storage_dir":"/does-not-exist/mc",
+                        "config_path":"/does-not-exist/mc.jsonc"}},
+                "mc_relay":{"enabled":relay,"connection_file":"/does-not-exist/subc.json"}
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            pi(false).check().unwrap_err().to_string(),
+            "mc_lane_requires_relay"
+        );
+        // With the relay on, the lane passes its own check and start-up goes on to read the
+        // extension, which this configuration names but does not provide.
+        assert_ne!(
+            pi(true).check().unwrap_err().to_string(),
+            "mc_lane_requires_relay"
+        );
+        let mut relative = pi(true);
+        relative.pi.as_mut().unwrap().mc_lane.storage_dir = Some("mc".into());
+        assert_eq!(
+            relative.check().unwrap_err().to_string(),
+            "Pi mc_lane paths must be set and absolute"
+        );
+    }
 }
 
 impl Config {
@@ -145,6 +176,9 @@ impl Config {
             && !self.mc_relay.enabled
         {
             return Err("mc_lane_requires_relay".into());
+        }
+        if let Some(pi) = &self.pi {
+            pi.mc_lane.check(self.mc_relay.enabled)?;
         }
         if self.mc_ui.enabled && !self.mc_relay.enabled {
             return Err("mc_ui_requires_relay".into());
@@ -329,14 +363,17 @@ impl Manager {
             None
         };
         health.native_tools_configured(config.native_tools.enabled);
+        let pi_lane = config.pi.as_ref().map(|pi| &pi.mc_lane);
         health.magic_context_configured(
-            config.magic_context.enabled
+            (config.magic_context.enabled
                 && config.opencode2.is_none()
-                && !config.executable.as_os_str().is_empty(),
+                && !config.executable.as_os_str().is_empty())
+                || pi_lane.is_some_and(|lane| lane.enabled),
             config
                 .magic_context
                 .config_path
                 .as_ref()
+                .or(pi_lane.and_then(|lane| lane.config_path.as_ref()))
                 .is_some_and(|p| p.is_absolute()),
         );
         let claude = config
@@ -518,12 +555,30 @@ impl Manager {
             }
         }
         let pi = harness == crate::management::OpenHarness::Pi;
+        let pi_lane = self
+            .config
+            .pi
+            .as_ref()
+            .map(|config| &config.mc_lane)
+            .filter(|lane| pi && lane.enabled);
         if requires_magic_context
-            && (pi || self.config.opencode2.is_some() || !self.config.magic_context.enabled)
+            && if pi {
+                pi_lane.is_none()
+            } else {
+                self.config.opencode2.is_some() || !self.config.magic_context.enabled
+            }
         {
             return Err(Refusal::UnsupportedPolicy);
         }
-        let magic_context = if pi || self.config.opencode2.is_some() {
+        let magic_context = if let Some(lane) = pi_lane {
+            // Pi's Magic Context binding names the session's own project root.
+            let project = project_root.ok_or(Refusal::UnsupportedPolicy)?;
+            lane.launch(project).map_err(|_| {
+                self.health
+                    .magic_context_failure("magic_context_launch_config_invalid");
+                Refusal::UnsupportedPolicy
+            })?
+        } else if pi || self.config.opencode2.is_some() {
             None
         } else {
             self.config.magic_context.launch().map_err(|_| {
@@ -660,6 +715,7 @@ impl Manager {
                 model,
                 &self.bridge.url,
                 &launch,
+                magic_context.as_ref(),
             )
             .await
             .map_err(|error| {

@@ -102,6 +102,10 @@ export function createBridge({
     let reason = null;
     if (typeof loadMagicContext !== "function") {
       reason = "magic_context_adapter_unavailable";
+    } else if (!magicContextOwnsHistory) {
+      // Without the launch's ownership flag Pi's own compaction is not cancelled, and it would
+      // write the session's history outside Magic Context's single journal owner.
+      reason = "magic_context_history_not_owned";
     } else {
       try {
         lane = await loadMagicContext(binding);
@@ -167,6 +171,16 @@ export function createBridge({
     });
   }
 
+  // A finished assistant message tells the Magic Context lane how the step's provider response
+  // ended. This runs after the request was sent, so a failure here is only reported.
+  function completeStep(sessionID, message) {
+    try {
+      sessions.get(sessionID)?.lane?.complete?.(sessionID, message);
+    } catch {
+      diagnostic("THALAMUS_MC_COMPLETE_FAILED", "pi.message_end", undefined, "complete_failed");
+    }
+  }
+
   function release(sessionID) {
     const state = sessions.get(sessionID);
     sessions.delete(sessionID);
@@ -194,7 +208,7 @@ export function createBridge({
     let result;
     if (state.lane) {
       const view = await within(
-        Promise.resolve().then(() => state.lane.transform({ session: sessionID, messages })),
+        Promise.resolve().then(() => state.lane.transform({ session: sessionID, messages, ctx })),
         now() + MAGIC_CONTEXT_WATCHDOG_MS, now,
       );
       if (!Array.isArray(view?.messages)) throw failure("magic_context_invalid_view");
@@ -311,6 +325,7 @@ export function createBridge({
         sessionID = undefined;
       }
       if (name === "session_start" && typeof sessionID === "string") startAdmission(sessionID);
+      if (name === "message_end") completeStep(sessionID, event?.message);
       observe(`pi.${name}`, sessionID, { event }, name === "session_shutdown" ? () => release(sessionID) : undefined);
       return undefined;
     };

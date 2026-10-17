@@ -59,6 +59,7 @@ fn pi_config(
         model: "probe".into(),
         models,
         retry: Some(json!({"enabled":false})),
+        mc_lane: Default::default(),
     }
 }
 fn fake_pi(root: &std::path::Path) -> Config {
@@ -171,6 +172,10 @@ async fn exercise(
                 let model = argv.iter().position(|arg| arg == "--model").unwrap();
                 assert_eq!(argv[model + 1], "probe");
                 assert!(captured["token_in_env"].is_null());
+                assert!(
+                    captured["mc_host_runner"].is_null() && captured["magic_context"].is_null(),
+                    "the Pi Magic Context lane is on without being configured"
+                );
             }
         }
     }
@@ -618,6 +623,68 @@ async fn real_opencode2_module_session() {
 #[ignore = "needs the pinned Pi 1.1.0 release executable from THALAMUS_PI_BIN"]
 async fn real_pi_module_session() {
     real_session(true).await;
+}
+
+#[tokio::test]
+async fn pi_mc_lane_refuses_without_relay_and_binds_the_session_root() {
+    let root = Scratch(scratch::scratch("module-pi-mc-lane"));
+    let mut config = fake_pi(&root.0);
+    let host_runner = root.0.join("mc/host-runner.js");
+    fs::create_dir(root.0.join("mc")).unwrap();
+    fs::write(&host_runner, "export {};\n").unwrap();
+    config.pi.as_mut().unwrap().mc_lane = crate::pi::McLane {
+        enabled: true,
+        host_runner: Some(host_runner.clone()),
+        connection_file: Some(root.0.join("mc/subc.json")),
+        storage_dir: Some(root.0.join("mc/store")),
+        config_path: Some(root.0.join("mc/magic-context.jsonc")),
+    };
+    let manager = |config: Config| {
+        let (_store, ledger) = open(&root.0.join("ledger.db"));
+        Manager::new(
+            config,
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(std::sync::Mutex::new(vec![]))),
+            Arc::new(Health::default()),
+        )
+    };
+    assert_eq!(
+        manager(config.clone()).err().unwrap().to_string(),
+        "mc_lane_requires_relay",
+        "the Pi lane started with the relay off"
+    );
+    config.mc_relay = crate::mc_relay::Config {
+        enabled: true,
+        connection_file: Some(root.0.join("mc/subc.json")),
+    };
+    let manager = Managed::new(manager(config).unwrap());
+    let project = root.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let opened = open_rpc(&manager, "caller", OpenHarness::Pi, &project).await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let slot = manager.slot("caller").await;
+    let guard = slot.lock().await;
+    let Host::Pi(host) = &guard.as_ref().unwrap().host else {
+        unreachable!("a Pi open started another host")
+    };
+    let record = host.lock().await.record().clone();
+    let captured: Value =
+        serde_json::from_slice(&fs::read(record.launch_dir.join("captured.json")).unwrap())
+            .unwrap();
+    assert_eq!(captured["mc_host_runner"], host_runner.to_str().unwrap());
+    let binding = &captured["magic_context"];
+    assert_eq!(binding["harness"], "pi");
+    assert_eq!(binding["serializer_profile"], "pi");
+    assert_eq!(binding["project_root"], project.to_str().unwrap());
+    assert_eq!(binding["host_runner"], host_runner.to_str().unwrap());
+    let settings: Value =
+        serde_json::from_slice(&fs::read(record.agent_dir.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings["compaction"], json!({"enabled": false}));
+    drop(guard);
+    let session: SessionHandle = serde_json::from_value(opened["session"].clone()).unwrap();
+    manager.close("caller", &session.id).await.unwrap();
 }
 
 #[tokio::test]
