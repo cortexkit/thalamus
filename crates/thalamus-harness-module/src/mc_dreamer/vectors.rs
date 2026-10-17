@@ -219,7 +219,8 @@ fn decoder_refuses_unknown_descriptor_fields() {
 /// Magic Context's dream-ownership v1 vector, unmodified from MC commit
 /// 3886459fe67584a71201468c0b2a6f91dd346f6f
 /// (`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/`).
-/// MC replays it through its publication rules; here its claimants are rebuilt
+/// MC replays it through the rules that decide which dream tasks it publishes
+/// to a claimant; here its claimants are rebuilt
 /// with this module's request builder and its answer is decoded and re-rendered
 /// by the module's decoder.
 const OWNERSHIP_FIXTURE: &str = include_str!("fixtures/dream-ownership-v1.json");
@@ -260,7 +261,8 @@ fn dream_ownership_v1_vector_replays_through_encode_and_decode() {
             request
         );
     }
-    // This claimant is the vector's OpenCode claimant without default-model support.
+    // The module's own declaration equals the vector's `fenceless` claimant: the
+    // OpenCode claimant without default-model support.
     assert_eq!(claimants["fenceless"]["harness"], "opencode");
     assert_eq!(
         serde_json::to_value(wire::Claimant::declared()).unwrap(),

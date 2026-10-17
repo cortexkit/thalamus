@@ -1320,7 +1320,8 @@ mod tests {
             Ok(self.0.clone())
         }
     }
-    /// A launch whose dreamer has declared ownership on `route`'s MC.
+    /// A launch whose dreamer has declared dream ownership to the fake Magic
+    /// Context behind `route`.
     async fn declared_launch(
         bridge: &Bridge,
         route: Arc<OwnershipRoute>,

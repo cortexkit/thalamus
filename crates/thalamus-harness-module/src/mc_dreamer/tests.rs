@@ -21,7 +21,7 @@ pub(super) struct Fake {
     pub budget_action: StdMutex<Option<&'static str>>,
     pub entry: StdMutex<String>,
     pub agent: StdMutex<&'static str>,
-    /// `dream.child.pending` lists no entries.
+    /// When set, `dream.child.pending` answers with no entries.
     pub idle: AtomicBool,
     /// How MC answers a declaration (a withdrawal is always answered):
     /// `accept`, `uncounted` (answered without counting it), `error` (an ERROR
@@ -659,8 +659,9 @@ async fn mc_credential_refusal_retires_without_cleanup() {
     assert!(session.journal.unfinished("binding").unwrap().is_none());
 }
 
-/// MC hands this claimant a reviewer child, which has no tools. Anything naming a
-/// tool other than `ctx_memory` is still returned before a child exists.
+/// The claimant declares the `dreamer-reviewer` agent, whose children have no
+/// tools. A descriptor naming any tool other than `ctx_memory` is still
+/// returned to Magic Context before a hidden child is created.
 #[tokio::test]
 async fn unsupported_descriptor_is_returned_before_any_child() {
     for allowed in [

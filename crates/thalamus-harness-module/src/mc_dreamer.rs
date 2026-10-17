@@ -205,7 +205,8 @@ impl Session {
         Self::decode(&request, reply)
     }
 
-    /// Sends one request. An error means MC gave no answer at all.
+    /// Sends one request. An error means Magic Context gave no answer at all (an
+    /// unreachable route or a deadline), as opposed to a refusal or ERROR frame.
     async fn send(
         &self,
         request: &Value,
@@ -251,7 +252,8 @@ impl Session {
         ))
     }
 
-    /// Sends `claimant: null`. True once MC answered the withdrawal.
+    /// Sends `claimant: null`. Returns true when Magic Context answers the
+    /// withdrawal with an `ok` ownership answer.
     async fn send_withdrawal(&self, budget: Duration) -> bool {
         matches!(
             self.rpc(wire::ownership(None), budget).await,
