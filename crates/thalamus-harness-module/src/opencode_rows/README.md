@@ -117,9 +117,14 @@ closes. A newly launching OpenCode waits or fails to attach instead of interleav
 with activation. Live activation is unsupported: stop the receiver and restart
 or refetch clients afterward because direct SQL emits no OpenCode events.
 
-The receiver re-checks the cut and local row hashes inside that exclusive
-transaction. It deletes todos, parts, messages, and child-before-root
-sessions, then inserts root-before-child sessions, messages, parts and todos.
+Before taking the lock, the receiver validates the incoming fold (the latest
+received rows) and materializes its rows in a disposable SQLite file with no
+column affinity or constraints. Inside the exclusive transaction it re-checks
+schema, project presence, cut and local row hashes. It deletes todos, parts,
+messages and child-before-root sessions, then inserts root-before-child
+sessions, messages, parts and todos through `INSERT … SELECT` from the attached
+file. The receiver still enforces its own constraints and triggers. The
+temporary file is removed on success or failure.
 All moved sessions have `time_archived` cleared. A missing receiver `project`
 row refuses before changing content: open the project in OpenCode on this Mac
 once, then stop it and retry. Project rows are never created by the adapter.
@@ -130,6 +135,22 @@ If the process crashes after the OpenCode commit but before recording activation
 in the module store, retry compares installed rows with the fold and confirms the
 cut without deleting/reinstalling already-equal rows. The two databases do not
 share a transaction; per-ref retries recover a partially activated multi-ref move.
+
+**Large-session activation is a maintenance window.** OpenCode's boot-time
+SQLite busy timeout is 5 s, after which a concurrent server/TUI launch fails
+without retrying; restart after activation finishes (there is no data
+corruption). Three release runs on an M5 Max Mac with 400k parts / 2 GB of
+payload measured exclusive windows of 44.56–48.52 s on an empty receiver and
+89.29–125.79 s when replacing a previous version without staging. Staging native
+rows in an attached temporary file before locking reduced these to
+10.13–14.90 s and 48.90–60.48 s respectively, still well over 5 s. Keep OpenCode
+stopped until activation finishes. The existing `agent_data.status` operation reports
+the cut's transient state as `unavailable`, with **"activation in progress:
+don't start OpenCode on this database until it finishes"**, without waiting for
+the ledger mutex; it resumes reporting the durable step after success or
+failure. This uses the existing error contract, not a new operation or a new
+durable step. The ignored `opencode_rows::tests::timing::activation_lock_window`
+test reproduces the measurements with disposable databases in a release build.
 
 No lease table or `.session-locks` path is read, cleared or required. Neither
 event journals nor any other per-machine OpenCode state is shipped. Paths and

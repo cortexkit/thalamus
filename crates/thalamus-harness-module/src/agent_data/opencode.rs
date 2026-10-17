@@ -8,7 +8,12 @@ use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use thalamus_harness::{
     agent_data::{
         self as ledger_data, CutItem, Door, FileSource, HostReader, HostView, SessionRecord,
@@ -102,7 +107,22 @@ struct Bundle {
 
 pub(crate) struct Participant {
     engine: Engine,
+    activating: Mutex<Option<CutId>>,
+    #[cfg(test)]
+    activation_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+
+struct ActivationProgress<'a>(&'a Participant);
+impl Drop for ActivationProgress<'_> {
+    fn drop(&mut self) {
+        self.0
+            .activating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
 impl Participant {
     pub(crate) fn open(
         store: Arc<SqliteStore>,
@@ -116,7 +136,27 @@ impl Participant {
             CREATE TABLE oc_agent_stream(ref TEXT PRIMARY KEY,segment TEXT NOT NULL);
             CREATE TABLE oc_agent_reply(cut TEXT NOT NULL,op TEXT NOT NULL,reply TEXT NOT NULL,PRIMARY KEY(cut,op));
         "}])?.store_ahead() { return Err("opencode agent-data schema ahead".into()); }
-        Ok(Some(Self { engine }))
+        Ok(Some(Self {
+            engine,
+            activating: Mutex::new(None),
+            #[cfg(test)]
+            activation_hook: Mutex::new(None),
+        }))
+    }
+
+    /// Status must not queue behind the ledger mutex while native activation
+    /// holds it. The durable step stays imported until activation succeeds.
+    pub(crate) fn activation_status(&self, request: &Request) -> Option<ErrorBody> {
+        if request.op() != Op::Status {
+            return None;
+        }
+        match self.activating.lock() {
+            Ok(active) if active.as_ref().is_some_and(|cut| Some(cut) == request.cut_id()) => {
+                Some(unavailable("activation in progress: don't start OpenCode on this database until it finishes"))
+            }
+            Ok(_) => None,
+            Err(_) => Some(unavailable("activation progress mutex poisoned")),
+        }
     }
 
     pub(crate) fn dispatch(
@@ -372,6 +412,16 @@ impl Participant {
             participant: self,
         };
         let host = MetadataHost(NativeFiles::from_home());
+        let _progress = if request.op() == Op::Activate {
+            *self
+                .activating
+                .lock()
+                .map_err(|_| Failure(unavailable("activation progress mutex poisoned")))? =
+                cut.cloned();
+            Some(ActivationProgress(self))
+        } else {
+            None
+        };
         if request.op() == Op::Prepare {
             for reference in &references {
                 self.native_idle(reference, false)?;
@@ -434,6 +484,10 @@ impl Participant {
         }
         if request.op() == Op::Activate {
             ledger.agent_data_activation_ready(request, &host)?;
+            #[cfg(test)]
+            if let Some(hook) = self.activation_hook.lock().unwrap().take() {
+                hook();
+            }
             for reference in &references {
                 let bundle = self
                     .bundle(cut.expect("cut op"), reference)?

@@ -414,6 +414,48 @@ async fn activation_rechecks_advanced_rows_inside_exclusive_transaction() {
 }
 
 #[tokio::test]
+async fn native_staging_is_removed_after_success_and_failure() {
+    let source = Fixture::new();
+    let target = receiver();
+    let staged = stage(&source, &target);
+    let scratch_files = || {
+        std::fs::read_dir(target.directory.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".native.db")
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>()
+    };
+    target.database().execute_batch("CREATE TRIGGER reject_part BEFORE INSERT ON part BEGIN SELECT RAISE(ABORT,'injected insert failure'); END;").unwrap();
+    assert!(target
+        .engine
+        .activate(&staged)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("injected insert failure"));
+    assert!(
+        scratch_files().is_empty(),
+        "failed activation leaked native staging"
+    );
+    target
+        .database()
+        .execute_batch("DROP TRIGGER reject_part")
+        .unwrap();
+    target.engine.activate(&staged).await.unwrap();
+    assert!(
+        scratch_files().is_empty(),
+        "successful activation leaked native staging"
+    );
+    assert_eq!(content(&source), content(&target));
+}
+
+#[tokio::test]
 async fn failed_install_rolls_back_and_archive_is_cleared_on_retry() {
     let source = Fixture::new();
     source

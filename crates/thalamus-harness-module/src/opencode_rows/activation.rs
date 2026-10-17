@@ -4,6 +4,11 @@ use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtensio
 
 use super::{fail, scan, Cell, Diverged, Engine, Record, Result, Row, Staged};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LOCK_WINDOW: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 impl Engine {
     /// Refuse an answering server, then hold SQLite's exclusive lock through
     /// installation so an existing or newly launching receiver cannot interleave.
@@ -49,7 +54,10 @@ impl Engine {
         if durable.cut != staged.cut || durable.end_offset != staged.end_offset {
             return fail("staged cut changed");
         }
+        let native = NativeFold::prepare(self, &durable)?;
         let conn = self.receiver_connection()?;
+        #[cfg(test)]
+        let acquired = std::time::Instant::now();
         admitted(&conn)?;
         let snapshot = scan::Snapshot {
             format: scan::schema_format(&conn)?,
@@ -66,20 +74,30 @@ impl Engine {
         {
             return fail("local_advanced");
         }
-        let root = validate_fold(&snapshot.conn, &durable)?;
+        snapshot.conn.execute(
+            "ATTACH DATABASE ?1 AS incoming",
+            [native.path.to_str().ok_or("non-UTF-8 staging path")?],
+        )?;
+        snapshot
+            .conn
+            .execute_batch("CREATE TEMP TABLE moved AS SELECT * FROM incoming.moved;")?;
+        validate_projects(&snapshot.conn)?;
+        let root = &native.root;
         // OpenCode rows may have committed before the module store recorded the
         // activation. Compare installed content with staging so that retry can
         // confirm the cut without deleting and reinstalling already-equal rows.
-        if !matches_fold(&snapshot, &durable, &root)? {
+        if !matches_fold(&snapshot, &durable, root)? {
             if self.diverged_snapshot(&snapshot, &durable.cut)? != Diverged::AtCut {
                 return fail("local_advanced");
             }
             if let Some(local) = snapshot.lookup(&durable.cut.reference)? {
                 delete_closure(&snapshot.conn, &local.id)?;
             }
-            insert_fold(&snapshot.conn, &durable)?;
+            insert_native(&snapshot.conn)?;
         }
         snapshot.conn.execute_batch("COMMIT")?;
+        #[cfg(test)]
+        LOCK_WINDOW.set(acquired.elapsed());
         Ok(())
     }
 
@@ -137,6 +155,88 @@ fn unarchive(table: &str, row: &mut Row) {
     if table == "session" {
         row.insert("time_archived".into(), Cell::Null);
     }
+}
+
+struct NativeFold {
+    path: std::path::PathBuf,
+    root: scan::Root,
+}
+
+impl NativeFold {
+    fn prepare(engine: &Engine, staged: &Staged) -> Result<Self> {
+        let snapshot = scan::Snapshot::open(&engine.config)?;
+        snapshot.compatible(&staged.cut.format)?;
+        let path = engine.scratch("native.db");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut native = Self {
+            path,
+            root: scan::Root {
+                id: String::new(),
+                directory: String::new(),
+            },
+        };
+        let mut conn = Connection::open(&native.path)?;
+        conn.execute_batch(
+            "PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA journal_mode=DELETE;",
+        )?;
+        for table in scan::TABLES {
+            let columns = snapshot
+                .conn
+                .prepare(&format!("SELECT * FROM {table} LIMIT 0"))?;
+            // No affinity or constraints in scratch: retain each SQLite storage
+            // class verbatim, and let the receiver enforce its own constraints.
+            let names = columns
+                .column_names()
+                .iter()
+                .map(|name| quote(name))
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_batch(&format!("CREATE TABLE {table} ({names});"))?;
+        }
+        let tx = conn.transaction()?;
+        native.root = validate_fold(&tx, staged)?;
+        insert_fold(&tx, staged)?;
+        tx.execute_batch("CREATE TABLE main.moved AS SELECT * FROM temp.moved;")?;
+        tx.commit()?;
+        Ok(native)
+    }
+}
+
+impl Drop for NativeFold {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn insert_native(conn: &Connection) -> Result<()> {
+    for table in ["session", "message", "part", "todo"] {
+        let columns = conn.prepare(&format!("SELECT * FROM main.{table} LIMIT 0"))?;
+        let names = columns
+            .column_names()
+            .iter()
+            .map(|name| quote(name))
+            .collect::<Vec<_>>()
+            .join(",");
+        let order = if table == "session" {
+            " ORDER BY (WITH RECURSIVE tree(id,depth) AS (SELECT id,0 FROM incoming.moved WHERE parent IS NULL UNION ALL SELECT m.id,t.depth+1 FROM incoming.moved m JOIN tree t ON m.parent=t.id) SELECT depth FROM tree WHERE tree.id=session.id),id"
+        } else {
+            ""
+        };
+        conn.execute(
+            &format!(
+                "INSERT INTO main.{table} ({names}) SELECT {names} FROM incoming.{table}{order}"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_fold(conn: &Connection, staged: &Staged) -> Result<scan::Root> {
@@ -205,18 +305,6 @@ fn validate_fold(conn: &Connection, staged: &Staged) -> Result<scan::Root> {
     if disconnected {
         return fail("invalid session closure");
     }
-    let project_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !project_table {
-        return fail("missing_project: open the project in OpenCode on this Mac once, then stop OpenCode and retry");
-    }
-    let missing: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM moved m WHERE NOT EXISTS(SELECT 1 FROM project p WHERE p.id=m.project))", [], |r| r.get(0))?;
-    if missing {
-        return fail("missing_project: open the project in OpenCode on this Mac once, then stop OpenCode and retry");
-    }
     staged.visit(|record| {
         if let Record::Row { table, row, .. } = record {
             if table != "session" {
@@ -243,6 +331,22 @@ fn validate_fold(conn: &Connection, staged: &Staged) -> Result<scan::Root> {
         Ok(())
     })?;
     Ok(root)
+}
+
+fn validate_projects(conn: &Connection) -> Result<()> {
+    let project_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !project_table {
+        return fail("missing_project: open the project in OpenCode on this Mac once, then stop OpenCode and retry");
+    }
+    let missing: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM moved m WHERE NOT EXISTS(SELECT 1 FROM project p WHERE p.id=m.project))", [], |r| r.get(0))?;
+    if missing {
+        return fail("missing_project: open the project in OpenCode on this Mac once, then stop OpenCode and retry");
+    }
+    Ok(())
 }
 
 fn matches_fold(snapshot: &scan::Snapshot, staged: &Staged, root: &scan::Root) -> Result<bool> {
@@ -297,8 +401,9 @@ fn delete_closure(conn: &Connection, root: &str) -> Result<()> {
 fn insert_fold(conn: &Connection, staged: &Staged) -> Result<()> {
     let fold = Connection::open_with_flags(&staged.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut sessions = conn.prepare("WITH RECURSIVE tree(id,depth) AS (SELECT id,0 FROM moved WHERE parent IS NULL UNION ALL SELECT m.id,t.depth+1 FROM moved m JOIN tree t ON m.parent=t.id) SELECT id FROM tree ORDER BY depth,id")?;
-    // Install the session hierarchy before its messages; each part then requires
-    // its message to exist. Stock OpenCode enforces the latter two foreign keys.
+    // Keep scratch insertion in the same order as receiver installation:
+    // parents, then children, then messages and their parts. The receiver's
+    // foreign keys and triggers, rather than scratch tables, enforce that order.
     let mut roots = sessions.query([])?;
     while let Some(root) = roots.next()? {
         let bytes: Vec<u8> = fold.query_row(

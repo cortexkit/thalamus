@@ -8275,8 +8275,8 @@ expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
 id = "opencode-activation-inserts-foreign-key-order"
 guards = "Stock foreign keys stay enabled and messages are inserted before the parts that reference them"
 file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
-old = '    for table in ["message", "part", "todo"] {'
-new = '    for table in ["part", "message", "todo"] { // NON-VACUITY BREAK'
+old = '    for table in ["session", "message", "part", "todo"] {'
+new = '    for table in ["session", "part", "message", "todo"] { // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8284,6 +8284,33 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode_rows::tests::activation::stock_foreign_key_order_round_trip"]
 expect_message = "FOREIGN KEY constraint failed"
+
+[[control]]
+id = "opencode-activation-publishes-progress"
+guards = "Status reports the active cut without waiting for the ledger mutex and clears the warning after activation"
+file = "crates/thalamus-harness-module/src/agent_data/opencode.rs"
+old = '        if request.op() != Op::Status {'
+new = '        if true { // NON-VACUITY BREAK: hide the independent activation state'
+test_file = "crates/thalamus-harness-module/src/agent_data/opencode/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data::opencode::tests::status_reports_activation_without_waiting_and_clears_after_success_or_failure"]
+
+[[control]]
+id = "opencode-activation-removes-native-staging"
+guards = "Disposable native rows do not accumulate on disk after successful or failed activation"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '        let _ = std::fs::remove_file(&self.path);'
+new = '        let _ = &self.path; // NON-VACUITY BREAK: leak the disposable native database'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::native_staging_is_removed_after_success_and_failure"]
+expect_message = "failed activation leaked native staging"
 
 [[control]]
 id = "opencode-activation-never-creates-project"
@@ -8307,9 +8334,9 @@ expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
 id = "opencode-activation-never-touches-private-lease"
 guards = "Activation works on stock OpenCode without a lease table and leaves unrelated private runtime tables untouched"
 file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
-old = '        let root = validate_fold(&snapshot.conn, &durable)?;'
+old = '        validate_projects(&snapshot.conn)?;'
 new = '''        snapshot.conn.execute("DELETE FROM session_run_lease", [])?; // NON-VACUITY BREAK
-        let root = validate_fold(&snapshot.conn, &durable)?;'''
+        validate_projects(&snapshot.conn)?;'''
 test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8350,10 +8377,8 @@ expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
 id = "opencode-activation-holds-lock-during-install"
 guards = "Activation holds its exclusive transaction while a newly opened connection tries to write, before any re-verification or installation"
 file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
-old = '''        let conn = self.receiver_connection()?;
-        admitted(&conn)?;'''
-new = '''        let conn = self.receiver_connection()?;
-        drop(conn); // NON-VACUITY BREAK: release admission before installing
+old = '        admitted(&conn)?;'
+new = '''        drop(conn); // NON-VACUITY BREAK: release admission before installing
         let conn = Connection::open(&self.config.database)?;
         conn.execute_batch("BEGIN DEFERRED;")?;
         admitted(&conn)?;'''

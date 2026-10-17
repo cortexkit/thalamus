@@ -488,6 +488,95 @@ async fn activate_holds_imported_for_server_and_missing_project() {
 }
 
 #[tokio::test]
+async fn status_reports_activation_without_waiting_and_clears_after_success_or_failure() {
+    for fail_install in [false, true] {
+        let mut source = Fixture::new(true);
+        let target = Fixture::new(false);
+        let server = Server::new(source.config.database.clone()).await;
+        source.use_server(&server.url);
+        let fake = Arc::new(FakeDoor::default());
+        let door: Arc<dyn Door + Send + Sync> = Arc::new(EngramDoor::new(fake.client()));
+        source.call(Op::Prepare, CUT, door.clone()).await.unwrap();
+        source.call(Op::Export, CUT, door.clone()).await.unwrap();
+        fake.publish(CUT);
+        target.call(Op::Diverged, CUT, door.clone()).await.unwrap();
+        target.call(Op::Import, CUT, door.clone()).await.unwrap();
+        if fail_install {
+            Connection::open(&target.config.database).unwrap().execute_batch("CREATE TRIGGER reject_part BEFORE INSERT ON part BEGIN SELECT RAISE(ABORT,'injected insert failure'); END;").unwrap();
+        }
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *target.participant.activation_hook.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            paused
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }));
+        let observe = async {
+            waiting.await.unwrap();
+            let status = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                target.call(Op::Status, CUT, door.clone()),
+            )
+            .await;
+            let unrelated = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                target.call(Op::Status, NEXT, door.clone()),
+            )
+            .await;
+            resume.send(()).unwrap();
+            (status, unrelated)
+        };
+        let (activation, (status, unrelated)) =
+            tokio::join!(target.call(Op::Activate, CUT, door.clone()), observe);
+        let status = status
+            .expect("status must not wait for activation")
+            .unwrap_err();
+        assert_eq!(status.code, RefusalCode::Unavailable);
+        assert_eq!(
+            status.message,
+            "activation in progress: don't start OpenCode on this database until it finishes"
+        );
+        let unrelated = unrelated
+            .expect("other cuts must not wait for activation")
+            .unwrap_err();
+        assert_eq!(unrelated.code, RefusalCode::Unavailable);
+        assert_eq!(
+            unrelated.message,
+            "ledger operation in progress; retry status"
+        );
+        assert_eq!(
+            target.call(Op::Status, CUT, door.clone()).await.unwrap()["step"],
+            if fail_install {
+                "imported"
+            } else {
+                "activated"
+            }
+        );
+        if fail_install {
+            assert!(activation
+                .unwrap_err()
+                .message
+                .contains("injected insert failure"));
+            assert!(target.rows()["session"].is_empty());
+            Connection::open(&target.config.database)
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_part")
+                .unwrap();
+            target.call(Op::Activate, CUT, door.clone()).await.unwrap();
+            assert_eq!(
+                target.call(Op::Status, CUT, door.clone()).await.unwrap()["step"],
+                "activated"
+            );
+        } else {
+            activation.unwrap();
+        }
+        assert_eq!(source.rows(), target.rows());
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn enabling_rows_refuses_an_existing_ledger_only_stream_before_appending() {
     let mut source = Fixture::new(true);
     let server = Server::new(source.config.database.clone()).await;

@@ -692,3 +692,4 @@ fn fifty_thousand_parts_bounded_memory() {
 
 mod activation;
 mod network;
+mod timing;
