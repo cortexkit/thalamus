@@ -55,8 +55,8 @@ fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
         Some("publish") => Ok("MC oracle-only compartment publication"),
         Some("pi") => Ok("plugin native entry/branch projection"),
         Some("alias") => Ok("plugin stable entry aliases without ordinal/tag renumbering"),
-        // The host's report of how the carrying provider response ended. Only the
-        // adapter's receipt store reads it; it makes no module call.
+        // The host reports how the carrying provider response ended. Only the
+        // adapter's receipt store reads that report, and the step makes no module call.
         Some("delivery") => Ok("plugin carrying-request completion receipt"),
         _ => Err("unhandled conformance action"),
     }
