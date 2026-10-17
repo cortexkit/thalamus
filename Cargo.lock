@@ -1276,6 +1276,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thalamus-harness",
+]
+
+[[package]]
 name = "thalamus-harness-module"
 version = "0.1.0"
 dependencies = [

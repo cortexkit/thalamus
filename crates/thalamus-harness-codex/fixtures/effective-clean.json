@@ -1,0 +1,28 @@
+{
+  "config": {
+    "model":"gpt-5.4", "model_provider":"thalamus", "approval_policy":"never", "sandbox_mode":"read-only",
+    "project_doc_max_bytes":0, "developer_instructions":"Private offline harness session.",
+    "check_for_update_on_startup":false,"cli_auth_credentials_store":"file","web_search":"disabled",
+    "analytics":{"enabled":false},"feedback":{"enabled":false},
+    "features":{"plugins":false,"hooks":false,"plugin_hooks":false,"shell_tool":false},
+    "skills":{"include_instructions":false,"bundled":{"enabled":false}},
+    "model_providers":{"thalamus":{"name":"Thalamus configured Responses endpoint","base_url":"http://127.0.0.1:41234/v1",
+      "wire_api":"responses","env_key":"THALAMUS_CODEX_DUMMY_TOKEN","supports_websockets":false,"requires_openai_auth":false,
+      "request_max_retries":0,"stream_max_retries":0}},
+    "mcp_servers":{},"plugins":{},"profiles":{},"marketplaces":{}
+  },
+  "layers":[
+    {"name":{"type":"user","file":"$CODEX_HOME/config.toml","profile":null},"version":"source-derived-fixture","config":{
+      "model":"gpt-5.4", "model_provider":"thalamus", "approval_policy":"never", "sandbox_mode":"read-only",
+      "project_doc_max_bytes":0, "developer_instructions":"Private offline harness session.",
+      "check_for_update_on_startup":false,"cli_auth_credentials_store":"file","web_search":"disabled",
+      "analytics":{"enabled":false},"feedback":{"enabled":false},
+      "features":{"plugins":false,"hooks":false,"plugin_hooks":false,"shell_tool":false},
+      "skills":{"include_instructions":false,"bundled":{"enabled":false}},
+      "model_providers":{"thalamus":{"name":"Thalamus configured Responses endpoint","base_url":"http://127.0.0.1:41234/v1",
+        "wire_api":"responses","env_key":"THALAMUS_CODEX_DUMMY_TOKEN","supports_websockets":false,"requires_openai_auth":false,
+        "request_max_retries":0,"stream_max_retries":0}}
+    }},
+    {"name":{"type":"system","file":"/etc/codex/config.toml"},"version":"source-derived-fixture","config":{}}
+  ]
+}

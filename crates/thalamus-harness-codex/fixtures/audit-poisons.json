@@ -1,0 +1,14 @@
+{
+  "citation": "harness-step3-codex.md section 2.1-2.2; config/read includeLayers measurement; normalized source-derived poison controls",
+  "poisons": [
+    {"name":"home", "layer":{"name":{"type":"user","file":"/wrong-home/.codex/config.toml","profile":null},"config":{"instructions":"POISON_HOME"}}},
+    {"name":"project", "layer":{"name":{"type":"project","dotCodexFolder":"/project/.codex"},"config":{"developer_instructions":"POISON_PROJECT"}}},
+    {"name":"profile", "layer":{"name":{"type":"user","file":"$CODEX_HOME/config.toml","profile":"poison"},"config":{}}},
+    {"name":"managed", "layer":{"name":{"type":"mdm"},"config":{"approval_policy":"on-request"}}},
+    {"name":"system-rules", "layer":{"name":{"type":"system","file":"/etc/codex/config.toml"},"config":{"rules":["POISON_RULE"]}}},
+    {"name":"mcp", "effective":{"mcp_servers":{"ambient":{"command":"POISON_MCP","enabled":true}}}},
+    {"name":"plugin", "effective":{"plugins":{"poison@market":{"enabled":true}}}},
+    {"name":"skill", "skill":{"name":"poison-skill","path":"/project/.agents/skills/poison/SKILL.md","enabled":true}},
+    {"name":"instruction-source", "instructionSources":[{"path":"/project/AGENTS.md","kind":"project"}]}
+  ]
+}

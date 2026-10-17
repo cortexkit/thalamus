@@ -1,0 +1,15 @@
+[package]
+name = "thalamus-harness-codex"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Opt-in Codex 0.144.0 app-server protocol and sealed process owner"
+
+[dependencies]
+thalamus-harness = { path = "../thalamus-harness" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

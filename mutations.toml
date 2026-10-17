@@ -8152,3 +8152,63 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["OpenCode 1 provider response never sends a completion receipt"]
 expect_message = "OpenCode 1 sent an unproven completion receipt"
 timeout_s = 30
+
+[[control]]
+id = "codex-version-gate-bypassed"
+guards = "Only the measured codex-cli 0.144.0 protocol profile may initialize."
+file = "crates/thalamus-harness-codex/src/protocol.rs"
+old = 'if version.trim() != VERSION {'
+new = 'if false && version.trim() != VERSION { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/protocol/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["protocol::tests::version_gate_refuses_other_versions"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-layer-audit-skipped"
+guards = "Effective config layers, skill inventory and provider pins must be audited before host handoff."
+file = "crates/thalamus-harness-codex/src/host.rs"
+old = 'self.config.audit_effective(&config, &skills)?;'
+new = 'let _ = (&config, &skills); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["host::tests::launch_refuses_poisoned_effective_layers"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-steer-active-turn-guard-removed"
+guards = "A steer must name the currently active thread and turn; it is never an unguarded send."
+file = "crates/thalamus-harness-codex/src/protocol.rs"
+old = '!= Some(expected)'
+new = '!= Some(expected) && false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/protocol/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["protocol::tests::steer_requires_active_turn_guard"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-stop-skips-final-group-kill"
+guards = "The stop ladder kills the entire reserved process group even when the leader already exited."
+file = "crates/thalamus-harness-codex/src/host.rs"
+old = 'let kill = reserved_group_signal(self.identity.group, identity::KILL);'
+new = 'let kill: Result<()> = Ok(()); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["host::tests::stop_kills_descendants_after_leader_exit"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800

@@ -1,0 +1,3 @@
+{"direction":"in","message":{"id":2,"method":"turn/steer","params":{"threadId":"T","expectedTurnId":"U","clientUserMessageId":"00000000-0000-4000-8000-000000000002","input":[{"type":"text","text":"STEER_SYNTHETIC_USER"}]}}}
+{"direction":"out","message":{"id":2,"result":{"turnId":"U"}}}
+{"direction":"out","message":{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed","items":[],"itemsView":"notLoaded","error":null}}}}

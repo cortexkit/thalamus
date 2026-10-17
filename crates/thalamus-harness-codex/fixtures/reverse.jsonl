@@ -1,0 +1,10 @@
+{"direction":"out","message":{"id":2,"method":"item/commandExecution/requestApproval","params":{"threadId":"T","turnId":"U","itemId":"cmd-1","startedAtMs":1,"cwd":"/private/workspace","command":"printf synthetic","reason":"synthetic escalation","availableDecisions":["accept","acceptForSession","decline","cancel"]}}}
+{"direction":"in","message":{"id":2,"result":{"decision":"decline"}}}
+{"direction":"out","message":{"id":"elicitation-1","method":"mcpServer/elicitation/request","params":{"threadId":"T","turnId":"U","serverName":"thalamus","mode":"form","message":"Approve synthetic call","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call"}}}}
+{"direction":"in","message":{"id":"elicitation-1","result":{"action":"decline","content":null,"_meta":null}}}
+{"direction":"out","message":{"id":3,"method":"item/fileChange/requestApproval","params":{"threadId":"T","turnId":"U","itemId":"patch-1","startedAtMs":1,"reason":"synthetic change","grantRoot":null}}}
+{"direction":"in","message":{"id":3,"result":{"decision":"decline"}}}
+{"direction":"out","message":{"id":4,"method":"item/tool/requestUserInput","params":{"threadId":"T","turnId":"U","itemId":"ask-1","questions":[{"id":"q","header":"Choice","question":"Continue?","isOther":false,"isSecret":false,"options":[{"label":"No","description":"Do not continue"}]}]}}}
+{"direction":"in","message":{"id":4,"result":{"answers":{"q":{"answers":["No"]}}}}}
+{"direction":"out","message":{"id":5,"method":"item/permissions/requestApproval","params":{"threadId":"T","turnId":"U","itemId":"permission-1","startedAtMs":1,"cwd":"/private/workspace","reason":"synthetic permission request","permissions":{}}}}
+{"direction":"in","message":{"id":5,"result":{"permissions":{},"scope":"turn"}}}

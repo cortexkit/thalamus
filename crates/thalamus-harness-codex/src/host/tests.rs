@@ -1,0 +1,363 @@
+use super::*;
+use std::io::BufRead;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[cfg(unix)]
+struct GroupCleanup(u32);
+#[cfg(unix)]
+impl Drop for GroupCleanup {
+    fn drop(&mut self) {
+        let _ = reserved_group_signal(self.0, identity::KILL);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_kills_descendants_after_leader_exit() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "trap '' TERM; sleep 30 & echo $!; sleep 0.2"])
+        .stdout(Stdio::piped());
+    let mut owner = GroupOwner::spawn(&mut cmd).unwrap();
+    let _cleanup = GroupCleanup(owner.identity.group);
+    let mut stdout = BufReader::new(owner.child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let child: u32 = line.trim().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while identity::read_identity(owner.identity.pid)
+        .unwrap()
+        .is_some()
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        identity::read_identity(owner.identity.pid)
+            .unwrap()
+            .is_none(),
+        "leader did not exit"
+    );
+    owner.stop().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while identity::read_identity(child).unwrap().is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        identity::read_identity(child).unwrap().is_none(),
+        "TERM-immune descendant survived group stop"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_drop_kills_a_live_group() {
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30");
+    let owner = GroupOwner::spawn(&mut cmd).unwrap();
+    let id = owner.identity.clone();
+    drop(owner);
+    assert!(identity::read_identity(id.pid).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_initialize_and_deadline_clean_up_groups() {
+    use std::os::unix::fs::PermissionsExt;
+    for malformed in [true, false] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path().join("sealed");
+        let config = SealedConfig::create(&root, "http://127.0.0.1:41234/v1").unwrap();
+        let script = temp.path().join("fake-codex");
+        let pid_file = temp.path().join("pid");
+        let reply = if malformed {
+            "printf '%s\\n' '{\"id\":1,\"result\":{\"userAgent\":\"test/0.144.0\",\"codexHome\":\"/wrong\"}}'"
+        } else {
+            ":"
+        };
+        std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.144.0'; sleep 0.02; exit; fi\necho $$ > '{}'\nread line\n{reply}\nsleep 30\n", pid_file.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = Host::launch(&script, config, Duration::from_millis(500));
+        assert!(result.is_err());
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(identity::read_identity(pid).unwrap().is_none());
+    }
+}
+
+struct Provider {
+    url: String,
+    stop: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
+    arrived: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Provider {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().unwrap().port()
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let (s, h, a, b) = (stop.clone(), hold.clone(), arrived.clone(), bodies.clone());
+        let worker = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (s, h, a, b) = (s.clone(), h.clone(), a.clone(), b.clone());
+                        workers.push(thread::spawn(move || serve(stream, &s, &h, &a, &b)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("fake provider accept: {e}"),
+                }
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        Self {
+            url,
+            stop,
+            hold,
+            arrived,
+            bodies,
+            thread: Some(worker),
+        }
+    }
+    fn hold_next(&self) -> usize {
+        self.hold.store(true, Ordering::SeqCst);
+        self.arrived.load(Ordering::SeqCst)
+    }
+    fn wait_arrival(&self, previous: usize) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.arrived.load(Ordering::SeqCst) <= previous && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            self.arrived.load(Ordering::SeqCst) > previous,
+            "model request did not arrive"
+        );
+    }
+}
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.hold.store(false, Ordering::SeqCst);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+fn serve(
+    stream: TcpStream,
+    stop: &AtomicBool,
+    hold: &AtomicBool,
+    arrived: &AtomicUsize,
+    bodies: &Mutex<Vec<Value>>,
+) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+    }
+    assert!(length <= 8 * 1024 * 1024);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    if first.starts_with("GET ") {
+        let _ = reader.get_mut().write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
+        );
+        return;
+    }
+    bodies
+        .lock()
+        .unwrap()
+        .push(serde_json::from_slice(&body).unwrap());
+    let n = arrived.fetch_add(1, Ordering::SeqCst) + 1;
+    while hold.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let item = json!({"type":"message","id":format!("msg_{n}"),"role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"offline-ok"}]});
+    let events = [
+        json!({"type":"response.created","response":{"id":format!("resp_{n}")}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":item}),
+        json!({"type":"response.output_text.delta","item_id":format!("msg_{n}"),"output_index":0,"content_index":0,"delta":"offline-ok"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":format!("resp_{n}"),"status":"completed","output":[item],"usage":{"input_tokens":40,"output_tokens":8,"total_tokens":48}}}),
+    ];
+    let payload: String = events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+    // Interrupt intentionally closes a held connection before its response arrives.
+    let _ = reader.get_mut().write_all(response.as_bytes());
+}
+
+fn until(host: &mut Host, method: &str) -> Value {
+    loop {
+        match host.next_event(Duration::from_secs(20)).unwrap() {
+            Event::Notification { method: m, params } if m == method => return params,
+            Event::ServerRequest { .. } => {
+                panic!("unexpected reverse request in text-only live test")
+            }
+            _ => {}
+        }
+    }
+}
+fn start_turn(host: &mut Host, thread: &str, text: &str, n: u8) -> String {
+    let result = host.call(Method::TurnStart, json!({"threadId":thread,"clientUserMessageId":format!("00000000-0000-4000-8000-{n:012}"),"input":[{"type":"text","text":text}]}), Duration::from_secs(20)).unwrap();
+    until(host, "turn/started");
+    result["turn"]["id"].as_str().unwrap().into()
+}
+
+#[test]
+#[ignore = "requires THALAMUS_CODEX_BIN pointing at installed codex-cli 0.144.0; private fake Responses provider only"]
+fn real_codex_private_host() {
+    let binary = std::env::var_os("THALAMUS_CODEX_BIN")
+        .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
+    let provider = Provider::start();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let config = SealedConfig::create(&temp.path().join("sealed"), &provider.url).unwrap();
+    let mut host = Host::launch(Path::new(&binary), config, Duration::from_secs(20)).unwrap();
+    let id = host.identity().clone();
+    let result = host.call(Method::ThreadStart, json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"read-only"}), Duration::from_secs(20)).unwrap();
+    let tid = result["thread"]["id"].as_str().unwrap();
+    start_turn(&mut host, tid, "FIRST_SYNTHETIC_USER", 1);
+    let end = until(&mut host, "turn/completed");
+    assert_eq!(end["turn"]["status"], "completed");
+    let previous = provider.hold_next();
+    let active = start_turn(&mut host, tid, "HELD_SYNTHETIC_USER", 2);
+    provider.wait_arrival(previous);
+    let steer = host.call(Method::TurnSteer, json!({"threadId":tid,"expectedTurnId":active,"clientUserMessageId":"00000000-0000-4000-8000-000000000003","input":[{"type":"text","text":"STEER_SYNTHETIC_USER"}]}), Duration::from_secs(20)).unwrap();
+    assert_eq!(steer["turnId"], active);
+    provider.hold.store(false, Ordering::SeqCst);
+    assert_eq!(
+        until(&mut host, "turn/completed")["turn"]["status"],
+        "completed"
+    );
+    assert!(provider
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|body| body.to_string().contains("STEER_SYNTHETIC_USER")));
+    let previous = provider.hold_next();
+    let active = start_turn(&mut host, tid, "INTERRUPT_SYNTHETIC_USER", 4);
+    provider.wait_arrival(previous);
+    host.call(
+        Method::TurnInterrupt,
+        json!({"threadId":tid,"turnId":active}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(
+        until(&mut host, "turn/completed")["turn"]["status"],
+        "interrupted"
+    );
+    provider.hold.store(false, Ordering::SeqCst);
+    host.stop().unwrap();
+    assert!(identity::read_identity(id.pid).unwrap().is_none());
+    assert!(reserved_group_signal(id.group, 0).is_ok());
+    #[cfg(unix)]
+    assert_eq!(
+        unsafe { libc::kill(-(id.group as i32), 0) },
+        -1,
+        "owned process group survived"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_refuses_poisoned_effective_layers() {
+    use std::os::unix::fs::PermissionsExt;
+    let poisons: Value =
+        serde_json::from_str(include_str!("../../fixtures/audit-poisons.json")).unwrap();
+    for poison in poisons["poisons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p.get("instructionSources").is_none())
+    {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let config =
+            SealedConfig::create(&temp.path().join("sealed"), "http://127.0.0.1:41234/v1").unwrap();
+        let mut audit: Value =
+            serde_json::from_str(include_str!("../../fixtures/effective-clean.json")).unwrap();
+        audit["layers"][0]["name"]["file"] = json!(config.home().join("config.toml"));
+        let mut skills = json!({"data":[{"cwd":config.workspace(),"skills":[],"errors":[]}]});
+        if let Some(layer) = poison.get("layer") {
+            audit["layers"].as_array_mut().unwrap().push(layer.clone());
+        }
+        if let Some(effective) = poison.get("effective") {
+            for (key, value) in effective.as_object().unwrap() {
+                audit["config"][key] = value.clone();
+            }
+        }
+        if let Some(skill) = poison.get("skill") {
+            skills["data"][0]["skills"] = json!([skill]);
+        }
+        let fixture = temp.path().join("fixture.json");
+        let pid = temp.path().join("pid");
+        std::fs::write(
+            &fixture,
+            json!({"config":audit,"skills":skills,"pidFile":pid}).to_string(),
+        )
+        .unwrap();
+        let binary = temp.path().join("fake-codex");
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json, os, pathlib, sys, time
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 0.144.0', flush=True)
+    time.sleep(0.02)
+    sys.exit(0)
+f = json.loads(pathlib.Path({fixture:?}).read_text())
+pathlib.Path(f['pidFile']).write_text(str(os.getpid()))
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    method = req['method']
+    result = {{'initialize':{{'userAgent':'test/0.144.0','codexHome':os.environ['CODEX_HOME']}},'config/read':f['config'],'skills/list':f['skills']}}.get(method, {{}})
+    print(json.dumps({{'id':req['id'],'result':result}}), flush=True)
+"#,
+            fixture = fixture.display().to_string()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let launched = Host::launch(&binary, config, Duration::from_secs(3));
+        let refused = launched.is_err();
+        drop(launched);
+        assert!(refused, "host accepted poison {}", poison["name"]);
+        let pid: u32 = std::fs::read_to_string(pid).unwrap().parse().unwrap();
+        assert!(identity::read_identity(pid).unwrap().is_none());
+    }
+}
