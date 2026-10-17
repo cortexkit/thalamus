@@ -67,8 +67,9 @@ struct Exchange {
     delivery: String,
 }
 
-/// Who owns each recorded action. Only an adapter pass talks to Magic Context, so only `run`
-/// steps may carry exchanges; every other action is the adapter's or the oracle's own work.
+/// Who owns each recorded action. Only a `run` step (one model pass of Magic Context's Pi
+/// adapter) talks to Magic Context, so only it may carry exchanges; every other action is the
+/// adapter's local work or a control sent to the ck-mc test oracle that recorded the file.
 /// An unknown action is refused rather than treated as an empty exchange list.
 fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
     match action["kind"].as_str() {
@@ -108,8 +109,8 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The pinned file, checked before it is parsed, with every case, action, method and delivery
-/// mode classified.
+/// Reads `FIXTURE`, checks its size and SHA-256 before parsing, then classifies every case,
+/// action, method and delivery mode.
 fn vectors() -> Vectors {
     let bytes = std::fs::read(FIXTURE).unwrap();
     assert_eq!(bytes.len(), SIZE);

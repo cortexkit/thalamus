@@ -48,8 +48,8 @@ pub struct McLane {
 }
 
 impl McLane {
-    /// Refuses at module start a lane that is on without the relay or with a path that is
-    /// missing or relative, the same way the OpenCode 1 lane refuses.
+    /// Refuses module start when the lane is on but the MC relay is off, or a path is missing
+    /// or relative. The OpenCode 1 Magic Context lane refuses the same way.
     pub fn check(&self, relay_enabled: bool) -> Result<(), Error> {
         if !self.enabled {
             return Ok(());
@@ -127,8 +127,8 @@ impl runner::Launcher for NoLaunch {
         Err(runner::LaunchError::Unavailable)
     }
 }
-// The launch takes the module-side facts one by one, as the OpenCode hosts do; the Magic
-// Context binding is the eighth.
+// Each launch input stays a separate argument, as in the OpenCode host starts; the optional
+// Magic Context binding takes the count past clippy's limit of seven.
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
     config: &Config,
