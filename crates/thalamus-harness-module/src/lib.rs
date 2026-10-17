@@ -15,6 +15,7 @@ pub mod health;
 mod lanes;
 pub mod ledger_ui;
 pub mod management;
+pub mod mc_dreamer;
 pub mod mc_historian;
 pub mod mc_relay;
 pub mod mc_ui;

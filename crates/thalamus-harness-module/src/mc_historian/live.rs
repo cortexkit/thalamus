@@ -155,6 +155,7 @@ async fn real_opencode_historian_claim() {
             magic_context: Some(mc),
             native_tools: false,
             mc_ui: false,
+            mc_dreamer: false,
             disabled_builtins: vec![],
             own_compaction: false,
         },

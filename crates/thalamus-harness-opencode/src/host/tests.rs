@@ -731,6 +731,7 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
             magic_context: Some(mc.clone()),
             native_tools: false,
             mc_ui: false,
+            mc_dreamer: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
         },
@@ -791,6 +792,7 @@ impl Fixture {
             magic_context: None,
             native_tools: false,
             mc_ui: false,
+            mc_dreamer: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
         }
@@ -1210,6 +1212,7 @@ impl Rig {
             magic_context: None,
             native_tools: false,
             mc_ui: false,
+            mc_dreamer: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
         }

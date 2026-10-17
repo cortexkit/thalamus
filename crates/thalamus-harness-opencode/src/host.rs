@@ -93,6 +93,9 @@ pub struct BridgeLaunch {
     /// server plugin, plus a second plugin that OpenCode 1.x loads into its terminal UI to
     /// draw the sidebar and dialogs.
     pub mc_ui: bool,
+    /// Registers the Magic Context dreamer's task tool and hidden child agent in the
+    /// OpenCode 1 server plugin. The tool is hidden from every other agent.
+    pub mc_dreamer: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name. Must be empty on V1, which has no such switch.
     pub disabled_builtins: Vec<String>,
@@ -774,10 +777,19 @@ fn launch_settings(
             settings[key] = value.clone();
         }
     }
-    settings["plugin"] = if launch.mc_ui && lane == HostLane::V1 {
-        serde_json::json!([[file_uri(&plugin)?, {"mcUi":true}]])
-    } else {
+    let mut options = serde_json::Map::new();
+    if lane == HostLane::V1 {
+        if launch.mc_ui {
+            options.insert("mcUi".into(), true.into());
+        }
+        if launch.mc_dreamer {
+            options.insert("mcDreamer".into(), true.into());
+        }
+    }
+    settings["plugin"] = if options.is_empty() {
         serde_json::json!([file_uri(&plugin)?])
+    } else {
+        serde_json::json!([[file_uri(&plugin)?, options]])
     };
     if lane == HostLane::V2 {
         if launch.own_compaction {

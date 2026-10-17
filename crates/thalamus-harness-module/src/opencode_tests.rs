@@ -104,6 +104,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         mc_relay: Default::default(),
         mc_ui: Default::default(),
         mc_historian: false,
+        mc_dreamer: false,
     }
 }
 
@@ -649,6 +650,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         mc_relay: Default::default(),
         mc_ui: Default::default(),
         mc_historian: false,
+        mc_dreamer: false,
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);

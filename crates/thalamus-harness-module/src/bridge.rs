@@ -44,6 +44,9 @@ struct LaunchState {
     historian_journal: Option<Arc<crate::mc_historian::Journal>>,
     historian_host: bool,
     historian: Option<Arc<crate::mc_historian::Session>>,
+    dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
+    dreamer_host: bool,
+    dreamer: Option<Arc<crate::mc_dreamer::Session>>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -136,6 +139,7 @@ struct State {
     mc_relay: Arc<crate::mc_relay::Relay>,
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
     historian_journal: Option<Arc<crate::mc_historian::Journal>>,
+    dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
 }
 pub struct Bridge {
     pub url: String,
@@ -168,6 +172,18 @@ impl Bridge {
         store: Option<Arc<cortexkit_store::SqliteStore>>,
         historian: Option<Arc<crate::mc_historian::Journal>>,
     ) -> Result<Self, Error> {
+        Self::with_claimants(health, relay, ui, store, historian, None)
+    }
+    /// Magic Context's historian and dreamer claimants are each off unless their
+    /// journal is supplied.
+    pub fn with_claimants(
+        health: Arc<Health>,
+        relay: &crate::mc_relay::Config,
+        ui: &crate::mc_ui::Config,
+        store: Option<Arc<cortexkit_store::SqliteStore>>,
+        historian: Option<Arc<crate::mc_historian::Journal>>,
+        dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
+    ) -> Result<Self, Error> {
         let workers = if ui.enabled {
             if !relay.enabled {
                 return Err("mc_ui_requires_relay".into());
@@ -179,20 +195,21 @@ impl Bridge {
         } else {
             None
         };
-        Self::with_workers(health, relay, workers, historian)
+        Self::with_workers(health, relay, workers, historian, dreamer)
     }
     fn with_ui_workers(
         health: Arc<Health>,
         config: &crate::mc_relay::Config,
         ui: Option<Arc<crate::mc_ui::Workers>>,
     ) -> Result<Self, Error> {
-        Self::with_workers(health, config, ui, None)
+        Self::with_workers(health, config, ui, None, None)
     }
     fn with_workers(
         health: Arc<Health>,
         config: &crate::mc_relay::Config,
         ui: Option<Arc<crate::mc_ui::Workers>>,
         historian: Option<Arc<crate::mc_historian::Journal>>,
+        dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
     ) -> Result<Self, Error> {
         let mc_relay = crate::mc_relay::Relay::configured(config)?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -206,6 +223,7 @@ impl Bridge {
             mc_relay,
             ui_workers: ui,
             historian_journal: historian,
+            dreamer_journal: dreamer,
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -293,6 +311,7 @@ impl Bridge {
             native_tools,
             ui_workers: self.state.ui_workers.clone(),
             historian_journal: self.state.historian_journal.clone(),
+            dreamer_journal: self.state.dreamer_journal.clone(),
             ..LaunchState::default()
         }));
         self.state
@@ -437,6 +456,11 @@ async fn dispatch(
             .await
             .map(BodyExt::boxed);
     }
+    if path.starts_with("/bridge/v2/dreamer/") {
+        return dreamer::exchange(&launch, &path, value)
+            .await
+            .map(BodyExt::boxed);
+    }
     if path == "/bridge/v2/historian/check-in" {
         return historian::exchange(&launch, value)
             .await
@@ -445,6 +469,7 @@ async fn dispatch(
     handle(&state, &launch, &path, value).map(BodyExt::boxed)
 }
 
+mod dreamer;
 mod historian;
 mod upload;
 
@@ -559,6 +584,11 @@ fn handle(
             if historian_host {
                 capabilities["historian_host"] = json!(true);
             }
+            let dreamer_host =
+                launch.lane == Lane::V1 && value["capabilities"]["dreamer_host"] == true;
+            if dreamer_host {
+                capabilities["dreamer_host"] = json!(true);
+            }
             let version_key = if launch.lane == Lane::Pi {
                 "pi_version"
             } else {
@@ -577,6 +607,12 @@ fn handle(
                     historian_host
                         && launch.magic_context.is_some()
                         && launch.historian_journal.is_some()
+                );
+                launch.dreamer_host = dreamer_host;
+                reply["dreamer"] = json!(
+                    dreamer_host
+                        && launch.magic_context.is_some()
+                        && launch.dreamer_journal.is_some()
                 );
                 if let Some(mc) = &launch.magic_context {
                     let binding = json!({"enabled":true,"session":session,"harness":"opencode","project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":"opencode-aisdk","observation":"answer"});

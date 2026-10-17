@@ -48,6 +48,10 @@ pub struct Config {
     pub mc_ui: crate::mc_ui::Config,
     #[serde(default)]
     pub mc_historian: bool,
+    /// Off by default. Like the historian, it takes effect only with
+    /// `magic_context` (which itself requires `mc_relay`).
+    #[serde(default)]
+    pub mc_dreamer: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -355,12 +359,20 @@ impl Manager {
         } else {
             None
         };
-        let bridge = Bridge::with_historian(
+        let dreamer = if config.mc_dreamer && config.magic_context.enabled {
+            Some(crate::mc_dreamer::Journal::open(
+                store.clone().ok_or("mc_dreamer_store_unavailable")?,
+            )?)
+        } else {
+            None
+        };
+        let bridge = Bridge::with_claimants(
             health.clone(),
             &config.mc_relay,
             &config.mc_ui,
             store,
             historian,
+            dreamer,
         )?;
         Ok(Self {
             claude,
@@ -719,6 +731,7 @@ impl Manager {
                     magic_context,
                     native_tools: offered,
                     mc_ui: self.config.mc_ui.enabled,
+                    mc_dreamer: self.config.mc_dreamer && self.config.magic_context.enabled,
                     disabled_builtins: Vec::new(),
                     own_compaction: false,
                 },
