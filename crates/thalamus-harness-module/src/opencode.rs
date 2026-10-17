@@ -46,6 +46,8 @@ pub struct Config {
     pub mc_relay: crate::mc_relay::Config,
     #[serde(default)]
     pub mc_ui: crate::mc_ui::Config,
+    #[serde(default)]
+    pub mc_historian: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -346,7 +348,20 @@ impl Manager {
                 )
             })
             .transpose()?;
-        let bridge = Bridge::with_mc_ui(health.clone(), &config.mc_relay, &config.mc_ui, store)?;
+        let historian = if config.mc_historian && config.magic_context.enabled {
+            Some(crate::mc_historian::Journal::open(
+                store.clone().ok_or("mc_historian_store_unavailable")?,
+            )?)
+        } else {
+            None
+        };
+        let bridge = Bridge::with_historian(
+            health.clone(),
+            &config.mc_relay,
+            &config.mc_ui,
+            store,
+            historian,
+        )?;
         Ok(Self {
             claude,
             config,

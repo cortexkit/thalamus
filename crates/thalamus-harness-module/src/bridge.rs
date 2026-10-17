@@ -41,6 +41,9 @@ struct LaunchState {
     ui: Option<Arc<crate::mc_ui::Session>>,
     ui_binding: Option<(crate::management::SessionScope, std::path::PathBuf, String)>,
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
+    historian_journal: Option<Arc<crate::mc_historian::Journal>>,
+    historian_host: bool,
+    historian: Option<Arc<crate::mc_historian::Session>>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -132,6 +135,7 @@ struct State {
     observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
     mc_relay: Arc<crate::mc_relay::Relay>,
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
+    historian_journal: Option<Arc<crate::mc_historian::Journal>>,
 }
 pub struct Bridge {
     pub url: String,
@@ -155,6 +159,15 @@ impl Bridge {
         ui: &crate::mc_ui::Config,
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
+        Self::with_historian(health, relay, ui, store, None)
+    }
+    pub fn with_historian(
+        health: Arc<Health>,
+        relay: &crate::mc_relay::Config,
+        ui: &crate::mc_ui::Config,
+        store: Option<Arc<cortexkit_store::SqliteStore>>,
+        historian: Option<Arc<crate::mc_historian::Journal>>,
+    ) -> Result<Self, Error> {
         let workers = if ui.enabled {
             if !relay.enabled {
                 return Err("mc_ui_requires_relay".into());
@@ -166,12 +179,20 @@ impl Bridge {
         } else {
             None
         };
-        Self::with_ui_workers(health, relay, workers)
+        Self::with_workers(health, relay, workers, historian)
     }
     fn with_ui_workers(
         health: Arc<Health>,
         config: &crate::mc_relay::Config,
         ui: Option<Arc<crate::mc_ui::Workers>>,
+    ) -> Result<Self, Error> {
+        Self::with_workers(health, config, ui, None)
+    }
+    fn with_workers(
+        health: Arc<Health>,
+        config: &crate::mc_relay::Config,
+        ui: Option<Arc<crate::mc_ui::Workers>>,
+        historian: Option<Arc<crate::mc_historian::Journal>>,
     ) -> Result<Self, Error> {
         let mc_relay = crate::mc_relay::Relay::configured(config)?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -184,6 +205,7 @@ impl Bridge {
             observations,
             mc_relay,
             ui_workers: ui,
+            historian_journal: historian,
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -270,6 +292,7 @@ impl Bridge {
             magic_context,
             native_tools,
             ui_workers: self.state.ui_workers.clone(),
+            historian_journal: self.state.historian_journal.clone(),
             ..LaunchState::default()
         }));
         self.state
@@ -414,9 +437,15 @@ async fn dispatch(
             .await
             .map(BodyExt::boxed);
     }
+    if path == "/bridge/v2/historian/check-in" {
+        return historian::exchange(&launch, value)
+            .await
+            .map(BodyExt::boxed);
+    }
     handle(&state, &launch, &path, value).map(BodyExt::boxed)
 }
 
+mod historian;
 mod upload;
 
 #[path = "bridge/mc.rs"]
@@ -524,7 +553,12 @@ fn handle(
     }
     match path {
         "/bridge/v2/admit" => {
-            let capabilities = launch.lane.capabilities(launch.native_tools.is_some());
+            let mut capabilities = launch.lane.capabilities(launch.native_tools.is_some());
+            let historian_host =
+                launch.lane == Lane::V1 && value["capabilities"]["historian_host"] == true;
+            if historian_host {
+                capabilities["historian_host"] = json!(true);
+            }
             let version_key = if launch.lane == Lane::Pi {
                 "pi_version"
             } else {
@@ -538,6 +572,12 @@ fn handle(
                 reply["reason"] = json!("unsupported_capabilities_or_version");
             } else {
                 launch.session = Some(session.to_owned());
+                launch.historian_host = historian_host;
+                reply["historian"] = json!(
+                    historian_host
+                        && launch.magic_context.is_some()
+                        && launch.historian_journal.is_some()
+                );
                 if let Some(mc) = &launch.magic_context {
                     let binding = json!({"enabled":true,"session":session,"harness":"opencode","project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":"opencode-aisdk","observation":"answer"});
                     launch.recorded = false;

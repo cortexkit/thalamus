@@ -8039,3 +8039,116 @@ expect_red = ["host::process::tests::stop_always_kills_group_after_term"]
 select = "expected"
 timeout_s = 120
 build_timeout_s = 600
+
+[[control]]
+id = "harness-historian-stale-token"
+guards = "A plugin result from a stale token cannot complete under the current claim."
+file = "crates/thalamus-harness-module/src/mc_historian.rs"
+old = '''retired: true,
+                }) if identity.matches(&active.claim)'''
+new = '''retired: true,
+                }) if (identity.matches(&active.claim) || true) // NON-VACUITY BREAK: accept a stale result'''
+test_file = "crates/thalamus-harness-module/src/mc_historian/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_historian::tests::stale_plugin_token_never_completes"]
+
+[[control]]
+id = "harness-historian-restart-retirement"
+guards = "Restart retires the persisted live child before polling or claiming more work."
+file = "crates/thalamus-harness-module/src/mc_historian.rs"
+old = 'let active = journal.unfinished(&binding)?.map(|mut claim| {'
+new = 'let active = journal.unfinished(&binding)?.filter(|_| false).map(|mut claim| { // NON-VACUITY BREAK: forget the child'
+test_file = "crates/thalamus-harness-module/src/mc_historian/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_historian::tests::restart_retires_live_child_before_new_claim"]
+
+[[control]]
+id = "opencode-historian-no-tools"
+guards = "Historian hidden-agent permissions cannot be replaced by tool-enabled user configuration."
+file = "opencode-plugin/thalamus/historian.mjs"
+old = 'const NO_TOOLS = { tools: { "*": false }, permission: { "*": "deny", task: "deny" } };'
+new = 'const NO_TOOLS = { tools: { "*": true }, permission: { "*": "allow", task: "allow" } }; // NON-VACUITY BREAK: enable tools'
+test_file = "opencode-plugin/thalamus/test/historian.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/historian.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["historian children have no tools"]
+
+[[control]]
+id = "opencode-historian-parent-text-isolation"
+guards = "The hidden child's summary text never becomes a parent conversation prompt."
+file = "opencode-plugin/thalamus/historian.mjs"
+old = 'if (completion) return { output: completion, invocations };'
+new = 'if (completion) { await call("promptAsync", { ...request(claim.session_id), body: { parts: [{ type: "text", text: completion.text }] } }); return { output: completion, invocations }; } // NON-VACUITY BREAK: leak child text to parent'
+test_file = "opencode-plugin/thalamus/test/historian.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/historian.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["historian text never reaches parent"]
+
+[[control]]
+id = "harness-historian-frozen-v1-fields"
+guards = "Frozen historian requests never encode generation fields that v1 does not define."
+file = "crates/thalamus-harness-module/src/mc_historian/wire.rs"
+old = 'json!({"method":format!("historian.{method}"),"v":VERSION})'
+new = 'json!({"method":format!("historian.{method}"),"v":VERSION,"temperature":0}) // NON-VACUITY BREAK: invent a v1 generation field'
+test_file = "crates/thalamus-harness-module/src/mc_historian/vectors.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_historian::vectors::frozen_historian_v1_vectors"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode1-mc-marker-applied-receipt"
+guards = "An OpenCode 1 native marker is never attempted without the current durable applied covering receipt."
+file = "opencode-plugin/thalamus/mc-marker.mjs"
+old = '''    if (!applied || !coverage || receipt.last_not_applied ||
+        !positive(applied.version) || typeof applied.compaction_id !== "string" || !applied.compaction_id ||
+        !nonnegative(applied.range?.from) || !positive(applied.range?.to) || applied.range.from >= applied.range.to ||
+        !positive(coverage.ordinal) || typeof coverage.end_mid !== "string" || !coverage.end_mid ||
+        !current || JSON.stringify(current) !== JSON.stringify(receipt)) {'''
+new = '''    if (false) { // NON-VACUITY BREAK: bypass durable applied receipt admission'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["native marker requires a durable applied covering receipt"]
+expect_message = "Expected values to be strictly equal"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-zero-usage"
+guards = "OpenCode 1's absent usage encoded as zero never replaces MC pressure with an invented zero sample."
+file = "opencode-plugin/thalamus/mc-host-facts.mjs"
+old = '''  if (!values.every(integer) || values[0] + values[1] + values[2] <= 0) return;'''
+new = '''  if (!values.every(integer)) return; // NON-VACUITY BREAK: report absent OpenCode usage as zero'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["zero-total provider usage is absent rather than reported as zero"]
+expect_message = "zero-total provider usage was reported"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-no-completion-receipt"
+guards = "OpenCode 1 usage and terminal message events cannot fabricate an HTTP 200 clean-stream completion receipt."
+file = "opencode-plugin/thalamus/mc-host-facts.mjs"
+old = '''        await adapter.recordHostFact(fact);'''
+new = '''        await adapter.recordHostFact(fact); adapter.completeRequest?.(fact.sessionId, fact.requestId, { status: 200, cleanEnd: true }); // NON-VACUITY BREAK: certify an unobserved stream'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["OpenCode 1 provider response never sends a completion receipt"]
+expect_message = "OpenCode 1 sent an unproven completion receipt"
+timeout_s = 30

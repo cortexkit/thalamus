@@ -181,7 +181,9 @@ export class SubcClient {
                 subprocess.run(["node", "--check", str(flow.root / "plugin" / name)], check=True)
             adapter = (flow.root / "plugin/host-runner.mjs").read_text()
             self.assertIn("direct ck-mc connection attempted", adapter)
-            self.assertIn("return realAdapter", adapter)
+            self.assertIn("await realAdapter", adapter)
+            self.assertIn("adapter.run(input)", adapter)
+            self.assertIn("adapter.recordHostFact(fact)", adapter)
             self.assertIn("relay.request(method, body, opts)", adapter)
             self.assertEqual((flow.root / "mode").read_text(), "normal")
 

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "mc_historian/live.rs"]
+mod historian_live;
 #[path = "lane_tests.rs"]
 mod lanes;
 use crate::tests::scratch;
@@ -101,6 +103,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         native_tools: Default::default(),
         mc_relay: Default::default(),
         mc_ui: Default::default(),
+        mc_historian: false,
     }
 }
 
@@ -645,6 +648,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         native_tools: Default::default(),
         mc_relay: Default::default(),
         mc_ui: Default::default(),
+        mc_historian: false,
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);
@@ -1024,11 +1028,12 @@ fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
 }
 
 #[test]
-#[ignore = "local-only: real OpenCode, pinned MC/daemon, harness/scope fixture binaries and v100 scratch store"]
+#[ignore = "local-only: real OpenCode, MC 919bc986 plus staged checksum/daemon, harness/scope fixtures and v100 scratch store"]
 fn real_opencode_magic_context_lane() {
     for variable in [
         "THALAMUS_OPENCODE_BIN",
         "THALAMUS_MC_HOST_RUNNER",
+        "THALAMUS_MC_SHA256",
         "THALAMUS_MC_BIN",
         "THALAMUS_MC_CONTEXT_FIXTURE",
         "THALAMUS_SUBC_BIN",

@@ -180,7 +180,10 @@ test("v1 entry exports only one plugin and loads with missing launch settings", 
   const hooks = await thalamus({});
   assert.equal(typeof hooks["experimental.chat.messages.transform"], "function");
   assert(!("tool" in hooks));
-  assert(!("experimental.chat.system.transform" in hooks));
+  assert.equal(typeof hooks["experimental.chat.system.transform"], "function");
+  const output = { system: ["host system"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: "ses_missing" }, output);
+  assert.deepEqual(output.system, ["host system"], "disabled host-fact hook changed the prompt");
 });
 
 for (const reply of [

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { loadPinnedAdapter, magicContextLane, mcFailureCode } from "./magic-context.mjs";
 import { nativeTools } from "./native-tools.mjs";
+import { createHistorianExecutor, createHistorianHost, historianConfig } from "./historian.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -23,7 +24,7 @@ function eventSession(event) {
     : props?.sessionID ?? props?.info?.sessionID ?? props?.part?.sessionID;
 }
 
-export function createBridge({ env = process.env, openCodeClient, now = () => performance.now(), loadMagicContext = loadPinnedAdapter, report = (entry) => {
+export function createBridge({ env = process.env, openCodeClient, directory, now = () => performance.now(), loadMagicContext = loadPinnedAdapter, report = (entry) => {
   process.stderr.write(JSON.stringify(entry) + "\n");
 } } = {}) {
   let settings;
@@ -40,6 +41,19 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
   let overflow = 0;
   let failed = 0;
   let nativeReady = false;
+  const historian = createHistorianExecutor({ client: openCodeClient, directory });
+  const historianInstance = randomUUID();
+  const factTasks = new Set();
+  function hostFact(sessionID, operation) {
+    const task = Promise.resolve().then(async () => {
+      const state = sessions.get(sessionID);
+      try { await state?.pending; } catch { return; }
+      if (state?.lane) await operation(state.lane.facts);
+    }).catch(() => diagnostic("THALAMUS_MC_HOST_FACT_FAILED", "host-fact", undefined, "observation_failed"));
+    factTasks.add(task);
+    void task.finally(() => factTasks.delete(task));
+    return task;
+  }
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };
@@ -63,7 +77,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
       state.pending = (async () => {
         const reply = await exchange(settings, "/bridge/v2/admit", {
           ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
-           opencode_version: settings.version, capabilities: nativeReady ? { ...CAPABILITIES, native_tools: true } : CAPABILITIES,
+           opencode_version: settings.version, capabilities: { ...CAPABILITIES, ...(nativeReady ? { native_tools: true } : {}), ...(historian.capable ? { historian_host: true } : {}) },
         }, now() + DEADLINE_MS, now);
         if (reply.decision === "prepare") {
           const binding = reply.magic_context;
@@ -72,7 +86,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
           let reason = null;
           let versionMismatch;
           try {
-            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings }), { now });
+            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings }), { now, openCodeClient, report });
           } catch (error) {
             if (error?.code === "store_version_mismatch" && Number.isSafeInteger(error.found) && error.found >= 0 && Number.isSafeInteger(error.expected) && error.expected >= 0) {
               reason = "store_version_mismatch";
@@ -85,6 +99,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
             }, now() + DEADLINE_MS, now);
             if (reason || ready.decision !== "allow") throw failure(reason === "store_version_mismatch" ? reason : "magic_context_not_ready");
             state.lane = lane;
+            state.directory = binding.project_root;
           } finally {
             if (lane && state.lane !== lane) await lane.dispose();
           }
@@ -92,6 +107,14 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
           throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
         }
         state.admitted = true;
+        if (reply.historian === true && historian.capable && !state.historian) {
+          const executor = createHistorianExecutor({ client: openCodeClient, directory: state.directory, children: historian.children });
+          state.historian = createHistorianHost({ executor, send: async (event) => {
+            const result = await exchange(settings, "/bridge/v2/historian/check-in", { ...envelope(sessionID), host_instance: historianInstance, event }, now() + 15_000, now);
+            return result.command;
+          } });
+          state.historian.start();
+        }
       })().finally(() => { state.pending = null; });
     }
     await within(state.pending, deadline, now);
@@ -177,13 +200,24 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
   }
 
   const hooks = {
+    async config(config) { historianConfig(config); },
     event(input) {
       const event = input?.event;
       const sessionID = eventSession(event);
+      if (historian.children.has(sessionID) || event?.properties?.info?.title?.startsWith("thalamus-historian:")) return;
       if (event?.type === "session.created") startAdmission(sessionID);
       const state = sessions.get(sessionID);
+      if (state?.lane || state?.pending) {
+        try {
+          const snapshot = structuredClone(event);
+          void hostFact(sessionID, (facts) => facts.event(snapshot));
+        } catch {
+          // Non-data events cannot supply facts; the ordinary observer reports loss.
+        }
+      }
       const after = event?.type === "session.deleted" ? () => {
         sessions.delete(sessionID);
+        void state?.historian?.stop();
         void Promise.resolve().then(() => state?.lane?.dispose()).catch(() => {
           diagnostic("THALAMUS_MC_DISPOSE_FAILED", "session.deleted", undefined, "dispose_failed");
         });
@@ -191,10 +225,18 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
       observe("event", sessionID, { event }, after);
     },
     "chat.message"(input, output) {
+      if (historian.children.has(input?.sessionID)) return;
       startAdmission(input?.sessionID);
       observe("chat.message", input?.sessionID, { input, output });
     },
+    "chat.params"(input) {
+      return hostFact(input?.sessionID, (facts) => facts.model(input));
+    },
+    "experimental.chat.system.transform"(input, output) {
+      return hostFact(input?.sessionID, (facts) => facts.system(input, output));
+    },
     "experimental.chat.messages.transform"(_input, output) {
+      if (output?.messages?.length && output.messages.every((m) => historian.children.has(m.info?.sessionID))) return;
       return gate("experimental.chat.messages.transform", "THALAMUS_MODEL_SEND_REFUSED", () => {
         const messages = output?.messages;
         if (!Array.isArray(messages) || !messages.length) throw failure("invalid_identity");
@@ -212,6 +254,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
           // OpenCode serializes the existing output.messages array, so replace its contents in place.
           output.messages.splice(0, output.messages.length, ...result.view);
           state.firstStep = false;
+          report({ code: "THALAMUS_MC_MARKER", ...result.marker });
           report({ code: "THALAMUS_MC_STEP", kind: result.kind, last_failure: result.lastFailure });
           observe("event", sessionID, { magic_context: { last_failure: result.lastFailure, kind: result.kind } });
         } catch (error) {
@@ -224,6 +267,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
       });
     },
     async "experimental.session.compacting"(input) {
+      if (historian.children.has(input?.sessionID)) throw failure("THALAMUS_HISTORIAN_COMPACTION_REFUSED");
       if (!env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER && !sessions.get(input?.sessionID)?.lane) return;
       // Native summarization would replace history outside Magic Context's record.
       // Refuse it while the selected provider owns the conversation.
@@ -236,6 +280,7 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
       }
     },
     "tool.execute.before"(input, output) {
+      if (historian.children.has(input?.sessionID)) throw failure("THALAMUS_HISTORIAN_TOOL_REFUSED");
       return gate("tool.execute.before", "THALAMUS_TOOL_REFUSED", () => {
         if (!output?.args || typeof output.args !== "object" || Array.isArray(output.args)) {
           throw failure("invalid_payload");
@@ -244,10 +289,12 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
           sessionID: identity(input?.sessionID),
           payload: { tool: identity(input?.tool), call_id: identity(input?.callID), args: output.args },
         };
-      });
+      }, (_sessionID, state) => state.lane?.facts.beforeTool(input, output));
     },
     "tool.execute.after"(input, output) {
+      if (historian.children.has(input?.sessionID)) return;
       observe("tool.execute.after", input?.sessionID, { input, output });
+      void hostFact(input?.sessionID, (facts) => facts.afterTool(input));
     },
   };
 
@@ -266,7 +313,10 @@ export function createBridge({ env = process.env, openCodeClient, now = () => pe
         diagnostic("THALAMUS_NATIVE_TOOLS_FAILED", "catalog", undefined, "catalog_unavailable");
       }
     },
-    idle: () => active ? new Promise((resolve) => waiters.push(resolve)) : Promise.resolve(),
+    async idle() {
+      if (active) await new Promise((resolve) => waiters.push(resolve));
+      await Promise.all([...factTasks]);
+    },
     stats: () => ({ queued: queue.length, active, overflow, failed, sessions: sessions.size }),
   };
 }

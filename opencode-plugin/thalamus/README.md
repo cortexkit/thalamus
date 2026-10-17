@@ -191,7 +191,8 @@ proves the relay forwards bytes, errors, deadlines and cancellation correctly. T
 remaining expectations concern the record MC's adapter keeps of each step, and that
 record is kept by MC's public adapter, which this plugin loads rather than
 reimplements. The MC tests below, under
-`packages/plugin/src/hooks/magic-context/host-runner/` at MC commit `9833a2a4`,
+`packages/plugin/src/hooks/magic-context/host-runner/` at MC commit
+`919bc9862839c3c1820b4e673e3ba210782a1d7c`,
 cover those expectations:
 
 | Obligation | MC source test |
@@ -209,6 +210,12 @@ adapter snapshot in `relay-v1.json` itself. Plugin tests independently
 assert opaque bytes, cancel correlation, absolute deadlines, error provenance,
 no retries, no direct transport, and commit/frozen-view publication fences.
 
+The released receipt/host-fact shapes, native marker admission and the current
+OpenCode 1 envelope limitation are documented in
+[`docs/harness-bridge-protocol.md`](../../docs/harness-bridge-protocol.md).
+**Native markers currently defer:** hook tool estimates cannot prove a complete
+sent envelope. The live probe below checks host facts, not a crossing-fold cut.
+
 ### Local real-module proof
 
 The registered ignored test is
@@ -221,6 +228,33 @@ has authorized, listing the harness module as allowed to carry calls to MC. MC
 refuses the relay without it.
 Only the model is fake. No paid provider or operator state is used.
 
+Build MC on a Mac volume with enough free space (these are staging commands,
+not part of the Linux gate). `MC_ROOT` must be the clean 919bc986 checkout,
+`MC_TARGET` an absolute build directory on that volume, `MC_STAGE` a private
+staging directory, and `MC_V100_FIXTURE` the already approved schema-100 fixture:
+
+```sh
+export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
+test "$(git -C "$MC_ROOT" rev-parse HEAD)" = 919bc9862839c3c1820b4e673e3ba210782a1d7c
+(cd "$MC_ROOT" && bun install --frozen-lockfile && bun run --cwd packages/plugin build)
+MC_BUILD_SHA=919bc9862839c3c1820b4e673e3ba210782a1d7c CARGO_TARGET_DIR="$MC_TARGET" \
+  cargo build --locked --release --manifest-path "$MC_ROOT/Cargo.toml" -p mc-module --bin ck-mc
+staged="$(cd "$MC_ROOT" && bun packages/e2e-tests/scripts/stage-executable.ts "$MC_TARGET/release/ck-mc" ckdev-mc ck-mc)"
+mkdir -p "$MC_STAGE" && chmod 700 "$MC_STAGE"
+cp "$staged" "$MC_STAGE/ckdev-mc"
+cp "$MC_V100_FIXTURE" "$MC_STAGE/context-v100.db"
+"$MC_STAGE/ckdev-mc" --version
+(cd "$MC_STAGE" && shasum -a 256 ckdev-mc context-v100.db > SHA256SUMS)
+```
+
+Record that binary digest at staging time and supply it as
+`THALAMUS_MC_SHA256` to the later test; the test never computes its own expected
+checksum. The existing fixture digest stays pinned at
+`7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f`.
+The MC build does not generate this fixture or authorize opening a live store.
+MC's staging helper signs the copied binary with the required macOS test
+signature. No MC test build is bundled here.
+
 Build the daemon from the pin into **this worktree's** build directory, and build
 the module and scope-owner fixture. Capture Cargo's actual paths rather than
 assuming its configured target directory:
@@ -228,7 +262,8 @@ assuming its configured target directory:
 ```sh
 export THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout at the pinned test-daemon commit>
 export THALAMUS_MC_HOST_RUNNER=<magic-context checkout at the pinned commit, built>/packages/plugin/dist/host-runner.js
-export THALAMUS_MC_BIN=<staged MC test build directory>/ckdev-mc
+export THALAMUS_MC_BIN=<staged MC 919bc986 test build directory>/ckdev-mc
+export THALAMUS_MC_SHA256=<independently recorded SHA256 from that staging run>
 export THALAMUS_MC_CONTEXT_FIXTURE=<staged MC test build directory>/context-v100.db
 export THALAMUS_OPENCODE_BIN=<OpenCode 1.18.35 executable>
 export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
@@ -247,6 +282,8 @@ Expected final output:
 
 ```text
 MC memory and transform: reached fake provider through real module; direct connections=0
+MC host facts: system_prompt and provider_response accepted; completion receipts=0
+MC native marker: deferred (complete final system/tool envelope unavailable); fold advancement NOT exercised
 MC relay deadline: named deadline; failed provider sends=0; late results not applied
 MC relay abort: named aborted; failed provider sends=0; late results not applied
 MC stopped: relay_unavailable; provider sends=0; no direct fallback

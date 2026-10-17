@@ -26,7 +26,7 @@ spec.loader.exec_module(probe)
 ProcessGroupManager = probe.ProcessGroupManager
 command_points_into_runtime = probe.command_points_into_runtime
 process_identity = probe.process_identity
-MC_SHA = "9cbab426b0626cbecee8c7454ab3e6bed3c9873ba87432a2d6be10fb0ffa85b3"
+MC_REV = "919bc9862839c3c1820b4e673e3ba210782a1d7c"
 FIXTURE_SHA = "7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f"
 
 
@@ -39,10 +39,14 @@ def required(name):
 def check_inputs():
     binary = required("THALAMUS_MC_BIN")
     fixture = required("THALAMUS_MC_CONTEXT_FIXTURE")
-    assert hashlib.sha256(binary.read_bytes()).hexdigest() == MC_SHA, "ck-mc checksum mismatch"
+    # Use the expected digest recorded by the separate binary staging run.
+    # Computing the expected value here would make any supplied binary pass.
+    mc_sha = os.environ["THALAMUS_MC_SHA256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", mc_sha), "set the staged MC build's expected SHA256"
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() == mc_sha, "ck-mc checksum mismatch"
     assert hashlib.sha256(fixture.read_bytes()).hexdigest() == FIXTURE_SHA, "fixture checksum mismatch"
     sums = (fixture.parent / "SHA256SUMS").read_text()
-    assert MC_SHA in sums and FIXTURE_SHA in sums, "staged SHA256SUMS mismatch"
+    assert mc_sha in sums and FIXTURE_SHA in sums, "staged SHA256SUMS mismatch"
     root = required("THALAMUS_SUBCONSCIOUS_ROOT")
     assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
     for name in ("THALAMUS_MC_HOST_RUNNER", "THALAMUS_OPENCODE_BIN", "THALAMUS_SUBC_BIN", "THALAMUS_HARNESS_BIN", "THALAMUS_SCOPE_FIXTURE_BIN"):
@@ -92,7 +96,7 @@ class Flow:
             (root / directory).chmod(0o700)
         self.env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_RUNTIME_DIR=str(root / "runtime"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"), TMPDIR=str(root / "tmp"), CK_LOG="info", SUBC_PORT="0", NO_COLOR="1")
         assert subprocess.check_output([str(self.opencode), "--version"], env=self.env, text=True).strip() == "1.18.35"
-        assert "9833a2a4" in subprocess.check_output([str(self.mc), "--version"], env=self.env, text=True)
+        assert MC_REV[:8] in subprocess.check_output([str(self.mc), "--version"], env=self.env, text=True)
         self.project = root / "project"
         subprocess.run(["git", "init", "--quiet", str(self.project)], check=True)
         self.store = root / "mc"
@@ -198,7 +202,7 @@ globalThis.fetch = (url, opts) => {{
 export async function createBridgeAdapter(options) {{
   if (!options.transport) throw Error("direct ck-mc connection attempted");
   const relay = options.transport;
-  return realAdapter({{...options, transport: {{async request(method, body, opts) {{
+    const adapter = await realAdapter({{...options, transport: {{async request(method, body, opts) {{
     const mode = readFileSync({json.dumps(str(self.root / "mode"))}, "utf8");
     const abort = new AbortController();
     let timer;
@@ -212,6 +216,24 @@ export async function createBridgeAdapter(options) {{
     catch(error) {{ log({{error, mode}}); throw error; }}
     finally {{clearTimeout(timer);}}
   }}}}}});
+  return {{...adapter,
+    async run(input) {{
+      const view = await adapter.run(input);
+      log({{published:view.receipt, raw_ids:input.messages.map(m => m.info.id)}});
+      return view;
+    }},
+    async recordHostFact(fact) {{
+      const result = await adapter.recordHostFact(fact);
+      log({{host_fact:fact.kind, accepted:result.accepted, usage:fact.usage ?? null}});
+      return result;
+    }},
+    completeRequest() {{ log({{completion:true}}); throw Error("OpenCode 1 cannot certify clean provider delivery"); }},
+    async advanceNativeMarker(...args) {{
+      const result = await adapter.advanceNativeMarker(...args);
+      log({{native_marker:result}});
+      return result;
+    }},
+  }};
 }}
 ''')
         (self.root / "mode").write_text("normal")
@@ -251,6 +273,18 @@ export async function createBridgeAdapter(options) {{
         methods = [event["request"] for event in self.events() if "request" in event]
         assert "transform.declare" in methods and "transform.hook" in methods, methods
         print("MC memory and transform: reached fake provider through real module; direct connections=0", flush=True)
+        until(lambda: {event.get("host_fact") for event in self.events() if event.get("accepted")} >= {"system_prompt", "provider_response"}, "MC accepted system and provider facts")
+        assert not any(event.get("completion") for event in self.events()), "unproven OpenCode 1 completion receipt"
+        for event in self.events():
+            if event.get("host_fact") == "provider_response" and event.get("usage") is not None:
+                usage = event["usage"]
+                assert usage["input"] + usage["cacheRead"] + usage["cacheWrite"] > 0, "zero usage fact"
+        assert all(event["published"]["delivery"] == "pending" for event in self.events() if "published" in event)
+        print("MC host facts: system_prompt and provider_response accepted; completion receipts=0", flush=True)
+        # The current hooks cannot attest the complete sent tool envelope. This is
+        # a deferral check, not a claim that a fold advanced OpenCode's native cut.
+        assert not any(event.get("native_marker", {}).get("kind") == "applied" for event in self.events())
+        print("MC native marker: deferred (complete final system/tool envelope unavailable); fold advancement NOT exercised", flush=True)
         frozen = self.frozen()
         assert frozen and any(json.loads(value).get("outcomes") for value in frozen.values()), "no durable MC hook outcomes"
         prefix = second[0]["body"]["messages"]
@@ -364,7 +398,7 @@ export async function createBridgeAdapter(options) {{
                     event = json.loads(line)
                 except ValueError:
                     continue
-                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel") if key in event}
+                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel", "host_fact", "accepted", "usage", "published", "raw_ids", "completion", "native_marker") if key in event}
                 if isinstance(event.get("error"), dict):
                     safe["error"] = {key: event["error"][key] for key in ("source", "code") if key in event["error"]}
                 entries.append(redact(json.dumps(safe)))

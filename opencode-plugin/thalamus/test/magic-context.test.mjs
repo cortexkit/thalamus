@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../bridge.mjs";
+import { advanceMarker, MAGIC_CONTEXT_REV } from "../mc-marker.mjs";
+import { createHostFacts } from "../mc-host-facts.mjs";
 import { magicContextLane, loadPinnedAdapter, STEP_WATCHDOG_MS } from "../magic-context.mjs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,6 +23,9 @@ function adapter(overrides = {}) {
     run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary" }),
     isFallbackAdmissible: () => ({ admissible: false, reason: "fit_unproven" }),
     recordProviderUsage: () => {},
+    recordHostFact: async () => ({ accepted: true }),
+    receipt: () => undefined,
+    advanceNativeMarker: async () => ({ kind: "deferred", reason: "no-pending-target" }),
     ...overrides,
   };
 }
@@ -207,7 +212,7 @@ test("public constructor gets explicit roots and client but never migration perm
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "host-runner.mjs");
   await writeFile(file, `export async function createBridgeAdapter(options) {
-    return { options, run() {}, isFallbackAdmissible() {}, recordProviderUsage() {}, onOutcome() {}, dispose() {} };
+    return { options, run() {}, isFallbackAdmissible() {}, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, dispose() {} };
   }`);
   const client = { fixture: "OpenCode SDK client" };
   const loaded = await loadPinnedAdapter({ ...binding, host_runner: file }, { openCodeClient: client, settings: { origin: "http://127.0.0.1:1", token: "test" } });
@@ -429,7 +434,7 @@ test("MC bridge always injects relay and never opens a direct connection on refu
   await writeFile(file, `export async function createBridgeAdapter(options) {
     if (!options.transport) throw Error("direct ck-mc connection attempted");
     return { run: () => options.transport.request("status", Buffer.from("{}"), {deadlineMs: Date.now()+2000}),
-      isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, onOutcome() {}, dispose() {} };
+      isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, dispose() {} };
   }`);
   const service = await relayService(t, (_call, response) => {
     response.writeHead(200, { "content-type": "application/json" });
@@ -438,4 +443,191 @@ test("MC bridge always injects relay and never opens a direct connection on refu
   const loaded = await loadPinnedAdapter({ ...binding, host_runner: file }, { settings: service.settings });
   await assert.rejects(loaded.run(), { source: "relay", code: "relay_unavailable" });
   assert.equal(service.calls.length, 1);
+});
+
+const appliedReceipt = () => ({ request_id: "request-current", delivery: "pending", lineage_id: "lineage-current", served_through_ordinal: 0, unserved_subjects: [], last_applied: { compaction_id: "compaction-current", version: 3, range: { from: 1, to: 4 } }, coverage: { end_mid: "msg_test", ordinal: 2 } });
+const markerInputs = () => ({ messages: history().messages, model: "probe/probe", envelope: JSON.stringify({ system: ["actual system"], tools: [] }), contextWindow: 32000, systemPromptTokens: 13, toolDefinitionTokens: 2 });
+
+test("native marker requires a durable applied covering receipt", async () => {
+  assert.equal(MAGIC_CONTEXT_REV, "919bc9862839c3c1820b4e673e3ba210782a1d7c");
+  let calls = 0;
+  let current;
+  const fake = adapter({ receipt: () => current, advanceNativeMarker: async () => { calls++; return { kind: "applied" }; } });
+  for (const change of [
+    (r) => { delete r.last_applied; },
+    (r) => { delete r.coverage; },
+    (r) => { r.last_not_applied = { reason: "late" }; },
+  ]) {
+    current = appliedReceipt(); change(current);
+    assert.equal((await advanceMarker(fake, "ses_test", current, markerInputs())).kind, "deferred");
+  }
+  const receipt = appliedReceipt();
+  current = undefined;
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, markerInputs())).kind, "deferred");
+  current = { ...receipt, request_id: "superseded" };
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, markerInputs())).kind, "deferred");
+  assert.equal(calls, 0, "marker advanced without a durable applied covering receipt");
+});
+
+test("native marker uses pending applied receipt and all current fit inputs without completion", async () => {
+  const receipt = appliedReceipt();
+  const inputs = markerInputs();
+  let seen;
+  const fake = adapter({ receipt: () => receipt, advanceNativeMarker: async (...args) => { seen = args; return { kind: "applied" }; }, completeRequest: () => assert.fail("completion is not a marker prerequisite") });
+  assert.deepEqual(await advanceMarker(fake, "ses_test", receipt, inputs), { kind: "applied" });
+  assert.deepEqual(seen, ["ses_test", receipt, inputs]);
+  assert.equal(receipt.delivery, "pending");
+  assert.equal(receipt.served_through_ordinal, 0);
+});
+
+test("native marker waits for every missing envelope input and optional writer failures still serve", async () => {
+  const receipt = appliedReceipt();
+  const fake = adapter({ receipt: () => receipt, advanceNativeMarker: () => assert.fail("incomplete evidence reached MC") });
+  for (const key of Object.keys(markerInputs())) {
+    const inputs = markerInputs(); delete inputs[key];
+    assert.equal((await advanceMarker(fake, "ses_test", receipt, inputs)).kind, "deferred", key);
+  }
+  fake.advanceNativeMarker = () => { throw Error("optional writer unavailable"); };
+  assert.equal((await advanceMarker(fake, "ses_test", receipt, markerInputs())).kind, "deferred");
+  const lane = magicContextLane(adapter({ run: async ({ messages }) => ({ messages, kind: "ordinary", receipt }), receipt: () => receipt }));
+  const result = await lane.transform({ session: "ses_test", messages: history().messages });
+  assert.deepEqual(result.view, history().messages);
+  assert.equal(result.marker.reason, "host-envelope-unavailable");
+});
+
+const factModel = { providerID: "probe", id: "probe", limit: { input: 32000, context: 32768, output: 768 } };
+const responseInfo = (tokens = { input: 19, cache: { read: 8, write: 3 }, output: 4 }) => ({ id: "msg_response", sessionID: "ses_test", role: "assistant", providerID: "probe", modelID: "probe", time: { created: 100, completed: 150 }, finish: "tool-calls", tokens });
+function factsFixture(extra = {}, options = {}) {
+  const facts = [];
+  const completions = [];
+  const fake = adapter({ recordHostFact: async (fact) => { facts.push(fact); return { accepted: true }; }, completeRequest: (...args) => completions.push(args), ...extra });
+  const host = createHostFacts(fake, { now: () => 200, ...options });
+  host.model({ model: factModel });
+  host.event({ type: "message.updated", properties: { info: { ...responseInfo(), time: { created: 100 } } } });
+  host.published(appliedReceipt());
+  return { host, facts, completions };
+}
+const responseEvent = (info) => ({ type: "message.updated", properties: { info } });
+
+test("zero-total provider usage is absent rather than reported as zero", async () => {
+  const { host, facts } = factsFixture();
+  await host.event(responseEvent(responseInfo({ input: 0, cache: { read: 0, write: 0 }, output: 4 })));
+  assert.equal(facts.length, 1);
+  assert.equal(facts[0].kind, "provider_response");
+  assert(!Object.hasOwn(facts[0], "usage"), "zero-total provider usage was reported");
+});
+
+test("provider host facts carry exact receipt scope raw meters and resolved window", async () => {
+  const { host, facts } = factsFixture();
+  await host.event(responseEvent(responseInfo()));
+  await host.event(responseEvent(responseInfo()));
+  assert.deepEqual(facts, [{ sessionId: "ses_test", lineageId: "lineage-current", model: { providerID: "probe", modelID: "probe" }, observedAt: 200, kind: "provider_response", requestId: "request-current", completedAt: 150, finishReason: "tool-calls", outcome: "success", usage: { input: 19, cacheRead: 8, cacheWrite: 3, output: 4 }, contextWindow: 32000 }]);
+});
+
+test("OpenCode 1 provider response never sends a completion receipt", async () => {
+  const { host, facts, completions } = factsFixture();
+  await host.event(responseEvent(responseInfo()));
+  assert.equal(facts.length, 1);
+  assert.equal(completions.length, 0, "OpenCode 1 sent an unproven completion receipt");
+});
+
+test("provider facts require claimed reply identity model and effective input window", async () => {
+  for (const change of [
+    (info, host) => { info.id = "unclaimed"; },
+    (info, host) => { info.modelID = "other"; },
+    (info, host) => { host.model({ model: { providerID: "probe", id: "probe" } }); },
+    (info, host) => { delete info.finish; },
+  ]) {
+    const { host, facts } = factsFixture();
+    const info = responseInfo(); change(info, host);
+    await host.event(responseEvent(info));
+    assert.deepEqual(facts, []);
+  }
+});
+
+test("system_prompt host fact uses full effective segments and sends MC normalized bytes", async () => {
+  let seen;
+  const { host } = factsFixture({ recordHostFact: async (fact) => { seen = fact; return { accepted: true, system: ["frozen date", "full instructions"] }; } });
+  const output = { system: ["live date", "full instructions"] };
+  await host.system({ sessionID: "ses_test", model: factModel }, output);
+  assert.deepEqual(seen, { sessionId: "ses_test", lineageId: "lineage-current", model: { providerID: "probe", modelID: "probe" }, observedAt: 200, kind: "system_prompt", system: ["live date", "full instructions"] });
+  assert.deepEqual(output.system, ["frozen date", "full instructions"]);
+});
+
+function todoClient({ deny = false, child = false, owner = true } = {}) {
+  return {
+    session: {
+      get: async () => ({ data: { ...(child ? { parentID: "parent" } : {}), permission: deny ? [{ permission: "todowrite", pattern: "*", action: "deny" }] : [] } }),
+      messages: async () => ({ data: owner ? [{ info: { id: "msg_owner", sessionID: "ses_test", role: "assistant", agent: "build" }, parts: [{ type: "tool", tool: "todowrite", callID: "call_todo", state: { status: "running" } }] }] : [] }),
+    },
+    app: { agents: async () => ({ data: [{ name: "build", permission: [{ permission: "*", pattern: "*", action: "allow" }] }] }) },
+  };
+}
+const todoInput = { sessionID: "ses_test", tool: "todowrite", callID: "call_todo" };
+const todos = [{ id: "todo1", content: "Build feature", status: "in_progress", priority: "high" }];
+
+test("todowrite host fact requires native successful owner and live callability verdict", async () => {
+  const { host, facts } = factsFixture({}, { client: todoClient() });
+  host.beforeTool(todoInput, { args: { todos } });
+  await host.afterTool(todoInput);
+  assert.deepEqual(facts, [{ sessionId: "ses_test", lineageId: "lineage-current", model: { providerID: "probe", modelID: "probe" }, observedAt: 200, kind: "todowrite", tool: "todowrite", ownerMessageId: "msg_owner", callable: true, todos }]);
+  for (const options of [{ child: true }, { owner: false }]) {
+    const fixture = factsFixture({}, { client: todoClient(options) });
+    fixture.host.beforeTool(todoInput, { args: { todos } });
+    await fixture.host.afterTool(todoInput);
+    assert.deepEqual(fixture.facts, []);
+  }
+  const denied = factsFixture({}, { client: todoClient({ deny: true }) });
+  denied.host.beforeTool(todoInput, { args: { todos } });
+  await denied.host.afterTool(todoInput);
+  assert.equal(denied.facts[0].callable, false);
+  host.beforeTool({ ...todoInput, tool: "mcp_todowrite" }, { args: { todos } });
+  await host.afterTool({ ...todoInput, tool: "mcp_todowrite" });
+  assert.equal(facts.length, 1);
+});
+
+test("next MC model pass awaits in-flight host facts", async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let runs = 0;
+  const receipt = appliedReceipt();
+  const lane = magicContextLane(adapter({ run: async ({ messages }) => { runs++; return { messages, kind: "ordinary", receipt }; }, recordHostFact: () => held }));
+  lane.facts.model({ model: factModel });
+  lane.facts.event(responseEvent({ ...responseInfo(), time: { created: 100 } }));
+  await lane.transform({ session: "ses_test", messages: history().messages });
+  lane.facts.event(responseEvent({ ...responseInfo(), time: { completed: Date.now() } }));
+  const next = lane.transform({ session: "ses_test", messages: history().messages });
+  await new Promise(setImmediate);
+  assert.equal(runs, 1);
+  release({ accepted: true });
+  await next;
+  assert.equal(runs, 2);
+});
+
+test("OpenCode hooks forward scoped host facts only on the enabled MC lane", async (t) => {
+  const module = await service(t);
+  const received = [];
+  const receipt = appliedReceipt();
+  const bridge = createBridge({ env: envFor(module.url), report: () => {}, openCodeClient: todoClient(), loadMagicContext: async () => adapter({
+    run: async ({ messages }) => ({ messages, kind: "ordinary", receipt }),
+    recordHostFact: async (fact) => { received.push(fact); return { accepted: true, ...(fact.kind === "system_prompt" ? { system: ["MC normalized system"] } : {}) }; },
+  }) });
+  bridge.hooks["chat.message"]({ sessionID: "ses_test", model: { providerID: "probe", modelID: "probe" } }, {});
+  bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
+  await transform(bridge);
+  await bridge.hooks["chat.params"]({ sessionID: "ses_test", model: factModel });
+  const system = { system: ["host system", "all other segments"] };
+  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: factModel }, system);
+  bridge.hooks.event({ event: responseEvent(responseInfo()) });
+  await bridge.hooks["tool.execute.before"](todoInput, { args: { todos } });
+  await bridge.hooks["tool.execute.after"](todoInput, { output: "tool completed" });
+  await bridge.idle();
+  assert.deepEqual(system.system, ["MC normalized system"]);
+  assert.deepEqual(received.map((fact) => fact.kind), ["system_prompt", "provider_response", "todowrite"]);
+  assert(received.every((fact) => fact.lineageId === receipt.lineage_id));
+  const offModule = await fakeModule(); t.after(() => offModule.close());
+  const off = createBridge({ env: envFor(offModule.url), loadMagicContext: () => assert.fail("MC is off") });
+  const unchanged = { system: ["host system"] };
+  await off.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: factModel }, unchanged);
+  assert.deepEqual(unchanged.system, ["host system"]);
 });
