@@ -36,8 +36,9 @@ name = "cc-thinking-proof"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
-broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
+# Public Broca v0.3.208, pinned to its immutable release commit.
+broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
+broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

@@ -7,7 +7,7 @@
 //! them. Identity fingerprints and transport stripping are the native codec's job.
 
 use broca_ck::{CkMessage, ContentKind, Role};
-use broca_provider::cache_markers::{plan_markers, MarkerViewMessage};
+use broca_provider::cache_markers::{plan_markers, MarkerTarget, MarkerViewMessage};
 
 /// A full-array marker plan cannot be applied within Anthropic's global budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +105,6 @@ pub fn apply_cc_cache_markers(
 ) -> Result<Vec<(usize, usize)>, MarkerPlanError> {
     const PROVIDER_MARKER_LIMIT: usize = 4;
     const MESSAGE_MARKER_LIMIT: usize = 3;
-    const LOOKBACK_BLOCKS: u32 = 20;
-
     if existing_markers > PROVIDER_MARKER_LIMIT {
         return Err(MarkerPlanError(format!(
             "provider-bound request already carries {existing_markers} cache markers (provider limit {PROVIDER_MARKER_LIMIT})"
@@ -117,6 +115,23 @@ pub fn apply_cc_cache_markers(
         return Ok(Vec::new());
     }
 
+    let candidates = cc_marker_candidates(messages);
+    let plan = plan_cc_marker_targets(messages, &candidates, budget as u32);
+
+    let marker_policy = authored_policy
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "type": "ephemeral" }));
+    if !marker_policy.is_object() {
+        return Err(MarkerPlanError(
+            "authored message cache policy must be an object".to_string(),
+        ));
+    }
+
+    Ok(apply_cc_marker_anchors(messages, plan, &marker_policy))
+}
+
+/// Select the user-tail, m0, and conditional m1 candidates in their legacy priority order.
+fn cc_marker_candidates(messages: &[CkMessage]) -> Vec<(usize, usize)> {
     let newest_tail = messages
         .iter()
         .enumerate()
@@ -144,38 +159,26 @@ pub fn apply_cc_cache_markers(
         })
     });
 
-    let candidates: Vec<(usize, usize)> =
-        [newest_tail, m0, m1]
-            .into_iter()
-            .flatten()
-            .fold(Vec::new(), |mut ranked, candidate| {
-                if !ranked.iter().any(|(index, _)| *index == candidate.0) {
-                    ranked.push(candidate);
-                }
-                ranked
-            });
-    let views: Vec<MarkerViewMessage> = candidates
-        .iter()
-        .map(|(message_index, _)| MarkerViewMessage {
-            role: messages[*message_index].role,
-            block_count: messages[*message_index].content.len(),
-            has_cacheable: true,
+    [newest_tail, m0, m1]
+        .into_iter()
+        .flatten()
+        .fold(Vec::new(), |mut ranked, candidate| {
+            if !ranked.iter().any(|(index, _)| *index == candidate.0) {
+                ranked.push(candidate);
+            }
+            ranked
         })
-        .collect();
-    let plan = plan_markers(LOOKBACK_BLOCKS, budget as u32, 0, &views);
+}
 
-    let marker_policy = authored_policy
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({ "type": "ephemeral" }));
-    if !marker_policy.is_object() {
-        return Err(MarkerPlanError(
-            "authored message cache policy must be an object".to_string(),
-        ));
-    }
-
+fn apply_cc_marker_anchors(
+    messages: &mut [CkMessage],
+    plan: CkMarkerPlan,
+    marker_policy: &serde_json::Value,
+) -> Vec<(usize, usize)> {
+    // The old gateway applies only message anchors. Applying the bridge would change marker
+    // placement and the bytes sent to Anthropic.
     let mut applied = Vec::new();
-    for candidate_index in plan.message_anchors {
-        let (message_index, block_index) = candidates[candidate_index];
+    for (message_index, block_index) in plan.message_anchors {
         messages[message_index].content[block_index]
             .provider_extras
             .entry("anthropic".to_string())
@@ -183,7 +186,50 @@ pub fn apply_cc_cache_markers(
             .insert("cache_control".to_string(), marker_policy.clone());
         applied.push((message_index, block_index));
     }
-    Ok(applied)
+    applied
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CkMarkerPlan {
+    message_anchors: Vec<(usize, usize)>,
+    bridge_message: Option<(usize, usize)>,
+}
+
+/// Translate provider candidate positions to CK message and block positions.
+///
+/// The gateway passes version `None` to select legacy mode and supplies no fixed tail or
+/// harness declarations. That mode chooses a required lookback bridge first, then the first
+/// two cacheable candidates, then the latest user-side boundary if budget remains. With no
+/// cache-prefix count, every selected message targets its last cacheable block.
+fn plan_cc_marker_targets(
+    messages: &[CkMessage],
+    candidates: &[(usize, usize)],
+    budget: u32,
+) -> CkMarkerPlan {
+    const LOOKBACK_BLOCKS: u32 = 20;
+
+    let views: Vec<MarkerViewMessage> = candidates
+        .iter()
+        .map(|(message_index, _)| MarkerViewMessage {
+            role: messages[*message_index].role,
+            block_count: messages[*message_index].content.len(),
+            has_cacheable: true,
+            cache_prefix_blocks: None,
+        })
+        .collect();
+    let plan = plan_markers(LOOKBACK_BLOCKS, budget, 0, None, &views, None, &[]);
+    let map_target = |target: MarkerTarget| {
+        assert!(
+            target.cacheable_block_index.is_none(),
+            "legacy marker views target each message's last cacheable block"
+        );
+        candidates[target.message_index]
+    };
+
+    CkMarkerPlan {
+        message_anchors: plan.message_anchors.into_iter().map(map_target).collect(),
+        bridge_message: plan.bridge_message.map(map_target),
+    }
 }
 
 /// Mirror the shared provider cacheability rule on CK blocks. The shared planner
@@ -236,6 +282,150 @@ pub(crate) mod tests {
             .provider_extras
             .get("anthropic")
             .is_some_and(|extras| extras.contains_key("cache_control"))
+    }
+
+    fn text_blocks_msg(role: Role, block_count: usize) -> CkMessage {
+        let mut message = text_msg(role, "block", false);
+        message.content = (0..block_count)
+            .map(|index| ContentBlock {
+                kind: ContentKind::Text {
+                    text: format!("block-{index}"),
+                },
+                provider_extras: Default::default(),
+            })
+            .collect();
+        message
+    }
+
+    fn assert_legacy_plan(
+        messages: &[CkMessage],
+        candidates: &[(usize, usize)],
+        budget: u32,
+        expected_anchors: &[(usize, usize)],
+        expected_bridge: Option<(usize, usize)>,
+    ) {
+        let plan = plan_cc_marker_targets(messages, candidates, budget);
+        assert_eq!(plan.message_anchors, expected_anchors);
+        assert_eq!(plan.bridge_message, expected_bridge);
+    }
+
+    #[test]
+    fn legacy_marker_plan_preserves_exact_targets_and_bridge() {
+        let fewer_than_budget = vec![
+            text_blocks_msg(Role::Assistant, 2),
+            text_blocks_msg(Role::Assistant, 2),
+        ];
+        assert_legacy_plan(
+            &fewer_than_budget,
+            &[(0, 1), (1, 1)],
+            3,
+            &[(0, 1), (1, 1)],
+            None,
+        );
+
+        let more_than_budget = vec![
+            text_blocks_msg(Role::Assistant, 2),
+            text_blocks_msg(Role::Assistant, 2),
+            text_blocks_msg(Role::Assistant, 2),
+            text_blocks_msg(Role::Assistant, 2),
+        ];
+        assert_legacy_plan(
+            &more_than_budget,
+            &[(0, 1), (1, 1), (2, 1), (3, 1)],
+            2,
+            &[(0, 1), (1, 1)],
+            None,
+        );
+
+        let lookback_cut = vec![
+            text_blocks_msg(Role::User, 1),
+            text_blocks_msg(Role::User, 1),
+            text_blocks_msg(Role::User, 2),
+            text_blocks_msg(Role::User, 25),
+        ];
+        assert_legacy_plan(
+            &lookback_cut,
+            &[(0, 0), (1, 0), (2, 1), (3, 24)],
+            3,
+            &[(0, 0), (1, 0)],
+            Some((2, 1)),
+        );
+
+        let no_cacheable_messages = vec![msg_with(
+            Role::Assistant,
+            ContentKind::Reasoning {
+                text: "thinking".into(),
+                signature: None,
+            },
+        )];
+        assert_legacy_plan(&no_cacheable_messages, &[], 3, &[], None);
+    }
+
+    #[test]
+    fn legacy_marker_application_ignores_lookback_bridge() {
+        let mut messages = vec![
+            text_blocks_msg(Role::User, 1),
+            text_blocks_msg(Role::User, 1),
+            text_blocks_msg(Role::User, 2),
+            text_blocks_msg(Role::User, 25),
+        ];
+        let candidates = [(0, 0), (1, 0), (2, 1), (3, 24)];
+        let plan = plan_cc_marker_targets(&messages, &candidates, 3);
+        let bridge = plan.bridge_message.expect("lookback cut has a bridge");
+        assert_eq!(plan.message_anchors, vec![(0, 0), (1, 0)]);
+        assert_eq!(bridge, (2, 1));
+
+        let applied = apply_cc_marker_anchors(
+            &mut messages,
+            plan,
+            &serde_json::json!({ "type": "ephemeral" }),
+        );
+        assert_eq!(applied, vec![(0, 0), (1, 0)]);
+        assert!(has_cache_marker(&messages[0], 0));
+        assert!(has_cache_marker(&messages[1], 0));
+        assert!(!has_cache_marker(&messages[bridge.0], bridge.1));
+    }
+
+    #[test]
+    fn cc_marker_candidate_shapes_do_not_create_bridges() {
+        let cases = [
+            (vec![text_msg(Role::User, "tail", false)], 1),
+            (
+                vec![
+                    text_msg(Role::User, "m0", true),
+                    text_msg(Role::User, "tail", false),
+                ],
+                2,
+            ),
+            (
+                vec![
+                    text_msg(Role::User, "m0", true),
+                    text_msg(Role::User, "m1", true),
+                    text_msg(Role::User, "tail", false),
+                ],
+                3,
+            ),
+            (
+                vec![
+                    text_msg(Role::User, "m0", true),
+                    text_msg(Role::User, "m1", true),
+                    text_msg(Role::User, "older tail", false),
+                    text_msg(Role::User, "newer tail", false),
+                    text_msg(Role::User, "latest tail", false),
+                ],
+                3,
+            ),
+        ];
+
+        for (mut messages, expected_candidates) in cases {
+            let candidates = cc_marker_candidates(&messages);
+            assert_eq!(candidates.len(), expected_candidates);
+            let plan = plan_cc_marker_targets(&messages, &candidates, 3);
+            assert_eq!(plan.bridge_message, None);
+            let expected_anchors = plan.message_anchors;
+            let applied = apply_cc_cache_markers(&mut messages, 0, None).unwrap();
+            assert_eq!(applied, expected_anchors);
+        }
     }
 
     #[test]

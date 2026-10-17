@@ -23,7 +23,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_NET_GIT_FETCH_WITH_CLI: true
   CK_MUTATE_REV: be120e9254c4972191b39b2e6814987918206afc
 
 # Jobs run on Avrea's hosted runners (images built from GitHub's own runner images),
@@ -52,39 +51,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           path: thalamus
-
-      # Cargo resolves Git-revision dependencies from cortexkit/broca; the commons
-      # and subc crates come from crates.io. broca is private and the default
-      # GITHUB_TOKEN is scoped to this repo, so mint a
-      # short-lived token from the org-installed cortexkit-ci GitHub App (Contents: read)
-      # for broca alone. The rewrite below sends it to every github.com fetch, which is
-      # harmless for the public repositories.
-      # Pinned to an immutable commit rather than a moving tag so a compromised or
-      # retagged upstream cannot silently change what runs here. The trailing comment
-      # is the human-readable version; update both together.
-      #
-      # This action identifies the app by client id. The older app-id input is
-      # deprecated, and the client id is public metadata rather than a credential, so
-      # it lives in a repository variable while the private key stays a secret. Note
-      # that actionlint's bundled metadata for this action is out of date and will
-      # claim client-id is unknown and app-id is required; that is the linter being
-      # stale, not the workflow being wrong.
-      - name: Mint cross-repo read token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
-          owner: cortexkit
-          repositories: broca
-
-      - name: Authenticate Cargo Git dependencies
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: >-
-          git config --global
-          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
-          "https://github.com/"
 
       # The E2E harness builds this exact sibling source tree directly. Keep the checkout
       # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], the
@@ -269,21 +235,6 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Mint dependency read token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
-          owner: cortexkit
-          repositories: broca
-      - name: Authenticate Cargo Git dependencies
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: >-
-          git config --global
-          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
-          "https://github.com/"
       - uses: actions/cache@v4
         with:
           path: |
@@ -347,21 +298,6 @@ jobs:
           ref: 668dfbde461d30aa63580dd032c91cf3f1b75f5f
           path: subconscious
       - uses: dtolnay/rust-toolchain@stable
-      - name: Mint dependency read token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
-          owner: cortexkit
-          repositories: broca
-      - name: Authenticate Cargo Git dependencies
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: >-
-          git config --global
-          url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf
-          "https://github.com/"
       - uses: actions/cache/restore@v4
         with:
           path: |

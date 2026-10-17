@@ -644,6 +644,36 @@ select = "expected"
 timeout_s = 300
 build_timeout_s = 1800
 
+[[control]]
+id = "cc-step-broca-legacy-marker-targets-stay-message-indexed"
+guards = "Legacy Broca marker targets index the ranked candidate list by message_index and keep the last cacheable CK block."
+file = "crates/thalamus-module/src/ck_map.rs"
+old = 'candidates[target.message_index]'
+new = 'candidates[target.cacheable_block_index.unwrap_or(0)] /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/ck_map.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["ck_map::tests::legacy_marker_plan_preserves_exact_targets_and_bridge"]
+select = "expected"
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-step-broca-lookback-bridge-remains-unapplied"
+guards = "The gateway applies only the old planner's message anchors; applying its separate lookback bridge changes Anthropic marker placement."
+file = "crates/thalamus-module/src/ck_map.rs"
+old = 'for (message_index, block_index) in plan.message_anchors {'
+new = 'for (message_index, block_index) in plan.message_anchors.into_iter().chain(plan.bridge_message) { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/ck_map.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["ck_map::tests::legacy_marker_application_ignores_lookback_bridge"]
+select = "expected"
+timeout_s = 300
+build_timeout_s = 1800
+
 
 [[control]]
 id = "cc-step-retained-prefix-sends-descent"

@@ -49,10 +49,11 @@ fi
 token="$(mktemp)"; trap 'rm -f "$token"' EXIT
 printf '%s' "$E2E_GH_TOKEN" > "$token"; chmod 600 "$token"
 
-# Peer revisions default to their own master. Pin one through the environment to drive
-# against an exact peer commit -- a joint drill wants the revision the peer named, not
-# whatever their master holds by the time the image builds, or the evidence describes a
-# tree neither side chose.
+# Peer revisions default to the Dockerfile arguments: Broca stays on its released commit,
+# while the other peers follow master. Pin one through the environment to drive against an
+# exact peer commit -- a joint drill wants the revision the peer named, not whatever their
+# master holds by the time the image builds, or the evidence describes a tree neither side
+# chose.
 peer_pins=()
 for peer in MC_REV SUBC_REV BROCA_REV COMMONS_REV; do
   if [ -n "${!peer:-}" ]; then

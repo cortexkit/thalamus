@@ -5,8 +5,7 @@
 # working tree. The pins are the same ones thalamus already builds against.
 #
 # The token is a build secret rather than a build arg: an arg is recorded in the image
-# history, and a read token for four private repositories is worth more than the
-# convenience.
+# history, and a read token for private repositories is worth more than the convenience.
 
 # Pinned to the same Debian release as the runtime stage below. A newer build image links
 # the binaries against a newer glibc, and they then build cleanly, copy successfully, and
@@ -38,7 +37,8 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # common case cannot silently reuse a stale layer.
 ARG SUBC_REV=master
 ARG COMMONS_REV=master
-ARG BROCA_REV=master
+# Public Broca release v0.3.208, pinned to its immutable commit.
+ARG BROCA_REV=005792f109f54aae40f69e9e43c5f11c99e272ff
 ARG MC_REV=master
 ARG THALAMUS_REV=master
 # Extra cargo features for magic-context. Empty by default.
@@ -57,12 +57,16 @@ WORKDIR /src
 
 # One layer per repo so a revision bump only rebuilds what it changes. The credential is
 # mounted for the length of each command and is not present in the resulting layer.
+# Git URL rewrites are scoped to private siblings; the public Broca release is fetched
+# without the read token.
 # --replace-all, because this setting ACCUMULATES: a second `git config` for the same key
 # appends rather than replaces, and git uses the FIRST entry. When a layer below is cached
 # from an earlier build it still holds that build's credential, so a later layer's fresh
 # one is appended and ignored, and git reports the valid token as invalid.
 RUN --mount=type=secret,id=gh_token \
-    git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
+    git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/cortexkit/commons".insteadOf "https://github.com/cortexkit/commons" \
+ && git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/cortexkit/magic-context".insteadOf "https://github.com/cortexkit/magic-context" \
+ && git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/cortexkit/thalamus".insteadOf "https://github.com/cortexkit/thalamus" \
  && git clone -q https://github.com/cortexkit/subconscious.git subconscious \
  && git -C subconscious checkout -q ${SUBC_REV} \
  && git clone -q https://github.com/cortexkit/commons.git commons \
@@ -75,7 +79,9 @@ RUN --mount=type=secret,id=gh_token \
  && git -C thalamus checkout -q ${THALAMUS_REV}
 
 RUN --mount=type=secret,id=gh_token \
-    git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
+    git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/cortexkit/commons".insteadOf "https://github.com/cortexkit/commons" \
+ && git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/cortexkit/magic-context".insteadOf "https://github.com/cortexkit/magic-context" \
+ && git config --global --replace-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/cortexkit/thalamus".insteadOf "https://github.com/cortexkit/thalamus" \
  && cargo build --release --manifest-path subconscious/Cargo.toml --bin ck-subc \
  && cargo build --release --manifest-path subconscious/Cargo.toml --bin ck-subc-mcp \
  && cargo build --release --manifest-path thalamus/Cargo.toml --bin ck-thalamus \

@@ -32,11 +32,10 @@ for the data flow and the rules that hold it together.
 
 ## Build and test
 
-Cargo resolves three dependencies from the private `cortexkit/broca`
-repository at pinned revisions, so a build needs read access to it. Everything
-else comes from crates.io through the committed `Cargo.lock`. With that access,
-building and running the library and binary tests needs only a stable Rust
-toolchain:
+Cargo resolves three dependencies from the public `cortexkit/broca` repository
+at the immutable v0.3.208 commit. Everything else comes from crates.io through
+the committed `Cargo.lock`. Building and running the library and binary tests
+needs only a stable Rust toolchain:
 
 ```sh
 cargo build --locked -p thalamus-module -p thalamus-harness-module

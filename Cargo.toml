@@ -83,14 +83,14 @@ cortexkit-role-tool-provider = "0.7.2"
 cortexkit-role-agent-data = "0.1"
 cortexkit-role-llm-runner = "0.2.1"
 
-# The Anthropic /v1/messages codec lives in Broca. broca-ck carries the CK message
-# types shared with magic-context's transform; broca-provider carries the feature-free
-# decoder and deterministic full-array encoder used by U0. The exact revision includes
-# message-level scalar-content provenance so a no-op CC pass preserves its original wire
-# spelling. Default features only, so the `live` transport feature remains OFF.
-broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
-broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "79b1272e32432b0be04fee97e757e070d92e6ec9" }
-cortexkit-anthropic-policy = { git = "https://github.com/cortexkit/broca.git", rev = "9c617aaa95cc982c33273b3808dbc4ed6f6e8feb" }
+# The Anthropic /v1/messages codec lives in Broca. broca-ck carries the conversation
+# message types shared with Magic Context's transform; broca-provider carries the
+# feature-free Anthropic decoder and deterministic full-array encoder used by the gateway.
+# Pin the public v0.3.208 tag to its immutable commit. Default features only, so the
+# `live` transport feature remains OFF.
+broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
+broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
+cortexkit-anthropic-policy = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
 cortexkit-claustrum-client = "=0.2.0"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
