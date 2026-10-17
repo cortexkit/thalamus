@@ -45,9 +45,10 @@ pub enum WriteOutcome {
 /// A temp file in the same directory is written 0600, flushed to disk, then
 /// renamed over the target. Renaming is what keeps a reader from ever seeing a
 /// half-written catalog, and a fresh inode is what keeps an inherited mode from
-/// outliving a previous file. The failure is returned as a local label: the
-/// caller reports it, and an operator reads the path from the log line instead
-/// of from a health string.
+/// outliving a previous file. A failure is returned as a short label from
+/// [`failure_label`] rather than as the full I/O error, because that error's
+/// message can carry a path or the content of an unrelated file; the caller logs
+/// the label and the directory together.
 pub fn write(data_dir: &Path) -> Result<WriteOutcome, String> {
     let path = data_dir.join(FILE_NAME);
     if std::fs::read(&path).is_ok_and(|existing| existing == CATALOG_JSON.as_bytes()) {

@@ -67,12 +67,12 @@ pub fn write(data_dir: &Path) -> Result<WriteOutcome, String> {
     Ok(WriteOutcome::Written)
 }
 
-/// The startup write for the module's data directory: report the loss, never
-/// propagate it.
+/// Writes the backup catalog into the module's data directory at startup. A write
+/// failure is returned as `Some(reason)` and never propagated as an error.
 ///
 /// The directory is the one the daemon reported beside `store.db`, which is where
-/// Engram reads the catalog from, and it is passed in rather than derived from the
-/// environment so the contract can be tested against a directory this process chose.
+/// Engram reads the catalog from. It is passed in rather than derived from the
+/// environment so this behaviour can be tested against a directory the test chose.
 pub fn write_at_start_in(data_dir: &Path) -> Option<String> {
     match write(data_dir) {
         Ok(WriteOutcome::Written) => {
@@ -174,8 +174,9 @@ mod tests {
                 "entry without a mechanism: {entry}"
             );
         }
-        // Nothing this machine keeps for its own diagnostics may be promised to a
-        // backup: the operator's config, log segments and the writer lease.
+        // Nothing this machine keeps only for itself may be declared as backed up:
+        // the operator's config.json, the logs, the backups directory and the writer
+        // lease.
         for absent in ["config.json", "logs", "backups", "lease"] {
             assert!(!text.contains(absent), "{absent} must not be declared");
         }
