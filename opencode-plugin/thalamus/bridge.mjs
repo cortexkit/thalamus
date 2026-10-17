@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { loadPinnedAdapter, magicContextLane, mcFailureCode } from "./magic-context.mjs";
-import { createMaterialTracker, requestMaterial } from "./mc-material.mjs";
+import { createMaterialTracker, requestMaterial, sideRequest } from "./mc-material.mjs";
 import { resolvedModel } from "./mc-host-facts.mjs";
 import { nativeTools } from "./native-tools.mjs";
 import { createHistorianExecutor, createHistorianHost, historianConfig } from "./historian.mjs";
@@ -209,6 +209,9 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       const sessionID = eventSession(event);
       if (historian.children.has(sessionID) || event?.properties?.info?.title?.startsWith("thalamus-historian:")) return;
       if (event?.type === "session.created") startAdmission(sessionID);
+      // Title state decides whether OpenCode may still send a title request.
+      if (event?.type === "session.created" || event?.type === "session.updated") material.info(event.properties?.info);
+      if (event?.type === "session.idle") material.idle(sessionID);
       const state = sessions.get(sessionID);
       if (state?.lane || state?.pending) {
         try {
@@ -240,6 +243,11 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       // system strings and the tool definitions are final here, so this is the
       // first point where the request's complete material can be read.
       const step = material.request(input);
+      // A title or compaction request is not the conversation's model request:
+      // its small model and its reply must not reach MC as the session's. It
+      // creates no assistant message (session/prompt.ts:224-243), so no
+      // provider_response fact can come from it either.
+      if (sideRequest(input)) return;
       return hostFact(input?.sessionID, async (facts, lane) => {
         facts.model(input);
         if (!step) return;
@@ -260,7 +268,12 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       });
     },
     "experimental.chat.system.transform"(input, output) {
+      const main = material.mainSystem(input?.sessionID);
       material.system(input?.sessionID, output);
+      // This hook cannot tell a title request from the step's request, so the
+      // system_prompt fact, and the model it carries, is sent only when the
+      // tracker has ruled the title request out.
+      if (!main) return;
       return hostFact(input?.sessionID, (facts) => facts.system(input, output));
     },
     "experimental.chat.messages.transform"(_input, output) {

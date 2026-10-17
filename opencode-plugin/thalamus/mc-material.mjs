@@ -23,10 +23,30 @@
 
 const MAX_DEFINITIONS = 4096;
 const MAX_SESSIONS = 1024;
-// Helper requests that reuse the step's session ID but are not the model step:
-// title generation (session/prompt.ts:216-235, forked at 1133-1139 while step 1
-// resolves its tools) and compaction (session/compaction.ts:425).
-const HELPER_AGENTS = new Set(["title", "compaction"]);
+// Side requests that reuse the conversation's session ID but are not a model
+// step of the conversation. OpenCode marks them only by agent name: title
+// generation uses the hidden `title` agent (session/prompt.ts:216, request at
+// 224-235, forked at 1133-1139 while step 1 resolves its tools) and
+// compaction uses `compaction` (session/compaction.ts:399,425). The `small`
+// flag they set (prompt.ts:230) never reaches a hook: `chat.params` gets only
+// the agent's name (session/llm/request.ts:114-122), and the system hook gets
+// only the session and model (request.ts:69-73). Other side requests use a
+// fresh session ID (server/routes/instance/httpapi/handlers/project-copy.ts:33)
+// or none (agent/agent.ts:381).
+const SIDE_AGENTS = new Set(["title", "compaction"]);
+
+/** True for a `chat.params` call that belongs to a title or compaction request. */
+export function sideRequest(input) {
+  return SIDE_AGENTS.has(input?.agent);
+}
+
+// A title request runs only for a top-level session that still has OpenCode's
+// default title and exactly one real user message (session/prompt.ts:198-206;
+// session/session.ts:48-55). Reminders add only synthetic parts to existing user
+// messages (session/reminders.ts:28-88), so counting the step's window matches.
+const DEFAULT_TITLE = /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const realUser = (message) => message?.info?.role === "user" && Array.isArray(message.parts) &&
+  !message.parts.every((part) => "synthetic" in part && part.synthetic);
 // registry.ts:325-331 appends text to these tools' descriptions after the hook.
 const SUFFIXED_TOOLS = new Set(["task", "execute"]);
 
@@ -58,7 +78,8 @@ export function createMaterialTracker() {
     if (typeof id !== "string" || !id) return;
     let state = sessions.get(id);
     if (!state && sessions.size < MAX_SESSIONS) {
-      state = { windowStart: 0, claim: undefined, systems: [], outstanding: 0, confused: false };
+      state = { windowStart: 0, claim: undefined, systems: [], outstanding: 0, confused: false,
+        info: undefined, stepOpen: false, mayTitle: true, titleSeen: false };
       sessions.set(id, state);
     }
     return state;
@@ -78,7 +99,20 @@ export function createMaterialTracker() {
     /** A user prompt starts a session loop; its tool pass follows (session/prompt.ts:999-1006, 1081). */
     message(sessionID) {
       const state = session(sessionID);
-      if (state) state.windowStart = ++sequence;
+      if (!state) return;
+      state.windowStart = ++sequence;
+      // Each loop forks its own title request at step 1 (session/prompt.ts:1133-1139).
+      state.titleSeen = false;
+    },
+    /** A finished loop's title request no longer stands for the next loop's. */
+    idle(sessionID) {
+      const state = sessions.get(sessionID);
+      if (state) state.titleSeen = false;
+    },
+    /** Session title and parent, from `session.created`/`session.updated` events. */
+    info(info) {
+      const state = session(info?.id);
+      if (state) state.info = { title: info.title, parentID: info.parentID };
     },
     /**
      * Runs first in every `experimental.chat.messages.transform` call, for any
@@ -105,9 +139,14 @@ export function createMaterialTracker() {
     claim(sessionID, taken, messages) {
       const state = session(sessionID);
       if (!state) return;
-      if (!taken || !Array.isArray(messages)) { state.claim = undefined; return; }
+      if (!taken || !Array.isArray(messages)) { state.claim = undefined; state.stepOpen = false; return; }
       const ids = taken.definitions.map((definition) => definition.id);
       const user = latestUser(messages);
+      // Unknown session info leaves a title possible: absence proves nothing.
+      const titled = state.info && (state.info.parentID ||
+        (typeof state.info.title === "string" && !DEFAULT_TITLE.test(state.info.title)));
+      state.mayTitle = !titled && messages.filter(realUser).length === 1;
+      state.stepOpen = true;
       state.claim = {
         attributed: taken.observing && !taken.overflow && taken.windowStart > taken.start &&
           ids.every((id) => typeof id === "string" && id) && new Set(ids).size === ids.length,
@@ -118,6 +157,19 @@ export function createMaterialTracker() {
         agent: user?.agent,
         userID: user?.id,
       };
+    },
+    /**
+     * Whether a system hook call is provably the conversation's model request,
+     * so its `system_prompt` fact may be sent. The step's request always fires
+     * the hook after the step's messages pass (session/prompt.ts:1255, 1272).
+     * A title request fires the same hook with nothing marking it, so while a
+     * title request may still be on its way to `chat.params`, the answer is no:
+     * sending no system fact is safer than sending the title prompt as the
+     * conversation's.
+     */
+    mainSystem(sessionID) {
+      const state = sessions.get(sessionID);
+      return Boolean(state?.stepOpen && !(state.mayTitle && !state.titleSeen));
     },
     /**
      * Holds the array OpenCode passed to `experimental.chat.system.transform`.
@@ -145,7 +197,10 @@ export function createMaterialTracker() {
       state.outstanding = Math.max(0, open - 1);
       state.systems = [];
       state.confused = state.outstanding > 0;
-      if (HELPER_AGENTS.has(input.agent)) return;
+      if (sideRequest(input)) {
+        if (input.agent === "title") state.titleSeen = true;
+        return;
+      }
       const claim = state.claim;
       state.claim = undefined;
       // This session's next tool pass starts after this request is sent.

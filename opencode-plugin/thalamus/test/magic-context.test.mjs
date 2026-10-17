@@ -623,9 +623,10 @@ test("OpenCode hooks forward scoped host facts only on the enabled MC lane", asy
   bridge.hooks["chat.message"]({ sessionID: "ses_test", model: { providerID: "probe", modelID: "probe" } }, {});
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
   await transform(bridge);
-  await bridge.hooks["chat.params"]({ sessionID: "ses_test", model: factModel });
+  // OpenCode's order for one request: system hook, then chat.params (session/llm/request.ts:68-132).
   const system = { system: ["host system", "all other segments"] };
   await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: factModel }, system);
+  await bridge.hooks["chat.params"]({ sessionID: "ses_test", model: factModel });
   bridge.hooks.event({ event: responseEvent(responseInfo()) });
   await bridge.hooks["tool.execute.before"](todoInput, { args: { todos } });
   await bridge.hooks["tool.execute.after"](todoInput, { output: "tool completed" });
@@ -792,4 +793,43 @@ test("material is omitted when the request may carry anything the hooks cannot s
     "the provider rewrites tool schemas": { model: { ...requestModel, api: { npm: "@ai-sdk/openai", id: "gpt-5" } } },
     "Gemini schemas are rewritten": { model: { ...requestModel, api: { npm: "@ai-sdk/anthropic", id: "gemini-3" } } },
   })) assert.equal(await trackedMaterial(change), undefined, name);
+});
+
+test("a title request between two main steps leaves the main model and usage facts intact", async (t) => {
+  const { bridge, facts } = await materialBridge(t);
+  const titleModel = { providerID: "probe", id: "probe-small", limit: { input: 8000, context: 8192, output: 192 }, api: { npm: "@ai-sdk/anthropic", id: "probe-small" } };
+  const step = async (reply, text) => {
+    bridge.hooks.event({ event: responseEvent({ ...responseInfo(), id: reply, time: { created: 100 } }) });
+    await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+    await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, { system: [text] });
+    await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: stepUser }, {});
+  };
+  bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
+  await step("msg_reply_1", "first step system");
+  // The title request is forked at step 1 and may reach its hooks after step 1 was sent.
+  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: titleModel }, { system: ["title prompt"] });
+  await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "title", model: titleModel, provider: {}, message: stepUser }, {});
+  bridge.hooks.event({ event: responseEvent({ ...responseInfo(), id: "msg_reply_1" }) });
+  await bridge.idle();
+  await step("msg_reply_2", "second step system");
+  bridge.hooks.event({ event: responseEvent({ ...responseInfo(), id: "msg_reply_2" }) });
+  await bridge.idle();
+  const responses = facts.filter((fact) => fact.kind === "provider_response");
+  assert.equal(responses.length, 2, "the title request's model dropped a main reply's usage fact");
+  assert(facts.every((fact) => fact.model.modelID === "probe"), "a host fact carried the title request's model");
+  assert(responses.every((fact) => fact.contextWindow === 32000));
+  // Step 1's system hook could have been the title request's, so it sent no fact;
+  // once the title request reached chat.params, step 2's hook is provably the step's.
+  assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["second step system"]]);
+});
+
+test("system facts flow on every step once no title request is possible", async (t) => {
+  const { bridge, facts } = await materialBridge(t);
+  bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "Named by the user" } } } });
+  bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
+  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, { system: ["step system"] });
+  await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: stepUser }, {});
+  await bridge.idle();
+  assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["step system"]]);
 });

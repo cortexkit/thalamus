@@ -8168,6 +8168,20 @@ expect_message = "partial tool material reached MC"
 timeout_s = 30
 
 [[control]]
+id = "opencode1-mc-title-request-no-host-facts"
+guards = "OpenCode 1's forked title request never sends Magic Context a model fact, so the conversation's model and its reply usage facts survive."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''      if (sideRequest(input)) return;'''
+new = '''      if (false) return; // NON-VACUITY BREAK: treat the title request as the conversation's'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a title request between two main steps leaves the main model and usage facts intact"]
+expect_message = "the title request's model dropped a main reply's usage fact"
+timeout_s = 30
+
+[[control]]
 id = "codex-version-gate-bypassed"
 guards = "Only the measured codex-cli 0.144.0 protocol profile may initialize."
 file = "crates/thalamus-harness-codex/src/protocol.rs"
