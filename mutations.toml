@@ -7921,3 +7921,76 @@ target = "--lib"
 select = "expected"
 expect_red = ["agent_data_tests::session_door_corrupt_abandoned_payload_is_refused_before_resume"]
 expect_message = "called `Result::unwrap_err()` on an `Ok` value"
+
+[[control]]
+id = "opencode-rows-hash-includes-content"
+guards = "Changed part bytes are exported even when their row ID stays the same"
+file = "crates/thalamus-harness-module/src/opencode_rows/codec.rs"
+old = 'for (name, value) in row {'
+new = 'for (name, value) in row.iter().filter(|(name, _)| name.as_str() == "id") { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::changed_parts_are_not_keyed_only_by_id"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "opencode-rows-deletions-have-tombstones"
+guards = "A deleted row emits a tombstone so a receiver fold cannot retain it"
+file = "crates/thalamus-harness-module/src/opencode_rows.rs"
+old = 'while let Some(row) = rows.next()? {'
+new = 'while let Some(row) = rows.next()?.filter(|_| false) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::deletion_emits_tombstone_and_fold_removes_row"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "opencode-rows-order-by-created-before-id"
+guards = "Rows follow creation timestamps before IDs because the OpenCode ID clock wrapped"
+file = "crates/thalamus-harness-module/src/opencode_rows/scan.rs"
+old = '"time_created,id"'
+new = '"id" /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::wrapped_ids_sort_by_creation_time"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "opencode-rows-unreachable-is-not-idle"
+guards = "An unreachable OpenCode server cannot be reported idle"
+file = "crates/thalamus-harness-module/src/opencode_rows/http.rs"
+old = 'None => (Busy::Unknown, None),'
+new = 'None => (Busy::Idle, None), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/network.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::network::unreachable_server_is_unknown_not_idle"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "opencode-rows-index-waits-for-confirmation"
+guards = "An unconfirmed or abandoned export never replaces the committed cut index"
+file = "crates/thalamus-harness-module/src/opencode_rows.rs"
+old = '''tx.commit()?;
+            Ok(Prepared {token, cut, segment, end_offset})'''
+new = '''if cut.base_cut.is_some() { tx.execute("INSERT OR REPLACE INTO oc_rows_cut SELECT ref,cut_id,end_offset,format FROM oc_rows_prepare WHERE token=?1", [&token])?; } // NON-VACUITY BREAK
+            tx.commit()?;
+            Ok(Prepared {token, cut, segment, end_offset})'''
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::interrupted_export_does_not_advance_index"]
+expect_message = "assertion `left == right` failed"
