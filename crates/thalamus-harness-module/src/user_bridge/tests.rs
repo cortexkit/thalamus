@@ -886,8 +886,9 @@ async fn a_session_token_acts_only_for_its_own_session_and_endpoints() {
             "{path}"
         );
     }
-    // The historian check-in is in the set: with no historian journal configured it
-    // answers the historian's own refusal, not the endpoint refusal.
+    // The historian check-in is one of the endpoints a user-bridge token may call. This
+    // fixture configures no historian journal, so the check-in handler itself answers
+    // `historian_unavailable` instead of the bridge's `user_bridge_endpoint_refused`.
     check_in["session_id"] = json!("ses_a");
     let own = bridge_post(&f.bridge.url, &a, "/bridge/v2/historian/check-in", check_in).await;
     assert_eq!(own.json(), json!({"error":"historian_unavailable"}));
@@ -1031,7 +1032,8 @@ async fn a_disabled_user_bridge_refuses_admission_and_management_by_name() {
     let root = Scratch(scratch::scratch("user-bridge-disabled"));
     let mut config = user_config(&root.0);
     config.user_bridge.enabled = false;
-    // Some harness must be configured once the user bridge is off.
+    // With the user bridge off, the configuration check refuses a config naming no
+    // harness at all, so name a module-launched OpenCode (never started by this test).
     config.executable = root.0.join("opencode");
     config.plugin = root.0.join("plugin.mjs");
     fs::write(

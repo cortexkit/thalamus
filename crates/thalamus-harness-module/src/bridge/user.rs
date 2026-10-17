@@ -172,8 +172,9 @@ pub(super) async fn admit(
     if !valid_id(&json!(admit.session)) || !Path::new(&admit.project_root).is_absolute() {
         return invalid();
     }
-    // The serializer profile in the binding is measured against this OpenCode release,
-    // the same one a module-launched OpenCode 1 session must report.
+    // The binding's serializer profile describes how Magic Context reads OpenCode 1.18.35's
+    // message format, so only that release is bridged, exactly as for a module-launched
+    // OpenCode 1 session.
     if admit.opencode_version != Lane::V1.version() {
         return response(
             StatusCode::BAD_REQUEST,
