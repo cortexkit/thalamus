@@ -40,6 +40,48 @@ pub const INSTANCE_TOKEN_HEADER: &str = "x-ck-instance";
 /// The harness label stamped into BindIdentity for CC traffic.
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
 
+/// The header Codex stamps on every model request of one thread. Codex 0.144.0 sends
+/// the 36-character thread UUID here, the same value as `thread-id`,
+/// `x-client-request-id` and the body's `prompt_cache_key`, so it identifies one Codex
+/// conversation for its whole life the way [`SESSION_ID_HEADER`] does for Claude Code.
+pub const CODEX_SESSION_ID_HEADER: &str = "session-id";
+
+/// The header Codex stamps with its thread id. It must equal [`CODEX_SESSION_ID_HEADER`]
+/// on every request; a disagreement means the request cannot be keyed safely.
+pub const CODEX_THREAD_ID_HEADER: &str = "thread-id";
+
+/// The harness label for Codex traffic.
+pub const HARNESS_CODEX: &str = "codex";
+
+/// The longest Codex session id the gateway accepts. Codex sends 36 characters. A
+/// longer value is refused, never shortened: shortening would make the gateway, not
+/// Codex, the author of the cache identity the ChatGPT backend sees.
+pub const MAX_CODEX_SESSION_ID_LEN: usize = 64;
+
+/// Why a Codex session id was not accepted. The two cases get different refusal
+/// reasons: an overlong id is a request-shape refusal, a malformed one an identity
+/// mismatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexSessionIdError {
+    /// Empty, or carries a character outside `[A-Za-z0-9._-]`.
+    Malformed,
+    /// Longer than [`MAX_CODEX_SESSION_ID_LEN`].
+    Overlong,
+}
+
+/// Validate one Codex session or thread id exactly as received: no trimming, no
+/// shortening. This is the only place the 64-character bound is enforced, so thread
+/// binding and request classification cannot disagree about it.
+pub fn validate_codex_session_id(value: &str) -> Result<&str, CodexSessionIdError> {
+    if value.len() > MAX_CODEX_SESSION_ID_LEN {
+        return Err(CodexSessionIdError::Overlong);
+    }
+    if !is_valid_session_id(value) {
+        return Err(CodexSessionIdError::Malformed);
+    }
+    Ok(value)
+}
+
 /// Which conversation a request belongs to under one shared `session_id`. CC
 /// subagents (Task tool) run inside the parent's process and reuse the parent's
 /// `session_id`, so this is what keeps a subagent's compaction state from

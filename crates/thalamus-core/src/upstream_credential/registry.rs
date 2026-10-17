@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex};
 
 use super::{headers, *};
-use crate::identity::{is_valid_instance_token, INSTANCE_TOKEN_HEADER, SESSION_ID_HEADER};
+use crate::identity::{
+    is_valid_instance_token, validate_codex_session_id, CodexSessionIdError,
+    CODEX_SESSION_ID_HEADER, CODEX_THREAD_ID_HEADER, INSTANCE_TOKEN_HEADER, SESSION_ID_HEADER,
+};
 
 type TokenDigest = [u8; 32];
 
@@ -52,19 +55,98 @@ struct Entry {
     registration: Arc<RegistrationState>,
 }
 
+/// The serialization lock for one Codex thread. It holds no credential.
+pub(super) struct CodexSession {
+    token: TokenDigest,
+}
+
+/// A Codex-lane registration. Codex entries live in their own indexes and have
+/// their own types, so a Codex registration cannot be looked up, admitted or served
+/// by Claude Code code paths, and the reverse.
+struct CodexEntry {
+    /// `None` until `bind_thread`. While unbound, the launch's model traffic waits
+    /// in the admission hold.
+    thread: Option<String>,
+    token: TokenDigest,
+    /// Launch facts the request gate checks. They live here rather than behind the
+    /// session lock so registration never waits for a streaming request.
+    model: String,
+    pool: CodexAccountPool,
+    retire_at_ms: u64,
+    session: Arc<Mutex<CodexSession>>,
+    registration: Arc<RegistrationState>,
+}
+
+impl CodexEntry {
+    fn replaced(&self, thread: Option<String>, retire_at_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            thread,
+            token: self.token,
+            model: self.model.clone(),
+            pool: self.pool,
+            retire_at_ms,
+            session: self.session.clone(),
+            registration: self.registration.clone(),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Indexes {
     tokens: HashMap<TokenDigest, Arc<Entry>>,
     sessions: HashMap<String, Arc<Entry>>,
+    codex_tokens: HashMap<TokenDigest, Arc<CodexEntry>>,
+    codex_threads: HashMap<String, Arc<CodexEntry>>,
 }
 
 impl Indexes {
     fn reap(&mut self, now: u64) {
         self.tokens.retain(|_, entry| now < entry.retire_at_ms);
         self.sessions.retain(|_, entry| now < entry.retire_at_ms);
+        self.codex_tokens
+            .retain(|_, entry| now < entry.retire_at_ms);
+        self.codex_threads
+            .retain(|_, entry| now < entry.retire_at_ms);
+    }
+
+    /// Whether any launch token or Codex session id on the request names a
+    /// Codex-lane registration, live or tombstoned.
+    fn holds_codex_identity(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get_all(INSTANCE_TOKEN_HEADER)
+            .iter()
+            .any(|value| self.codex_tokens.contains_key(&digest(value.as_bytes())))
+            || headers
+                .get_all(CODEX_SESSION_ID_HEADER)
+                .iter()
+                .any(|value| {
+                    value
+                        .to_str()
+                        .is_ok_and(|value| self.codex_threads.contains_key(value))
+                })
+    }
+
+    /// Whether any launch token or Claude Code session id on the request names a
+    /// Claude Code registration, live or tombstoned.
+    fn holds_claude_code_identity(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get_all(INSTANCE_TOKEN_HEADER)
+            .iter()
+            .any(|value| self.tokens.contains_key(&digest(value.as_bytes())))
+            || headers.get_all(SESSION_ID_HEADER).iter().any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| self.sessions.contains_key(value.trim()))
+            })
     }
 
     fn classify(&self, headers: &HeaderMap) -> Result<Option<Arc<Entry>>, CredentialError> {
+        // A Codex registration's identity on this lane is refused, not forwarded:
+        // passing it through would send a harness launch upstream without its
+        // registration's account, and serving it would cross lanes.
+        if self.holds_codex_identity(headers) {
+            return Err(CredentialError::LaneMismatch);
+        }
         let tokens: Vec<_> = headers.get_all(INSTANCE_TOKEN_HEADER).iter().collect();
         let sessions: Vec<_> = headers.get_all(SESSION_ID_HEADER).iter().collect();
         let known_token = tokens
@@ -99,6 +181,67 @@ impl Indexes {
             return Err(CredentialError::IdentityMismatch);
         }
         Ok(Some(entry.clone()))
+    }
+
+    /// Classify a request on the Codex route. There is no passthrough: anything that
+    /// does not name exactly one live Codex registration is refused. The header
+    /// checks use raw multiplicity, before any outbound write.
+    ///
+    /// With `require_bound` false, a registration whose thread is not bound yet is
+    /// accepted so the request can wait in the admission hold; the caller must
+    /// classify again with `require_bound` true after admission.
+    fn classify_codex(
+        &self,
+        headers: &HeaderMap,
+        require_bound: bool,
+    ) -> Result<Arc<CodexEntry>, CredentialError> {
+        if self.holds_claude_code_identity(headers) {
+            return Err(CredentialError::LaneMismatch);
+        }
+        let tokens: Vec<_> = headers.get_all(INSTANCE_TOKEN_HEADER).iter().collect();
+        let [token] = tokens.as_slice() else {
+            return Err(CredentialError::IdentityMismatch);
+        };
+        if !token.to_str().is_ok_and(is_valid_instance_token) {
+            return Err(CredentialError::IdentityMismatch);
+        }
+        let Some(entry) = self.codex_tokens.get(&digest(token.as_bytes())) else {
+            return Err(if headers::has_lane_dummy(Lane::Codex, headers) {
+                CredentialError::DummyWithoutRegistration
+            } else {
+                CredentialError::IdentityMismatch
+            });
+        };
+        let sessions: Vec<_> = headers.get_all(CODEX_SESSION_ID_HEADER).iter().collect();
+        let threads: Vec<_> = headers.get_all(CODEX_THREAD_ID_HEADER).iter().collect();
+        let ([session], [thread]) = (sessions.as_slice(), threads.as_slice()) else {
+            return Err(CredentialError::IdentityMismatch);
+        };
+        let session = session
+            .to_str()
+            .map_err(|_| CredentialError::IdentityMismatch)?;
+        validate_codex_session_id(session).map_err(|error| match error {
+            CodexSessionIdError::Overlong => CredentialError::SessionIdOverlong,
+            CodexSessionIdError::Malformed => CredentialError::IdentityMismatch,
+        })?;
+        if thread.as_bytes() != session.as_bytes() {
+            return Err(CredentialError::IdentityMismatch);
+        }
+        match entry.thread.as_deref() {
+            Some(bound) => {
+                if bound != session
+                    || self
+                        .codex_threads
+                        .get(session)
+                        .is_none_or(|holder| holder.token != entry.token)
+                {
+                    return Err(CredentialError::IdentityMismatch);
+                }
+            }
+            None if require_bound => return Err(CredentialError::IdentityMismatch),
+            None => {}
+        }
+        Ok(entry.clone())
     }
 }
 
@@ -191,16 +334,7 @@ impl MemoryInstanceRegistry {
             return Err(CredentialError::InvalidRegistration);
         }
         let entry = self.owned_entry(owner, token, session).await?;
-        entry.registration.admission.send_if_modified(|current| {
-            if matches!(
-                *current,
-                AdmissionStatus::Refused | AdmissionStatus::Unregistered
-            ) {
-                return false;
-            }
-            *current = status;
-            true
-        });
+        record_admission(&entry.registration, status);
         Ok(())
     }
 
@@ -215,10 +349,19 @@ impl MemoryInstanceRegistry {
         let Some(entry) = entry else {
             return Ok(false);
         };
-        let mut admission = entry.registration.admission.subscribe();
+        self.wait_for_admission(&entry.registration).await
+    }
+
+    /// Hold a registered request until its launch is admitted. Both lanes use this
+    /// one hold, so they share its deadline and its sticky refusal.
+    async fn wait_for_admission(
+        &self,
+        registration: &RegistrationState,
+    ) -> Result<bool, CredentialError> {
+        let mut admission = registration.admission.subscribe();
         let wait = async {
             loop {
-                if self.services.clock.now_ms() >= entry.registration.expires_at_ms() {
+                if self.services.clock.now_ms() >= registration.expires_at_ms() {
                     return Err(CredentialError::RegistrationExpired);
                 }
                 let status = *admission.borrow_and_update();
@@ -241,10 +384,238 @@ impl MemoryInstanceRegistry {
         // Return within 30 seconds so a missing init report cannot exhaust that
         // deadline. Init follows the first prompt, so an idle session's time since
         // registration is not its wait budget. Late admission can release a retry;
-        // an explicit init refusal remains closed.
+        // an explicit init refusal remains closed. A Codex launch is admitted only
+        // after its thread is bound, so the same hold covers the unbound interval.
         tokio::time::timeout(Duration::from_millis(ADMISSION_WAIT_MS), wait)
             .await
             .map_err(|_| CredentialError::AdmissionTimeout)?
+    }
+
+    /// Register a Codex launch before spawn. The registration has no thread yet and
+    /// holds model traffic until `bind_thread` and an admitted report. Selecting
+    /// and warming the launch's ChatGPT account is not done here; it attaches to
+    /// this registration once the vault and routing clients for the Codex lane exist.
+    /// Registering the same token again by its owner only extends the deadline.
+    pub async fn register_codex(
+        &self,
+        registration: CodexRegistration,
+    ) -> Result<CodexRegistrationReceipt, CredentialError> {
+        let token_text = std::str::from_utf8(registration.instance_token.bytes())
+            .map_err(|_| CredentialError::InvalidRegistration)?;
+        if !is_valid_instance_token(token_text)
+            || registration.owner.is_empty()
+            || registration.model.is_empty()
+            || registration.lifetime_ms == 0
+            || registration.lifetime_ms > REGISTRATION_TTL_MS
+        {
+            return Err(CredentialError::InvalidRegistration);
+        }
+        let token = digest(registration.instance_token.bytes());
+        let _registration = self.registrations.lock().await;
+        let mut indexes = self.indexes.lock().await;
+        let now = self.services.clock.now_ms();
+        indexes.reap(now);
+        // One launch token names one lane for its whole life, tombstone included.
+        if indexes.tokens.contains_key(&token) {
+            return Err(CredentialError::RegistrationConflict);
+        }
+        let expires_at_ms = now.saturating_add(registration.lifetime_ms);
+        let retire_at_ms = expires_at_ms.saturating_add(TOMBSTONE_TTL_MS);
+        let entry = if let Some(existing) = indexes.codex_tokens.get(&token).cloned() {
+            if existing.registration.owner != registration.owner {
+                return Err(CredentialError::OwnerMismatch);
+            }
+            // The request gate compares the body's model with the registered one,
+            // so a re-registration cannot change it under a running thread.
+            if existing.registration.revoked()
+                || existing.pool != registration.pool
+                || existing.model != registration.model
+            {
+                return Err(CredentialError::RegistrationConflict);
+            }
+            existing
+                .registration
+                .expires_at_ms
+                .store(expires_at_ms, Ordering::Release);
+            existing.replaced(existing.thread.clone(), retire_at_ms)
+        } else {
+            Arc::new(CodexEntry {
+                thread: None,
+                token,
+                model: registration.model,
+                pool: registration.pool,
+                retire_at_ms,
+                session: Arc::new(Mutex::new(CodexSession { token })),
+                registration: Arc::new(RegistrationState {
+                    owner: registration.owner,
+                    expires_at_ms: AtomicU64::new(expires_at_ms),
+                    admission: watch::channel(AdmissionStatus::Pending).0,
+                }),
+            })
+        };
+        if let Some(thread) = &entry.thread {
+            indexes.codex_threads.insert(thread.clone(), entry.clone());
+        }
+        indexes.codex_tokens.insert(token, entry);
+        Ok(CodexRegistrationReceipt { expires_at_ms })
+    }
+
+    /// Bind the thread Codex chose to a registered launch, after `thread/start` or
+    /// `thread/resume` replies. A registration binds one thread for its life:
+    /// binding the same thread again succeeds, binding another thread is refused,
+    /// and a thread another registration holds (tombstones included) is refused.
+    pub async fn bind_thread(
+        &self,
+        owner: &str,
+        token: &[u8],
+        thread_id: &str,
+    ) -> Result<(), CredentialError> {
+        let thread_id = validate_codex_session_id(thread_id)
+            .map_err(|_| CredentialError::InvalidRegistration)?;
+        let mut indexes = self.indexes.lock().await;
+        let now = self.services.clock.now_ms();
+        indexes.reap(now);
+        let token = digest(token);
+        if indexes.tokens.contains_key(&token) {
+            return Err(CredentialError::LaneMismatch);
+        }
+        let entry = indexes
+            .codex_tokens
+            .get(&token)
+            .cloned()
+            .ok_or(CredentialError::InvalidRegistration)?;
+        if entry.registration.owner != owner {
+            return Err(CredentialError::OwnerMismatch);
+        }
+        match *entry.registration.admission.borrow() {
+            AdmissionStatus::Refused => return Err(CredentialError::AdmissionRefused),
+            AdmissionStatus::Unregistered => return Err(CredentialError::RegistrationExpired),
+            AdmissionStatus::Pending | AdmissionStatus::Admitted => {}
+        }
+        if now >= entry.registration.expires_at_ms() {
+            return Err(CredentialError::RegistrationExpired);
+        }
+        match entry.thread.as_deref() {
+            Some(bound) if bound == thread_id => return Ok(()),
+            Some(_) => return Err(CredentialError::ThreadBindingConflict),
+            None => {}
+        }
+        if indexes.codex_threads.contains_key(thread_id) {
+            return Err(CredentialError::ThreadBindingConflict);
+        }
+        let bound = entry.replaced(Some(thread_id.to_owned()), entry.retire_at_ms);
+        indexes.codex_tokens.insert(token, bound.clone());
+        indexes.codex_threads.insert(thread_id.to_owned(), bound);
+        Ok(())
+    }
+
+    /// Refresh a Codex launch's registration deadline. Like `renew`, it does not
+    /// wait for a streaming request and cannot reopen a refused admission.
+    pub async fn renew_codex(
+        &self,
+        owner: &str,
+        token: &[u8],
+        lifetime_ms: u64,
+    ) -> Result<u64, CredentialError> {
+        if lifetime_ms == 0 || lifetime_ms > REGISTRATION_TTL_MS {
+            return Err(CredentialError::InvalidRegistration);
+        }
+        let mut indexes = self.indexes.lock().await;
+        let now = self.services.clock.now_ms();
+        indexes.reap(now);
+        let entry = owned_codex_entry(&indexes, owner, token)?;
+        if entry.registration.revoked() {
+            return Err(CredentialError::AdmissionRefused);
+        }
+        let expires = now.saturating_add(lifetime_ms);
+        entry
+            .registration
+            .expires_at_ms
+            .store(expires, Ordering::Release);
+        let renewed = entry.replaced(
+            entry.thread.clone(),
+            expires.saturating_add(TOMBSTONE_TTL_MS),
+        );
+        if let Some(thread) = &renewed.thread {
+            indexes
+                .codex_threads
+                .insert(thread.clone(), renewed.clone());
+        }
+        indexes.codex_tokens.insert(entry.token, renewed);
+        Ok(expires)
+    }
+
+    /// Record the harness's admission report for a Codex launch. Admission needs a
+    /// bound thread, so an admitted launch always has a session id to match; a
+    /// refusal is accepted at any time and stays closed.
+    pub async fn report_codex_admission(
+        &self,
+        owner: &str,
+        token: &[u8],
+        status: AdmissionStatus,
+    ) -> Result<(), CredentialError> {
+        if matches!(
+            status,
+            AdmissionStatus::Pending | AdmissionStatus::Unregistered
+        ) {
+            return Err(CredentialError::InvalidRegistration);
+        }
+        let mut indexes = self.indexes.lock().await;
+        indexes.reap(self.services.clock.now_ms());
+        let entry = owned_codex_entry(&indexes, owner, token)?;
+        if status == AdmissionStatus::Admitted && entry.thread.is_none() {
+            return Err(CredentialError::InvalidRegistration);
+        }
+        record_admission(&entry.registration, status);
+        Ok(())
+    }
+
+    /// The Codex route's admission step, run before a capture sink is chosen. It
+    /// never forwards: every outcome is an admitted registration or a refusal, and
+    /// no outcome asks the vault or routing for anything.
+    pub async fn await_codex_admission(&self, headers: &HeaderMap) -> Result<(), CredentialError> {
+        let mut indexes = self.indexes.lock().await;
+        indexes.reap(self.services.clock.now_ms());
+        let entry = indexes.classify_codex(headers, false)?;
+        drop(indexes);
+        self.wait_for_admission(&entry.registration)
+            .await
+            .map(|_| ())
+    }
+
+    /// Admit one Codex request and take its thread's session lock. The request is
+    /// classified again after the admission hold, now requiring the bound thread,
+    /// and the deadline is rechecked after waiting for the previous request.
+    pub async fn prepare_codex(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<CodexRequest, CredentialError> {
+        self.await_codex_admission(headers).await?;
+        let mut indexes = self.indexes.lock().await;
+        indexes.reap(self.services.clock.now_ms());
+        let entry = indexes.classify_codex(headers, true)?;
+        drop(indexes);
+        let guard = entry.session.clone().lock_owned().await;
+        if entry.registration.revoked()
+            || self.services.clock.now_ms() >= entry.registration.expires_at_ms()
+        {
+            return Err(CredentialError::RegistrationExpired);
+        }
+        if guard.token != entry.token {
+            return Err(CredentialError::IdentityMismatch);
+        }
+        let thread_id = entry
+            .thread
+            .clone()
+            .ok_or(CredentialError::IdentityMismatch)?;
+        Ok(CodexRequest {
+            _session: guard,
+            registration: entry.registration.clone(),
+            thread_id,
+            model: entry.model.clone(),
+            pool: entry.pool,
+            clock: self.services.clock.clone(),
+        })
     }
 
     async fn bounded<T>(
@@ -323,7 +694,7 @@ impl MemoryInstanceRegistry {
         if candidates.is_empty() {
             return Err(CredentialError::AllAccountsLimited);
         }
-        let key = format!("thalamus:claude-code:{session}");
+        let key = Lane::ClaudeCode.conversation_key(session);
         let chosen = self
             .bounded(self.services.router.select(&key, model, &candidates))
             .await?;
@@ -572,6 +943,8 @@ impl InstanceRegistry for MemoryInstanceRegistry {
                 .sessions
                 .get(&registration.native_session_id)
                 .is_some_and(|entry| entry.token != token)
+            // One launch token names one lane for its whole life, tombstone included.
+            || indexes.codex_tokens.contains_key(&token)
         {
             return Err(CredentialError::RegistrationConflict);
         }
@@ -649,6 +1022,31 @@ impl InstanceRegistry for MemoryInstanceRegistry {
         let mut indexes = self.indexes.lock().await;
         indexes.reap(self.services.clock.now_ms());
         let token = digest(instance_token);
+        if let Some(entry) = indexes.codex_tokens.get(&token).cloned() {
+            if entry.registration.owner != owner {
+                return Err(CredentialError::OwnerMismatch);
+            }
+            entry
+                .registration
+                .admission
+                .send_replace(AdmissionStatus::Unregistered);
+            // Keep the token and thread as tombstones so neither can be registered
+            // or bound again while a stale request could still present them.
+            let retired = entry.replaced(
+                entry.thread.clone(),
+                self.services
+                    .clock
+                    .now_ms()
+                    .saturating_add(TOMBSTONE_TTL_MS),
+            );
+            if let Some(thread) = &retired.thread {
+                indexes
+                    .codex_threads
+                    .insert(thread.clone(), retired.clone());
+            }
+            indexes.codex_tokens.insert(token, retired);
+            return Ok(());
+        }
         let entry = indexes
             .tokens
             .get(&token)
@@ -724,6 +1122,41 @@ impl InstanceRegistry for MemoryInstanceRegistry {
 
 fn digest(bytes: &[u8]) -> TokenDigest {
     Sha256::digest(bytes).into()
+}
+
+/// Apply an admission report. Refusal and unregistration are final: a later
+/// admitted report cannot reopen them.
+fn record_admission(registration: &RegistrationState, status: AdmissionStatus) {
+    registration.admission.send_if_modified(|current| {
+        if matches!(
+            *current,
+            AdmissionStatus::Refused | AdmissionStatus::Unregistered
+        ) {
+            return false;
+        }
+        *current = status;
+        true
+    });
+}
+
+fn owned_codex_entry(
+    indexes: &Indexes,
+    owner: &str,
+    token: &[u8],
+) -> Result<Arc<CodexEntry>, CredentialError> {
+    let token = digest(token);
+    if indexes.tokens.contains_key(&token) {
+        return Err(CredentialError::LaneMismatch);
+    }
+    let entry = indexes
+        .codex_tokens
+        .get(&token)
+        .cloned()
+        .ok_or(CredentialError::InvalidRegistration)?;
+    if entry.registration.owner != owner {
+        return Err(CredentialError::OwnerMismatch);
+    }
+    Ok(entry)
 }
 
 fn reject_used_version(

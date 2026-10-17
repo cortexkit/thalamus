@@ -1,8 +1,16 @@
 use hyper::{header::HeaderValue, HeaderMap};
 
-use super::{AuthKind, CredentialError, CredentialLease, CredentialProvider, SecretBytes};
+use super::{
+    AuthKind, CodexAuthKind, CredentialError, CredentialLease, CredentialProvider, Lane,
+    SecretBytes,
+};
+use crate::identity::INSTANCE_TOKEN_HEADER;
 
 pub const DUMMY_API_KEY: &str = "thalamus-dummy-not-an-upstream-credential";
+/// The placeholder bearer the Codex harness launches Codex with
+/// (`thalamus-harness-codex` `config::DUMMY_TOKEN`). Codex sends it as
+/// `authorization: Bearer <dummy>`; it is never a credential and never goes upstream.
+pub const CODEX_DUMMY_API_KEY: &str = "dummy-not-a-user-credential";
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
 const VERSION: &str = "2023-06-01";
 
@@ -58,30 +66,58 @@ fn append_tokens(tokens: &mut Vec<String>, line: &str) -> Result<(), CredentialE
 }
 
 pub(super) fn has_dummy(headers: &HeaderMap) -> bool {
+    has_lane_dummy(Lane::ClaudeCode, headers)
+}
+
+pub(super) fn has_lane_dummy(lane: Lane, headers: &HeaderMap) -> bool {
+    let dummy = lane.dummy_api_key().as_bytes();
     ["authorization", "x-api-key"].iter().any(|name| {
         headers.get_all(*name).iter().any(|value| {
             value
                 .as_bytes()
-                .windows(DUMMY_API_KEY.len())
-                .any(|part| part == DUMMY_API_KEY.as_bytes())
+                .windows(dummy.len())
+                .any(|part| part == dummy)
         })
     })
 }
 
-pub(super) fn assemble(
+/// Build the outbound headers for an admitted Codex request. Every client
+/// credential header goes, the harness dummy included, together with the launch
+/// token and hop-by-hop headers; then exactly one `authorization: Bearer <access
+/// token>` is added. The gateway attaches nothing else that is secret: never a
+/// refresh token, never an API key. Everything else Codex sent is forwarded unchanged.
+pub fn assemble_codex_headers(
     incoming: &HeaderMap,
-    lease: &CredentialLease,
-    additional: &[&str],
-    provider: &dyn CredentialProvider,
+    access_token: &SecretBytes,
 ) -> Result<HeaderMap, CredentialError> {
-    for version in incoming.get_all("anthropic-version") {
-        if version.as_bytes() != VERSION.as_bytes() {
-            return Err(CredentialError::UnsupportedVersion);
-        }
+    let mut headers = strip_transport(incoming)?;
+    // Remove the client's credentials explicitly rather than relying on a later
+    // replace: the attach below appends, so a dummy that survived this step would be
+    // sent upstream next to the real token.
+    for name in ["authorization", "x-api-key"] {
+        headers.remove(name);
     }
+    let token = access_token.bytes();
+    if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
+        return Err(CredentialError::InvalidHeader);
+    }
+    let rules = CodexAuthKind::ChatGptOAuth.header_rules();
+    let mut bytes = rules.prefix.as_bytes().to_vec();
+    bytes.extend_from_slice(token);
+    let temporary = SecretBytes::new(bytes);
+    let mut value =
+        HeaderValue::from_bytes(temporary.bytes()).map_err(|_| CredentialError::InvalidHeader)?;
+    value.set_sensitive(true);
+    headers.append(rules.name, value);
+    Ok(headers)
+}
+
+/// Copy the client headers without Connection-nominated, hop-by-hop, recomputed
+/// and gateway-internal ones. Connection nominations are untrusted; they are
+/// removed before any credential is added, so a client cannot nominate the
+/// gateway's own authorization away.
+fn strip_transport(incoming: &HeaderMap) -> Result<HeaderMap, CredentialError> {
     let mut headers = incoming.clone();
-    // Connection nominations are untrusted. Strip them before adding the owned
-    // credential, so a client cannot nominate away the replacement authorization.
     for line in incoming.get_all("connection") {
         let line = line.to_str().map_err(|_| CredentialError::InvalidHeader)?;
         for name in line
@@ -105,10 +141,25 @@ pub(super) fn assemble(
         "upgrade",
         "host",
         "content-length",
-        "x-ck-instance",
+        INSTANCE_TOKEN_HEADER,
     ] {
         headers.remove(name);
     }
+    Ok(headers)
+}
+
+pub(super) fn assemble(
+    incoming: &HeaderMap,
+    lease: &CredentialLease,
+    additional: &[&str],
+    provider: &dyn CredentialProvider,
+) -> Result<HeaderMap, CredentialError> {
+    for version in incoming.get_all("anthropic-version") {
+        if version.as_bytes() != VERSION.as_bytes() {
+            return Err(CredentialError::UnsupportedVersion);
+        }
+    }
+    let mut headers = strip_transport(incoming)?;
     // Beta features are part of the native request's contract. Rebuild their
     // gateway-owned union from every client line after hop-by-hop stripping;
     // a Connection nomination must not silently erase a required feature token.

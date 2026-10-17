@@ -1,5 +1,10 @@
 //! Process-only credential admission for registered native Claude Code instances.
 //!
+//! Codex launches use a second lane of the same registry: registered before spawn
+//! without a session id, bound to Codex's thread with `bind_thread`, held until
+//! admission, and kept in separate indexes so neither lane can serve the other's
+//! registration (see [`Lane`]).
+//!
 //! Registration binds a launch token and native session to one provider account.
 //! The module verifies the registering owner's identity and supplies authorized
 //! vault access, routing and a body validator backed by captured CLI fixtures.
@@ -16,12 +21,23 @@ use hyper::HeaderMap;
 mod headers;
 mod registry;
 pub mod shape;
-pub use headers::{merge_betas, DUMMY_API_KEY, OAUTH_BETA};
+pub use headers::{
+    assemble_codex_headers, merge_betas, CODEX_DUMMY_API_KEY, DUMMY_API_KEY, OAUTH_BETA,
+};
 pub use registry::MemoryInstanceRegistry;
 pub fn has_harness_dummy(headers: &HeaderMap) -> bool {
     headers::has_dummy(headers)
 }
 
+/// Whether the request carries the dummy key that `lane`'s harness launches with.
+/// Each lane recognizes only its own harness dummy, so the Claude Code answer is
+/// exactly [`has_harness_dummy`].
+pub fn has_lane_dummy(lane: Lane, headers: &HeaderMap) -> bool {
+    headers::has_lane_dummy(lane, headers)
+}
+
+#[cfg(test)]
+mod codex_tests;
 #[cfg(test)]
 mod tests;
 
@@ -43,10 +59,138 @@ pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
+/// Which native agent a gateway request belongs to. A request's lane comes from its
+/// route, and it may only be served under a registration of the same lane: a Codex
+/// registration never admits a Claude Code request, and the reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    ClaudeCode,
+    Codex,
+}
+
+impl Lane {
+    /// The header that names the native conversation on this lane's requests.
+    pub const fn session_header(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => crate::identity::SESSION_ID_HEADER,
+            Self::Codex => crate::identity::CODEX_SESSION_ID_HEADER,
+        }
+    }
+
+    /// The harness label routing receives as the caller's harness.
+    pub const fn harness(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => crate::identity::HARNESS_CLAUDE_CODE,
+            Self::Codex => crate::identity::HARNESS_CODEX,
+        }
+    }
+
+    /// The prefix of the routing conversation key. Distinct prefixes keep one lane's
+    /// account affinity from ever being read as the other's, even for equal ids.
+    pub const fn conversation_key_prefix(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "thalamus:claude-code:",
+            Self::Codex => "thalamus:codex:",
+        }
+    }
+
+    pub fn conversation_key(self, native_session_id: &str) -> String {
+        format!("{}{native_session_id}", self.conversation_key_prefix())
+    }
+
+    /// The placeholder key this lane's harness gives the native agent. It is never a
+    /// credential and must never be sent upstream.
+    pub const fn dummy_api_key(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => DUMMY_API_KEY,
+            Self::Codex => CODEX_DUMMY_API_KEY,
+        }
+    }
+
+    /// Whether a request with no matching registration may be forwarded unchanged.
+    /// Claude Code passes ordinary user sessions through. The Codex route exists only
+    /// for harness launches, so unregistered traffic on it is always refused.
+    pub const fn forwards_unregistered(self) -> bool {
+        match self {
+            Self::ClaudeCode => true,
+            Self::Codex => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthKind {
     AnthropicOAuth,
     AnthropicApiKey,
+}
+
+impl AuthKind {
+    pub const fn lane(self) -> Lane {
+        Lane::ClaudeCode
+    }
+}
+
+/// Credentials a Codex session can be served with. It is a separate type from
+/// [`AuthKind`] so no Anthropic credential path can accept a ChatGPT token, and the
+/// reverse, without a deliberate conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexAuthKind {
+    /// A ChatGPT subscription login held in the vault. The gateway attaches only its
+    /// access token; the vault alone refreshes it.
+    ChatGptOAuth,
+}
+
+impl CodexAuthKind {
+    pub const fn lane(self) -> Lane {
+        Lane::Codex
+    }
+
+    pub const fn header_rules(self) -> AuthHeaderRules {
+        match self {
+            Self::ChatGptOAuth => AuthHeaderRules {
+                name: "authorization",
+                prefix: "Bearer ",
+                x_app: None,
+            },
+        }
+    }
+}
+
+/// The vault rows a Codex session may be served from. There are no paid platform
+/// keys on this lane: exhausting every subscription refuses the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodexAccountPool {
+    #[default]
+    ChatGptSubscriptions,
+}
+
+impl CodexAccountPool {
+    pub const fn auth_kind(self) -> CodexAuthKind {
+        match self {
+            Self::ChatGptSubscriptions => CodexAuthKind::ChatGptOAuth,
+        }
+    }
+
+    /// The vault category whose rows are eligible.
+    pub const fn vault_category(self) -> &'static str {
+        match self {
+            Self::ChatGptSubscriptions => "openai-native",
+        }
+    }
+
+    /// The provider name used for vault rows and routing requests.
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::ChatGptSubscriptions => "openai",
+        }
+    }
+
+    /// The vault row `auth_method` that marks a subscription login.
+    pub const fn auth_method(self) -> &'static str {
+        match self {
+            Self::ChatGptSubscriptions => "chatgpt",
+        }
+    }
 }
 
 /// Paid platform keys require explicit registration. Exhausting OAuth subscriptions
@@ -96,7 +240,7 @@ pub struct AccountBinding {
 
 impl AccountBinding {
     pub fn conversation_key(&self) -> String {
-        format!("thalamus:claude-code:{}", self.native_session_id)
+        Lane::ClaudeCode.conversation_key(&self.native_session_id)
     }
 }
 
@@ -185,6 +329,21 @@ pub enum CredentialError {
     AuthRetryExhausted,
     AdmissionRefused,
     AdmissionTimeout,
+    /// A request reached a registration of the other lane.
+    LaneMismatch,
+    /// A Codex registration was asked to bind a second thread, or a thread that
+    /// another registration already holds.
+    ThreadBindingConflict,
+    /// A Codex `session-id` longer than the accepted bound. Refused, never shortened.
+    SessionIdOverlong,
+    /// A Codex request failed the request gate: identity pair, auth-header shape,
+    /// request kind, chaining fields or model.
+    CodexRequestRefused,
+    /// Every eligible ChatGPT account is walled and there is no backend 429 to relay.
+    ChatGptAccountsExhausted,
+    /// The backend's 401 came from its own side rather than our credential, so the
+    /// credential is not reported and the turn fails as transient.
+    UpstreamTransient,
 }
 
 impl CredentialError {
@@ -215,7 +374,12 @@ impl CredentialError {
             | Self::StaticKeyRejected
             | Self::AuthRetryExhausted
             | Self::AdmissionRefused
-            | Self::AdmissionTimeout => "upstream_credential_unavailable",
+            | Self::AdmissionTimeout
+            | Self::LaneMismatch
+            | Self::ThreadBindingConflict => "upstream_credential_unavailable",
+            Self::SessionIdOverlong | Self::CodexRequestRefused => "codex_request_refused",
+            Self::ChatGptAccountsExhausted => "chatgpt_accounts_exhausted",
+            Self::UpstreamTransient => "upstream_transient",
         }
     }
 
@@ -432,6 +596,84 @@ impl fmt::Debug for RegisteredRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RegisteredRequest")
             .field("binding", self.binding())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A Codex launch registered before spawn. Codex picks its thread id only after it
+/// starts, so the registration carries no session id: the thread is bound later with
+/// `MemoryInstanceRegistry::bind_thread`, and model traffic waits until both the
+/// binding and the admission report have arrived. The owner comes from the attested
+/// RPC envelope, as for [`Registration`].
+pub struct CodexRegistration {
+    pub owner: String,
+    pub instance_token: SecretBytes,
+    pub model: String,
+    pub lifetime_ms: u64,
+    pub pool: CodexAccountPool,
+}
+
+impl fmt::Debug for CodexRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexRegistration")
+            .field("model", &self.model)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CodexRegistrationReceipt {
+    pub expires_at_ms: u64,
+}
+
+/// An admitted Codex request. Like [`RegisteredRequest`], it holds the session lock
+/// so one thread's requests are served one at a time through their terminal
+/// response; callers keep it through retries and streaming. It carries no
+/// credential: the account lease and outbound headers are attached by the route
+/// using [`assemble_codex_headers`].
+pub struct CodexRequest {
+    // Held only to serialize the thread's requests; dropping the request releases it.
+    _session: tokio::sync::OwnedMutexGuard<registry::CodexSession>,
+    registration: Arc<registry::RegistrationState>,
+    thread_id: String,
+    model: String,
+    pool: CodexAccountPool,
+    clock: Arc<dyn Clock>,
+}
+
+impl CodexRequest {
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub fn conversation_key(&self) -> String {
+        Lane::Codex.conversation_key(&self.thread_id)
+    }
+
+    /// The model the launch registered; the request gate requires the body to name it.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn pool(&self) -> CodexAccountPool {
+        self.pool
+    }
+
+    /// Refuse once the registration has expired or been revoked, including while
+    /// this request held the session lock.
+    pub fn ensure_live(&self) -> Result<(), CredentialError> {
+        if self.registration.revoked() || self.clock.now_ms() >= self.registration.expires_at_ms() {
+            return Err(CredentialError::RegistrationExpired);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for CodexRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexRequest")
+            .field("thread_id", &self.thread_id)
             .finish_non_exhaustive()
     }
 }

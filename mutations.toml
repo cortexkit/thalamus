@@ -3045,6 +3045,48 @@ target = "--lib"
 expect_red = ["upstream_credential::tests::all_subscriptions_limited_registration_never_uses_platform_key"]
 expect_message = "limited subscriptions must not admit a platform key"
 
+[[control]]
+id = "codex-lane-isolation-claude-code-route"
+guards = "A Codex launch token or thread on the Claude Code route is refused, never passed through to the Anthropic upstream"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = 'if self.holds_codex_identity(headers) {'
+new = 'if false && self.holds_codex_identity(headers) { // NON-VACUITY BREAK: drop lane isolation'
+test_file = "crates/thalamus-core/src/upstream_credential/codex_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::codex_tests::codex_and_claude_code_registrations_never_serve_the_other_lane"]
+expect_message = "a Codex token reached the Claude Code lane"
+
+[[control]]
+id = "codex-dummy-bearer-stripped"
+guards = "Codex outbound headers drop the harness dummy bearer and carry exactly one gateway access token"
+file = "crates/thalamus-core/src/upstream_credential/headers.rs"
+old = 'for name in ["authorization", "x-api-key"] {'
+new = 'for name in ["x-api-key"] { // NON-VACUITY BREAK: leave the Codex dummy bearer'
+test_file = "crates/thalamus-core/src/upstream_credential/codex_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::codex_tests::codex_outbound_headers_strip_the_dummy_and_attach_one_access_token"]
+expect_message = "Codex dummy stripped from every outbound header"
+
+[[control]]
+id = "codex-session-id-over-64-refused"
+guards = "A Codex session or thread id longer than 64 characters is refused, never accepted or shortened"
+file = "crates/thalamus-core/src/identity.rs"
+old = 'if value.len() > MAX_CODEX_SESSION_ID_LEN {'
+new = 'if false && value.len() > MAX_CODEX_SESSION_ID_LEN { // NON-VACUITY BREAK: accept overlong ids'
+test_file = "crates/thalamus-core/src/upstream_credential/codex_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["upstream_credential::codex_tests::codex_session_id_over_64_is_refused_not_clamped"]
+expect_message = "bound an overlong thread id"
+
 # A Channel-2 notice counts as delivered only when the provider answered with 2xx
 # headers. Counting any response would report a notice on a 429, 529 or 5xx that the
 # model never read; Magic Context then stops re-serving it and the retried turn loses it.
