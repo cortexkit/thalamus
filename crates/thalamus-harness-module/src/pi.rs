@@ -194,3 +194,7 @@ pub fn runner(
         },
     )
 }
+
+#[cfg(test)]
+#[path = "pi_mc_tests.rs"]
+pub(crate) mod mc_tests;

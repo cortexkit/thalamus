@@ -89,8 +89,10 @@ export function bindEntries(sessionManager, messages) {
       entries.push(entry);
     } else if (entry.type === "custom_message") {
       const message = next();
+      // The timestamp is not compared: a steered custom message keeps the sender's numeric time
+      // while its entry records when it was written, as an ISO string.
       if (message?.role !== "custom" || message.customType !== entry.customType || !same(message.content, entry.content ?? []) ||
-        message.timestamp !== entry.timestamp) {
+        message.display !== entry.display || !same(message.details, entry.details)) {
         throw failure("magic_context_unbound_message");
       }
       entries.push({ ...link, message });

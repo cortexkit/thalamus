@@ -95,6 +95,11 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_PI_BIN must name the pinned 1.1.0 release executable, not its managed
     # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
     "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
+    # THALAMUS_PI_BIN (the pinned 1.1.0 release executable) and node on PATH: Pi's Magic
+    # Context lane with a stand-in host-runner, a fake Magic Context behind the module's real
+    # MC relay session and probes/pi/mock_provider.py as the model. No ck-mc, SubC daemon,
+    # Magic Context store or operator ~/.pi is used.
+    "thalamus-harness-module opencode::tests::lanes::real_pi_magic_context_lane",
     "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
     # THALAMUS_MC_HOST_RUNNER, THALAMUS_OPENCODE_BIN, THALAMUS_MC_BIN,
     # THALAMUS_MC_CONTEXT_FIXTURE, THALAMUS_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT,

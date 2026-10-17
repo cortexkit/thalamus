@@ -438,6 +438,8 @@ test("context messages bind to their real journal entries or the step is refused
   sm.entries.push({ type: "label", id: "label01", parentId: sm.getLeafId(), label: "x" });
   sm.branch("label01");
   const messages = contextMessages(sm);
+  // A steered notice keeps its sender's numeric timestamp in the event; it still binds.
+  messages[1].timestamp = 1_767_225_601_000;
   const entries = bindEntries(sm, messages);
   assert.deepEqual(entries.map((entry) => entry.id), [question, sm.entries[2].id]);
   assert.equal(entries[1].type, "custom_message");
@@ -447,6 +449,7 @@ test("context messages bind to their real journal entries or the step is refused
     [...messages, user("not in the journal")],
     [{ ...messages[0], content: [{ type: "text", text: "edited" }] }, messages[1]],
     [messages[0], { ...messages[1], customType: "other" }],
+    [messages[0], { ...messages[1], details: { delivery_id: "d2" } }],
   ]) {
     assert.throws(() => bindEntries(sm, changed), { code: "magic_context_unbound_message" });
   }
