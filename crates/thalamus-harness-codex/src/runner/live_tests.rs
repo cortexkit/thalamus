@@ -193,12 +193,20 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     // may not be allowed to write; the root's ancestors are audited like any root.
     let temp = tempfile::tempdir().unwrap();
     let (_store, ledger) = open_ledger(&temp.path().join("ledger.sqlite"));
+    // The provider stands in for the gateway's `/codex/` route; it answers any path.
+    let gateway_port = provider
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches("/v1")
+        .parse()
+        .unwrap();
     let launcher = Arc::new(HostLauncher::new(
         binary.into(),
         temp.path().to_path_buf(),
-        provider.url.clone(),
+        gateway_port,
         Duration::from_secs(20),
         front.clone(),
+        crate::gateway::tests::RecordingRegistry::new(temp.path().join("gateway-events.log")),
     ));
     let runner = Runner::new(
         ledger.clone(),

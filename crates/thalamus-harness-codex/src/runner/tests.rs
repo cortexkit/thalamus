@@ -674,12 +674,14 @@ fn host_errors_map_to_whether_the_request_was_written() {
         assert!(matches!(call_error(uncertain), CallError::Uncertain(_)));
     }
     // A resume locator is a root name under the launcher's directory, never a path.
+    let scratch = tempfile::tempdir().unwrap();
     let launcher = HostLauncher::new(
         "/nonexistent/codex".into(),
         "/nonexistent".into(),
-        "http://127.0.0.1:1/v1".into(),
+        1,
         Duration::from_secs(1),
         Arc::new(FixedFront),
+        crate::gateway::tests::RecordingRegistry::new(scratch.path().join("events.log")),
     );
     for locator in [
         None,

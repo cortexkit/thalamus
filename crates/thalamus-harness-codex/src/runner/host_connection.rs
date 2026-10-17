@@ -2,6 +2,7 @@
 //! typed errors say whether a request was written and whether the process survived.
 use super::*;
 use crate::config::{SealedConfig, ToolFrontBinding};
+use crate::gateway::{GatewayConnection, GatewayLaunch, GatewayRegistry};
 use crate::host::{Host, HostError};
 use std::path::PathBuf;
 
@@ -79,29 +80,35 @@ pub trait ToolFronts: Send + Sync {
 }
 
 /// Launches each session's app-server from its own sealed private root under `root`, and
-/// relaunches it from that same root to resume the session's thread.
+/// relaunches it from that same root to resume the session's thread. Every launch is
+/// pointed at the gateway's `/codex/` route on `gateway_port` and registered with
+/// `gateway` before its process is spawned; see `crate::gateway`. `root` must lie
+/// outside any git checkout, which the sealed config's audit enforces.
 pub struct HostLauncher {
     binary: PathBuf,
     root: PathBuf,
-    provider_url: String,
+    gateway_port: u16,
     timeout: Duration,
     fronts: Arc<dyn ToolFronts>,
+    gateway: Arc<dyn GatewayRegistry>,
     launched: Mutex<Vec<thalamus_harness::process_identity::ProcessIdentity>>,
 }
 impl HostLauncher {
     pub fn new(
         binary: PathBuf,
         root: PathBuf,
-        provider_url: String,
+        gateway_port: u16,
         timeout: Duration,
         fronts: Arc<dyn ToolFronts>,
+        gateway: Arc<dyn GatewayRegistry>,
     ) -> Self {
         Self {
             binary,
             root,
-            provider_url,
+            gateway_port,
             timeout,
             fronts,
+            gateway,
             launched: Mutex::new(Vec::new()),
         }
     }
@@ -126,13 +133,14 @@ impl Launcher for HostLauncher {
         if host.harness != HarnessIdentity::Codex {
             return Err(LaunchError::Unavailable);
         }
+        let provider_url = crate::gateway::provider_url(self.gateway_port)
+            .map_err(|_| LaunchError::Unavailable)?;
         let (name, config) = match mode {
             LaunchMode::Start => {
                 let front = self.fronts.front(host, mode)?;
                 let name = format!("codex-{:032x}", rand::random::<u128>());
-                let config =
-                    SealedConfig::create(&self.root.join(&name), &self.provider_url, &front)
-                        .map_err(|_| LaunchError::Unavailable)?;
+                let config = SealedConfig::create(&self.root.join(&name), &provider_url, &front)
+                    .map_err(|_| LaunchError::Unavailable)?;
                 (name, config)
             }
             // Same private home, new process, `thread/resume` by id: the measured resume.
@@ -143,14 +151,22 @@ impl Launcher for HostLauncher {
                     .ok_or(LaunchError::SessionGone)?;
                 let front = self.fronts.front(host, mode)?;
                 let config =
-                    SealedConfig::open_existing(&self.root.join(&name), &self.provider_url, &front)
+                    SealedConfig::open_existing(&self.root.join(&name), &provider_url, &front)
                         .map_err(|_| LaunchError::SessionGone)?;
                 (name, config)
             }
         };
-        let host = Host::launch(&self.binary, config, self.timeout)
+        // Registered before spawn: Codex sends no model request before the first
+        // `turn/start`, but the registration must exist before the process can.
+        // A failed launch drops `launch`, which unregisters it.
+        let launch = GatewayLaunch::register(self.gateway.clone(), crate::config::MODEL)
+            .map_err(|_| LaunchError::Unavailable)?;
+        let host = Host::launch(&self.binary, config, launch.token(), self.timeout)
             .map_err(|_| LaunchError::Unavailable)?;
         lock(&self.launched).push(host.identity().clone());
-        Ok(Box::new(HostConnection::new(host, Some(name))))
+        Ok(Box::new(GatewayConnection::new(
+            Box::new(HostConnection::new(host, Some(name))),
+            launch,
+        )))
     }
 }

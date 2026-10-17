@@ -698,8 +698,14 @@ fn validate_reverse_reply(kind: &ReverseKind, result: &Value) -> Result<()> {
     }
 }
 
+/// `clientInfo.name` is the Codex CLI's own name, `codex_cli_rs`. Codex builds its
+/// `originator` header and User-Agent from it, so with this name the real binary
+/// presents the Codex CLI identity pair that the ChatGPT backend requires for newer
+/// models, and the gateway only has to check it, never rewrite it. The rollout's
+/// `session_meta.originator` then reads `codex_cli_rs` too, so it cannot tell a
+/// harness session from a user's own. The version stays the harness's.
 pub fn initialize_params() -> Value {
-    json!({"clientInfo":{"name":"thalamus-harness-codex","version":"0.1.0"},"capabilities":{"experimentalApi":true}})
+    json!({"clientInfo":{"name":"codex_cli_rs","version":"0.1.0"},"capabilities":{"experimentalApi":true}})
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Synchronous, deadline-bounded owner of one stdio app-server and its process group.
 use crate::config::{EffectiveToolPolicy, SealedConfig};
+use crate::gateway::{InstanceToken, INSTANCE_ENV};
 use crate::protocol::{self, Event, Id, Method, Reader};
 use crate::Result;
 use serde_json::{json, Value};
@@ -70,13 +71,20 @@ pub struct Host {
 
 impl Host {
     /// Requires an absolute executable path and an explicitly created private config.
-    /// No module calls this constructor by default.
-    pub fn launch(binary: &Path, config: SealedConfig, timeout: Duration) -> Result<Self> {
+    /// No module calls this constructor by default. `instance` is the launch's gateway
+    /// token; it is set only in the process environment, where the sealed provider's
+    /// `env_http_headers` makes Codex send it on every model request.
+    pub fn launch(
+        binary: &Path,
+        config: SealedConfig,
+        instance: &InstanceToken,
+        timeout: Duration,
+    ) -> Result<Self> {
         if !binary.is_absolute() {
             return Err("Codex binary must be absolute".into());
         }
         config.audit_files()?;
-        let mut version_cmd = command(binary, &config);
+        let mut version_cmd = command(binary, &config, instance);
         version_cmd.arg("--version");
         let mut version_owner = GroupOwner::spawn(&mut version_cmd)?;
         let version_stdout = version_owner
@@ -107,7 +115,7 @@ impl Host {
         }
         .validate()?;
 
-        let mut cmd = command(binary, &config);
+        let mut cmd = command(binary, &config, instance);
         cmd.args(["--strict-config", "app-server", "--listen", "stdio://"]);
         let mut owner = GroupOwner::spawn(&mut cmd)?;
         let stdin = owner.child.stdin.take().ok_or("Codex stdin unavailable")?;
@@ -424,10 +432,11 @@ impl Drop for Host {
         let _ = self.stop();
     }
 }
-fn command(binary: &Path, config: &SealedConfig) -> Command {
+fn command(binary: &Path, config: &SealedConfig, instance: &InstanceToken) -> Command {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
         .envs(config.environment())
+        .env(INSTANCE_ENV, instance.as_str())
         .current_dir(config.workspace())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

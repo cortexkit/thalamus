@@ -83,7 +83,12 @@ fn failed_initialize_and_deadline_clean_up_groups() {
         };
         std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.144.0'; sleep 0.02; exit; fi\necho $$ > '{}'\nread line\n{reply}\nsleep 30\n", pid_file.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = Host::launch(&script, config, Duration::from_millis(500));
+        let result = Host::launch(
+            &script,
+            config,
+            &InstanceToken::generate(),
+            Duration::from_millis(500),
+        );
         assert!(result.is_err());
         let pid: u32 = std::fs::read_to_string(&pid_file)
             .unwrap()
@@ -264,7 +269,13 @@ fn real_codex_private_host() {
         &front.server.binding(),
     )
     .unwrap();
-    let mut host = Host::launch(Path::new(&binary), config, Duration::from_secs(20)).unwrap();
+    let mut host = Host::launch(
+        Path::new(&binary),
+        config,
+        &InstanceToken::generate(),
+        Duration::from_secs(20),
+    )
+    .unwrap();
     let id = host.identity().clone();
     let result = host.call(Method::ThreadStart, json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"workspace-write"}), Duration::from_secs(20)).unwrap();
     let tid = result["thread"]["id"].as_str().unwrap();
@@ -372,7 +383,12 @@ for line in sys.stdin:
         );
         std::fs::write(&binary, script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let launched = Host::launch(&binary, config, Duration::from_secs(3));
+        let launched = Host::launch(
+            &binary,
+            config,
+            &InstanceToken::generate(),
+            Duration::from_secs(3),
+        );
         let refused = launched.is_err();
         drop(launched);
         assert!(refused, "host accepted poison {}", poison["name"]);
@@ -430,7 +446,13 @@ for line in sys.stdin:
     );
     std::fs::write(&binary, script).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    Host::launch(&binary, config, Duration::from_secs(3)).unwrap()
+    Host::launch(
+        &binary,
+        config,
+        &InstanceToken::generate(),
+        Duration::from_secs(3),
+    )
+    .unwrap()
 }
 
 #[cfg(unix)]

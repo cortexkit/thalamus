@@ -99,8 +99,7 @@ pub fn assemble_codex_headers(
         // Remove the client's credentials explicitly rather than relying on a later
         // replace: the attach below appends, so a dummy that survived this step would
         // be sent upstream next to the real token.
-        if kept.contains_key(name) && !matches!(name.as_str(), "authorization" | "x-api-key")
-        {
+        if kept.contains_key(name) && !matches!(name.as_str(), "authorization" | "x-api-key") {
             headers.append(name, value.clone());
         }
     }

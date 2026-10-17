@@ -9,6 +9,7 @@
 //! `mcpServer/elicitation/request` for each MCP tool call and the turn waited on it, even
 //! with approval policy `never` (`harness-step3-codex.md` §3.1). The effective-layer audit checks all of this against what Codex reports and records it as an
 //! `EffectiveToolPolicy`.
+use crate::gateway::{INSTANCE_ENV, INSTANCE_HEADER};
 use crate::Result;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 pub const TOKEN_ENV: &str = "THALAMUS_CODEX_DUMMY_TOKEN";
 pub const DUMMY_TOKEN: &str = "dummy-not-a-user-credential";
+/// The model the sealed launch pins, and the one a gateway registration names.
+pub const MODEL: &str = "gpt-5.4";
 /// The sandbox Codex runs `apply_patch` and shell commands under. Its writable root is the
 /// thread's `cwd`, which `Host` pins to the private workspace.
 pub const SANDBOX_MODE: &str = "workspace-write";
@@ -321,7 +324,7 @@ impl SealedConfig {
             "skills":{"include_instructions":false,"bundled":{"enabled":false}},
             "model_providers":{"thalamus":{"name":"Thalamus configured Responses endpoint","base_url":provider_url,
                 "wire_api":"responses","env_key":TOKEN_ENV,"supports_websockets":false,"requires_openai_auth":false,
-                "request_max_retries":0,"stream_max_retries":0}},
+                "request_max_retries":0,"stream_max_retries":0,"env_http_headers":instance_header()}},
             "mcp_servers":{crate::mcp::SERVER_NAME:front.layer()},
             "projects":{workspace.display().to_string():{"trust_level":WORKSPACE_TRUST}}
         });
@@ -420,8 +423,17 @@ impl SealedConfig {
         // Project loaders walk ancestors independently of project_doc_max_bytes.
         // Refuse those sources rather than pretending hidden skill instructions
         // disabled discovery. Call before each handoff as well as before spawn.
+        // A `.git` above the workspace is refused too: Codex would put that
+        // checkout's path, remote URL, commit and dirty flag into every request's
+        // metadata, so the private root must live outside any git checkout.
         for dir in self.workspace().ancestors() {
-            for name in ["AGENTS.md", "AGENTS.override.md", ".agents", ".codex"] {
+            for name in [
+                "AGENTS.md",
+                "AGENTS.override.md",
+                ".agents",
+                ".codex",
+                ".git",
+            ] {
                 absent(&dir.join(name))?;
             }
         }
@@ -506,6 +518,7 @@ impl SealedConfig {
             || provider["env_key"] != TOKEN_ENV
             || provider["requires_openai_auth"] != false
             || provider["supports_websockets"] != false
+            || provider["env_http_headers"] != instance_header()
         {
             return Err("effective provider changed".into());
         }
@@ -621,6 +634,11 @@ impl SealedConfig {
 
 /// Every line of the private config except the module front's `[mcp_servers.thalamus]`
 /// section, which `ToolFrontBinding::render` appends.
+///
+/// The provider's `env_http_headers` makes Codex send the launch token from
+/// [`INSTANCE_ENV`] as [`INSTANCE_HEADER`] on every model request, compaction included.
+/// The token itself is never written here: `Host::launch` puts it in the process
+/// environment only, so it stays out of the config file, argv and the rollout.
 fn base_text(provider_url: &str, workspace: &Path) -> String {
     let workspace = workspace.display();
     let features: String = PINNED_FEATURES
@@ -660,10 +678,16 @@ supports_websockets = false
 requires_openai_auth = false
 request_max_retries = 0
 stream_max_retries = 0
+env_http_headers = {{ "{INSTANCE_HEADER}" = "{INSTANCE_ENV}" }}
 [projects."{workspace}"]
 trust_level = "{WORKSPACE_TRUST}"
 "#
     )
+}
+
+/// The provider's `env_http_headers` table, as written and as Codex reports it.
+fn instance_header() -> Value {
+    json!({ INSTANCE_HEADER: INSTANCE_ENV })
 }
 
 /// The private root's path is written into the config as a quoted TOML key, so it must need

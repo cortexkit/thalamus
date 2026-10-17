@@ -196,7 +196,13 @@ fn real_codex_module_tool_and_apply_patch() {
     )
     .unwrap();
     let t = Duration::from_secs(30);
-    let mut host = Host::launch(std::path::Path::new(&binary), config, t).unwrap();
+    let mut host = Host::launch(
+        std::path::Path::new(&binary),
+        config,
+        &crate::gateway::InstanceToken::generate(),
+        t,
+    )
+    .unwrap();
     let id = host.identity().clone();
     let policy = host.tool_policy().expect("audited tool policy").clone();
     eprintln!("effective tool policy: {policy:?}");
@@ -372,7 +378,13 @@ fn real_codex_sandboxed_shell_cannot_reach_the_front() {
     .unwrap();
     let config_path = config.home().join("config.toml");
     let t = Duration::from_secs(30);
-    let mut host = Host::launch(std::path::Path::new(&binary), config, t).unwrap();
+    let mut host = Host::launch(
+        std::path::Path::new(&binary),
+        config,
+        &crate::gateway::InstanceToken::generate(),
+        t,
+    )
+    .unwrap();
     let id = host.identity().clone();
     let started = host
         .call(

@@ -78,6 +78,10 @@ LOCAL_HOST_BINARY = {
     # the sealed config and tries an authenticated tools/call; the front must see nothing,
     # while the same command run outside the sandbox (positive control) reaches it.
     "thalamus-harness-codex mcp::tests::live_tests::real_codex_sandboxed_shell_cannot_reach_the_front",
+    # THALAMUS_CODEX_BIN: the sealed gateway launch from HostLauncher, through a loopback
+    # fake gateway to a loopback fake backend; registration before spawn, the Codex CLI
+    # identity pair and x-ck-instance on every request. No operator auth or quota.
+    "thalamus-harness-codex gateway::tests::live::real_codex_through_a_fake_gateway",
     # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.

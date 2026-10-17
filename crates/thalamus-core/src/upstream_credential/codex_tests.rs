@@ -1070,9 +1070,7 @@ async fn codex_ended_holder_thread_is_taken_over_and_old_token_stays_refused() {
 async fn codex_expired_holder_thread_is_taken_over_and_cannot_be_renewed_back() {
     let rig = Rig::new();
     rig.launch("token-a", THREAD).await;
-    rig.clock
-        .0
-        .fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
+    rig.clock.0.fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
     rig.launch("token-b", THREAD).await;
     rig.registry
         .prepare_codex(&codex_headers("token-b", THREAD))
@@ -1108,9 +1106,7 @@ async fn codex_takeover_racing_a_renewal_has_exactly_one_winner() {
     for renew_first in [true, false] {
         let rig = Rig::new();
         rig.launch("token-a", THREAD).await;
-        rig.clock
-            .0
-            .fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
+        rig.clock.0.fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
         rig.register("token-b").await;
         let renew = rig
             .registry
@@ -1128,14 +1124,16 @@ async fn codex_takeover_racing_a_renewal_has_exactly_one_winner() {
             (renew_first, !renew_first),
             "renew first: {renew_first}; renewal {renewed:?}, takeover {bound:?}"
         );
-        let losing = if renew_first { bound } else { renewed.map(|_| ()) };
+        let losing = if renew_first {
+            bound
+        } else {
+            renewed.map(|_| ())
+        };
         assert_eq!(losing, Err(CredentialError::ThreadBindingConflict));
     }
     let rig = Rig::new();
     rig.launch("token-a", THREAD).await;
-    rig.clock
-        .0
-        .fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
+    rig.clock.0.fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
     rig.register("token-b").await;
     let (renewed, bound) = tokio::join!(
         rig.registry

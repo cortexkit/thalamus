@@ -266,8 +266,7 @@ pub(super) async fn forward(
 
     let timeout = upstream_response_header_timeout();
     let host = &route.upstream.origin.host;
-    let upstream_resp = match tokio::time::timeout(timeout, route.client.request(outbound)).await
-    {
+    let upstream_resp = match tokio::time::timeout(timeout, route.client.request(outbound)).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             return Err(ForwardError::Upstream(format!(
@@ -318,7 +317,8 @@ fn outbound_headers(
     if account.is_empty() || !account.iter().all(u8::is_ascii_graphic) {
         return Err(CredentialError::AccountMismatch);
     }
-    let mut headers = assemble_codex_headers(&without_plugin_secret(incoming), &access.access_token)?;
+    let mut headers =
+        assemble_codex_headers(&without_plugin_secret(incoming), &access.access_token)?;
     let mut value =
         HeaderValue::from_bytes(account).map_err(|_| CredentialError::AccountMismatch)?;
     value.set_sensitive(true);
@@ -390,8 +390,11 @@ fn gate(
     };
     let dummy_bearer = format!("Bearer {CODEX_DUMMY_API_KEY}");
     if !header_is("originator", CODEX_CLI_ORIGINATOR.as_bytes())
-        || !exactly_one(headers, "user-agent")
-            .is_some_and(|value| value.as_bytes().starts_with(CODEX_USER_AGENT_PREFIX.as_bytes()))
+        || !exactly_one(headers, "user-agent").is_some_and(|value| {
+            value
+                .as_bytes()
+                .starts_with(CODEX_USER_AGENT_PREFIX.as_bytes())
+        })
         || !header_is("authorization", dummy_bearer.as_bytes())
         || headers.contains_key("x-api-key")
         || headers.keys().any(|name| is_account_like(name.as_str()))
