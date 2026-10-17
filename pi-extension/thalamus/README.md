@@ -23,9 +23,10 @@ exceptions included, into an abort. The extension registers:
 - the `/thalamus-notice <delivery id>` command, which fetches the notice bytes from the module and
   adds them with `pi.sendMessage`;
 - `session_before_compact` cancel, only when the launch says Magic Context owns history;
-- seams for the Magic Context adapter and the native-tool lane (AFT's tools registered with
-  `pi.registerTool`), both left off by `index.mjs` until those lanes are built and confirmed by
-  their owners.
+- the Magic Context lane, loaded only when the launch sets `THALAMUS_MAGIC_CONTEXT_HOST_RUNNER`
+  and the module's admission reply names MC's pinned Pi host runner (see below);
+- a seam for the native-tool lane (AFT's tools registered with `pi.registerTool`), left off by
+  `index.mjs` until that lane is built and confirmed by its owner.
 
 ## Files
 
@@ -35,8 +36,12 @@ exceptions included, into an abort. The extension registers:
 | `launch.mjs` | Token descriptor read and environment scrub. |
 | `bridge.mjs` | Admission, fences, tool gate, observe queue, notice command, compaction veto, seams. |
 | `transport.mjs` | v2 envelope over loopback HTTP; a copy of the OpenCode plugin's, kept identical in its rules. |
+| `magic-context.mjs` | Loads MC's Pi adapter from the binding, binds context messages to journal entries, runs the pass, fallback and completion rules. |
+| `mc-relay.mjs` | MC calls over the module's relay endpoint; byte-identical to the OpenCode plugin's (a test enforces it). |
+| `journal.mjs` | The one journal owner per session behind MC's `reloadSession`. |
 | `check.mjs` | Syntax check of every file. |
 | `test/unit.test.mjs` | `node:test` suite against a fake module and a fake Pi runner with Pi's measured fail-open semantics. |
+| `test/magic-context.test.mjs` | The Magic Context lane against a fake module relay, a stand-in host runner and a Pi-shaped journal. |
 | `test/live.py` | Local-only test with real Pi 1.1.0, the probes' mock provider and a fake module. |
 | `test/fixtures/sabotage.mjs` | Test-only extension the live test loads first to make the bridge's own code throw. |
 
@@ -47,8 +52,19 @@ From the repository root, with Node 22 or newer (no package install):
 ```sh
 node --version
 node pi-extension/thalamus/check.mjs
-node --test pi-extension/thalamus/test/unit.test.mjs
+node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/magic-context.test.mjs
 ```
+
+## Magic Context lane (default off)
+
+The module turns it on with `pi.mc_lane` (which needs `mc_relay`). Pi then runs with its own
+compaction off and `THALAMUS_MAGIC_CONTEXT_HOST_RUNNER` set; admission returns a `harness:"pi"`
+binding, and the extension imports `createPiBridgeAdapter` from the binding's absolute
+`host_runner`: MC's built `@cortexkit/pi-magic-context/host-runner` export, never a copy. Every
+adapter call travels through the module's MC relay. Each model step binds Pi's context messages
+to their real journal entries and sends MC's view; any failure aborts the step, and only a
+non-relay MC failure may send a fallback MC admits. The protocol, refusal codes and the local
+real-Pi command are in `docs/harness-bridge-protocol.md` ("Pi Magic Context").
 
 The live test is **local-only**. It needs Python 3.9+, `node` on PATH, and the Pi 1.1.0 release
 executable named by `THALAMUS_PI_BIN`:
