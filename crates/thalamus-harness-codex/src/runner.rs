@@ -18,10 +18,9 @@
 //! sequence, open turn, recorded interrupt intent) is an adapter checkpoint in that same
 //! ledger. Every ledger call goes through `receipts.rs`.
 //!
-//! The runner is synchronous and caller-driven. The sealed `crate::host::Host` ends its process group
-//! when an event wait reaches its deadline, so the runner waits for events only while a
-//! turn is running (`pump`, `interrupt_session`), never on an idle host. A background pump
-//! that a steer could preempt needs a non-destructive receive in `Host`.
+//! The runner is synchronous and caller-driven: events are processed while the caller
+//! pumps a running turn (`pump`, `interrupt_session`). An event wait that reaches its
+//! deadline leaves the process running and reports the session as lapsed, not gone.
 use crate::protocol::{Event, Id, Method, ReverseKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,10 +55,31 @@ pub use host_connection::{HostConnection, HostLauncher};
 pub enum CallError {
     /// Codex answered this request with a JSON-RPC error: it did not accept the input.
     Rejected { code: i64, message: String },
-    /// The request was refused locally before any of its bytes were written.
-    NotWritten(String),
+    /// Refused locally before any byte was written, for example by the protocol reader's
+    /// active-turn check; the process is unchanged.
+    Refused(String),
+    /// Not written because the process can no longer be used.
+    Unavailable(String),
     /// The request may have been written; whether Codex acted on it is unknown.
     Uncertain(String),
+}
+impl CallError {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Rejected { message, .. }
+            | Self::Refused(message)
+            | Self::Unavailable(message)
+            | Self::Uncertain(message) => message,
+        }
+    }
+}
+/// Why no event was returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventError {
+    /// Nothing arrived before the deadline; the process is still running.
+    Timeout,
+    /// The process is gone.
+    Gone(String),
 }
 
 /// One initialized app-server process, as the runner sees it.
@@ -67,16 +87,18 @@ pub trait Connection: Send {
     /// `thread/start` parameters equal to the model, provider, instructions, approval
     /// policy, sandbox and workspace this process was launched with; `Host` refuses others.
     fn thread_start_params(&self) -> Value;
+    /// Where this process keeps its private state, for relaunching it on resume. The
+    /// runner saves it in its ledger checkpoint and hands it back in `LaunchMode::Resume`.
+    fn locator(&self) -> Option<String>;
     fn call(
         &mut self,
         method: Method,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError>;
-    /// The next notification or reverse request. An error means the process is gone; with
-    /// the sealed `Host` a missed deadline also ends the process.
-    fn next_event(&mut self, timeout: Duration) -> Result<Event, String>;
-    fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<(), String>;
+    /// The next notification or reverse request.
+    fn next_event(&mut self, timeout: Duration) -> Result<Event, EventError>;
+    fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<(), CallError>;
     fn alive(&self) -> bool;
     fn stop(&mut self);
 }
@@ -85,8 +107,12 @@ pub trait Connection: Send {
 pub enum LaunchMode {
     /// A new process that will start a new thread.
     Start,
-    /// A new process that will resume this existing thread.
-    Resume { thread: NativeSessionId },
+    /// A new process that will resume this existing thread, from the private state at
+    /// `locator` (see `Connection::locator`).
+    Resume {
+        thread: NativeSessionId,
+        locator: Option<String>,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchError {
@@ -146,6 +172,9 @@ pub enum RunnerError {
     InvalidResponse,
     NotAdmitted,
     Gone,
+    /// No event arrived within `turn_event_timeout`; the process is still running and the
+    /// session's liveness is lapsed until an event arrives.
+    Timeout,
 }
 impl From<LedgerError> for RunnerError {
     fn from(e: LedgerError) -> Self {
@@ -170,6 +199,9 @@ struct Checkpoint {
     /// The turn a `turn/interrupt` was recorded for before it was written. Only a terminal
     /// `interrupted` status for this turn counts as the interrupt winning.
     interrupting: Option<String>,
+    /// Where the thread's process keeps its private state (`Connection::locator`).
+    #[serde(default)]
+    locator: Option<String>,
 }
 
 struct Session {
@@ -298,8 +330,20 @@ impl Runner {
         state.liveness = fact;
     }
 
-    /// `active` from a turn's start to its correlated terminal event, `idle` after, `gone`
-    /// once the process is.
+    fn window_elapsed(&self, state: &mut Session) {
+        state.liveness_sequence += 1;
+        let (fact, _) = merge_liveness(
+            state.liveness,
+            LivenessUpdate::WindowElapsed {
+                sequence: state.liveness_sequence,
+            },
+        );
+        state.liveness = fact;
+    }
+
+    /// `active` from a turn's start to its correlated terminal event, `idle` after,
+    /// `lapsed` when a running turn sent nothing within `turn_event_timeout`, `gone` once
+    /// the process is.
     pub fn liveness(&self, handle: &SessionHandle) -> Result<Option<LivenessFact>, RunnerError> {
         let session = self.session(handle)?;
         let state = lock(&session);
@@ -310,8 +354,8 @@ impl Runner {
     }
 
     /// Process events until the turn running now ends; a turn that its end starts for held
-    /// work is left for the next call. Returns at once when no turn is running, because
-    /// waiting on an idle host would end it (see the module comment).
+    /// work is left for the next call. Returns at once when no turn is running: an idle
+    /// thread sends nothing to wait for.
     pub fn pump(&self, handle: &SessionHandle) -> Result<(), RunnerError> {
         self.with_session(handle, |state| {
             let Some(turn) = state.checkpoint.active_turn.clone() else {
@@ -332,11 +376,28 @@ impl Runner {
         if host.harness != HarnessIdentity::Codex {
             return Err(RunnerError::NotAdmitted);
         }
-        if let LaunchMode::Resume { thread } = &mode {
-            if !valid_native_id(thread) {
-                return Err(RunnerError::NotAdmitted);
+        // A resume knows its handle before launching: refuse a second live process for the
+        // thread, and find where the first one kept its private state.
+        let (mode, saved) = match mode {
+            LaunchMode::Start => (LaunchMode::Start, None),
+            LaunchMode::Resume { thread, .. } => {
+                if !valid_native_id(&thread) {
+                    return Err(RunnerError::NotAdmitted);
+                }
+                let handle = SessionHandle {
+                    id: session_id(host, &thread),
+                    host: host.clone(),
+                    native_id: thread.clone(),
+                };
+                self.refuse_live_duplicate(&handle)?;
+                let saved = self.load_checkpoint(&handle.id)?;
+                if saved.as_ref().is_some_and(|saved| saved.handle != handle) {
+                    return Err(RunnerError::NotAdmitted);
+                }
+                let locator = saved.as_ref().and_then(|saved| saved.locator.clone());
+                (LaunchMode::Resume { thread, locator }, saved)
             }
-        }
+        };
         let mut conn = self
             .inner
             .launcher
@@ -348,7 +409,7 @@ impl Runner {
                 let params = conn.thread_start_params();
                 conn.call(Method::ThreadStart, params, timeout)
             }
-            LaunchMode::Resume { thread } => {
+            LaunchMode::Resume { thread, .. } => {
                 conn.call(Method::ThreadResume, json!({"threadId": thread.0}), timeout)
             }
         };
@@ -360,7 +421,7 @@ impl Runner {
             }
         };
         let native_id = match (thread, &mode) {
-            (Some(thread), LaunchMode::Resume { thread: wanted }) if thread == wanted.0 => {
+            (Some(thread), LaunchMode::Resume { thread: wanted, .. }) if thread == wanted.0 => {
                 wanted.clone()
             }
             (Some(thread), LaunchMode::Start)
@@ -378,28 +439,18 @@ impl Runner {
             host: host.clone(),
             native_id,
         };
-        if let Ok(existing) = self.session(&handle) {
-            let existing = lock(&existing);
-            // Two live processes for one thread would both accept deliveries.
-            if !existing.gone && !existing.closed {
-                drop(existing);
-                conn.stop();
-                return Err(RunnerError::NotAdmitted);
-            }
+        if let Err(error) = self.refuse_live_duplicate(&handle) {
+            conn.stop();
+            return Err(error);
         }
-        let checkpoint = match self.load_checkpoint(&handle.id)? {
-            Some(saved) if saved.handle != handle => {
-                conn.stop();
-                return Err(RunnerError::NotAdmitted);
-            }
-            Some(saved) => saved,
-            None => Checkpoint {
-                handle: handle.clone(),
-                sequence: 0,
-                active_turn: None,
-                interrupting: None,
-            },
-        };
+        let mut checkpoint = saved.unwrap_or(Checkpoint {
+            handle: handle.clone(),
+            sequence: 0,
+            active_turn: None,
+            interrupting: None,
+            locator: None,
+        });
+        checkpoint.locator = conn.locator();
         let (events, _) = broadcast::channel(1024);
         let session = Arc::new(Mutex::new(Session {
             checkpoint,
@@ -431,5 +482,16 @@ impl Runner {
         self.settle_from_history(&mut state)?;
         self.drain(&mut state)?;
         Ok(handle)
+    }
+
+    /// Two live processes for one thread would both accept deliveries.
+    fn refuse_live_duplicate(&self, handle: &SessionHandle) -> Result<(), RunnerError> {
+        if let Ok(existing) = self.session(handle) {
+            let existing = lock(&existing);
+            if !existing.gone && !existing.closed {
+                return Err(RunnerError::NotAdmitted);
+            }
+        }
+        Ok(())
     }
 }

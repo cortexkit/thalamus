@@ -12,6 +12,8 @@ const START: &str = include_str!("../../fixtures/start.jsonl");
 const STEER: &str = include_str!("../../fixtures/steer.jsonl");
 const INTERRUPT: &str = include_str!("../../fixtures/interrupt.jsonl");
 const ERROR: &str = include_str!("../../fixtures/error.jsonl");
+/// The private home every fake process reports, and requires back on resume.
+const LOCATOR: &str = "fake-home";
 
 /// The JSON-RPC message on one fixture line (0-based).
 pub(super) fn fixture(file: &str, line: usize) -> Value {
@@ -262,15 +264,18 @@ impl Connection for FakeCodex {
     fn thread_start_params(&self) -> Value {
         fixture(START, 3)["params"].clone()
     }
+    fn locator(&self) -> Option<String> {
+        Some(LOCATOR.into())
+    }
     fn call(&mut self, method: Method, params: Value, _: Duration) -> Result<Value, CallError> {
         let mut process = lock(&self.process);
         if !process.alive {
-            return Err(CallError::NotWritten("host is stopped".into()));
+            return Err(CallError::Unavailable("host is stopped".into()));
         }
         let request = self
             .decoder
             .request(method, params)
-            .map_err(CallError::NotWritten)?;
+            .map_err(CallError::Refused)?;
         let mut control = lock(&self.control);
         if let Some(hook) = control.on_write.as_mut() {
             hook(&request);
@@ -295,25 +300,22 @@ impl Connection for FakeCodex {
             other => panic!("fake reply did not decode as a reply: {other:?}"),
         }
     }
-    fn next_event(&mut self, _: Duration) -> Result<Event, String> {
+    fn next_event(&mut self, _: Duration) -> Result<Event, EventError> {
         let frame = {
             let mut process = lock(&self.process);
             if !process.alive {
-                return Err("host is stopped".into());
+                return Err(EventError::Gone("host is stopped".into()));
             }
-            match process.outbox.pop_front() {
-                Some(frame) => frame,
-                None => {
-                    // `Host` stops its group when an event wait reaches its deadline.
-                    process.alive = false;
-                    return Err("RPC reader: timed out waiting on channel".into());
-                }
-            }
+            // Like `Host`, a wait with nothing to read times out and the process stays up.
+            process.outbox.pop_front().ok_or(EventError::Timeout)?
         };
-        self.decoder.decode(frame)
+        self.decoder.decode(frame).map_err(EventError::Gone)
     }
-    fn answer(&mut self, id: &Id, result: Value, _: Duration) -> Result<(), String> {
-        let frame = self.decoder.reply_to_server(id, result)?;
+    fn answer(&mut self, id: &Id, result: Value, _: Duration) -> Result<(), CallError> {
+        let frame = self
+            .decoder
+            .reply_to_server(id, result)
+            .map_err(CallError::Refused)?;
         lock(&self.home).wire.push(frame);
         Ok(())
     }
@@ -337,8 +339,10 @@ impl Launcher for FakeLauncher {
         _: &HostHandle,
         mode: &LaunchMode,
     ) -> Result<Box<dyn Connection>, LaunchError> {
-        if let LaunchMode::Resume { thread } = mode {
-            if lock(&self.home).thread.as_deref() != Some(thread.0.as_str()) {
+        if let LaunchMode::Resume { thread, locator } = mode {
+            if lock(&self.home).thread.as_deref() != Some(thread.0.as_str())
+                || locator.as_deref() != Some(LOCATOR)
+            {
                 return Err(LaunchError::SessionGone);
             }
         }
@@ -363,6 +367,10 @@ impl Launcher for FakeLauncher {
 impl FakeLauncher {
     fn process(&self) -> Arc<Mutex<Process>> {
         lock(&self.current).clone().expect("a launched process")
+    }
+    /// The process dies without the runner having written or read anything.
+    pub(super) fn kill(&self) {
+        lock(&self.process()).alive = false;
     }
     /// Codex finishes the running turn on its side; the runner has not read it yet.
     pub(super) fn complete(&self) {

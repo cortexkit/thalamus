@@ -13,12 +13,23 @@ fn outcome(status: &Value) -> Option<TurnOutcome> {
 }
 
 impl Runner {
-    /// Wait for and process one event from the session's process.
+    /// Wait for and process one event from the session's process. A wait that reaches
+    /// `turn_event_timeout` marks the session lapsed and leaves the process running: a
+    /// stalled model stream is not proof the app-server died.
     pub(super) fn next(&self, state: &mut Session) -> Result<(), RunnerError> {
         let event = state.conn.next_event(self.inner.options.turn_event_timeout);
         match event {
-            Ok(event) => self.process(state, event),
-            Err(reason) => self.host_gone(state, &reason),
+            Ok(event) => {
+                if state.checkpoint.active_turn.is_some() {
+                    self.report_liveness(state, ReportedLiveness::Active);
+                }
+                self.process(state, event)
+            }
+            Err(EventError::Timeout) => {
+                self.window_elapsed(state);
+                Err(RunnerError::Timeout)
+            }
+            Err(EventError::Gone(reason)) => self.host_gone(state, &reason),
         }
     }
 
@@ -64,11 +75,13 @@ impl Runner {
                     ReverseKind::McpElicitation => json!({"action": "decline"}),
                     ReverseKind::UserInput => json!({"answers": {}}),
                 };
-                if let Err(reason) = state
+                if let Err(error) = state
                     .conn
                     .answer(&id, refusal, self.inner.options.rpc_timeout)
                 {
-                    self.host_gone(state, &reason)?;
+                    if !state.conn.alive() {
+                        self.host_gone(state, error.reason())?;
+                    }
                 }
                 Ok(())
             }
@@ -148,9 +161,10 @@ impl Runner {
             );
             match reply {
                 // A refusal means the turn had already ended; its terminal event decides.
-                Ok(_) | Err(CallError::Rejected { .. } | CallError::NotWritten(_)) => {}
-                Err(CallError::Uncertain(reason)) => {
-                    self.host_gone(state, &reason)?;
+                Ok(_) | Err(CallError::Rejected { .. } | CallError::Refused(_)) => {}
+                // Not proof of interruption; nothing is withdrawn.
+                Err(error @ (CallError::Unavailable(_) | CallError::Uncertain(_))) => {
+                    self.host_gone(state, error.reason())?;
                     return Err(RunnerError::Transport);
                 }
             }

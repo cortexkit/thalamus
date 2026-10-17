@@ -52,19 +52,26 @@ impl Adapter for Runner {
             return Err(ResumeSessionError::NotAdmitted);
         }
         let (host, thread) = (host.clone(), native_id.clone());
-        self.blocking(move |runner| runner.attach(&host, LaunchMode::Resume { thread }))
-            .await
-            .ok_or(ResumeSessionError::TransportUnavailable)?
-            .map_err(|error| match error {
-                RunnerError::Launch(LaunchError::HostBusy) => ResumeSessionError::HostBusy,
-                RunnerError::Launch(LaunchError::HostGone) => ResumeSessionError::HostGone,
-                RunnerError::Launch(LaunchError::SessionGone) => ResumeSessionError::SessionGone,
-                RunnerError::Launch(LaunchError::Unsupported) => {
-                    ResumeSessionError::RunnerUnsupported
-                }
-                RunnerError::NotAdmitted => ResumeSessionError::NotAdmitted,
-                _ => ResumeSessionError::TransportUnavailable,
-            })
+        // The runner fills the locator in from the session's saved checkpoint.
+        self.blocking(move |runner| {
+            runner.attach(
+                &host,
+                LaunchMode::Resume {
+                    thread,
+                    locator: None,
+                },
+            )
+        })
+        .await
+        .ok_or(ResumeSessionError::TransportUnavailable)?
+        .map_err(|error| match error {
+            RunnerError::Launch(LaunchError::HostBusy) => ResumeSessionError::HostBusy,
+            RunnerError::Launch(LaunchError::HostGone) => ResumeSessionError::HostGone,
+            RunnerError::Launch(LaunchError::SessionGone) => ResumeSessionError::SessionGone,
+            RunnerError::Launch(LaunchError::Unsupported) => ResumeSessionError::RunnerUnsupported,
+            RunnerError::NotAdmitted => ResumeSessionError::NotAdmitted,
+            _ => ResumeSessionError::TransportUnavailable,
+        })
     }
     async fn deliver(
         &self,

@@ -171,6 +171,7 @@ impl Fixture {
                 &host(),
                 LaunchMode::Resume {
                     thread: handle.native_id.clone(),
+                    locator: None,
                 },
             )
             .unwrap();
@@ -197,6 +198,7 @@ impl Fixture {
                 &host(),
                 LaunchMode::Resume {
                     thread: self.handle.native_id.clone(),
+                    locator: None,
                 },
             )
             .unwrap()
@@ -629,43 +631,131 @@ fn system_notices_are_refused_without_writing() {
 }
 
 #[test]
-fn host_errors_are_classified_by_whether_the_request_was_written() {
-    use host_connection::classify;
+fn host_errors_map_to_whether_the_request_was_written() {
+    use crate::host::HostError;
+    use host_connection::call_error;
+    let rejected = HostError::Rejected {
+        code: -32600,
+        message: "expected active turn id U but found V".into(),
+    };
     assert_eq!(
-        classify("Codex RPC -32600: expected active turn id U but found V"),
+        call_error(rejected),
         CallError::Rejected {
             code: -32600,
             message: "expected active turn id U but found V".into()
         }
     );
-    assert_eq!(
-        classify("steer does not match the active turn"),
-        CallError::NotWritten("steer does not match the active turn".into())
-    );
-    for uncertain in [
-        "Codex RPC EOF",
-        "RPC write deadline exceeded",
-        "RPC reader: timed out",
-    ] {
-        assert_eq!(classify(uncertain), CallError::Uncertain(uncertain.into()));
+    assert!(matches!(
+        call_error(HostError::Refused(
+            "steer does not match the active turn".into()
+        )),
+        CallError::Refused(_)
+    ));
+    for unavailable in [HostError::Audit("drift".into()), HostError::Stopped] {
+        assert!(matches!(call_error(unavailable), CallError::Unavailable(_)));
     }
-    let launcher = HostLauncher {
-        binary: "/nonexistent/codex".into(),
-        root: "/nonexistent".into(),
-        provider_url: "http://127.0.0.1:1/v1".into(),
-        timeout: Duration::from_secs(1),
-    };
-    assert_eq!(
-        launcher
-            .launch(
-                &host(),
-                &LaunchMode::Resume {
-                    thread: NativeSessionId("T".into())
-                }
-            )
-            .err(),
-        Some(LaunchError::Unsupported)
+    for uncertain in [
+        HostError::Timeout,
+        HostError::Transport("EOF".into()),
+        HostError::Protocol("bad frame".into()),
+        HostError::Policy("resumed elsewhere".into()),
+    ] {
+        assert!(matches!(call_error(uncertain), CallError::Uncertain(_)));
+    }
+    // A resume locator is a root name under the launcher's directory, never a path.
+    let launcher = HostLauncher::new(
+        "/nonexistent/codex".into(),
+        "/nonexistent".into(),
+        "http://127.0.0.1:1/v1".into(),
+        Duration::from_secs(1),
     );
+    for locator in [
+        None,
+        Some("../codex-0".to_string()),
+        Some("codex-xyz".into()),
+    ] {
+        assert_eq!(
+            launcher
+                .launch(
+                    &host(),
+                    &LaunchMode::Resume {
+                        thread: NativeSessionId("T".into()),
+                        locator
+                    }
+                )
+                .err(),
+            Some(LaunchError::SessionGone)
+        );
+    }
+}
+
+#[test]
+fn refused_steer_leaves_the_process_usable_for_the_next_send() {
+    let f = Fixture::new();
+    f.launcher.control().hold = true;
+    f.steer("a", "FIRST_SYNTHETIC_USER");
+    f.launcher.complete();
+    let stale = f.steer("s", "MUST_NOT_LAND");
+    assert_eq!(stale.state, refused(DeliverError::SteerUnsupported));
+    f.pump();
+    f.launcher.control().hold = false;
+    let next = f.steer("n", "NEXT_SYNTHETIC_USER");
+    assert_eq!(next.state, ReceiptState::HandedToHost);
+    f.pump();
+    assert_eq!(
+        f.receipt("n").state,
+        landed(&f.client("n"), LandedVia::Native),
+        "the session was not usable after a refused steer"
+    );
+}
+
+#[test]
+fn event_deadline_lapses_the_session_without_ending_the_process() {
+    use thalamus_harness::liveness::Liveness;
+    let f = Fixture::new();
+    f.launcher.control().hold = true;
+    f.steer("a", "FIRST_SYNTHETIC_USER");
+    assert!(matches!(
+        f.runner.pump(&f.handle),
+        Err(RunnerError::Timeout)
+    ));
+    let liveness = f.runner.liveness(&f.handle).unwrap().unwrap();
+    assert_eq!(liveness.state, Liveness::Lapsed);
+    f.launcher.complete();
+    f.pump();
+    assert_eq!(
+        f.runner.liveness(&f.handle).unwrap().unwrap().state,
+        Liveness::Idle
+    );
+    assert!(matches!(f.receipt("a").state, ReceiptState::Landed { .. }));
+}
+
+#[test]
+fn process_death_after_a_handed_steer_settles_it_from_history_on_resume() {
+    let f = Fixture::new();
+    f.launcher.control().hold = true;
+    f.steer("a", "FIRST_SYNTHETIC_USER");
+    f.steer("s", "STEER_SYNTHETIC_USER");
+    let client = f.client("s");
+    // Codex consumes the steer and records it, then dies before the runner reads anything.
+    f.launcher.complete();
+    f.launcher.kill();
+    let waiting = f.steer("r", "AFTER_RESUME_SYNTHETIC_USER");
+    assert_eq!(waiting.state, ReceiptState::Accepted);
+    assert_eq!(f.receipt("s").state, ReceiptState::OutcomeUnknown);
+    f.launcher.control().hold = false;
+    f.resume();
+    assert_eq!(f.receipt("s").state, landed(&client, LandedVia::Native));
+    assert_eq!(
+        f.callbacks("s"),
+        vec![
+            (ReceiptState::OutcomeUnknown, false),
+            (landed(&client, LandedVia::Native), true)
+        ]
+    );
+    f.pump();
+    assert!(matches!(f.receipt("r").state, ReceiptState::Landed { .. }));
+    assert_eq!(f.writes("turn/start", &f.client("r")), 1);
 }
 
 /// Every ledger call and every piece of runner persistence goes through `receipts.rs`, and

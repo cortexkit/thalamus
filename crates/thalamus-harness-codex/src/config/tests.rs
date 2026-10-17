@@ -158,3 +158,40 @@ fn replaced_private_directory_and_config_symlink_are_refused() {
     symlink(&copy, &path).unwrap();
     assert!(config.audit_files().is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn reopening_requires_the_same_private_root_and_config_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let url = "http://127.0.0.1:41234/v1";
+    let (temp, config, audit, skills) = fixture();
+    let reopened = SealedConfig::open_existing(config.root(), url).unwrap();
+    assert_eq!(reopened.root(), config.root());
+    assert_eq!(reopened.text(), config.text());
+    assert_eq!(reopened.environment(), config.environment());
+    reopened.audit_effective(&audit, &skills).unwrap();
+
+    // A different provider means different config bytes than this root was created with.
+    assert!(SealedConfig::open_existing(config.root(), "http://127.0.0.1:41235/v1").is_err());
+    assert!(SealedConfig::open_existing(&temp.path().join("absent"), url).is_err());
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(config.root(), &link).unwrap();
+    assert!(SealedConfig::open_existing(&link, url).is_err());
+
+    let file = config.home().join("config.toml");
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    mode(&file, 0o644);
+    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    mode(&file, 0o600);
+    mode(&config.root().join("tmp"), 0o750);
+    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    mode(&config.root().join("tmp"), 0o700);
+    std::fs::write(&file, format!("{}\n# appended", config.text())).unwrap();
+    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    std::fs::write(&file, config.text()).unwrap();
+    SealedConfig::open_existing(config.root(), url).unwrap();
+    std::fs::write(config.home().join("AGENTS.md"), "ambient").unwrap();
+    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+}

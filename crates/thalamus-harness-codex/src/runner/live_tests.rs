@@ -17,6 +17,8 @@ struct Provider {
     url: String,
     stop: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
+    /// While holding, requests numbered at or below this are answered anyway.
+    released: Arc<AtomicUsize>,
     arrived: Arc<AtomicUsize>,
     bodies: Arc<Mutex<Vec<Value>>>,
     thread: Option<JoinHandle<()>>,
@@ -31,16 +33,19 @@ impl Provider {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let hold = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicUsize::new(0));
         let arrived = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let (s, h, a, b) = (stop.clone(), hold.clone(), arrived.clone(), bodies.clone());
+        let r = released.clone();
         let worker = thread::spawn(move || {
             let mut workers = Vec::new();
             while !s.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (s, h, a, b) = (s.clone(), h.clone(), a.clone(), b.clone());
-                        workers.push(thread::spawn(move || serve(stream, &s, &h, &a, &b)));
+                        let r = r.clone();
+                        workers.push(thread::spawn(move || serve(stream, &s, &h, &r, &a, &b)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5))
@@ -56,27 +61,36 @@ impl Provider {
             url,
             stop,
             hold,
+            released,
             arrived,
             bodies,
             thread: Some(worker),
         }
     }
     fn hold_next(&self) -> usize {
+        let arrived = self.arrived.load(Ordering::SeqCst);
+        self.released.store(arrived, Ordering::SeqCst);
         self.hold.store(true, Ordering::SeqCst);
-        self.arrived.load(Ordering::SeqCst)
+        arrived
+    }
+    /// Answer the requests that arrived so far and keep holding later ones.
+    fn release_arrived(&self) -> usize {
+        let arrived = self.arrived.load(Ordering::SeqCst);
+        self.released.store(arrived, Ordering::SeqCst);
+        arrived
     }
     fn release(&self) {
         self.hold.store(false, Ordering::SeqCst);
     }
     fn wait_arrival(&self, previous: usize) {
+        assert!(self.arrived_after(previous), "model request did not arrive");
+    }
+    fn arrived_after(&self, previous: usize) -> bool {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self.arrived.load(Ordering::SeqCst) <= previous && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            self.arrived.load(Ordering::SeqCst) > previous,
-            "model request did not arrive"
-        );
+        self.arrived.load(Ordering::SeqCst) > previous
     }
     fn saw(&self, text: &str) -> bool {
         lock(&self.bodies)
@@ -97,9 +111,13 @@ fn serve(
     stream: TcpStream,
     stop: &AtomicBool,
     hold: &AtomicBool,
+    released: &AtomicUsize,
     arrived: &AtomicUsize,
     bodies: &Mutex<Vec<Value>>,
 ) {
+    // On macOS an accepted socket inherits the listener's non-blocking mode, so a read
+    // before the request bytes arrive would fail with WouldBlock and drop the request.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -109,10 +127,15 @@ fn serve(
     let mut reader = BufReader::new(stream);
     let mut length = 0;
     let mut first = String::new();
-    reader.read_line(&mut first).unwrap();
+    // A killed or interrupted client may drop its connection at any point.
+    if reader.read_line(&mut first).is_err() {
+        return;
+    }
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
         if line == "\r\n" || line.is_empty() {
             break;
         }
@@ -124,7 +147,9 @@ fn serve(
     }
     assert!(length <= 8 * 1024 * 1024);
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
     if first.starts_with("GET ") {
         let _ = reader.get_mut().write_all(
             b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
@@ -133,7 +158,10 @@ fn serve(
     }
     lock(bodies).push(serde_json::from_slice(&body).unwrap());
     let n = arrived.fetch_add(1, Ordering::SeqCst) + 1;
-    while hold.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+    while hold.load(Ordering::SeqCst)
+        && n > released.load(Ordering::SeqCst)
+        && !stop.load(Ordering::SeqCst)
+    {
         thread::sleep(Duration::from_millis(5));
     }
     let item = json!({"type":"message","id":format!("msg_{n}"),"role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"offline-ok"}]});
@@ -159,19 +187,20 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     let binary = std::env::var_os("THALAMUS_CODEX_BIN")
         .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
     let provider = Provider::start();
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // TMPDIR, so a sandboxed shell can run it; its ancestors are audited like any root.
+    let temp = tempfile::tempdir().unwrap();
     let (_store, ledger) = open_ledger(&temp.path().join("ledger.sqlite"));
-    let launcher = Arc::new(HostLauncher {
-        binary: binary.into(),
-        root: temp.path().to_path_buf(),
-        provider_url: provider.url.clone(),
-        timeout: Duration::from_secs(20),
-    });
+    let launcher = Arc::new(HostLauncher::new(
+        binary.into(),
+        temp.path().to_path_buf(),
+        provider.url.clone(),
+        Duration::from_secs(20),
+    ));
     let runner = Runner::new(
         ledger.clone(),
         Arc::new(Recheck::default()),
         Arc::new(TestClock(AtomicU64::new(100))),
-        launcher,
+        launcher.clone(),
         facts(),
         RunnerOptions {
             rpc_timeout: Duration::from_secs(20),
@@ -279,5 +308,122 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     );
     provider.release();
     assert!(!provider.saw("WITHDRAWN_SYNTHETIC_USER"));
+
+    // A refused steer leaves the process usable. The turn finishes inside Codex before the
+    // runner reads its end, so the runner's steer names a turn that is no longer running.
+    // The host's pre-request audit reads that end first, so usually the protocol reader
+    // refuses the steer before writing; if the steer wins the race, Codex answers -32600.
+    let previous = provider.arrived.load(Ordering::SeqCst);
+    let started = runner
+        .submit(
+            &handle,
+            request("e", DeliveryClass::Steer, "ENDING_SYNTHETIC_USER"),
+        )
+        .unwrap();
+    assert!(
+        provider.arrived_after(previous),
+        "no model request for e: {started:?}, liveness {:?}",
+        runner.liveness(&handle)
+    );
+    thread::sleep(Duration::from_secs(2));
+    let stale = runner
+        .submit(&handle, request("x", DeliveryClass::Steer, "MUST_NOT_LAND"))
+        .unwrap();
+    assert_eq!(
+        stale.state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::AdapterRefused {
+                refusal: DeliverError::SteerUnsupported
+            }
+        }
+    );
+    runner.pump(&handle).unwrap();
+    runner
+        .submit(
+            &handle,
+            request("f", DeliveryClass::Steer, "AFTER_REFUSAL_SYNTHETIC_USER"),
+        )
+        .unwrap();
+    runner.pump(&handle).unwrap();
+    assert!(
+        landed("e") && landed("f"),
+        "e {:?}, f {:?}",
+        state("e"),
+        state("f")
+    );
+    assert!(!provider.saw("MUST_NOT_LAND"));
+
+    // The process dies after Codex took a steer; a new process on the reopened private root
+    // resumes the thread and settles the steer from `thread/read`.
+    let previous = provider.hold_next();
+    runner
+        .submit(
+            &handle,
+            request("h", DeliveryClass::Steer, "BEFORE_DEATH_SYNTHETIC_USER"),
+        )
+        .unwrap();
+    provider.wait_arrival(previous);
+    let handed = runner
+        .submit(
+            &handle,
+            request("k", DeliveryClass::Steer, "STEER_BEFORE_DEATH"),
+        )
+        .unwrap();
+    assert_eq!(handed.state, ReceiptState::HandedToHost);
+    // Answer the held request: Codex records the steer, then sends its next request, held.
+    let answered = provider.release_arrived();
+    provider.wait_arrival(answered);
+    thread::sleep(Duration::from_millis(500));
+    let group = launcher.launched().last().unwrap().group;
+    assert_eq!(unsafe { libc::kill(-(group as i32), libc::SIGKILL) }, 0);
+    thread::sleep(Duration::from_secs(1));
+    // The next handoff finds the process dead before writing; the delivery waits.
+    let waiting = runner
+        .submit(
+            &handle,
+            request("r", DeliveryClass::Steer, "AFTER_RESUME_SYNTHETIC_USER"),
+        )
+        .unwrap();
+    assert_eq!(waiting.state, ReceiptState::Accepted);
+    assert_eq!(state("k"), ReceiptState::OutcomeUnknown);
+    provider.release();
+    let resumed = runner
+        .attach(
+            &host(),
+            LaunchMode::Resume {
+                thread: handle.native_id.clone(),
+                locator: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(resumed, handle);
+    assert_eq!(launcher.launched().len(), 2);
+    assert!(
+        landed("k"),
+        "steer was not settled from history: {:?}",
+        state("k")
+    );
+    let resolved = lock(&ledger)
+        .pending_callbacks()
+        .unwrap()
+        .into_iter()
+        .any(|c| c.receipt.request.delivery_id.0 == "k" && c.resolution);
+    assert!(
+        resolved,
+        "landing was not reported as resolving outcome_unknown"
+    );
+    runner.pump(&handle).unwrap();
+    assert!(
+        landed("r"),
+        "delivery held across the death: {:?}",
+        state("r")
+    );
     runner.close(&handle).unwrap();
+    for id in launcher.launched() {
+        assert_eq!(
+            unsafe { libc::kill(-(id.group as i32), 0) },
+            -1,
+            "owned process group survived"
+        );
+    }
 }

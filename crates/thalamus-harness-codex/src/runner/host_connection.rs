@@ -1,53 +1,34 @@
-//! The runner's connection to a real app-server: the sealed `crate::host::Host`. `Host` stops its
-//! process group on any failed call or missed event deadline, so after one error this
-//! connection reports itself dead.
+//! The runner's connection to a real app-server: the sealed `crate::host::Host`, whose
+//! typed errors say whether a request was written and whether the process survived.
 use super::*;
 use crate::config::SealedConfig;
-use crate::host::Host;
+use crate::host::{Host, HostError};
 use std::path::PathBuf;
 
-/// `Host` reports a JSON-RPC error reply as `Codex RPC <code>: <message>`.
-const RPC_ERROR_PREFIX: &str = "Codex RPC ";
-/// `Host` and its protocol reader refuse these before writing any byte of the request.
-const REFUSED_BEFORE_WRITE: &[&str] = &[
-    "host is stopped",
-    "effective layer audit has not passed",
-    "initialize has not completed",
-    "one thread per app-server process",
-    "request targets another enrolled thread",
-    "compaction turns cannot be steered",
-    "steer does not match the active turn",
-    "turn/start while busy is not a queue",
-    "interrupt does not match the active turn",
-    "outgoing RPC exceeds profile limit",
-];
-
-/// Classify a `Host::call` error. Anything not known to precede the write is uncertain.
-pub(super) fn classify(error: &str) -> CallError {
-    if let Some((code, message)) = error
-        .strip_prefix(RPC_ERROR_PREFIX)
-        .and_then(|rest| rest.split_once(": "))
-    {
-        if let Ok(code) = code.parse() {
-            return CallError::Rejected {
-                code,
-                message: message.into(),
-            };
+/// Map a `Host` error to what it means for a delivery.
+pub(super) fn call_error(error: HostError) -> CallError {
+    match error {
+        HostError::Rejected { code, message } => CallError::Rejected { code, message },
+        HostError::Refused(reason) => CallError::Refused(reason),
+        // The audit runs before the request is written, and a stopped host writes nothing.
+        error @ (HostError::Audit(_) | HostError::Stopped) => {
+            CallError::Unavailable(error.to_string())
         }
+        error @ (HostError::Timeout
+        | HostError::Transport(_)
+        | HostError::Protocol(_)
+        | HostError::Policy(_)) => CallError::Uncertain(error.to_string()),
     }
-    if REFUSED_BEFORE_WRITE.contains(&error) {
-        return CallError::NotWritten(error.into());
-    }
-    CallError::Uncertain(error.into())
 }
 
 pub struct HostConnection {
     host: Host,
-    alive: bool,
+    locator: Option<String>,
 }
 impl HostConnection {
-    pub fn new(host: Host) -> Self {
-        Self { host, alive: true }
+    /// `locator` names the host's private root inside its launcher's directory.
+    pub fn new(host: Host, locator: Option<String>) -> Self {
+        Self { host, locator }
     }
 }
 impl Connection for HostConnection {
@@ -62,51 +43,64 @@ impl Connection for HostConnection {
             "sandbox": "read-only",
         })
     }
+    fn locator(&self) -> Option<String> {
+        self.locator.clone()
+    }
     fn call(
         &mut self,
         method: Method,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError> {
-        if !self.alive {
-            return Err(CallError::NotWritten("host is stopped".into()));
-        }
-        self.host.call(method, params, timeout).map_err(|error| {
-            self.alive = false;
-            classify(&error)
+        self.host.call(method, params, timeout).map_err(call_error)
+    }
+    fn next_event(&mut self, timeout: Duration) -> Result<Event, EventError> {
+        self.host.next_event(timeout).map_err(|error| match error {
+            HostError::Timeout => EventError::Timeout,
+            error => EventError::Gone(error.to_string()),
         })
     }
-    fn next_event(&mut self, timeout: Duration) -> Result<Event, String> {
-        if !self.alive {
-            return Err("host is stopped".into());
-        }
-        self.host
-            .next_event(timeout)
-            .inspect_err(|_| self.alive = false)
-    }
-    fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<(), String> {
-        if !self.alive {
-            return Err("host is stopped".into());
-        }
-        self.host
-            .answer(id, result, timeout)
-            .inspect_err(|_| self.alive = false)
+    fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<(), CallError> {
+        self.host.answer(id, result, timeout).map_err(call_error)
     }
     fn alive(&self) -> bool {
-        self.alive
+        self.host.is_alive()
     }
     fn stop(&mut self) {
-        self.alive = false;
         let _ = self.host.stop();
     }
 }
 
-/// Launches each session's app-server from a new sealed private root under `root`.
+/// Launches each session's app-server from its own sealed private root under `root`, and
+/// relaunches it from that same root to resume the session's thread.
 pub struct HostLauncher {
-    pub binary: PathBuf,
-    pub root: PathBuf,
-    pub provider_url: String,
-    pub timeout: Duration,
+    binary: PathBuf,
+    root: PathBuf,
+    provider_url: String,
+    timeout: Duration,
+    launched: Mutex<Vec<thalamus_harness::process_identity::ProcessIdentity>>,
+}
+impl HostLauncher {
+    pub fn new(binary: PathBuf, root: PathBuf, provider_url: String, timeout: Duration) -> Self {
+        Self {
+            binary,
+            root,
+            provider_url,
+            timeout,
+            launched: Mutex::new(Vec::new()),
+        }
+    }
+    /// Process identities of every app-server this launcher started, oldest first.
+    pub fn launched(&self) -> Vec<thalamus_harness::process_identity::ProcessIdentity> {
+        lock(&self.launched).clone()
+    }
+}
+/// Private roots are `codex-` plus 32 lowercase hex digits, directly under the launcher's
+/// directory; anything else in a locator is refused rather than joined onto a path.
+fn root_name(locator: &str) -> bool {
+    locator.strip_prefix("codex-").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 impl Launcher for HostLauncher {
     fn launch(
@@ -117,18 +111,28 @@ impl Launcher for HostLauncher {
         if host.harness != HarnessIdentity::Codex {
             return Err(LaunchError::Unavailable);
         }
-        if let LaunchMode::Resume { .. } = mode {
-            // A sealed root is created fresh and never reopened, and this profile refuses
-            // resume-by-path imports, so a new process cannot reach an earlier thread yet.
-            return Err(LaunchError::Unsupported);
-        }
-        let root = self
-            .root
-            .join(format!("codex-{:032x}", rand::random::<u128>()));
-        let config = SealedConfig::create(&root, &self.provider_url)
-            .map_err(|_| LaunchError::Unavailable)?;
+        let (name, config) = match mode {
+            LaunchMode::Start => {
+                let name = format!("codex-{:032x}", rand::random::<u128>());
+                let config = SealedConfig::create(&self.root.join(&name), &self.provider_url)
+                    .map_err(|_| LaunchError::Unavailable)?;
+                (name, config)
+            }
+            // Same private home, new process, `thread/resume` by id: the measured resume.
+            LaunchMode::Resume { locator, .. } => {
+                let name = locator
+                    .clone()
+                    .filter(|name| root_name(name))
+                    .ok_or(LaunchError::SessionGone)?;
+                let config =
+                    SealedConfig::open_existing(&self.root.join(&name), &self.provider_url)
+                        .map_err(|_| LaunchError::SessionGone)?;
+                (name, config)
+            }
+        };
         let host = Host::launch(&self.binary, config, self.timeout)
             .map_err(|_| LaunchError::Unavailable)?;
-        Ok(Box::new(HostConnection::new(host)))
+        lock(&self.launched).push(host.identity().clone());
+        Ok(Box::new(HostConnection::new(host, Some(name))))
     }
 }

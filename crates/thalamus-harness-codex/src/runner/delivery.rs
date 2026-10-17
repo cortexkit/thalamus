@@ -124,12 +124,26 @@ impl Runner {
                 Ok(handed)
             }
             // Codex refused it (a stale `expectedTurnId` is answered -32600 and the text
-            // never reaches the model), or it was refused before any byte was written.
-            Err(CallError::Rejected { .. } | CallError::NotWritten(_)) => {
+            // never reaches the model), or the protocol reader refused it before any byte
+            // was written. The process stays usable for the next delivery.
+            Err(CallError::Rejected { .. } | CallError::Refused(_)) => {
                 let refused = self.refuse(&id, method)?;
                 if !state.conn.alive() {
                     self.host_gone(state, "Codex process stopped after a refused request")?;
                 }
+                Ok(refused)
+            }
+            // Never written, and the process cannot take it.
+            Err(CallError::Unavailable(reason)) => {
+                let refused = self.transition(
+                    &id,
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::AdapterRefused {
+                            refusal: DeliverError::TransportUnavailable,
+                        },
+                    },
+                )?;
+                self.host_gone(state, &reason)?;
                 Ok(refused)
             }
             Err(CallError::Uncertain(reason)) => {
@@ -255,12 +269,7 @@ impl Runner {
             Ok(reply) => reply,
             Err(error) => {
                 if !state.conn.alive() {
-                    let reason = match error {
-                        CallError::Rejected { message, .. }
-                        | CallError::NotWritten(message)
-                        | CallError::Uncertain(message) => message,
-                    };
-                    self.host_gone(state, &reason)?;
+                    self.host_gone(state, error.reason())?;
                 }
                 return Ok(None);
             }

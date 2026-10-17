@@ -7,6 +7,15 @@ use std::path::{Path, PathBuf};
 
 pub const TOKEN_ENV: &str = "THALAMUS_CODEX_DUMMY_TOKEN";
 pub const DUMMY_TOKEN: &str = "dummy-not-a-user-credential";
+/// Directories `create` makes under the private root, each owner-only.
+const PRIVATE_DIRS: [&str; 6] = [
+    "home",
+    "codex",
+    "workspace",
+    "xdg-config",
+    "xdg-data",
+    "tmp",
+];
 
 #[derive(Debug)]
 pub struct SealedConfig {
@@ -24,18 +33,45 @@ impl SealedConfig {
         fs::create_dir(root).map_err(|e| e.to_string())?;
         private_permissions(root)?;
         let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-        for dir in [
-            "home",
-            "codex",
-            "workspace",
-            "xdg-config",
-            "xdg-data",
-            "tmp",
-        ] {
+        for dir in PRIVATE_DIRS {
             let dir = root.join(dir);
             fs::create_dir(&dir).map_err(|e| e.to_string())?;
             private_permissions(&dir)?;
         }
+        let config = Self::pinned(root, provider_url);
+        fs::write(config.home().join("config.toml"), &config.text).map_err(|e| e.to_string())?;
+        private_file_permissions(&config.home().join("config.toml"))?;
+        config.audit_files()?;
+        Ok(config)
+    }
+
+    /// Reopen a root that `create` made, so a new app-server can resume a thread whose
+    /// rollout lives in it. The root must not be a symlink; it and every private directory
+    /// must be owned by this user with no group or other access; the config file must be
+    /// owner-only and hold exactly the bytes `create` writes for `provider_url`. The same
+    /// ambient-source checks as `create` then run, and `Host::launch` reruns the
+    /// effective-layer audit before any thread is resumed.
+    pub fn open_existing(root: &Path, provider_url: &str) -> Result<Self> {
+        validate_url(provider_url)?;
+        if fs::symlink_metadata(root)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_symlink()
+        {
+            return Err("private root is a symlink".into());
+        }
+        let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+        for dir in std::iter::once(root.clone()).chain(PRIVATE_DIRS.iter().map(|d| root.join(d))) {
+            owned_directory(&dir)?;
+        }
+        let config = Self::pinned(root, provider_url);
+        owned_private_file(&config.home().join("config.toml"))?;
+        config.audit_files()?;
+        Ok(config)
+    }
+
+    /// The pinned config for `provider_url` under `root`; writes nothing.
+    fn pinned(root: PathBuf, provider_url: &str) -> Self {
         let text = format!(
             r#"model = "gpt-5.4"
 model_provider = "thalamus"
@@ -81,16 +117,12 @@ stream_max_retries = 0
                 "wire_api":"responses","env_key":TOKEN_ENV,"supports_websockets":false,"requires_openai_auth":false,
                 "request_max_retries":0,"stream_max_retries":0}}
         });
-        fs::write(root.join("codex/config.toml"), &text).map_err(|e| e.to_string())?;
-        private_file_permissions(&root.join("codex/config.toml"))?;
-        let config = Self {
+        Self {
             root,
             text,
             layer,
             provider_url: provider_url.into(),
-        };
-        config.audit_files()?;
-        Ok(config)
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -327,6 +359,23 @@ fn owned_directory(path: &Path) -> Result<()> {
             || metadata.mode() & 0o077 != 0
         {
             return Err("private directory is not owner-only".into());
+        }
+    }
+    Ok(())
+}
+fn owned_private_file(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("private config is not a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid()
+            != thalamus_harness::process_identity::current_uid().map_err(|e| e.to_string())?
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err("private config is not owner-only".into());
         }
     }
     Ok(())

@@ -416,6 +416,11 @@ impl<R: BufRead> Reader<R> {
                     .and_then(Value::as_str)
                     .ok_or("missing delta")?;
             }
+            // Measured on 0.144.0 right after `thread/resume` (fixtures/resume.jsonl).
+            // Observational only: not evidence of input landing or of turn state.
+            "thread/goal/cleared" => {
+                string(params, "threadId")?;
+            }
             // These are observational, not evidence of input landing or turn completion.
             "remoteControl/status/changed"
             | "item/reasoning/summaryPartAdded"

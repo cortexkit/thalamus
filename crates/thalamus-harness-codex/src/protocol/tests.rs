@@ -23,6 +23,8 @@ fn method(s: &str) -> Method {
         "turn/start" => Method::TurnStart,
         "turn/steer" => Method::TurnSteer,
         "turn/interrupt" => Method::TurnInterrupt,
+        "thread/resume" => Method::ThreadResume,
+        "thread/read" => Method::ThreadRead,
         _ => panic!("unknown fixture method"),
     }
 }
@@ -180,6 +182,8 @@ fn steer_requires_active_turn_guard() {
 fn unknown_critical_variants_and_malformed_frames_fail_closed() {
     for frame in [
         json!({"method":"turn/newTerminal","params":{}}),
+        json!({"method":"thread/goal/updated","params":{"threadId":"T"}}),
+        json!({"method":"thread/goal/cleared","params":{}}),
         json!({"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"quiet","items":[],"itemsView":"notLoaded"}}}),
         json!({"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed","items":[],"itemsView":"futureView"}}}),
         json!({"method":"item/completed","params":{"threadId":"T","turnId":"U","item":{"id":"I","type":"newBuiltin"}}}),
@@ -273,4 +277,36 @@ fn request_subset_refuses_per_thread_config_and_provider_overrides() {
     )
     .unwrap();
     assert_eq!(turn.items_view, ItemsView::Summary);
+}
+
+#[test]
+fn golden_resume_by_id_reads_client_ids_and_tolerates_goal_cleared() {
+    let events = replay(
+        include_str!("../../fixtures/resume.jsonl"),
+        Reader::new(Cursor::new(Vec::new())),
+    );
+    assert_eq!(events.len(), 4);
+    assert!(
+        matches!(&events[1], Event::Reply { method: Method::ThreadResume, result, .. }
+        if result["cwd"] == result["thread"]["cwd"])
+    );
+    assert!(
+        matches!(&events[2], Event::Notification { method, params } if method == "thread/goal/cleared" && params["threadId"] == "T")
+    );
+    let Event::Reply { result, .. } = &events[3] else {
+        panic!("thread/read reply expected");
+    };
+    let clients: Vec<_> = result["thread"]["turns"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["clientId"].as_str())
+        .collect();
+    assert_eq!(
+        clients,
+        [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002"
+        ]
+    );
 }

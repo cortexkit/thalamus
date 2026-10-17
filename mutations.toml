@@ -8200,8 +8200,8 @@ build_timeout_s = 1800
 id = "codex-layer-audit-skipped"
 guards = "Effective config layers, skill inventory and provider pins must be audited before host handoff."
 file = "crates/thalamus-harness-codex/src/host.rs"
-old = 'self.config.audit_effective(&config, &skills)?;'
-new = 'let _ = (&config, &skills); /* NON-VACUITY BREAK */'
+old = '.audit_effective(&config, &skills)'
+new = '.audit_effective(&config, &skills).or(Ok::<(), String>(())) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-codex"
@@ -8282,6 +8282,21 @@ runner = "cargo"
 package = "thalamus-harness-codex"
 target = "--lib"
 expect_red = ["runner::tests::disconnect_before_codex_acted_stays_outcome_unknown", "runner::tests::retry_with_the_same_delivery_id_never_double_sends"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-host-rejection-stops-group"
+guards = "A JSON-RPC error reply or a refusal before writing leaves the Codex process running; only transport loss, protocol violations, reply deadlines and failed audits stop it."
+file = "crates/thalamus-harness-codex/src/host.rs"
+old = 'matches!(self, Self::Rejected { .. } | Self::Refused(_))'
+new = 'false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["host::tests::rejected_reply_and_event_deadline_keep_the_host_running"]
 select = "expected"
 timeout_s = 60
 build_timeout_s = 1800

@@ -12,11 +12,55 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thalamus_harness::process_identity as identity;
 
+/// Why a request or event wait failed, and what that did to the process group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// Codex answered with a JSON-RPC error: it refused this request and is still usable.
+    Rejected { code: i64, message: String },
+    /// Refused here before any byte of the request was written; the process is unchanged.
+    Refused(String),
+    /// The effective-layer audit run before each request failed. The request was not
+    /// written; the process group was stopped, because its configuration is not trusted.
+    Audit(String),
+    /// The deadline passed. For a request the group was stopped, since the request may
+    /// have been written and its effect is unknown. For an event wait nothing changed.
+    Timeout,
+    /// The pipes failed or reached EOF; the group was stopped.
+    Transport(String),
+    /// A frame broke the pinned protocol profile; the group was stopped.
+    Protocol(String),
+    /// A reply was well formed but contradicts the sealed launch; the group was stopped.
+    Policy(String),
+    /// The process group was already stopped.
+    Stopped,
+}
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected { code, message } => write!(f, "Codex RPC {code}: {message}"),
+            Self::Refused(m) => write!(f, "refused before writing: {m}"),
+            Self::Audit(m) => write!(f, "effective layer audit failed: {m}"),
+            Self::Timeout => write!(f, "Codex RPC deadline exceeded"),
+            Self::Transport(m) => write!(f, "Codex RPC transport: {m}"),
+            Self::Protocol(m) => write!(f, "Codex RPC protocol: {m}"),
+            Self::Policy(m) => write!(f, "sealed launch violated: {m}"),
+            Self::Stopped => write!(f, "host is stopped"),
+        }
+    }
+}
+impl std::error::Error for HostError {}
+impl HostError {
+    /// Whether this error leaves the process group running.
+    fn keeps_process(&self) -> bool {
+        matches!(self, Self::Rejected { .. } | Self::Refused(_))
+    }
+}
+
 pub struct Host {
     config: SealedConfig,
     owner: GroupOwner,
     stdin: Option<ChildStdin>,
-    incoming: Receiver<Result<Value>>,
+    incoming: Receiver<std::result::Result<Value, HostError>>,
     reader: Option<JoinHandle<()>>,
     decoder: Reader<std::io::Empty>,
     events: VecDeque<Event>,
@@ -91,12 +135,13 @@ impl Host {
                     .take((protocol::MAX_LINE + 1) as u64)
                     .read_until(b'\n', &mut line);
                 let frame = match read {
-                    Ok(0) => Err("Codex RPC EOF".into()),
+                    Ok(0) => Err(HostError::Transport("EOF".into())),
                     Ok(_) if line.len() > protocol::MAX_LINE => {
-                        Err("RPC line exceeds profile limit".into())
+                        Err(HostError::Protocol("RPC line exceeds profile limit".into()))
                     }
-                    Ok(_) => serde_json::from_slice(&line).map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
+                    Ok(_) => serde_json::from_slice(&line)
+                        .map_err(|e| HostError::Protocol(e.to_string())),
+                    Err(e) => Err(HostError::Transport(e.to_string())),
                 };
                 let failed = frame.is_err();
                 if tx.send(frame).is_err() || failed {
@@ -114,16 +159,18 @@ impl Host {
             events: VecDeque::new(),
             audited: false,
         };
-        let initialized =
-            host.call_unchecked(Method::Initialize, protocol::initialize_params(), timeout)?;
+        let initialized = host
+            .call_unchecked(Method::Initialize, protocol::initialize_params(), timeout)
+            .map_err(|e| e.to_string())?;
         if initialized.get("codexHome").and_then(Value::as_str) != host.config.home().to_str() {
             return Err("app-server did not use the private CODEX_HOME".into());
         }
         host.write(
             &json!({"jsonrpc":"2.0","method":"initialized"}),
             Instant::now() + timeout,
-        )?;
-        host.audit(timeout)?;
+        )
+        .map_err(|e| e.to_string())?;
+        host.audit(timeout).map_err(|e| e.to_string())?;
         Ok(host)
     }
 
@@ -137,7 +184,13 @@ impl Host {
         self.decoder.active()
     }
 
-    fn audit(&mut self, timeout: Duration) -> Result<()> {
+    /// The process can still be written to and read from. False once the group was stopped
+    /// or Codex closed its output (for example because the process died).
+    pub fn is_alive(&self) -> bool {
+        self.stdin.is_some() && self.reader.as_ref().is_some_and(|r| !r.is_finished())
+    }
+
+    fn audit(&mut self, timeout: Duration) -> std::result::Result<(), HostError> {
         self.audited = false;
         let config = self.call_unchecked(
             Method::ConfigRead,
@@ -149,39 +202,88 @@ impl Host {
             json!({"cwds":[self.config.workspace()],"forceReload":true}),
             timeout,
         )?;
-        self.config.audit_effective(&config, &skills)?;
+        self.config
+            .audit_effective(&config, &skills)
+            .map_err(HostError::Policy)?;
         self.audited = true;
         Ok(())
     }
 
-    /// An RPC failure is not a delivery receipt. The caller owns retry policy.
-    /// Errors close the group, because partial writes/timeouts have uncertain effects.
-    pub fn call(&mut self, method: Method, params: Value, timeout: Duration) -> Result<Value> {
-        let result = (|| {
-            if !self.audited {
-                return Err("effective layer audit has not passed".into());
+    /// An RPC failure is not a delivery receipt; the caller owns retry policy. A JSON-RPC
+    /// error reply or a local refusal leaves the process running. Transport loss, a protocol
+    /// violation, a reply deadline (the request may have been written, so its effect is
+    /// unknown) and a failed audit stop the group.
+    pub fn call(
+        &mut self,
+        method: Method,
+        params: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, HostError> {
+        let result = self.call_audited(method, params, timeout);
+        if let Err(error) = &result {
+            if !error.keeps_process() {
+                let _ = self.stop();
             }
-            self.audit(timeout)?;
-            if method == Method::ThreadStart
-                && (params["cwd"].as_str() != self.config.workspace().to_str()
-                    || params["model"] != "gpt-5.4"
-                    || params["modelProvider"] != "thalamus"
-                    || params["baseInstructions"] != "Private offline harness session."
-                    || params["approvalPolicy"] != "never"
-                    || params["sandbox"] != "read-only")
-            {
-                return Err("thread/start attempted to change sealed launch pins".into());
-            }
-            let result = self.call_unchecked(method, params, timeout)?;
-            if method == Method::ThreadStart {
-                self.config.audit_instruction_sources(&result)?;
-            }
-            Ok(result)
-        })();
-        if result.is_err() {
-            let _ = self.stop();
         }
         result
+    }
+
+    fn call_audited(
+        &mut self,
+        method: Method,
+        params: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, HostError> {
+        if self.stdin.is_none() {
+            return Err(HostError::Stopped);
+        }
+        if !self.audited {
+            return Err(HostError::Refused(
+                "effective layer audit has not passed".into(),
+            ));
+        }
+        self.audit(timeout)
+            .map_err(|error| HostError::Audit(error.to_string()))?;
+        if method == Method::ThreadStart
+            && (params["cwd"].as_str() != self.config.workspace().to_str()
+                || params["model"] != "gpt-5.4"
+                || params["modelProvider"] != "thalamus"
+                || params["baseInstructions"] != "Private offline harness session."
+                || params["approvalPolicy"] != "never"
+                || params["sandbox"] != "read-only")
+        {
+            return Err(HostError::Refused(
+                "thread/start attempted to change sealed launch pins".into(),
+            ));
+        }
+        let result = self.call_unchecked(method, params, timeout)?;
+        if method == Method::ThreadStart {
+            self.config
+                .audit_instruction_sources(&result)
+                .map_err(HostError::Policy)?;
+        }
+        if method == Method::ThreadResume {
+            self.audit_resume(&result).map_err(HostError::Policy)?;
+        }
+        Ok(result)
+    }
+
+    /// A resumed thread must belong to this sealed root. Resuming by id in the same private
+    /// home was measured (`harness-step3-codex.md` §1.2). The resume reply carries the
+    /// thread's historical `thread.cwd` beside the new process's effective `cwd`, and the two
+    /// differ when a rollout is moved to another workspace (§7.4); this profile only reopens
+    /// the root that created the thread, so both must name this workspace.
+    fn audit_resume(&self, result: &Value) -> Result<()> {
+        let workspace = self.config.workspace();
+        for cwd in [&result["cwd"], &result["thread"]["cwd"]] {
+            if !cwd.is_null() && cwd.as_str() != workspace.to_str() {
+                return Err(format!("resumed thread is outside this workspace: {cwd}"));
+            }
+        }
+        if result.get("instructionSources").is_some() {
+            self.config.audit_instruction_sources(result)?;
+        }
+        Ok(())
     }
 
     fn call_unchecked(
@@ -189,9 +291,13 @@ impl Host {
         method: Method,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value> {
-        let request = self.decoder.request(method, params)?;
-        let id: Id = serde_json::from_value(request["id"].clone()).map_err(|e| e.to_string())?;
+    ) -> std::result::Result<Value, HostError> {
+        let request = self
+            .decoder
+            .request(method, params)
+            .map_err(HostError::Refused)?;
+        let id: Id = serde_json::from_value(request["id"].clone())
+            .map_err(|e| HostError::Refused(e.to_string()))?;
         let deadline = Instant::now() + timeout;
         self.write(&request, deadline)?;
         loop {
@@ -205,25 +311,42 @@ impl Host {
                     code,
                     message,
                     ..
-                } if reply == id => return Err(format!("Codex RPC {code}: {message}")),
+                } if reply == id => return Err(HostError::Rejected { code, message }),
                 event => self.events.push_back(event),
             }
         }
     }
 
-    pub fn next_event(&mut self, timeout: Duration) -> Result<Event> {
+    /// The next notification or reverse request. Reaching the deadline returns `Timeout`
+    /// and leaves the process running: an idle thread sends nothing, and a stalled model
+    /// stream is not proof the app-server died (`harness-step3-codex.md` §7.2). Transport
+    /// loss and protocol violations stop the group.
+    pub fn next_event(&mut self, timeout: Duration) -> std::result::Result<Event, HostError> {
         if let Some(event) = self.events.pop_front() {
             return Ok(event);
         }
+        if self.stdin.is_none() {
+            return Err(HostError::Stopped);
+        }
         let result = self.receive(Instant::now() + timeout);
-        if result.is_err() {
-            let _ = self.stop();
+        if let Err(error) = &result {
+            if *error != HostError::Timeout {
+                let _ = self.stop();
+            }
         }
         result
     }
 
-    pub fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<()> {
-        let frame = self.decoder.reply_to_server(id, result)?;
+    pub fn answer(
+        &mut self,
+        id: &Id,
+        result: Value,
+        timeout: Duration,
+    ) -> std::result::Result<(), HostError> {
+        let frame = self
+            .decoder
+            .reply_to_server(id, result)
+            .map_err(HostError::Refused)?;
         let result = self.write(&frame, Instant::now() + timeout);
         if result.is_err() {
             let _ = self.stop();
@@ -231,34 +354,39 @@ impl Host {
         result
     }
 
-    fn receive(&mut self, deadline: Instant) -> Result<Event> {
+    fn receive(&mut self, deadline: Instant) -> std::result::Result<Event, HostError> {
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let frame = self
-            .incoming
-            .recv_timeout(timeout)
-            .map_err(|e| format!("RPC reader: {e}"))??;
-        self.decoder.decode(frame)
+        let frame = match self.incoming.recv_timeout(timeout) {
+            Ok(frame) => frame?,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(HostError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(HostError::Transport("RPC reader ended".into()))
+            }
+        };
+        self.decoder.decode(frame).map_err(HostError::Protocol)
     }
-    fn write(&mut self, value: &Value, deadline: Instant) -> Result<()> {
-        let input = self.stdin.as_mut().ok_or("host is stopped")?;
-        let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    fn write(&mut self, value: &Value, deadline: Instant) -> std::result::Result<(), HostError> {
+        let input = self.stdin.as_mut().ok_or(HostError::Stopped)?;
+        let mut bytes = serde_json::to_vec(value).map_err(|e| HostError::Refused(e.to_string()))?;
         bytes.push(b'\n');
         if bytes.len() > protocol::MAX_LINE {
-            return Err("outgoing RPC exceeds profile limit".into());
+            return Err(HostError::Refused(
+                "outgoing RPC exceeds profile limit".into(),
+            ));
         }
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() {
             if Instant::now() >= deadline {
-                return Err("RPC write deadline exceeded".into());
+                return Err(HostError::Timeout);
             }
             match input.write(remaining) {
-                Ok(0) => return Err("Codex stdin closed".into()),
+                Ok(0) => return Err(HostError::Transport("Codex stdin closed".into())),
                 Ok(n) => remaining = &remaining[n..],
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(HostError::Transport(e.to_string())),
             }
         }
         Ok(())

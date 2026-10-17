@@ -166,6 +166,9 @@ fn serve(
     arrived: &AtomicUsize,
     bodies: &Mutex<Vec<Value>>,
 ) {
+    // On macOS an accepted socket inherits the listener's non-blocking mode, so a read
+    // before the request bytes arrive would fail with WouldBlock and drop the request.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -245,7 +248,8 @@ fn real_codex_private_host() {
     let binary = std::env::var_os("THALAMUS_CODEX_BIN")
         .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
     let provider = Provider::start();
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // TMPDIR, so a sandboxed shell can run it; its ancestors are audited like any root.
+    let temp = tempfile::tempdir().unwrap();
     let config = SealedConfig::create(&temp.path().join("sealed"), &provider.url).unwrap();
     let mut host = Host::launch(Path::new(&binary), config, Duration::from_secs(20)).unwrap();
     let id = host.identity().clone();
@@ -359,5 +363,154 @@ for line in sys.stdin:
         assert!(refused, "host accepted poison {}", poison["name"]);
         let pid: u32 = std::fs::read_to_string(pid).unwrap().parse().unwrap();
         assert!(identity::read_identity(pid).unwrap().is_none());
+    }
+}
+
+/// A scripted app-server: `results` maps a method to its result, `errors` to a JSON-RPC
+/// error object, and a request for `exit_on` makes it exit without answering. The audit
+/// replies are the clean fixtures for this root.
+#[cfg(unix)]
+fn scripted_host(temp: &Path, results: Value, errors: Value, exit_on: &str) -> Host {
+    use std::os::unix::fs::PermissionsExt;
+    let config = SealedConfig::create(&temp.join("sealed"), "http://127.0.0.1:41234/v1").unwrap();
+    let mut audit: Value =
+        serde_json::from_str(include_str!("../../fixtures/effective-clean.json")).unwrap();
+    audit["layers"][0]["name"]["file"] = json!(config.home().join("config.toml"));
+    let skills = json!({"data":[{"cwd":config.workspace(),"skills":[],"errors":[]}]});
+    let mut table = json!({"config/read": audit, "skills/list": skills});
+    for (method, result) in results.as_object().unwrap() {
+        table[method] = result.clone();
+    }
+    let fixture = temp.join("fixture.json");
+    std::fs::write(
+        &fixture,
+        json!({"results": table, "errors": errors, "exitOn": exit_on}).to_string(),
+    )
+    .unwrap();
+    let binary = temp.join("fake-codex");
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, os, pathlib, sys, time
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 0.144.0', flush=True)
+    time.sleep(0.02)
+    sys.exit(0)
+f = json.loads(pathlib.Path({fixture:?}).read_text())
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    method = req['method']
+    if method == f['exitOn']: sys.exit(0)
+    if method in f['errors']:
+        print(json.dumps({{'id':req['id'],'error':f['errors'][method]}}), flush=True)
+        continue
+    result = {{'initialize':{{'userAgent':'test/0.144.0','codexHome':os.environ['CODEX_HOME']}}}}.get(method) or f['results'].get(method, {{}})
+    print(json.dumps({{'id':req['id'],'result':result}}), flush=True)
+"#,
+        fixture = fixture.display().to_string()
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Host::launch(&binary, config, Duration::from_secs(3)).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_reply_and_event_deadline_keep_the_host_running() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let turn =
+        json!({"id":"U","status":"inProgress","items":[],"itemsView":"notLoaded","error":null});
+    let mut host = scripted_host(
+        temp.path(),
+        json!({
+            "thread/start": {"thread":{"id":"T","turns":[]},"instructionSources":[]},
+            "turn/start": {"turn": turn},
+            "thread/read": {"thread":{"id":"T","turns":[]}},
+        }),
+        json!({"turn/steer": {"code":-32600,"message":"expected active turn id U but found V"}}),
+        "turn/interrupt",
+    );
+    let pins = json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"read-only"});
+    let t = Duration::from_secs(3);
+    host.call(Method::ThreadStart, pins, t).unwrap();
+    let input = json!([{"type":"text","text":"FIRST_SYNTHETIC_USER"}]);
+    host.call(Method::TurnStart, json!({"threadId":"T","clientUserMessageId":"00000000-0000-4000-8000-000000000001","input":input}), t).unwrap();
+    let steer = |expected: &str| json!({"threadId":"T","expectedTurnId":expected,"clientUserMessageId":"00000000-0000-4000-8000-000000000002","input":[{"type":"text","text":"MUST_NOT_LAND"}]});
+    assert_eq!(
+        host.call(Method::TurnSteer, steer("U"), t),
+        Err(HostError::Rejected {
+            code: -32600,
+            message: "expected active turn id U but found V".into()
+        })
+    );
+    assert!(host.is_alive(), "a JSON-RPC refusal stopped the host");
+    assert!(matches!(
+        host.call(Method::TurnSteer, steer("not-the-active-turn"), t),
+        Err(HostError::Refused(_))
+    ));
+    assert!(host.is_alive(), "a local refusal stopped the host");
+    assert_eq!(
+        host.next_event(Duration::from_millis(100)).err(),
+        Some(HostError::Timeout)
+    );
+    assert!(host.is_alive(), "an event deadline stopped the host");
+    host.call(
+        Method::ThreadRead,
+        json!({"threadId":"T","includeTurns":true}),
+        t,
+    )
+    .unwrap();
+    let group = host.identity().group;
+    assert!(matches!(
+        host.call(
+            Method::TurnInterrupt,
+            json!({"threadId":"T","turnId":"U"}),
+            t
+        ),
+        Err(HostError::Transport(_))
+    ));
+    assert!(!host.is_alive());
+    assert_eq!(
+        host.call(
+            Method::ThreadRead,
+            json!({"threadId":"T","includeTurns":true}),
+            t
+        ),
+        Err(HostError::Stopped)
+    );
+    assert_eq!(unsafe { libc::kill(-(group as i32), 0) }, -1);
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_must_stay_in_this_workspace() {
+    for outside in [false, true] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let workspace = std::fs::canonicalize(temp.path())
+            .unwrap()
+            .join("sealed/workspace");
+        let cwd = if outside {
+            json!("/private/elsewhere")
+        } else {
+            json!(workspace)
+        };
+        let mut host = scripted_host(
+            temp.path(),
+            json!({"thread/resume": {"cwd": cwd, "thread": {"id":"T","cwd": workspace,"turns":[]}}}),
+            json!({}),
+            "",
+        );
+        let resumed = host.call(
+            Method::ThreadResume,
+            json!({"threadId":"T"}),
+            Duration::from_secs(3),
+        );
+        if outside {
+            assert!(matches!(resumed, Err(HostError::Policy(_))));
+            assert!(!host.is_alive());
+        } else {
+            resumed.unwrap();
+            assert!(host.is_alive());
+        }
     }
 }
