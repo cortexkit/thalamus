@@ -121,7 +121,9 @@ export function failingReply(mode, response, body, module) {
 // - a `tool_call` result with `block: true` stops the tool (a throw blocks too, per Pi's docs);
 // - `session_before_compact` returning `{cancel: true}` cancels compaction;
 // - a command handler's exception becomes an `extension_error` event.
-export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = null } = {}) {
+// `sessionManager`, `model`, `systemPrompt` and `tools` stand in for the richer host state the
+// Magic Context lane reads; the defaults are what the bridge's own fences need.
+export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = null, sessionManager, model: hostModel, systemPrompt = "SYSTEM", tools = [] } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const sent = [];
@@ -129,18 +131,20 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
   const aborts = [];
   const executed = [];
   const providerRequests = [];
-  const model = { provider: "probe", api: "openai-completions", id: "probe" };
+  const model = hostModel ?? { provider: "probe", api: "openai-completions", id: "probe" };
   let currentSession = sessionId;
+  let currentController = null;
 
   function ctx(kind, controller) {
     return {
-      sessionManager: {
+      sessionManager: sessionManager ?? {
         getSessionId() {
           if (throwIn === kind) throw new TypeError("sabotaged host state");
           return currentSession;
         },
         getLeafId: () => leafId,
       },
+      getSystemPrompt: () => systemPrompt,
       get model() { return model; },
       get signal() { return controller?.signal; },
       abort() { aborts.push(kind); controller?.abort(); },
@@ -169,14 +173,19 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
       },
       registerCommand(name, options) { commands.set(name, options); },
       sendMessage(message, options) { sent.push({ message: structuredClone(message), options: structuredClone(options) }); },
+      getActiveTools: () => tools.map((tool) => tool.name),
+      getAllTools: () => structuredClone(tools),
     },
     handlers, commands, sent, errors, aborts, executed, providerRequests,
     setSession(id) { currentSession = id; },
+    // Aborts the model step in progress, as Pi does when its run is interrupted.
+    abortStep() { currentController?.abort(); },
     // One model step: `context`, then `before_provider_request`, then the provider request.
     // `fences` limits which of the two handlers run, to prove each fence on its own; with
     // `dispatch: false` the step stops before the provider request, as if the host lost it.
     async step(messages = [{ role: "user", content: "PRIVATE_HISTORY", timestamp: 1 }], { fences = ["context", "before_provider_request"], dispatch = true } = {}) {
       const controller = new AbortController();
+      currentController = controller;
       let current = structuredClone(messages);
       if (fences.includes("context")) {
         const context = ctx("context", controller);

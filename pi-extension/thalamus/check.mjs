@@ -3,7 +3,9 @@ import { fileURLToPath } from "node:url";
 
 const files = [
   "index.mjs", "bridge.mjs", "launch.mjs", "transport.mjs", "check.mjs",
+  "magic-context.mjs", "mc-relay.mjs", "journal.mjs",
   "test/helpers.mjs", "test/unit.test.mjs", "test/token-child.mjs", "test/fixtures/sabotage.mjs",
+  "test/magic-context.test.mjs",
 ];
 console.log(`Node ${process.version}`);
 for (const file of files) {

@@ -112,7 +112,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node pi-extension/thalamus/check.mjs
-          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
+          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/magic-context.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
 
       - name: OpenCode bridge syntax and unit tests
         if: ${{ !cancelled() }}
