@@ -632,7 +632,10 @@ async fn the_wire_loop_passes_the_daemon_stamped_principal() {
     }
     let enroll = json!({"method":"harness.user_session.enroll","params":enroll_params("ses_a", &root.0, "carrier")});
     let other = rpc(&mut daemon, &mut replies, 4, 3, enroll.clone()).await;
-    assert_eq!(other["result"]["error"], "caller_not_permitted", "{other}");
+    assert_eq!(
+        other["result"]["error"], "caller_not_permitted",
+        "magic-context was let enroll: {other}"
+    );
     let direct = rpc(&mut daemon, &mut replies, 3, 4, enroll).await;
     assert_eq!(direct["result"]["ok"], true, "{direct}");
     drop(daemon);
@@ -701,7 +704,11 @@ async fn a_session_that_is_not_enrolled_is_told_so() {
     f.enroll("ses_a", &f.project, "carrier");
     let reply = admit(&f.bridge.url, &f.secret, "ses_other", &f.project).await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json(), json!({"decision":"not_enrolled"}));
+    assert_eq!(
+        reply.json(),
+        json!({"decision":"not_enrolled"}),
+        "a session that is not enrolled was admitted"
+    );
     assert!(f.bridge.user_relay_diagnostics("ses_other").is_none());
 }
 
@@ -823,7 +830,11 @@ async fn a_session_token_acts_only_for_its_own_session_and_endpoints() {
         "00000000-0000-4000-8000-000000000001",
     )
     .await;
-    assert_eq!(crossed.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        crossed.status,
+        StatusCode::UNAUTHORIZED,
+        "a session token acted for another session"
+    );
     assert_eq!(crossed.json(), json!({"error":"not_admitted"}));
     assert!(
         f.fake.opened.lock().unwrap().is_empty(),

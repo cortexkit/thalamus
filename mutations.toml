@@ -8819,3 +8819,59 @@ expect_message = "answer bytes changed in transit"
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "user-bridge-admits-only-enrolled"
+guards = "User-bridge admission bridges only a session that is itself enrolled; any other session is told not_enrolled"
+file = "crates/thalamus-harness-module/src/bridge/user.rs"
+old = "let enrollment = match user.enrollments.get(&admit.session) {"
+new = "let enrollment = match user.enrollments.list().map(|all| all.into_iter().next()) { // NON-VACUITY BREAK: any enrollment admits"
+test_file = "crates/thalamus-harness-module/src/user_bridge/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["user_bridge::tests::a_session_that_is_not_enrolled_is_told_so"]
+expect_message = "a session that is not enrolled was admitted"
+select = "expected"
+
+[[control]]
+id = "user-bridge-token-bound-to-session"
+guards = "A user-bridge session token relays MC calls only for the session it was issued to"
+file = "crates/thalamus-harness-module/src/bridge/mc.rs"
+old = "if !launch.active || launch.session.as_deref() != Some(session) {"
+new = "if !launch.active { // NON-VACUITY BREAK: a token relays for any session"
+test_file = "crates/thalamus-harness-module/src/user_bridge/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["user_bridge::tests::a_session_token_acts_only_for_its_own_session_and_endpoints"]
+expect_message = "a session token acted for another session"
+select = "expected"
+
+[[control]]
+id = "user-bridge-route-uses-enrolled-scope"
+guards = "An enrolled session's MC route opens only under its enrolled scope, never under the module's own identity"
+file = "crates/thalamus-harness-module/src/bridge/user.rs"
+old = "Some(enrollment.scope.clone()),"
+new = '''Some(serde_json::from_value(json!({"owner":"reserved:thalamus-harness","ref":"module","epoch":1})).unwrap()), // NON-VACUITY BREAK: module identity'''
+test_file = "crates/thalamus-harness-module/src/user_bridge/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["user_bridge::tests::the_relay_opens_lazily_and_only_under_the_enrolled_scope"]
+expect_message = "one route, under the enrolled scope"
+select = "expected"
+
+[[control]]
+id = "user-bridge-enroll-caller-checked"
+guards = "Only the daemon-stamped operator and prefrontal-core may enroll, unenroll or list user-bridge sessions"
+file = "crates/thalamus-harness-module/src/user_bridge.rs"
+old = '''Some(subc_protocol::Principal::Reserved { module_id }) => module_id == "prefrontal-core",'''
+new = '''Some(subc_protocol::Principal::Reserved { module_id }) => !module_id.is_empty(), // NON-VACUITY BREAK: any module'''
+test_file = "crates/thalamus-harness-module/src/user_bridge/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["user_bridge::tests::only_the_operator_and_prefrontal_core_may_manage_enrollments", "user_bridge::tests::the_wire_loop_passes_the_daemon_stamped_principal"]
+expect_message = "magic-context"
+select = "expected"

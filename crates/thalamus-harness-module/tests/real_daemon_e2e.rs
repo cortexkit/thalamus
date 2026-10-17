@@ -251,6 +251,291 @@ mod mc_relay_daemon {
     }
 }
 
+mod user_bridge_daemon {
+    use super::*;
+
+    /// One POST to the module's bridge listener; returns status, headers and body.
+    async fn post(
+        address: &str,
+        path: &str,
+        bearer: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> (hyper::StatusCode, hyper::HeaderMap, Vec<u8>) {
+        use http_body_util::BodyExt;
+        let socket = TcpStream::connect(address).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+                .await
+                .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut request = hyper::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", address)
+            .header("authorization", format!("Bearer {bearer}"));
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = sender
+            .send_request(
+                request
+                    .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        task.abort();
+        (status, headers, body)
+    }
+
+    /// The operator path for a user-run OpenCode session: prefrontal-core enrolls it
+    /// through the management surface, the plugin admits it over HTTP with the endpoint
+    /// file's secret, and its Magic Context calls open one route under the enrolled scope.
+    #[tokio::test]
+    #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned daemon; supervised harness and fake MC"]
+    async fn real_daemon_user_bridge_enrolls_admits_and_relays_under_the_enrolled_scope() {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+        let rig = scratch::scratch("user-bridge-daemon");
+        let fixture = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
+        let harness = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+        let source = pinned_daemon::build_ck_subc();
+        let daemon = ckdev_binary(&source);
+        for name in [
+            "config/cortexkit",
+            "runtime",
+            "data",
+            "home",
+            "cache",
+            "state",
+            "project",
+            "mc",
+        ] {
+            scratch::create_private_dir_all(&rig.join(name)).unwrap();
+        }
+        let runtime = rig.join("runtime");
+        let scopes = rig.join("scopes.json");
+        let binds = rig.join("mc-binds.jsonl");
+        let project = rig.join("project");
+        let executable = rig.join("opencode");
+        std::fs::write(
+            &executable,
+            include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(rig.join("options.json"), json!({"bridge":true}).to_string()).unwrap();
+        let host_runner = rig.join("mc/host-runner.js");
+        std::fs::write(&host_runner, "").unwrap();
+        let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../opencode-plugin/thalamus/index.mjs");
+        let config = rig.join("harness.json");
+        std::fs::write(&config, json!({"executable":executable,"plugin":plugin,
+            "magic_context":{"enabled":true,"host_runner":host_runner,"project_root":rig,
+                "connection_file":runtime.join("subc-connection.json"),"storage_dir":rig.join("mc/store"),
+                "config_path":rig.join("mc/magic-context.jsonc")},
+            "mc_relay":{"enabled":true,"connection_file":runtime.join("subc-connection.json")},
+            "user_bridge":{"enabled":true}}).to_string()).unwrap();
+        std::fs::write(rig.join("config/cortexkit/subc.jsonc"), json!({"version":1,"scope_authority_owners":["prefrontal-core"],"storage":{"backend":"sqlite","data_home":rig.join("data")},"modules":{
+            "prefrontal-core":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":scopes}},
+            "magic-context":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":binds}},
+            MODULE_ID:{"program":harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":config}}
+        }}).to_string()).unwrap();
+        let mut command = Command::new(daemon);
+        command
+            .process_group(0)
+            .current_dir(&rig)
+            .env("HOME", rig.join("home"))
+            .env("XDG_CONFIG_HOME", rig.join("config"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_DATA_HOME", rig.join("data"))
+            .env("XDG_CACHE_HOME", rig.join("cache"))
+            .env("XDG_STATE_HOME", rig.join("state"))
+            .env("SUBC_PORT", "0")
+            .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
+            .stderr(Stdio::inherit());
+        set_test_child_umask(&mut command);
+        let child = command.spawn().unwrap();
+        let group = child.id();
+        let _daemon = Daemon { child, group };
+        let connection_path = runtime.join("subc-connection.json");
+        wait_for_file(&connection_path).await;
+        wait_for_file(&scopes).await;
+        let files = rig.join("data/cortexkit/thalamus-harness/user-bridge");
+        wait_for_file(&files.join("endpoint.json")).await;
+        assert_eq!(
+            std::fs::metadata(&files).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let endpoint: Value =
+            serde_json::from_slice(&std::fs::read(files.join("endpoint.json")).unwrap()).unwrap();
+        assert_eq!(endpoint["version"], 1);
+        assert_eq!(endpoint["secret"].as_str().unwrap().len(), 64);
+        let address = endpoint["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap()
+            .to_owned();
+        let secret = endpoint["secret"].as_str().unwrap().to_owned();
+        let connection = connection_file::read(&connection_path).unwrap();
+        let endpoint = &connection.endpoints[0];
+        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .unwrap();
+        authenticate_client(&mut stream, &connection, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let scope_owner: Value = serde_json::from_slice(&std::fs::read(&scopes).unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut corr = 10;
+        loop {
+            let catalog = rpc(&mut stream, 0, 0, corr, json!({"op":"catalog.list"})).await;
+            corr += 1;
+            if ["magic-context", MODULE_ID].iter().all(|id| {
+                catalog["modules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["module_id"] == *id)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "modules did not register");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // The route carries prefrontal-core's consumer identity, so the daemon stamps
+        // reserved:prefrontal-core as its principal.
+        let route = route_open(&mut stream, &mut corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface {module_id:MODULE_ID.into()},"identity":BindIdentity::new(rig.clone(), "harness-e2e", "user-bridge"),"consumer_identity":scope_owner["consumer_identity"]}), deadline).await.unwrap();
+        corr += 1;
+        let channel = route["route_channel"].as_u64().unwrap() as u16;
+        let epoch = route["route_epoch"].as_u64().unwrap() as u32;
+        let enrolled = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.user_session.enroll","params":{"harness":"opencode","session":"ses_user","project_root":project,"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+        corr += 1;
+        assert_eq!(enrolled["result"]["ok"], true, "{enrolled}");
+        let mirrored: Value =
+            serde_json::from_slice(&std::fs::read(files.join("enrolled.json")).unwrap()).unwrap();
+        assert_eq!(
+            mirrored["sessions"]["ses_user"]["project_root"],
+            json!(project)
+        );
+        let json_headers = [("content-type", "application/json".to_owned())];
+        let admit = |session: &str| {
+            json!({"session":session,"project_root":project,"opencode_version":"1.18.35"})
+                .to_string()
+                .into_bytes()
+        };
+        let (status, _, body) = post(
+            &address,
+            "/bridge/v2/user/admit",
+            &secret,
+            &json_headers,
+            admit("ses_other"),
+        )
+        .await;
+        assert_eq!(status, hyper::StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"decision":"not_enrolled"})
+        );
+        let (status, _, body) = post(
+            &address,
+            "/bridge/v2/user/admit",
+            &secret,
+            &json_headers,
+            admit("ses_user"),
+        )
+        .await;
+        assert_eq!(status, hyper::StatusCode::OK);
+        let admitted: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(admitted["decision"], "bridged", "{admitted}");
+        assert_eq!(admitted["binding"]["harness"], "opencode");
+        assert_eq!(admitted["binding"]["session"], "ses_user");
+        assert_eq!(admitted["binding"]["project_root"], json!(project));
+        let token = admitted["session_token"].as_str().unwrap().to_owned();
+        assert!(!binds.exists(), "admission opened an MC route eagerly");
+        let bytes = b"{ \"method\":\"transform.hook\", \"params\":{}}\r\n";
+        let relay_headers = |id: &str| {
+            vec![
+                ("content-type", "application/octet-stream".to_owned()),
+                ("x-thalamus-project-root", project.display().to_string()),
+                ("x-thalamus-session", "ses_user".to_owned()),
+                ("x-thalamus-request-id", id.to_owned()),
+                (
+                    "x-thalamus-deadline-ms",
+                    (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis()
+                        + 5000)
+                        .to_string(),
+                ),
+            ]
+        };
+        let (status, headers, body) = post(
+            &address,
+            "/bridge/v2/mc/request",
+            &token,
+            &relay_headers("00000000-0000-4000-8000-000000000001"),
+            bytes.to_vec(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            hyper::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(headers["x-thalamus-mc-source"], "answer");
+        assert_eq!(body, bytes);
+        let bindings: Vec<Value> = std::fs::read_to_string(&binds)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["scope"]["ref"], "carrier");
+        assert_eq!(bindings[0]["scope"]["scope_epoch"], 1);
+        assert_eq!(
+            bindings[0]["scope"]["owner"],
+            json!({"kind":"reserved","module_id":"prefrontal-core"})
+        );
+        let unenrolled = rpc(
+            &mut stream,
+            channel,
+            epoch,
+            corr,
+            json!({"method":"harness.user_session.unenroll","params":{"session":"ses_user"}}),
+        )
+        .await;
+        assert_eq!(unenrolled["result"], json!({"ok":true,"removed":true}));
+        let (status, _, _) = post(
+            &address,
+            "/bridge/v2/mc/request",
+            &token,
+            &relay_headers("00000000-0000-4000-8000-000000000002"),
+            bytes.to_vec(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            hyper::StatusCode::UNAUTHORIZED,
+            "an unenrolled token still relayed"
+        );
+    }
+}
+
 struct Daemon {
     child: std::process::Child,
     group: u32,
