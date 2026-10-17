@@ -13,9 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cc_step_replay'))
 from replay import parse_spans, signed_blocks  # noqa: E402
 
 FILLER_TURNS = 5
-# Magic Context protects the newest three tool-call groups from drops, so the marker read
-# must be followed by at least three more tool calls before a rewriting pass can apply
-# the drop. The first filler turns each read one harmless file to age it out.
+# Magic Context never drops a tool result that is still recent: the newest three
+# tool calls (each call with its result) are protected, along with a floor of newer
+# tool output measured in tokens. A queued drop of the marker read can only apply once
+# at least three later tool calls, with enough output, follow it. So the first filler
+# turns each read one harmless file of about 3 KB.
 FILLER_READS = 4
 MAX_EXTRA_TURNS = 6
 UNAVAILABLE = 'unavailable'
@@ -243,8 +245,9 @@ def assess_drop(report, final=False):
     statuses = [t['mc_status'] for t in turns if t.get('mc_status')]
     if not statuses or any(s['admission_tags'] is not True for s in statuses):
         return 2, 'drop_admission_tags_not_enabled'
-    # Magic Context reports a step-lane conversation's queue under `step_lane`; its
-    # top-level pending and tag counts belong to the older path and are null here.
+    # For a conversation on the step contract, Magic Context reports its queued drops
+    # under `step_lane.queued_drops`. The top-level pending and tag counts describe its
+    # older full-array path and are null for these conversations, so they prove nothing.
     if any(s['step_lane_queued_drops'] == UNAVAILABLE for s in statuses):
         return 2, 'drop_mc_evidence_unavailable'
     queued = lambda t: t['mc_status']['step_lane_queued_drops']

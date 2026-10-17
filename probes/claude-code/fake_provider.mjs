@@ -166,8 +166,9 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
         }
       } else if (liveStep.marker && /LIVE_DROP_FILLER_READ/.test(scenarioText)
           && !calls.some((b) => b.input?.file_path?.endsWith('/' + /read only the file (\S+) once/.exec(scenarioText)?.[1]))) {
-        // A filler turn reads its one named file, so the marker read ages out of the
-        // protected newest tool-call groups before Magic Context can apply the drop.
+        // A filler turn reads its one named file. Magic Context protects the newest
+        // three tool calls from drops, so these reads let a queued drop of the earlier
+        // marker read apply.
         const name = /read only the file (\S+) once/.exec(scenarioText)[1]
         content = [{ type: 'tool_use', id: toolId, name: 'Read',
           input: { file_path: liveStep.filePath.replace(/[^/]+$/, name) } }]

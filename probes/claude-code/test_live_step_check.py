@@ -527,8 +527,9 @@ class DropCheck(unittest.TestCase):
         self.assertEqual(len(prompts), 2 + 5 + 6)
         self.assertIn('LIVE_DROP_CHECK_DROP', prompts[1])
         self.assertGreater(sum(len(p.split()) for p in prompts[2:7]), 5000)
-        # The first fillers each read one harmless file, so the marker read ages out of
-        # the three protected newest tool-call groups; the rest use no tools.
+        # Magic Context protects the newest three tool calls from drops. The first
+        # fillers each read one harmless file so the marker read is no longer among
+        # them; the remaining fillers use no tools.
         reads = prompts[2:2 + drop.FILLER_READS]
         self.assertGreaterEqual(drop.FILLER_READS, 3)
         self.assertEqual([drop.filler_file(n) for n in range(1, drop.FILLER_READS + 1)],
