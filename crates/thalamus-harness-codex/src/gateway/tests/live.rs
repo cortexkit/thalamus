@@ -204,7 +204,9 @@ fn run_turn(conn: &mut dyn crate::runner::Connection, thread: &str, text: &str, 
 fn real_codex_through_a_fake_gateway() {
     let binary = std::env::var_os("THALAMUS_CODEX_BIN")
         .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
-    // Scratch under TMPDIR, outside any git checkout, as the sealed audit requires.
+    // Scratch under TMPDIR, outside any git checkout: `SealedConfig`'s file audit
+    // refuses a private root with a `.git` above it, because Codex would send that
+    // checkout's metadata with every request.
     let temp = tempfile::tempdir().unwrap();
     let registry = RecordingRegistry::new(temp.path().join("events.log"));
     let bodies = Arc::new(Mutex::new(Vec::new()));

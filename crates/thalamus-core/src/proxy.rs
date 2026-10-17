@@ -550,9 +550,10 @@ pub struct ProxyState {
     pub reduce_stats: Arc<ReduceStats>,
     /// Allocates request ordering numbers and arrival timestamps before body collection.
     pub ingress_allocator: Arc<IngressAllocator>,
-    /// The Codex lane (see [`codex`]): `/codex/` requests from harness-launched Codex
-    /// sessions, forwarded only to the ChatGPT backend. Empty unless explicitly
-    /// installed, and then every `/codex/` request is refused, never forwarded.
+    /// The Codex lane (see [`codex`]) for `/codex/` requests from harness-launched Codex
+    /// sessions. With a `CodexRoute` installed, admitted requests are forwarded to the
+    /// ChatGPT backend and nowhere else. While the slot is empty, which is the default,
+    /// every `/codex/` request is refused with 503 and forwarded nowhere.
     pub codex: CodexRouteSlot,
 }
 
