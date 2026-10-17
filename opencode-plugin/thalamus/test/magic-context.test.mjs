@@ -495,7 +495,7 @@ test("native marker waits for every missing envelope input and optional writer f
     { system: [], tools: [read], unobserved_tools: ["read"] }]) {
     assert.equal((await advanceMarker(fake, "ses_test", receipt, { ...markerInputs(), material }, true)).kind, "deferred", JSON.stringify(material));
   }
-  // While the pinned MC ignores unobserved_tools, a material naming one never reaches it.
+  // The pinned MC ignores `unobserved_tools`, so material that names any tool there is withheld from it.
   const unobserved = { ...markerInputs(), material: { system: [], tools: [read], unobserved_tools: ["glob"] } };
   assert.equal((await advanceMarker(fake, "ses_test", receipt, unobserved)).kind, "deferred");
   fake.advanceNativeMarker = async () => ({ kind: "applied" });
@@ -820,7 +820,8 @@ test("material is omitted when the request may carry anything the hooks cannot s
     "the title request overlaps the step": { beforeSystem: (tracker) => tracker.system("ses_test", { system: ["title prompt"] }) },
     "the system hook did not run for this request": { systems: 0 },
     "chat.params is for another user message": { user: { id: "msg_other" } },
-    // While MC ignores unobserved_tools, any tool named only there omits the material.
+    // With unobserved tools not counted (the default gate), a tool that could only be named in
+    // `unobserved_tools` makes the whole material be omitted.
     "a description is appended after the hook": { definitions: [ownedTool("task")] },
     // MCP tool names are not knowable, so counting unobserved tools does not help.
     "an MCP server is present": { unobserved: true, client: hostClient({ mcp: { docs: { status: "failed" } } }) },
