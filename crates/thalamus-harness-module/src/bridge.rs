@@ -332,6 +332,17 @@ impl Bridge {
             launches.remove(&launch.token);
         }
     }
+    /// Revokes a launch whose session is closing on purpose. Its dreamer first
+    /// withdraws its dream-ownership declaration, while the MC route is still
+    /// open, so MC stops queueing dream work for a session that is going away.
+    /// The withdrawal waits at most `mc_dreamer::WITHDRAW_BUDGET`.
+    pub async fn close_launch(&self, launch: &Launch) {
+        let dreamer = launch.state.lock().ok().and_then(|s| s.dreamer.clone());
+        if let Some(dreamer) = dreamer {
+            dreamer.withdraw().await;
+        }
+        self.revoke(launch);
+    }
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
@@ -1252,6 +1263,122 @@ mod tests {
         let (_, _, metrics) = health.report();
         assert_eq!(metrics["components"]["observation_quality"]["ready"], false);
         assert_eq!(metrics["observations"], 1);
+    }
+
+    /// An MC route that logs each request (an ownership call as `declare` or
+    /// `withdraw`) and its own closing, in order. With `hang` set it never answers
+    /// a withdrawal.
+    #[derive(Default)]
+    struct OwnershipRoute {
+        log: Mutex<Vec<String>>,
+        hang: bool,
+    }
+    #[async_trait::async_trait]
+    impl crate::mc_relay::Route for OwnershipRoute {
+        async fn request(
+            &self,
+            bytes: Vec<u8>,
+        ) -> Result<crate::mc_relay::Reply, crate::mc_relay::Failure> {
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let withdrawal = request["claimant"].is_null();
+            let entry = match request["method"].as_str().unwrap() {
+                "dream.ownership" if withdrawal => "withdraw",
+                "dream.ownership" => "declare",
+                other => other.trim_start_matches("dream.child."),
+            };
+            self.log.lock().unwrap().push(entry.to_owned());
+            if entry == "withdraw" && self.hang {
+                std::future::pending::<()>().await;
+            }
+            let answer = if entry == "pending" {
+                json!({"ok":true,"entries":[]})
+            } else {
+                json!({"ok":true,"v":1,"activated":true,
+                    "runner":{"kind":"host","source":"default_for_harness"},
+                    "claimant_declared":!withdrawal,"published":[],"withheld":[]})
+            };
+            Ok(crate::mc_relay::Reply::Answer(
+                serde_json::to_vec(&answer).unwrap(),
+            ))
+        }
+        fn close(&self) {
+            self.log.lock().unwrap().push("close".into());
+        }
+    }
+    struct OwnershipProvider(Arc<OwnershipRoute>);
+    #[async_trait::async_trait]
+    impl crate::mc_relay::Provider for OwnershipProvider {
+        async fn open(
+            &self,
+            _: &crate::management::SessionScope,
+            _: &std::path::Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Arc<dyn crate::mc_relay::Route>, crate::mc_relay::Failure> {
+            Ok(self.0.clone())
+        }
+    }
+    /// A launch whose dreamer has declared ownership on `route`'s MC.
+    async fn declared_launch(
+        bridge: &Bridge,
+        route: Arc<OwnershipRoute>,
+    ) -> (Launch, Arc<crate::mc_relay::Session>) {
+        let path = crate::tests::scratch::scratch("bridge-dreamer-withdraw").join("store.sqlite");
+        let (store, _) = crate::tests::open(&path);
+        let launch = bridge.launch().unwrap();
+        let relay = crate::mc_relay::Relay::new(Some(Arc::new(OwnershipProvider(route))), 32);
+        let scope = serde_json::from_value(
+            json!({"owner":{"kind":"reserved","module_id":"thalamus-harness"},"ref":"scope","epoch":1}),
+        )
+        .unwrap();
+        let mc = relay.session(Some(scope), "/project".into(), "opencode".into());
+        launch.relay_scope(mc.clone());
+        let dreamer = crate::mc_dreamer::Session::new(
+            "binding".into(),
+            "session-1".into(),
+            mc.clone(),
+            crate::mc_dreamer::Journal::open(store).unwrap(),
+        )
+        .unwrap();
+        dreamer.check_in_from("host", None).await.unwrap();
+        launch.state.lock().unwrap().dreamer = Some(dreamer);
+        (launch, mc)
+    }
+    #[tokio::test]
+    async fn closing_a_launch_withdraws_the_dreamer_before_its_route_closes() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let route = Arc::new(OwnershipRoute::default());
+        let (launch, _) = declared_launch(&bridge, route.clone()).await;
+        bridge.close_launch(&launch).await;
+        assert_eq!(
+            *route.log.lock().unwrap(),
+            ["declare", "pending", "withdraw", "close"]
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_mc_does_not_hold_launch_close_past_the_withdraw_budget() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let route = Arc::new(OwnershipRoute {
+            hang: true,
+            ..Default::default()
+        });
+        let (launch, mc) = declared_launch(&bridge, route.clone()).await;
+        let started = tokio::time::Instant::now();
+        bridge.close_launch(&launch).await;
+        let waited = started.elapsed();
+        assert!(
+            waited <= crate::mc_dreamer::WITHDRAW_BUDGET + Duration::from_millis(100),
+            "close waited {waited:?}"
+        );
+        assert_eq!(
+            *route.log.lock().unwrap(),
+            ["declare", "pending", "withdraw", "close"]
+        );
+        assert!(!launch.admitted(&NativeSessionId("session-1".into())));
+        assert_eq!(
+            mc.diagnostics().snapshot()["last_failure"]["reason"],
+            "dreamer_withdraw_failed"
+        );
     }
 }
 

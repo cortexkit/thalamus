@@ -38,13 +38,24 @@ impl Route for Mc {
         let mut seen = self.seen.lock().unwrap();
         let now = crate::now().0 as i64;
         let method = request["method"].as_str().unwrap();
-        if !["dream.child.pending", "dream.child.claim"].contains(&method) {
+        if ![
+            "dream.ownership",
+            "dream.child.pending",
+            "dream.child.claim",
+        ]
+        .contains(&method)
+        {
             assert_eq!(request["token"], "live-dream-token");
             assert_eq!(request["child_id"], "dream-live");
         }
         let stopped = *self.stopped.lock().unwrap();
         let control = json!({"ok":true,"start":!stopped,"stop":stopped,"retire":stopped,"claim_deadline_ms":now + 15_000,"heartbeat_interval_ms":5000});
         let response = match method {
+            "dream.ownership" => {
+                let declared = !request["claimant"].is_null();
+                json!({"ok":true,"v":1,"activated":true,"runner":{"kind":"host","source":"default_for_harness"},
+                    "claimant_declared":declared,"published":if declared { json!(["curate"]) } else { json!([]) },"withheld":[]})
+            }
             "dream.child.pending" => {
                 let entries = if seen.iter().any(|r| r["method"] == "dream.child.claim") {
                     vec![]
@@ -227,6 +238,10 @@ async fn real_opencode_dreamer_claim() {
             )
         });
     let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen[0]["method"], "dream.ownership",
+        "polled before declaring ownership"
+    );
     let events: Vec<_> = seen
         .iter()
         .filter(|r| r["method"] == "dream.child.event")

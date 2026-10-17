@@ -1125,7 +1125,7 @@ impl Manager {
         let mut live = slot.take().ok_or(CloseSessionError::NotAdmitted)?;
         self.health.native_tools_closed(caller);
         self.health.session_closed(caller);
-        self.bridge.revoke(&live.launch);
+        self.bridge.close_launch(&live.launch).await;
         let closed = live.runner.close_session(&live.session).await;
         live.host
             .shutdown()
@@ -1177,7 +1177,7 @@ impl Manager {
         let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
         for slot in slots {
             if let Some(mut live) = slot.lock().await.take() {
-                self.bridge.revoke(&live.launch);
+                self.bridge.close_launch(&live.launch).await;
                 let _ = live.runner.close_session(&live.session).await;
                 let _ = live.host.shutdown().await;
             }

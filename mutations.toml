@@ -8669,6 +8669,60 @@ select = "expected"
 expect_red = ["mc_dreamer::tests::restart_retires_live_child_before_new_claim", "mc_dreamer::tests::restart_before_child_ack_retires_by_title_and_returns_unstarted_attempt"]
 
 [[control]]
+id = "harness-dreamer-ownership-file-read"
+guards = "The dreamer never declares a filesystem fence to Magic Context, so file-reading dream tasks are never published to it."
+file = "crates/thalamus-harness-module/src/mc_dreamer/wire.rs"
+old = "            filesystem_fence: false,"
+new = "            filesystem_fence: true, // NON-VACUITY BREAK: declare file read"
+test_file = "crates/thalamus-harness-module/src/mc_dreamer/vectors.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_dreamer::vectors::declared_ownership_never_offers_file_read", "mc_dreamer::vectors::dream_ownership_v1_vector_replays_through_encode_and_decode", "mc_dreamer::vectors::declared_capabilities_offer_only_ctx_memory_without_filesystem_fence"]
+
+[[control]]
+id = "harness-dreamer-ownership-renewal"
+guards = "The dreamer renews its dream-ownership declaration every four minutes, and a failed renewal stops polling."
+file = "crates/thalamus-harness-module/src/mc_dreamer.rs"
+old = '''        if now_ms < renew_ms {
+            return;'''
+new = '''        if now_ms < renew_ms || true { // NON-VACUITY BREAK: never renew
+            return;'''
+test_file = "crates/thalamus-harness-module/src/mc_dreamer/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_dreamer::tests::declares_before_polling_then_renews_on_schedule_and_withdraws", "mc_dreamer::tests::failed_renewal_stops_polling_and_withdraws"]
+
+[[control]]
+id = "harness-dreamer-ownership-withdraw"
+guards = "A dreamer that retires after a failed renewal withdraws its dream-ownership declaration."
+file = "crates/thalamus-harness-module/src/mc_dreamer.rs"
+old = "        if declared && !self.send_withdrawal(RPC_BUDGET).await {"
+new = "        if declared && false && !self.send_withdrawal(RPC_BUDGET).await { // NON-VACUITY BREAK: no withdrawal on retire"
+test_file = "crates/thalamus-harness-module/src/mc_dreamer/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["mc_dreamer::tests::failed_renewal_stops_polling_and_withdraws"]
+
+[[control]]
+id = "harness-dreamer-ownership-withdraw-on-close"
+guards = "Closing a launch withdraws its dreamer's dream-ownership declaration before the MC route closes."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = "            dreamer.withdraw().await;"
+new = "            let _ = dreamer; // NON-VACUITY BREAK: close without withdrawing"
+test_file = "crates/thalamus-harness-module/src/bridge.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::tests::closing_a_launch_withdraws_the_dreamer_before_its_route_closes", "bridge::tests::a_hung_mc_does_not_hold_launch_close_past_the_withdraw_budget"]
+
+[[control]]
 id = "opencode-dreamer-extra-tool"
 guards = "A dreamer child's tool map and tool fence admit only the MC tools this plugin routes, whatever the descriptor names."
 file = "opencode-plugin/thalamus/dreamer.mjs"

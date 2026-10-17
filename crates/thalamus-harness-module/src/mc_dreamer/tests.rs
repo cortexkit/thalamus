@@ -20,6 +20,13 @@ pub(super) struct Fake {
     pub tool_refusal: StdMutex<Option<&'static str>>,
     pub budget_action: StdMutex<Option<&'static str>>,
     pub entry: StdMutex<String>,
+    pub agent: StdMutex<&'static str>,
+    /// `dream.child.pending` lists no entries.
+    pub idle: AtomicBool,
+    /// How MC answers a declaration (a withdrawal is always answered):
+    /// `accept`, `uncounted` (answered without counting it), `error` (an ERROR
+    /// frame) or `down` (no answer at all).
+    pub declaration: StdMutex<&'static str>,
 }
 impl Fake {
     pub fn new() -> Arc<Self> {
@@ -32,7 +39,33 @@ impl Fake {
             tool_refusal: StdMutex::new(None),
             budget_action: StdMutex::new(None),
             entry: StdMutex::new("entry-1".into()),
+            agent: StdMutex::new("dreamer"),
+            idle: AtomicBool::new(false),
+            declaration: StdMutex::new("accept"),
         })
+    }
+    /// MC's ownership answer, shaped like the vector's `answer_example`.
+    fn ownership(&self, request: &Value) -> Result<Reply, Failure> {
+        let declaring = !request["claimant"].is_null();
+        let mode = if declaring {
+            *self.declaration.lock().unwrap()
+        } else {
+            "accept"
+        };
+        let counted = declaring && mode == "accept";
+        let answer = json!({"ok":true,"v":1,"activated":true,
+            "runner":{"kind":"host","source":"default_for_harness"},
+            "claimant_declared":counted,
+            "published":if counted { json!(["curate","classify-memories"]) } else { json!([]) },
+            "withheld":[{"task":"map-memories","reason":"claimant_agent:dreamer-memory-mapper"}]});
+        match mode {
+            "down" => Err(Failure::new("relay_unavailable")),
+            "error" => Ok(Reply::Module(
+                serde_json::to_vec(&json!({"code":"invalid_params","message":"invalid_claimant"}))
+                    .unwrap(),
+            )),
+            _ => Ok(Reply::Answer(serde_json::to_vec(&answer).unwrap())),
+        }
     }
     fn control(&self) -> Value {
         let stop = self.stop.load(Ordering::SeqCst);
@@ -44,6 +77,9 @@ impl Fake {
         let entry = self.entry.lock().unwrap().clone();
         let method = request["method"].as_str().unwrap();
         if method == "dream.child.pending" {
+            if self.idle.load(Ordering::SeqCst) {
+                return json!({"ok":true,"entries":[]});
+            }
             return json!({"ok":true,"entries":[{"entry_id":entry,"deadline_ms":NOW + 60_000}]});
         }
         if method == "dream.child.claim" {
@@ -57,7 +93,7 @@ impl Fake {
                     "task_lease":{"scope":{"project":"/project","session":"session-1","generation":4},"invocation":"invocation-1","expires_at_ms":NOW + 120_000},
                     "domain":{"key":"dreaming","holder":"owner","generation":1,"expires_at_ms":NOW + 120_000},
                     "parent_session_id":"session-1","child_id":format!("child-{entry}"),"directory":"/project",
-                    "agent":"curator","allowed_tools":*self.allowed.lock().unwrap(),"max_steps":2,
+                    "agent":*self.agent.lock().unwrap(),"allowed_tools":*self.allowed.lock().unwrap(),"max_steps":2,
                     "model":{"model":"fake/model/with/slash","qualifier":"high"},"system":"system",
                     "prompt":"PRIVATE_DREAM_PROMPT","deadline_ms":NOW + 60_000,"token_budget":1000},
                 "control":{"ok":true,"start":false,"stop":false,"retire":false,
@@ -98,17 +134,16 @@ impl Fake {
             method => panic!("unexpected method {method}"),
         }
     }
+    /// Methods in order; an ownership call is `declare` or `withdraw`.
     fn methods(&self) -> Vec<String> {
         self.seen
             .lock()
             .unwrap()
             .iter()
-            .map(|r| {
-                r["method"]
-                    .as_str()
-                    .unwrap()
-                    .trim_start_matches("dream.child.")
-                    .to_owned()
+            .map(|r| match r["method"].as_str().unwrap() {
+                wire::OWNERSHIP_METHOD if r["claimant"].is_null() => "withdraw".to_owned(),
+                wire::OWNERSHIP_METHOD => "declare".to_owned(),
+                method => method.trim_start_matches("dream.child.").to_owned(),
             })
             .collect()
     }
@@ -134,8 +169,13 @@ impl Provider for FakeProvider {
 #[async_trait]
 impl Route for Fake {
     async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Failure> {
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        if request["method"] == wire::OWNERSHIP_METHOD {
+            self.seen.lock().unwrap().push(request.clone());
+            return self.ownership(&request);
+        }
         Ok(Reply::Answer(
-            serde_json::to_vec(&self.response(serde_json::from_slice(&bytes).unwrap())).unwrap(),
+            serde_json::to_vec(&self.response(request)).unwrap(),
         ))
     }
     fn close(&self) {}
@@ -276,6 +316,7 @@ async fn dream_attempt_runs_on_bound_route_with_module_held_credential() {
     assert_eq!(
         fake.methods(),
         [
+            "declare",
             "pending",
             "claim",
             "opened",
@@ -290,15 +331,15 @@ async fn dream_attempt_runs_on_bound_route_with_module_held_credential() {
         ]
     );
     let seen = fake.seen.lock().unwrap();
-    let epoch = seen[1]["claimant_epoch"].clone();
-    for request in &seen[2..] {
+    let epoch = seen[2]["claimant_epoch"].clone();
+    for request in &seen[3..] {
         assert_eq!(request["token"], "token-entry-1");
         assert_eq!(request["child_id"], "child-entry-1");
         assert_eq!(request["claimant_epoch"], epoch);
     }
-    assert_eq!(seen[2]["host_child_id"], "child");
+    assert_eq!(seen[3]["host_child_id"], "child");
     // Model arguments travel as data; the credential comes from the module's record.
-    assert_eq!(seen[5]["arguments"], arguments);
+    assert_eq!(seen[6]["arguments"], arguments);
     let events: Vec<_> = seen
         .iter()
         .filter(|r| r["method"] == "dream.child.event")
@@ -313,8 +354,8 @@ async fn dream_attempt_runs_on_bound_route_with_module_held_credential() {
         events,
         [(1, "step"), (2, "receipt"), (3, "usage"), (4, "complete")]
     );
-    assert_eq!(seen[10]["quiescent"], true);
-    assert_eq!(seen[10]["retired"], true);
+    assert_eq!(seen[11]["quiescent"], true);
+    assert_eq!(seen[11]["retired"], true);
     drop(seen);
     assert!(session.journal.unfinished("binding").unwrap().is_none());
 }
@@ -465,9 +506,10 @@ async fn restart_retires_live_child_before_new_claim() {
         .unwrap();
     assert_eq!(next["kind"], "open");
     assert_eq!(next["entry_id"], "entry-2");
+    // A restarted module is a new claimant, so it declares again before polling.
     assert_eq!(
         fake.methods()[before..],
-        ["heartbeat", "cleanup", "pending", "claim"]
+        ["heartbeat", "cleanup", "declare", "pending", "claim"]
     );
 }
 
@@ -494,7 +536,10 @@ async fn restart_before_child_ack_retires_by_title_and_returns_unstarted_attempt
         .await
         .unwrap();
     // Never started, so the pre-start shortcut returns the attempt at once.
-    assert_eq!(fake.methods(), ["pending", "claim", "unavailable"]);
+    assert_eq!(
+        fake.methods(),
+        ["declare", "pending", "claim", "unavailable"]
+    );
 }
 
 #[tokio::test]
@@ -614,16 +659,55 @@ async fn mc_credential_refusal_retires_without_cleanup() {
     assert!(session.journal.unfinished("binding").unwrap().is_none());
 }
 
+/// MC hands this claimant a reviewer child, which has no tools. Anything naming a
+/// tool other than `ctx_memory` is still returned before a child exists.
 #[tokio::test]
 async fn unsupported_descriptor_is_returned_before_any_child() {
+    for allowed in [
+        vec!["ctx_memory", "read"],
+        vec!["read"],
+        vec!["grep"],
+        vec!["ctx_search"],
+        vec!["aft_outline"],
+    ] {
+        let (session, fake) = fixture();
+        *fake.allowed.lock().unwrap() = allowed.clone();
+        assert_eq!(
+            session.check_in_at("host", None, NOW).await.unwrap()["kind"],
+            "wait",
+            "{allowed:?} reached a child"
+        );
+        assert_eq!(
+            fake.methods(),
+            ["declare", "pending", "claim", "unavailable"]
+        );
+        assert!(session.journal.unfinished("binding").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn reviewer_descriptor_runs_with_no_tools() {
     let (session, fake) = fixture();
-    *fake.allowed.lock().unwrap() = vec!["ctx_memory", "read"];
+    *fake.agent.lock().unwrap() = "dreamer-reviewer";
+    *fake.allowed.lock().unwrap() = vec![];
+    let start = start(&session, &fake).await;
+    assert_eq!(start["attempt"]["allowed_tools"], json!([]));
+    let before = fake.count();
+    // The descriptor names no tool, so not even `ctx_memory` reaches MC.
     assert_eq!(
-        session.check_in_at("host", None, NOW).await.unwrap()["kind"],
-        "wait"
+        session
+            .tool_at(
+                target("entry-1", "child"),
+                "call-1",
+                "ctx_memory",
+                &json!({}),
+                NOW + 1_200
+            )
+            .await
+            .unwrap(),
+        json!({"ok":false,"refusal":"tool_not_admitted"})
     );
-    assert_eq!(fake.methods(), ["pending", "claim", "unavailable"]);
-    assert!(session.journal.unfinished("binding").unwrap().is_none());
+    assert_eq!(fake.count(), before);
 }
 
 #[tokio::test]
@@ -638,4 +722,108 @@ async fn plugin_restart_retires_existing_child_without_reclaiming() {
     assert_eq!(command["kind"], "retire");
     assert_eq!(command["host_child_id"], "child");
     assert_eq!(fake.count(), before);
+}
+
+async fn idle_check_in(session: &Session, now_ms: i64) -> Value {
+    session.check_in_at("host", None, now_ms).await.unwrap()
+}
+fn last_failure(session: &Session) -> Value {
+    session.route.diagnostics().snapshot()["last_failure"]["reason"].clone()
+}
+
+#[tokio::test]
+async fn declares_before_polling_then_renews_on_schedule_and_withdraws() {
+    // MC forgets a declaration after ten minutes; renewal must land well inside.
+    const { assert!(OWNERSHIP_RENEWAL_MS * 2 < 10 * 60_000) };
+    let (session, fake) = fixture();
+    fake.idle.store(true, Ordering::SeqCst);
+    assert_eq!(idle_check_in(&session, NOW).await["kind"], "wait");
+    assert_eq!(fake.methods(), ["declare", "pending"]);
+    assert_eq!(
+        fake.seen.lock().unwrap()[0],
+        json!({"method":"dream.ownership","v":1,
+            "claimant":serde_json::to_value(wire::Claimant::declared()).unwrap()})
+    );
+    // Polling continues on the existing declaration until renewal is due.
+    let mut now = NOW;
+    while now + 10_000 < NOW + OWNERSHIP_RENEWAL_MS {
+        now += 10_000;
+        idle_check_in(&session, now).await;
+    }
+    idle_check_in(&session, NOW + OWNERSHIP_RENEWAL_MS - 1).await;
+    let methods = fake.methods();
+    assert!(methods.len() > 10);
+    assert!(
+        methods[1..].iter().all(|m| m == "pending"),
+        "renewed early: {methods:?}"
+    );
+    let before = methods.len();
+    idle_check_in(&session, NOW + OWNERSHIP_RENEWAL_MS).await;
+    assert_eq!(fake.methods()[before..], ["declare", "pending"]);
+    let before = fake.count();
+    idle_check_in(&session, NOW + 2 * OWNERSHIP_RENEWAL_MS).await;
+    assert_eq!(fake.methods()[before..], ["declare", "pending"]);
+    session.withdraw().await;
+    assert_eq!(fake.methods().last().unwrap(), "withdraw");
+    assert!(fake.seen.lock().unwrap().last().unwrap()["claimant"].is_null());
+    // A withdrawn claimant asks for nothing more.
+    let before = fake.count();
+    idle_check_in(&session, NOW + 3 * OWNERSHIP_RENEWAL_MS).await;
+    assert_eq!(fake.count(), before);
+}
+
+#[tokio::test]
+async fn refused_declaration_means_no_dream_work() {
+    for mode in ["error", "uncounted"] {
+        let (session, fake) = fixture();
+        *fake.declaration.lock().unwrap() = mode;
+        assert_eq!(idle_check_in(&session, NOW).await["kind"], "wait");
+        idle_check_in(&session, NOW + 60_000).await;
+        idle_check_in(&session, NOW + 2 * OWNERSHIP_RENEWAL_MS).await;
+        assert_eq!(fake.methods(), ["declare"], "{mode} still polled");
+        assert_eq!(last_failure(&session), "dreamer_ownership_refused");
+    }
+}
+
+#[tokio::test]
+async fn no_poll_until_mc_accepts_the_declaration() {
+    let (session, fake) = fixture();
+    fake.idle.store(true, Ordering::SeqCst);
+    *fake.declaration.lock().unwrap() = "down";
+    idle_check_in(&session, NOW).await;
+    idle_check_in(&session, NOW + 500).await;
+    assert_eq!(fake.methods(), ["declare"]);
+    // MC was unreachable, not refusing: the declaration is retried on the poll backoff.
+    *fake.declaration.lock().unwrap() = "accept";
+    idle_check_in(&session, NOW + 1_000).await;
+    assert_eq!(fake.methods(), ["declare", "declare", "pending"]);
+}
+
+#[tokio::test]
+async fn failed_renewal_stops_polling_and_withdraws() {
+    for mode in ["error", "uncounted", "down"] {
+        let (session, fake) = fixture();
+        fake.idle.store(true, Ordering::SeqCst);
+        idle_check_in(&session, NOW).await;
+        *fake.declaration.lock().unwrap() = mode;
+        assert_eq!(
+            idle_check_in(&session, NOW + OWNERSHIP_RENEWAL_MS).await["kind"],
+            "wait"
+        );
+        idle_check_in(&session, NOW + OWNERSHIP_RENEWAL_MS + 60_000).await;
+        assert_eq!(
+            fake.methods(),
+            ["declare", "pending", "declare", "withdraw"],
+            "{mode}"
+        );
+        assert_eq!(last_failure(&session), "dreamer_ownership_lapsed");
+    }
+}
+
+#[tokio::test]
+async fn closing_before_any_declaration_sends_nothing_and_takes_no_work() {
+    let (session, fake) = fixture();
+    session.withdraw().await;
+    idle_check_in(&session, NOW).await;
+    assert_eq!(fake.count(), 0);
 }

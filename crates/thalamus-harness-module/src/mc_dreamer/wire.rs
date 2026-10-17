@@ -1,10 +1,13 @@
 //! Magic Context's dream-claim v1 boundary, frozen by its upstream protocol
-//! document and vectors (MC commit b90bb49004f8ecd0ffd88e7e84899d8c766fdbec).
+//! document and vectors (MC commit b90bb49004f8ecd0ffd88e7e84899d8c766fdbec),
+//! and the claimant side of its dream-ownership v1 route (MC commit
+//! 3886459fe67584a71201468c0b2a6f91dd346f6f).
 //! Every request this claimant sends and every response it reads is shaped
 //! here and nowhere else. ERROR frames stay distinct from `{ok:false,refusal}`
 //! bodies. The attempt token is an opaque secret and is never logged.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub const VERSION: u64 = 1;
 /// MC refuses any inbound body over 1 MiB, and caps prompt plus system at the same size.
@@ -56,6 +59,53 @@ impl Capabilities {
             tools: SUPPORTED_TOOLS.iter().map(|t| (*t).to_owned()).collect(),
         }
     }
+}
+
+/// MC's dream-ownership v1 route (MC commit 3886459fe67584a71201468c0b2a6f91dd346f6f).
+/// MC queues dream children for a module claimant only while that claimant has
+/// a fresh declaration on its attested route, so it is not a `dream.child.*` call.
+pub const OWNERSHIP_METHOD: &str = "dream.ownership";
+
+/// The hidden agents this claimant can carry, each with the fixed tools MC's
+/// child for that agent is given. Every tool listed is one this claimant routes,
+/// and an agent given no tools (the classifier and reviewer) needs nothing from
+/// the host at all. Agents that read files are absent, so MC never publishes
+/// their tasks to this claimant.
+pub const AGENTS: &[(&str, &[&str])] = &[
+    ("dreamer", &["ctx_memory"]),
+    ("dreamer-classifier", &[]),
+    ("dreamer-reviewer", &[]),
+];
+
+/// What a claimant declares to `dream.ownership`: the same capabilities it sends
+/// with every claim, and the agents it can carry.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Claimant {
+    pub capabilities: Capabilities,
+    pub agents: BTreeMap<String, Vec<String>>,
+}
+impl Claimant {
+    pub fn declared() -> Self {
+        Self {
+            capabilities: Capabilities::declared(),
+            agents: AGENTS
+                .iter()
+                .map(|(agent, tools)| {
+                    (
+                        (*agent).to_owned(),
+                        tools.iter().map(|t| (*t).to_owned()).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// `Some` declares (or renews) the claimant on this route; `None` sends
+/// `claimant: null`, which withdraws it.
+pub fn ownership(claimant: Option<&Claimant>) -> Value {
+    json!({"method":OWNERSHIP_METHOD,"v":VERSION,"claimant":claimant})
 }
 
 pub fn claim(entry_id: &str, epoch: &str, capabilities: &Capabilities) -> Value {
@@ -275,9 +325,37 @@ pub struct RpcError {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Runner {
+    pub kind: String,
+    pub source: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Withheld {
+    pub task: String,
+    pub reason: String,
+}
+/// MC's answer to `dream.ownership`: the dream tasks it now publishes for the
+/// route's project. `claimant_declared` says whether a fresh claimant
+/// declaration counted towards that list.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Ownership {
+    pub ok: bool,
+    pub v: u64,
+    pub activated: bool,
+    pub runner: Runner,
+    pub claimant_declared: bool,
+    pub published: Vec<String>,
+    pub withheld: Vec<Withheld>,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum Response {
+    Ownership(Ownership),
     Pending {
         ok: bool,
         entries: Vec<PendingEntry>,
@@ -358,6 +436,7 @@ pub fn decode(method: &str, error: bool, bytes: &[u8]) -> Result<Response, crate
                 }
             };
             match method {
+                OWNERSHIP_METHOD => Ok(Response::Ownership(strict(value)?)),
                 "dream.child.pending" => {
                     fields(&["ok", "entries"])?;
                     Ok(Response::Pending {

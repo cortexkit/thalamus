@@ -29,6 +29,13 @@ const TOOL_BUDGET: Duration = Duration::from_secs(8);
 /// send MC the final cleanup acknowledgement. MC retires an unacknowledged
 /// attempt itself after its deadline, so giving up only frees this session.
 const ABANDON_AFTER_MS: i64 = 60_000;
+/// MC stops counting a claimant declaration ten minutes after it was made. While
+/// this claimant is still working for the session it re-declares well inside that.
+const OWNERSHIP_RENEWAL_MS: i64 = 4 * 60_000;
+/// The longest a session close or module shutdown waits to withdraw the
+/// declaration. A slow or unreachable MC never delays either by more than this;
+/// MC drops an unrenewed declaration on its own after ten minutes.
+pub const WITHDRAW_BUDGET: Duration = Duration::from_secs(1);
 
 /// Lifecycle acknowledgements the plugin sends on its check-in.
 #[derive(Deserialize)]
@@ -102,7 +109,20 @@ impl Active {
         }
     }
 }
+/// Whether MC counts this session's claimant declaration. MC queues dream work
+/// for a module claimant only while it does, so nothing is polled before MC
+/// accepts the declaration or after it may have lapsed.
+enum Ownership {
+    /// Not declared yet, or MC could not be reached to declare.
+    Undeclared,
+    /// MC accepted the declaration; it is renewed at `renew_ms`.
+    Declared { renew_ms: i64 },
+    /// MC refused the declaration, a renewal failed, or the session closed.
+    /// This session takes no more dream work.
+    Retired,
+}
 struct State {
+    ownership: Ownership,
     active: Option<Active>,
     next_poll_ms: i64,
     backoff_s: i64,
@@ -170,6 +190,7 @@ impl Session {
             journal,
             epoch: uuid::Uuid::new_v4().to_string(),
             state: Mutex::new(State {
+                ownership: Ownership::Undeclared,
                 active,
                 next_poll_ms: 0,
                 backoff_s: 1,
@@ -180,24 +201,107 @@ impl Session {
     }
 
     async fn rpc(&self, request: Value, budget: Duration) -> Result<wire::Response, crate::Error> {
-        let method = request["method"]
-            .as_str()
-            .ok_or("dreamer_method_invalid")?
-            .to_owned();
+        let reply = self.send(&request, budget).await?;
+        Self::decode(&request, reply)
+    }
+
+    /// Sends one request. An error means MC gave no answer at all.
+    async fn send(
+        &self,
+        request: &Value,
+        budget: Duration,
+    ) -> Result<crate::mc_relay::Reply, crate::Error> {
         let id = uuid::Uuid::new_v4().to_string();
-        let reply = self
+        let bytes = wire::encode(request)?;
+        Ok(self
             .route
-            .request(
-                &self.native,
-                &id,
-                wire::encode(&request)?,
-                Instant::now() + budget,
-            )
+            .request(&self.native, &id, bytes, Instant::now() + budget)
             .await
-            .map_err(|_| "dreamer_route_unavailable")?;
+            .map_err(|_| "dreamer_route_unavailable")?)
+    }
+
+    fn decode(
+        request: &Value,
+        reply: crate::mc_relay::Reply,
+    ) -> Result<wire::Response, crate::Error> {
+        let method = request["method"].as_str().ok_or("dreamer_method_invalid")?;
         match reply {
-            crate::mc_relay::Reply::Answer(bytes) => wire::decode(&method, false, &bytes),
-            crate::mc_relay::Reply::Module(bytes) => wire::decode(&method, true, &bytes),
+            crate::mc_relay::Reply::Answer(bytes) => wire::decode(method, false, &bytes),
+            crate::mc_relay::Reply::Module(bytes) => wire::decode(method, true, &bytes),
+        }
+    }
+
+    /// Records why this session stopped asking for dream work in the route's
+    /// relay diagnostics, next to the session's other MC failures.
+    fn diagnose(&self, reason: &'static str) {
+        self.route
+            .diagnostics()
+            .record(crate::mc_relay::Failure::new(reason));
+    }
+
+    /// Declares (or renews) this claimant. `None` means MC gave no answer;
+    /// `Some(false)` means it answered without counting the declaration.
+    async fn declare(&self) -> Option<bool> {
+        let request = wire::ownership(Some(&wire::Claimant::declared()));
+        let reply = self.send(&request, RPC_BUDGET).await.ok()?;
+        Some(matches!(
+            Self::decode(&request, reply),
+            Ok(wire::Response::Ownership(answer))
+                if answer.ok && answer.v == wire::VERSION && answer.claimant_declared
+        ))
+    }
+
+    /// Sends `claimant: null`. True once MC answered the withdrawal.
+    async fn send_withdrawal(&self, budget: Duration) -> bool {
+        matches!(
+            self.rpc(wire::ownership(None), budget).await,
+            Ok(wire::Response::Ownership(answer)) if answer.ok
+        )
+    }
+
+    /// Stops asking MC for dream work and withdraws a declaration MC may still
+    /// count. A withdrawal MC does not answer leaves the declaration to lapse.
+    async fn retire_ownership(&self, state: &mut State, reason: &'static str) {
+        let declared = matches!(state.ownership, Ownership::Declared { .. });
+        state.ownership = Ownership::Retired;
+        self.diagnose(reason);
+        if declared && !self.send_withdrawal(RPC_BUDGET).await {
+            self.diagnose("dreamer_withdraw_failed");
+        }
+    }
+
+    /// Renews an accepted declaration once it is due. Renewal continues while an
+    /// attempt runs, so MC keeps publishing to this claimant throughout. A renewal
+    /// MC does not accept retires the claimant: its declaration may have lapsed.
+    async fn renew_ownership(&self, state: &mut State, now_ms: i64) {
+        let Ownership::Declared { renew_ms } = state.ownership else {
+            return;
+        };
+        if now_ms < renew_ms {
+            return;
+        }
+        if self.declare().await == Some(true) {
+            state.ownership = Ownership::Declared {
+                renew_ms: now_ms.saturating_add(OWNERSHIP_RENEWAL_MS),
+            };
+        } else {
+            self.retire_ownership(state, "dreamer_ownership_lapsed")
+                .await;
+        }
+    }
+
+    /// Withdraws this session's declaration before its MC route closes. Waits at
+    /// most [`WITHDRAW_BUDGET`], including the wait for a check-in in progress.
+    pub async fn withdraw(&self) {
+        let withdrawn = tokio::time::timeout(WITHDRAW_BUDGET, async {
+            let mut state = self.state.lock().await;
+            let declared = matches!(state.ownership, Ownership::Declared { .. });
+            state.ownership = Ownership::Retired;
+            !declared || self.send_withdrawal(WITHDRAW_BUDGET).await
+        })
+        .await;
+        if !matches!(withdrawn, Ok(true)) {
+            self.diagnose("dreamer_withdraw_failed");
         }
     }
 
@@ -314,6 +418,7 @@ impl Session {
             }
         }
         state.host_instance = Some(instance.into());
+        self.renew_ownership(&mut state, now_ms).await;
         if let Some(active) = state.active.as_mut() {
             let credential = active.claim.credential.clone();
             match event {
@@ -476,6 +581,26 @@ impl Session {
         }
         state.next_poll_ms = now_ms.saturating_add(state.backoff_s * 1_000);
         state.backoff_s = (state.backoff_s * 2).min(10);
+        match state.ownership {
+            Ownership::Retired => return Ok(json!({"kind":"wait"})),
+            Ownership::Declared { .. } => {}
+            // MC publishes dream work to this claimant only after accepting its
+            // declaration. Unreachable MC is retried on the poll backoff above; a
+            // refusal means no dream work for this session.
+            Ownership::Undeclared => match self.declare().await {
+                Some(true) => {
+                    state.ownership = Ownership::Declared {
+                        renew_ms: now_ms.saturating_add(OWNERSHIP_RENEWAL_MS),
+                    }
+                }
+                Some(false) => {
+                    self.retire_ownership(state, "dreamer_ownership_refused")
+                        .await;
+                    return Ok(json!({"kind":"wait"}));
+                }
+                None => return Ok(json!({"kind":"wait"})),
+            },
+        }
         let wire::Response::Pending { entries, .. } = self.rpc(wire::pending(), RPC_BUDGET).await?
         else {
             return Ok(json!({"kind":"wait"}));

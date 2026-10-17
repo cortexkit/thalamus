@@ -215,3 +215,125 @@ fn decoder_refuses_unknown_descriptor_fields() {
     )
     .is_err());
 }
+
+/// Magic Context's dream-ownership v1 vector, unmodified from MC commit
+/// 3886459fe67584a71201468c0b2a6f91dd346f6f
+/// (`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/`).
+/// MC replays it through its publication rules; here its claimants are rebuilt
+/// with this module's request builder and its answer is decoded and re-rendered
+/// by the module's decoder.
+const OWNERSHIP_FIXTURE: &str = include_str!("fixtures/dream-ownership-v1.json");
+const OWNERSHIP_SHA256: &str = "6ffb675f8e72addcc391dd79756499081f592211a64fc66ac8efb2807c335624";
+
+fn ownership_vector() -> Value {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(OWNERSHIP_FIXTURE.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, OWNERSHIP_SHA256, "the pinned ownership vector changed");
+    serde_json::from_str(OWNERSHIP_FIXTURE).unwrap()
+}
+
+/// The vector names each claimant's route harness beside what it declares; MC
+/// takes the harness from the attested route, so it is not part of the request.
+fn declared_part(claimant: &Value) -> Value {
+    let mut declared = claimant.clone();
+    declared.as_object_mut().unwrap().remove("harness");
+    declared
+}
+
+#[test]
+fn dream_ownership_v1_vector_replays_through_encode_and_decode() {
+    let vector = ownership_vector();
+    let claimants = vector["claimants"].as_object().unwrap();
+    assert_eq!(claimants.len(), 2, "the pinned claimant set changed");
+    for (name, claimant) in claimants {
+        let declared = declared_part(claimant);
+        let parsed: wire::Claimant = serde_json::from_value(declared.clone()).unwrap();
+        let request = wire::ownership(Some(&parsed));
+        assert_eq!(
+            request,
+            json!({"method":"dream.ownership","v":1,"claimant":declared}),
+            "{name} declaration encoding drifted"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&wire::encode(&request).unwrap()).unwrap(),
+            request
+        );
+    }
+    // This claimant is the vector's OpenCode claimant without default-model support.
+    assert_eq!(claimants["fenceless"]["harness"], "opencode");
+    assert_eq!(
+        serde_json::to_value(wire::Claimant::declared()).unwrap(),
+        declared_part(&claimants["fenceless"])
+    );
+    assert_eq!(
+        wire::ownership(None),
+        json!({"method":"dream.ownership","v":1,"claimant":null})
+    );
+
+    let answer = &vector["answer_example"];
+    let decoded = wire::decode(
+        wire::OWNERSHIP_METHOD,
+        false,
+        &serde_json::to_vec(answer).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded.normalized(), *answer, "answer did not round-trip");
+    let wire::Response::Ownership(ownership) = decoded else {
+        panic!("answer decoded as {decoded:?}");
+    };
+    assert!(ownership.ok && ownership.activated && ownership.claimant_declared);
+    assert_eq!(
+        json!(ownership.published),
+        vector["expected"]["fenceless"]["with_models"]
+    );
+    let withheld: serde_json::Map<String, Value> = ownership
+        .withheld
+        .iter()
+        .map(|w| (w.task.clone(), json!(w.reason)))
+        .collect();
+    assert_eq!(
+        Value::Object(withheld),
+        vector["withheld_with_models"]["fenceless"]
+    );
+    // Unknown answer fields are refused, as for every other MC answer.
+    let mut extended = answer.clone();
+    extended["owner"] = json!("someone");
+    assert!(wire::decode(
+        wire::OWNERSHIP_METHOD,
+        false,
+        &serde_json::to_vec(&extended).unwrap()
+    )
+    .is_err());
+}
+
+/// MC publishes file-reading tasks only to a claimant declaring a filesystem
+/// fence. This claimant has none, so it never declares one, never offers a
+/// file or search tool and never names an agent whose child reads files.
+#[test]
+fn declared_ownership_never_offers_file_read() {
+    let request = wire::ownership(Some(&wire::Claimant::declared()));
+    let claimant = &request["claimant"];
+    assert_eq!(claimant["capabilities"]["filesystem_fence"], false);
+    assert_eq!(claimant["capabilities"]["default_model"], false);
+    assert_eq!(claimant["capabilities"]["tools"], json!(["ctx_memory"]));
+    for (agent, tools) in claimant["agents"].as_object().unwrap() {
+        for tool in tools.as_array().unwrap() {
+            assert!(
+                wire::SUPPORTED_TOOLS.contains(&tool.as_str().unwrap()),
+                "{agent} declares {tool}"
+            );
+        }
+    }
+    for reader in [
+        "dreamer-memory-mapper",
+        "dreamer-docs",
+        "dreamer-primer-investigator",
+        "dreamer-retrospective",
+    ] {
+        assert!(
+            claimant["agents"].get(reader).is_none(),
+            "{reader} declared"
+        );
+    }
+}
