@@ -4,7 +4,10 @@
 use cortexkit_role_agent_data::{errors::*, refs::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use thalamus_harness::agent_data::{digest, CutItem, Door, FORMAT, STREAM};
+use std::io::Write;
+use thalamus_harness::agent_data::{
+    digest, CutItem, CutSource, DigestWriter, Door, MemorySource, FORMAT, STREAM,
+};
 
 mod live;
 pub use live::LiveClient;
@@ -16,6 +19,7 @@ pub const PAYLOAD_CAP: usize = 1_048_576;
 #[derive(Debug)]
 pub struct DoorError {
     pub code: String,
+    pub expected_offset: Option<u64>,
 }
 impl DoorError {
     fn participant(self) -> ErrorBody {
@@ -54,18 +58,39 @@ impl<C: Client> EngramDoor<C> {
         )
         .map_err(|_| unavailable("invalid session-door reply"))
     }
-    fn range(&self, session_ref: &str, cut: Option<&CutId>) -> Result<Range, ErrorBody> {
-        let mut bytes = Vec::new();
+    /// Stream a sealed cut into a staging sink. Consume the sink only on success:
+    /// it can contain unverified bytes when an RPC, write, or digest check fails.
+    /// Transfer memory is O(PAYLOAD_CAP), independent of the cut length, provided
+    /// the sink itself is bounded (for example a file, not a growing Vec).
+    pub fn read_to(
+        &self,
+        session_ref: &str,
+        cut: &CutId,
+        sink: &mut dyn Write,
+    ) -> Result<CutRange, ErrorBody> {
+        identity(session_ref, STREAM)?;
+        self.range_to(session_ref, Some(cut), sink)
+    }
+    fn range_to(
+        &self,
+        session_ref: &str,
+        cut: Option<&CutId>,
+        sink: &mut dyn Write,
+    ) -> Result<CutRange, ErrorBody> {
+        let mut writer = DigestWriter::new(sink);
+        let mut from = 0;
         let mut sealed = None;
         let mut stream_end = None;
         loop {
-            let from = bytes.len() as u64;
             let mut params =
                 json!({"sessionRef":session_ref,"fromOffset":from,"limit":PAYLOAD_CAP});
             if let Some(cut) = cut {
                 params["cutId"] = json!(cut.as_str());
             }
             let reply: ReadReply = self.call("session.read", params)?;
+            if reply.bytes.len() > 2 * PAYLOAD_CAP {
+                return Err(unavailable("session-door page exceeds payload cap"));
+            }
             let page = unhex(&reply.bytes)?;
             if reply.from_offset != from
                 || reply.end_offset.checked_sub(from) != Some(page.len() as u64)
@@ -86,18 +111,32 @@ impl<C: Client> EngramDoor<C> {
                 }
                 sealed = Some(hash);
             }
-            bytes.extend(page);
+            writer
+                .write_all(&page)
+                .map_err(|_| unavailable("cut sink write failed"))?;
+            from = reply.end_offset;
             if reply.end_offset == reply.stream_end {
                 break;
             }
         }
-        if sealed.as_ref().is_some_and(|hash| hash != &digest(&bytes)) {
+        let (_, digest) = writer.finish();
+        if sealed.as_ref().is_some_and(|hash| hash != &digest) {
             return Err(mismatch("cut bytes differ from the sealed digest"));
         }
-        Ok(Range { bytes, sealed })
+        Ok(CutRange {
+            end_offset: from,
+            digest,
+        })
+    }
+    fn offsets(&self, session_ref: &str) -> Result<Offsets, ErrorBody> {
+        let reply: Offsets = self.call("session.cover", json!({"sessionRef":session_ref}))?;
+        if reply.cloud_offset > reply.durable_offset {
+            return Err(unavailable("cloud offset exceeds durable offset"));
+        }
+        Ok(reply)
     }
     fn covered(&self, session_ref: &str, end: u64) -> Result<(), ErrorBody> {
-        let reply: Offsets = self.call("session.cover", json!({"sessionRef":session_ref}))?;
+        let reply = self.offsets(session_ref)?;
         if reply.durable_offset != end
             || reply.cloud_offset < end
             || reply.cloud_offset > reply.durable_offset
@@ -108,77 +147,143 @@ impl<C: Client> EngramDoor<C> {
         }
         Ok(())
     }
-}
 
-impl<C: Client> Door for EngramDoor<C> {
-    fn cover(&self, session_ref: &str, stream: &str, bytes: &[u8]) -> Result<(), ErrorBody> {
+    /// Verify a recorded baseline, not a retry checkpoint. This is the only
+    /// export operation that rereads remote bytes: cover has no digest on the
+    /// wire, so a durable length alone cannot prove the baseline's identity.
+    /// The bytes are hashed page by page into a discard sink.
+    pub fn cover_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
         identity(session_ref, stream)?;
-        // A first snapshot has no previously admitted bytes to verify.
-        if bytes.is_empty() {
+        if source.is_empty() {
             return Ok(());
         }
-        let prior = self.range(session_ref, None)?;
-        if prior.bytes != bytes {
+        let prior = self.range_to(session_ref, None, &mut std::io::sink())?;
+        if prior.end_offset != source.len() || prior.digest != source.digest() {
             return Err(mismatch("door does not hold the recorded baseline"));
         }
-        self.covered(session_ref, bytes.len() as u64)
+        self.covered(session_ref, source.len())
     }
-    fn admit(&self, item: &CutItem) -> Result<(), ErrorBody> {
-        identity(&item.session_ref, &item.stream)?;
-        if item.end_offset != item.bytes.len() as u64 || item.digest != digest(&item.bytes) {
-            return Err(mismatch("prepared bytes differ from their digest"));
+
+    /// Append only the not-yet-durable suffix of an immutable producer cut.
+    /// Baseline identity is checked by cover_source before prepare; a retry
+    /// trusts Engram's append-only durable offset and never rereads the prefix.
+    /// Peak adapter storage is one raw cap-sized buffer plus its 2*cap hex
+    /// string and bounded RPC serialization copies, O(cap), not O(source.len()).
+    pub fn admit_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        identity(session_ref, stream)?;
+        if !is_digest(source.digest()) {
+            return Err(mismatch("invalid prepared digest"));
         }
-        // After a lost admit reply, read back the durable prefix instead of replaying an
-        // append at a stale offset. A conflicting or advanced stream is never overwritten.
-        let prior = match self.range(&item.session_ref, None) {
-            Ok(range) => range.bytes,
-            Err(error) if error.code == RefusalCode::CutNotReady => Vec::new(),
+        let mut from = match self.offsets(session_ref) {
+            Ok(offsets) => offsets.durable_offset,
+            Err(error) if error.code == RefusalCode::CutNotReady => 0,
             Err(error) => return Err(error),
         };
-        if !item.bytes.starts_with(&prior) {
-            return Err(mismatch("door prefix conflicts with the prepared export"));
+        if from > source.len() {
+            return Err(mismatch("door is ahead of the prepared export"));
         }
-        let mut from = prior.len() as u64;
-        for chunk in item.bytes[prior.len()..].chunks(PAYLOAD_CAP) {
-            let reply: Offsets = self.call(
+        let mut buffer = vec![0; PAYLOAD_CAP];
+        while from < source.len() {
+            let count = (source.len() - from).min(PAYLOAD_CAP as u64) as usize;
+            let mut filled = 0;
+            while filled < count {
+                let n = source
+                    .read_at(from + filled as u64, &mut buffer[filled..count])
+                    .map_err(|_| unavailable("cut source read failed"))?;
+                if n == 0 || n > count - filled {
+                    return Err(unavailable("cut source made no progress"));
+                }
+                filled += n;
+            }
+            let next = from + count as u64;
+            let reply = self.client.call(
                 "session.admit",
-                json!({
-                    "sessionRef":item.session_ref,"fromOffset":from,"bytes":hex(chunk)
-                }),
-            )?;
-            from += chunk.len() as u64;
-            if reply.durable_offset != from || reply.cloud_offset > from {
+                json!({"sessionRef":session_ref,"fromOffset":from,"bytes":hex(&buffer[..count])}),
+            );
+            let reply: Offsets = match reply {
+                Ok(value) => serde_json::from_value(value)
+                    .map_err(|_| unavailable("invalid session-door reply"))?,
+                Err(error) if error.code == "offset_mismatch" => {
+                    let expected = match error.expected_offset {
+                        Some(offset) => offset,
+                        None => self.offsets(session_ref)?.durable_offset,
+                    };
+                    if expected <= from || expected > source.len() {
+                        return Err(mismatch("door offset conflicts with the prepared export"));
+                    }
+                    from = expected;
+                    continue;
+                }
+                Err(error) => return Err(error.participant()),
+            };
+            if reply.durable_offset != next || reply.cloud_offset > next {
                 return Err(unavailable(
                     "session door acknowledged a different append offset",
                 ));
             }
+            from = next;
         }
         // Do not record the exported step until Engram confirms remote coverage: a
         // receiver needs every byte even if this machine sleeps immediately afterwards.
-        self.covered(&item.session_ref, item.end_offset)
+        self.covered(session_ref, from)
+    }
+}
+
+impl<C: Client> Door for EngramDoor<C> {
+    fn cover(&self, session_ref: &str, stream: &str, bytes: &[u8]) -> Result<(), ErrorBody> {
+        self.cover_source(
+            session_ref,
+            stream,
+            &MemorySource::new(bytes, &digest(bytes)),
+        )
+    }
+    fn admit(&self, item: &CutItem) -> Result<(), ErrorBody> {
+        identity(&item.session_ref, &item.stream)?;
+        if item.end_offset != item.bytes.len() as u64 {
+            return Err(mismatch("prepared bytes differ from their digest"));
+        }
+        self.admit_source(
+            &item.session_ref,
+            &item.stream,
+            &MemorySource::new(&item.bytes, &item.digest),
+        )
     }
     fn read(&self, cut_id: &CutId, refs: &Refs) -> Result<Vec<CutItem>, ErrorBody> {
         refs.iter()
             .map(|reference| {
                 identity(&reference.r#ref, STREAM)?;
-                let range = self.range(&reference.r#ref, Some(cut_id))?;
+                // Ledger snapshots retain their small in-memory representation. Large
+                // session producers use read_to with a file sink instead of this shim.
+                let mut bytes = Vec::new();
+                let range = self.read_to(&reference.r#ref, cut_id, &mut bytes)?;
                 Ok(CutItem {
                     reference: reference.clone(),
                     session_ref: reference.r#ref.clone(),
                     stream: STREAM.into(),
                     format: FORMAT.into(),
-                    end_offset: range.bytes.len() as u64,
-                    digest: range.sealed.expect("cut read requires a sealed digest"),
-                    bytes: range.bytes,
+                    end_offset: range.end_offset,
+                    digest: range.digest,
+                    bytes,
                 })
             })
             .collect()
     }
 }
 
-struct Range {
-    bytes: Vec<u8>,
-    sealed: Option<String>,
+/// Length and verified SHA-256 of bytes written by a streaming read.
+pub struct CutRange {
+    pub end_offset: u64,
+    pub digest: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

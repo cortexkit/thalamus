@@ -35,11 +35,13 @@ impl LiveClient {
     async fn invoke(&self, method: &str, params: Value) -> Result<Value, DoorError> {
         let unavailable = || DoorError {
             code: "unavailable".into(),
+            expected_offset: None,
         };
         // Never fall back to a direct consumer: Engram admits only attested modules.
         if self.options.consumer_identity.is_none() {
             return Err(DoorError {
                 code: "caller_forbidden".into(),
+                expected_offset: None,
             });
         }
         let mut slot = self.consumer.lock().await;
@@ -66,6 +68,14 @@ impl LiveClient {
             .await
             .map_err(|error| DoorError {
                 code: error.code().unwrap_or("unavailable").into(),
+                expected_offset: match &error {
+                    subc_client_rs::CallError::Module(body) => body
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail.get("expectedOffset"))
+                        .and_then(Value::as_u64),
+                    _ => None,
+                },
             })?;
         let value: Value = serde_json::from_slice(&reply).map_err(|_| unavailable())?;
         value.get("result").cloned().ok_or_else(unavailable)

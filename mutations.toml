@@ -3318,7 +3318,7 @@ expect_message = "manifest omits"
 id = "harness-session-door-cloud-coverage"
 guards = "Export does not advance after local durability without confirmed cloud coverage"
 file = "crates/thalamus-harness-module/src/engram_door.rs"
-old = "        self.covered(&item.session_ref, item.end_offset)"
+old = "        self.covered(session_ref, from)"
 new = "        Ok(()) // NON-VACUITY BREAK: report readiness before cloud coverage"
 test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
 runner = "cargo"
@@ -3346,8 +3346,8 @@ expect_message = "record_too_large"
 id = "harness-session-door-sealed-digest"
 guards = "Cut reads verify byte contents against the digest from the sealed manifest"
 file = "crates/thalamus-harness-module/src/engram_door.rs"
-old = "        if sealed.as_ref().is_some_and(|hash| hash != &digest(&bytes)) {"
-new = "        if false && sealed.as_ref().is_some_and(|hash| hash != &digest(&bytes)) { // NON-VACUITY BREAK"
+old = "        if sealed.as_ref().is_some_and(|hash| hash != &digest) {"
+new = "        if false && sealed.as_ref().is_some_and(|hash| hash != &digest) { // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -7790,3 +7790,134 @@ expect_red = ["mc_relay::tests::fleet_log_records_relay_failure_once"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-session-door-suffix-no-prefix-read"
+guards = "Admitting a small suffix never rereads the already-durable session prefix"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "        let mut buffer = vec![0; PAYLOAD_CAP];"
+new = '''        self.range_to(session_ref, None, &mut std::io::sink())?; // NON-VACUITY BREAK: reread the durable prefix
+        let mut buffer = vec![0; PAYLOAD_CAP];'''
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::door_small_suffix_never_reads_or_resends_durable_prefix"]
+expect_message = "suffix admission reread the durable prefix"
+
+[[control]]
+id = "harness-session-door-suffix-no-prefix-resend"
+guards = "Admitting a small suffix starts at the reported durable end, not at zero"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "        let mut buffer = vec![0; PAYLOAD_CAP];"
+new = '''        from = 0; // NON-VACUITY BREAK: resend the durable prefix
+        let mut buffer = vec![0; PAYLOAD_CAP];'''
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::door_small_suffix_never_reads_or_resends_durable_prefix"]
+expect_message = "suffix admission resent the durable prefix"
+
+[[control]]
+id = "harness-session-door-streaming-sealed-digest"
+guards = "Streaming a cut to a file refuses bytes whose computed digest differs from the sealed digest"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "        if sealed.as_ref().is_some_and(|hash| hash != &digest) {"
+new = "        if false && sealed.as_ref().is_some_and(|hash| hash != &digest) { // NON-VACUITY BREAK: trust an unchecked sealed digest"
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::door_streams_multichunk_cut_to_file_and_refuses_corrupt_digest"]
+expect_message = "called `Option::unwrap()` on a `None` value"
+
+[[control]]
+id = "harness-session-door-file-source-bounded-allocation"
+guards = "A file-backed cut transfer allocates capped pages rather than an item-sized buffer"
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "        let mut buffer = vec![0; PAYLOAD_CAP];"
+new = "        let mut buffer = vec![0; source.len() as usize]; // NON-VACUITY BREAK: allocate the entire cut"
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::door_file_backed_64_mib_source_uses_only_capped_reads"]
+expect_message = "transfer allocated"
+
+[[control]]
+id = "harness-session-door-abort-retains-source-history"
+guards = "Abort keeps the immutable source-prepared payload needed to finish a partly durable row"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = "            let retain_history = state(tx, &r.cut_id)?.0 == Step::Prepared;"
+new = "            let retain_history = false; // NON-VACUITY BREAK: discard partly durable source history"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data_tests::session_door_partial_export_abort_then_prepare_keeps_complete_history"]
+expect_message = "abandoned export payload missing"
+
+[[control]]
+id = "harness-session-door-abort-recovers-before-fresh-prepare"
+guards = "A new prepare completes abandoned immutable history before constructing a fresh snapshot even with an empty baseline"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = '''                let history = self
+                    .store
+                    .with_conn(|c| Ok(abandoned(c, &local)))
+                    .map_err(|e| Failure(unavailable(e.to_string())))??;'''
+new = "                let history: Vec<Abandoned> = Vec::new(); // NON-VACUITY BREAK: ignore the partly durable abandoned snapshot"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data_tests::session_door_empty_baseline_abort_then_prepare_never_splices"]
+expect_message = "recovery must finish A before preparing B"
+
+[[control]]
+id = "harness-session-door-abort-adopts-recovered-history"
+guards = "The fresh prepared item includes completed abandoned history instead of resuming a different snapshot at its durable end"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = "                recovered.extend(history);"
+new = "                drop(history); // NON-VACUITY BREAK: construct the fresh item from the old baseline"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data_tests::session_door_empty_baseline_abort_then_prepare_never_splices"]
+expect_message = "fresh snapshot lost abandoned byte history"
+
+[[control]]
+id = "harness-session-door-abort-missing-history-refused"
+guards = "A missing abandoned source payload is refused instead of silently resuming over unnamed durable bytes"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = '            return Err(unavailable("abandoned export payload missing").into());'
+new = "            continue; // NON-VACUITY BREAK: trust a durable tail whose source payload is missing"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data_tests::session_door_missing_abandoned_payload_is_refused_before_resume"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"
+
+[[control]]
+id = "harness-session-door-abort-history-original-digest"
+guards = "An abandoned payload is verified against its original prepare digest before any resume, including unadmitted tail bytes"
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = "        if bytes.len() != end || digest(&bytes) != hash {"
+new = "        if false { // NON-VACUITY BREAK: accept corrupted abandoned payload bytes"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data_tests::session_door_corrupt_abandoned_payload_is_refused_before_resume"]
+expect_message = "called `Result::unwrap_err()` on an `Ok` value"

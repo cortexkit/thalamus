@@ -138,8 +138,13 @@ pub struct CutItem {
     pub bytes: Vec<u8>,
 }
 
+mod source;
+pub use source::{CutSource, DigestWriter, FileSource, MemorySource};
+#[cfg(feature = "test-support")]
+pub mod allocation_probe;
+
 /// An in-process adapter interface, not the session-door JSON protocol. Adapters
-/// must verify Engram durably holds the prior byte prefix, admit the source bytes,
+/// must verify Engram durably holds the recorded baseline during cover, admit the source bytes,
 /// and read exactly the bytes selected by Entorhinal's sealed cut. Local staging
 /// alone proves none of those network facts.
 pub trait Door {
@@ -328,6 +333,7 @@ impl Ledger {
         } else {
             None
         };
+        let mut recovered = Vec::new();
         if request.op() == Op::Prepare {
             let coverage = self
                 .store
@@ -337,14 +343,29 @@ impl Ledger {
                 .with_conn(|c| Ok(require_idle(c, refs, host)))
                 .map_err(|e| Failure(unavailable(e.to_string())))??;
             for local in coverage {
+                let history = self
+                    .store
+                    .with_conn(|c| Ok(abandoned(c, &local)))
+                    .map_err(|e| Failure(unavailable(e.to_string())))??;
+                // Finish only the immutable payload from the abandoned prepare.
+                // A new snapshot must not resume over that payload's partial row.
+                for prior in &history {
+                    door.admit(&prior.item)?;
+                }
+                let baseline = history
+                    .last()
+                    .map(|prior| prior.item.bytes.as_slice())
+                    .or(local.baseline.as_deref())
+                    .unwrap_or_default();
                 door.cover(
                     &local
                         .reference()
                         .expect("registered supported harness")
                         .r#ref,
                     STREAM,
-                    local.baseline.as_deref().unwrap_or_default(),
+                    baseline,
                 )?;
+                recovered.extend(history);
             }
         }
         if request.op() == Op::Export {
@@ -354,7 +375,13 @@ impl Ledger {
         }
         let mut failure = None;
         let result = self.store.with_conn_fenced(|tx| {
-            match execute(tx, request, host, incoming.as_deref().unwrap_or_default()) {
+            match execute(
+                tx,
+                request,
+                host,
+                incoming.as_deref().unwrap_or_default(),
+                &recovered,
+            ) {
                 Ok(value) => Ok(value),
                 Err(e) => {
                     failure = Some(e);
@@ -565,6 +592,66 @@ fn payloads(c: &Connection, cut: &CutId) -> Result<Vec<CutItem>> {
     })
     .collect()
 }
+
+struct Abandoned {
+    cut: String,
+    item: CutItem,
+}
+
+fn abandoned(c: &Connection, local: &Local) -> Result<Vec<Abandoned>> {
+    let reference = local.reference().expect("source record");
+    let mut known = local.baseline.clone().unwrap_or_default();
+    let mut history = Vec::new();
+    // Cached prepare replies retain the original length and checksum even when
+    // a payload row is missing or damaged. Do not derive the expected checksum
+    // from the same payload that recovery is about to trust.
+    let mut q = c.prepare("SELECT p.cut,p.reply FROM harness_agent_reply p JOIN harness_agent_reply a ON a.cut=p.cut AND a.op=?1 WHERE p.op=?2 ORDER BY p.rowid")?;
+    let rows = q.query_map(params![Op::Abort.method(), Op::Prepare.method()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (cut, reply) = row?;
+        let reply: Value = serde_json::from_str(&reply)?;
+        let expected = reply["items"]
+            .as_array()
+            .ok_or_else(|| Failure(unavailable("abandoned prepare metadata missing")))?
+            .iter()
+            .find(|item| item["ref_kind"] == reference.ref_kind && item["ref"] == reference.r#ref);
+        let Some(expected) = expected else { continue };
+        let end = expected["endOffset"]
+            .as_u64()
+            .and_then(|end| usize::try_from(end).ok())
+            .ok_or_else(|| Failure(unavailable("abandoned prepare length missing")))?;
+        let hash = expected["digest"]
+            .as_str()
+            .ok_or_else(|| Failure(unavailable("abandoned prepare digest missing")))?;
+        if known.len() >= end && digest(&known[..end]) == hash {
+            continue;
+        }
+        let bytes: Option<Vec<u8>> = c
+            .query_row(
+                "SELECT payload FROM harness_agent_payload WHERE cut=?1 AND ref_kind=?2 AND ref=?3",
+                params![cut, reference.ref_kind, reference.r#ref],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = bytes else {
+            return Err(unavailable("abandoned export payload missing").into());
+        };
+        if bytes.len() != end || digest(&bytes) != hash {
+            return Err(unavailable("abandoned export payload checksum mismatch").into());
+        }
+        if !bytes.starts_with(&known) {
+            return Err(unavailable("abandoned export conflicts with recorded history").into());
+        }
+        known.clone_from(&bytes);
+        history.push(Abandoned {
+            cut,
+            item: cut_item(reference.clone(), bytes),
+        });
+    }
+    Ok(history)
+}
 fn validate_items(refs: &Refs, items: &[CutItem], op: Op) -> Result<()> {
     let received = Refs::new(items.iter().map(|i| i.reference.clone()).collect())
         .map_err(|c| Failure(ErrorBody::new(c, "duplicate cut item")))?;
@@ -726,6 +813,7 @@ fn execute(
     request: &Request,
     host: &dyn HostReader,
     incoming: &[CutItem],
+    recovered: &[Abandoned],
 ) -> Result<Value> {
     if let Some(reply) = preflight(tx, request)? {
         return Ok(reply);
@@ -760,6 +848,31 @@ fn execute(
         Request::Status(r) => json!({"step":state(tx, &r.cut_id)?.0}),
         Request::Prepare(r) => {
             require_idle(tx, refs, host)?;
+            for prior in recovered {
+                let local = find(tx, &prior.item.reference)?
+                    .ok_or_else(|| Failure(unavailable("recovered session disappeared")))?;
+                if !prior
+                    .item
+                    .bytes
+                    .starts_with(local.baseline.as_deref().unwrap_or_default())
+                {
+                    return Err(unavailable("recorded history changed during recovery").into());
+                }
+                // This is byte history, not activation of the aborted cut. The
+                // following snapshot still comes from the current live ledger.
+                tx.execute(
+                    "UPDATE harness_agent_session SET baseline=?2 WHERE session=?1",
+                    params![local.session.0, prior.item.bytes],
+                )?;
+                tx.execute(
+                    "DELETE FROM harness_agent_payload WHERE cut=?1 AND ref_kind=?2 AND ref=?3",
+                    params![
+                        prior.cut,
+                        prior.item.reference.ref_kind,
+                        prior.item.reference.r#ref
+                    ],
+                )?;
+            }
             let mut items = Vec::new();
             let mut external = Vec::new();
             for local in source_records(tx, refs)? {
@@ -1001,14 +1114,20 @@ fn execute(
             json!({})
         }
         Request::Abort(r) => {
+            let retain_history = state(tx, &r.cut_id)?.0 == Step::Prepared;
             tx.execute(
                 "DELETE FROM harness_agent_fence WHERE cut=?1 AND holder IS NULL",
                 [r.cut_id.as_str()],
             )?;
-            tx.execute(
-                "DELETE FROM harness_agent_payload WHERE cut=?1",
-                [r.cut_id.as_str()],
-            )?;
+            // A failed export may have durably appended part of this payload.
+            // Retain its immutable bytes so a later prepare can finish the row;
+            // abort itself remains local and immediately removes the fence.
+            if !retain_history {
+                tx.execute(
+                    "DELETE FROM harness_agent_payload WHERE cut=?1",
+                    [r.cut_id.as_str()],
+                )?;
+            }
             json!({})
         }
         Request::Release(r) => {

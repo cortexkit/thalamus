@@ -96,8 +96,8 @@ impl Fixture {
             .unwrap()
             .receipt
     }
-    fn request(&self, op: Op) -> Request {
-        let mut params = json!({"refs":[self.reference],"cutId":CUT});
+    fn request_for(&self, op: Op, cut: &str) -> Request {
+        let mut params = json!({"refs":[self.reference],"cutId":cut});
         if op == Op::Busy {
             params.as_object_mut().unwrap().remove("cutId");
         }
@@ -107,8 +107,11 @@ impl Fixture {
         Request::decode(op.method(), &params).unwrap()
     }
     fn call(&self, op: Op, door: &dyn Door) -> Result<Value, ErrorBody> {
+        self.call_for(op, CUT, door)
+    }
+    fn call_for(&self, op: Op, cut: &str, door: &dyn Door) -> Result<Value, ErrorBody> {
         self.ledger.lock().unwrap().agent_data(
-            &self.request(op),
+            &self.request_for(op, cut),
             &NativeFiles {
                 roots: vec![self.root.clone()],
             },
@@ -132,6 +135,220 @@ impl Fixture {
             .register_agent_session(&self.session, &self.record, Some(&self.native))
             .unwrap();
     }
+}
+
+const NEXT_CUT: &str = "abcdefabcdefabcdefabcdefabcdefab";
+const BASE_CUT: &str = "123456789abcdef0123456789abcdef0";
+
+fn prepared_item(source: &Fixture, cut: &str) -> CutItem {
+    source
+        .ledger
+        .lock()
+        .unwrap()
+        .prepared_agent_items(&CutId::new(cut).unwrap())
+        .unwrap()
+        .remove(0)
+}
+
+fn large_snapshot(source: &Fixture) {
+    source
+        .ledger
+        .lock()
+        .unwrap()
+        .accept(
+            DeliveryRequest {
+                delivery_id: DeliveryId("large-receipt".into()),
+                session: source.session.clone(),
+                class: DeliveryClass::Queue,
+                origin: DeliveryOrigin::Person,
+                text: "x".repeat(2 * crate::engram_door::PAYLOAD_CAP + 127),
+                caller: DeliveryCaller::Core,
+                hold_limit: None,
+            },
+            Timestamp(11),
+        )
+        .unwrap();
+}
+
+fn aborted_partial_export(
+    has_baseline: bool,
+) -> (
+    Fixture,
+    std::sync::Arc<crate::engram_door::tests::FakeDoor>,
+    CutItem,
+    u64,
+) {
+    use crate::engram_door::{tests::FakeDoor, EngramDoor, PAYLOAD_CAP};
+    let source = Fixture::new("session-door-aborted-partial", true);
+    let fake = std::sync::Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    if has_baseline {
+        source.call_for(Op::Prepare, BASE_CUT, &door).unwrap();
+        source.call_for(Op::Export, BASE_CUT, &door).unwrap();
+        source.call_for(Op::Abort, BASE_CUT, &door).unwrap();
+    }
+    let baseline_end = fake.stream(&source.reference.r#ref, STREAM).len();
+    large_snapshot(&source);
+    source.call(Op::Prepare, &door).unwrap();
+    let item = prepared_item(&source, CUT);
+    fake.lose_next_admit_reply();
+    error(&source, Op::Export, &door, RefusalCode::Unavailable);
+    let durable = fake.stream(&source.reference.r#ref, STREAM);
+    assert_eq!(durable.len(), baseline_end + PAYLOAD_CAP);
+    assert!(durable.len() < item.bytes.len());
+    assert_eq!(durable, item.bytes[..durable.len()]);
+    let calls_before_abort = fake.calls().len();
+    source.call(Op::Abort, &door).unwrap();
+    assert_eq!(
+        fake.calls().len(),
+        calls_before_abort,
+        "abort must remain local"
+    );
+    source.accept("after-abort");
+    source.messages(3);
+    (source, fake, item, durable.len() as u64)
+}
+
+fn check_aborted_partial_export(has_baseline: bool) {
+    use crate::engram_door::EngramDoor;
+    let (source, fake, a, durable) = aborted_partial_export(has_baseline);
+    let door = EngramDoor::new(fake.client());
+    let start = fake.calls().len();
+    source.call_for(Op::Prepare, NEXT_CUT, &door).unwrap();
+    assert!(
+        fake.stream(&source.reference.r#ref, STREAM) == a.bytes,
+        "recovery must finish A before preparing B"
+    );
+    let b = prepared_item(&source, NEXT_CUT);
+    source.call_for(Op::Export, NEXT_CUT, &door).unwrap();
+    assert!(
+        b.bytes.starts_with(&a.bytes),
+        "fresh snapshot lost abandoned byte history"
+    );
+    assert!(
+        fake.stream(&source.reference.r#ref, STREAM) == b.bytes,
+        "aborted snapshot splice"
+    );
+    let mut end = durable;
+    for (_, params) in fake
+        .calls()
+        .into_iter()
+        .skip(start)
+        .filter(|(op, _)| op == "session.admit")
+    {
+        assert_eq!(
+            params["fromOffset"], end,
+            "admit resumed inside stale durable bytes"
+        );
+        end += params["bytes"].as_str().unwrap().len() as u64 / 2;
+    }
+    assert_eq!(end, b.end_offset);
+    fake.publish(NEXT_CUT);
+    let receiver = Fixture::new("session-door-abort-receiver", false);
+    receiver.messages(3);
+    receiver.call_for(Op::Import, NEXT_CUT, &door).unwrap();
+    receiver.call_for(Op::Activate, NEXT_CUT, &door).unwrap();
+    assert!(
+        receiver
+            .rows()
+            .iter()
+            .any(|r| r.request.delivery_id.0 == "after-abort"),
+        "receiver must fold the fresh full snapshot, not activate abandoned A"
+    );
+}
+
+#[test]
+fn session_door_partial_export_abort_then_prepare_keeps_complete_history() {
+    check_aborted_partial_export(true);
+}
+
+#[test]
+fn session_door_empty_baseline_abort_then_prepare_never_splices() {
+    check_aborted_partial_export(false);
+}
+
+#[test]
+fn session_door_successful_export_abort_then_prepare_appends_fresh_snapshot() {
+    use crate::engram_door::{tests::FakeDoor, EngramDoor};
+    let source = Fixture::new("session-door-abort-exported", true);
+    let fake = std::sync::Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    source.call(Op::Prepare, &door).unwrap();
+    let a = prepared_item(&source, CUT);
+    source.call(Op::Export, &door).unwrap();
+    source.call(Op::Abort, &door).unwrap();
+    source.accept("after-abort");
+    source.messages(3);
+    let start = fake.calls().len();
+    source.call_for(Op::Prepare, NEXT_CUT, &door).unwrap();
+    assert!(!fake
+        .calls()
+        .into_iter()
+        .skip(start)
+        .any(|(op, _)| op == "session.admit"));
+    let b = prepared_item(&source, NEXT_CUT);
+    source.call_for(Op::Export, NEXT_CUT, &door).unwrap();
+    assert!(b.bytes.starts_with(&a.bytes));
+    assert_eq!(fake.stream(&source.reference.r#ref, STREAM), b.bytes);
+    let admits = fake
+        .calls()
+        .into_iter()
+        .skip(start)
+        .filter(|(op, _)| op == "session.admit")
+        .collect::<Vec<_>>();
+    assert_eq!(admits.len(), 1);
+    assert_eq!(admits[0].1["fromOffset"], a.end_offset);
+}
+
+fn check_damaged_abandoned_payload(missing: bool) {
+    use crate::engram_door::EngramDoor;
+    let (source, fake, mut item, _) = aborted_partial_export(false);
+    let connection = rusqlite::Connection::open(source.root.join("ledger.db")).unwrap();
+    if missing {
+        connection
+            .execute("DELETE FROM harness_agent_payload WHERE cut=?1", [CUT])
+            .unwrap();
+    } else {
+        // Damage an as-yet-unadmitted byte, so only the original prepare digest
+        // (not a comparison with the already-durable prefix) can detect it.
+        let last = item.bytes.len() - 2;
+        item.bytes[last] ^= 1;
+        connection
+            .execute(
+                "UPDATE harness_agent_payload SET payload=?2 WHERE cut=?1",
+                rusqlite::params![CUT, item.bytes],
+            )
+            .unwrap();
+    }
+    let before = fake.calls().len();
+    let door = EngramDoor::new(fake.client());
+    let error = source.call_for(Op::Prepare, NEXT_CUT, &door).unwrap_err();
+    assert_eq!(error.code, RefusalCode::Unavailable);
+    assert!(
+        error.message.contains(if missing {
+            "abandoned export payload missing"
+        } else {
+            "abandoned export payload checksum mismatch"
+        }),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        fake.calls().len(),
+        before,
+        "damaged history must be refused before any resume"
+    );
+    source.accept("after-refusal");
+}
+
+#[test]
+fn session_door_missing_abandoned_payload_is_refused_before_resume() {
+    check_damaged_abandoned_payload(true);
+}
+
+#[test]
+fn session_door_corrupt_abandoned_payload_is_refused_before_resume() {
+    check_damaged_abandoned_payload(false);
 }
 impl Drop for Fixture {
     fn drop(&mut self) {

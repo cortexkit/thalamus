@@ -4,6 +4,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use thalamus_harness::agent_data::allocation_probe::{AllocationProbe, MeasuredAllocator};
+#[global_allocator]
+static ALLOCATOR: MeasuredAllocator = MeasuredAllocator;
+
 #[derive(Default)]
 pub(crate) struct FakeDoor {
     state: Mutex<State>,
@@ -17,6 +21,7 @@ struct State {
     lag: bool,
     corrupt_digest: bool,
     lost_admit_reply: bool,
+    mismatched_admit_reply: bool,
 }
 #[derive(Clone)]
 pub(crate) struct FakeClient {
@@ -48,6 +53,9 @@ impl FakeDoor {
     pub(crate) fn lag(&self, lag: bool) {
         self.state.lock().unwrap().lag = lag;
     }
+    pub(crate) fn lose_next_admit_reply(&self) {
+        self.state.lock().unwrap().lost_admit_reply = true;
+    }
     pub(crate) fn corrupt_digest(&self) {
         self.state.lock().unwrap().corrupt_digest = true;
     }
@@ -65,7 +73,10 @@ impl FakeDoor {
     }
 }
 fn refused(code: &str) -> DoorError {
-    DoorError { code: code.into() }
+    DoorError {
+        code: code.into(),
+        expected_offset: None,
+    }
 }
 impl Client for FakeClient {
     fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
@@ -103,12 +114,21 @@ impl Client for FakeClient {
                 }
                 let stream = state.streams.entry(key.clone()).or_default();
                 if params["fromOffset"].as_u64() != Some(stream.len() as u64) {
-                    return Err(refused("offset_mismatch"));
+                    return Err(DoorError {
+                        code: "offset_mismatch".into(),
+                        expected_offset: Some(stream.len() as u64),
+                    });
                 }
                 stream.extend(bytes);
                 let end = stream.len() as u64;
                 if std::mem::take(&mut state.lost_admit_reply) {
                     return Err(refused("unavailable"));
+                }
+                if std::mem::take(&mut state.mismatched_admit_reply) {
+                    return Err(DoorError {
+                        code: "offset_mismatch".into(),
+                        expected_offset: Some(end),
+                    });
                 }
                 Ok(
                     json!({"durableOffset":end,"cloudOffset":state.cloud.get(&key).copied().unwrap_or(0)}),
@@ -335,7 +355,7 @@ fn door_resumes_lost_admit_reply_without_duplicate_bytes() {
     let fake = Arc::new(FakeDoor::default());
     fake.state.lock().unwrap().lost_admit_reply = true;
     let door = EngramDoor::new(fake.client());
-    let item = item(vec![13; PAYLOAD_CAP + 19]);
+    let item = item(vec![13; 5 * PAYLOAD_CAP + 19]);
     assert_eq!(
         door.admit(&item).unwrap_err().code,
         RefusalCode::Unavailable
@@ -343,12 +363,30 @@ fn door_resumes_lost_admit_reply_without_duplicate_bytes() {
     assert_eq!(fake.stream(SESSION, STREAM).len(), PAYLOAD_CAP);
     door.admit(&item).unwrap();
     assert_eq!(fake.stream(SESSION, STREAM), item.bytes);
+    let offsets = fake
+        .calls()
+        .into_iter()
+        .filter(|(op, _)| op == "session.admit")
+        .map(|(_, params)| params["fromOffset"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        offsets,
+        [
+            0,
+            PAYLOAD_CAP as u64,
+            (2 * PAYLOAD_CAP) as u64,
+            (3 * PAYLOAD_CAP) as u64,
+            (4 * PAYLOAD_CAP) as u64,
+            (5 * PAYLOAD_CAP) as u64
+        ]
+    );
+    assert!(!fake.calls().iter().any(|(op, _)| op == "session.read"));
     fake.publish(CUT);
     assert_eq!(read(&door).unwrap()[0].bytes, item.bytes);
 }
 
 #[test]
-fn door_verifies_baseline_and_never_overwrites_a_conflicting_prefix() {
+fn door_verifies_baseline_and_refuses_an_advanced_durable_end() {
     let fake = Arc::new(FakeDoor::default());
     let door = EngramDoor::new(fake.client());
     door.cover(SESSION, STREAM, b"").unwrap();
@@ -359,7 +397,7 @@ fn door_verifies_baseline_and_never_overwrites_a_conflicting_prefix() {
         RefusalCode::DigestMismatch
     );
     assert_eq!(
-        door.admit(&item(b"different".to_vec())).unwrap_err().code,
+        door.admit(&item(b"ab".to_vec())).unwrap_err().code,
         RefusalCode::DigestMismatch
     );
     assert_eq!(fake.stream(SESSION, STREAM), b"abc");
@@ -377,4 +415,189 @@ async fn live_client_without_attestation_never_falls_back_to_direct() {
     .await
     .unwrap();
     assert_eq!(code, "caller_forbidden");
+}
+
+#[test]
+fn door_resumes_expected_offset_without_resending_prefix() {
+    let fake = Arc::new(FakeDoor::default());
+    // Model a transport retry whose append committed but whose original reply
+    // was lost: Engram refuses that retry with the new durable end.
+    fake.state.lock().unwrap().mismatched_admit_reply = true;
+    let door = EngramDoor::new(fake.client());
+    let item = item(vec![17; 5 * PAYLOAD_CAP + 37]);
+    door.admit(&item).unwrap();
+    let calls = fake.calls();
+    let offsets = calls
+        .iter()
+        .filter(|(op, _)| op == "session.admit")
+        .map(|(_, params)| params["fromOffset"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        offsets,
+        (0..6).map(|i| (i * PAYLOAD_CAP) as u64).collect::<Vec<_>>()
+    );
+    assert_eq!(fake.stream(SESSION, STREAM), item.bytes);
+    assert!(!calls.iter().any(|(op, _)| op == "session.read"));
+}
+
+#[test]
+fn door_small_suffix_never_reads_or_resends_durable_prefix() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let mut bytes = vec![23; 5 * PAYLOAD_CAP];
+    fake.state
+        .lock()
+        .unwrap()
+        .streams
+        .insert((SESSION.into(), STREAM.into()), bytes.clone());
+    let prior_end = bytes.len() as u64;
+    bytes.extend(b"tiny suffix");
+    door.admit(&item(bytes.clone())).unwrap();
+    let calls = fake.calls();
+    assert_eq!(
+        calls.iter().filter(|(op, _)| op == "session.read").count(),
+        0,
+        "suffix admission reread the durable prefix"
+    );
+    let admits = calls
+        .iter()
+        .filter(|(op, _)| op == "session.admit")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        admits.len(),
+        1,
+        "suffix admission resent the durable prefix"
+    );
+    assert_eq!(admits[0].1["fromOffset"], prior_end);
+    assert_eq!(
+        unhex(admits[0].1["bytes"].as_str().unwrap()).unwrap(),
+        b"tiny suffix"
+    );
+    assert_eq!(fake.stream(SESSION, STREAM), bytes);
+}
+
+struct ScratchFile(std::path::PathBuf);
+impl ScratchFile {
+    fn new() -> (Self, std::fs::File) {
+        let path = std::env::temp_dir().join(format!("harness-cut-{}", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        (Self(path), file)
+    }
+}
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn door_streams_multichunk_cut_to_file_and_refuses_corrupt_digest() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let item = item(vec![31; 5 * PAYLOAD_CAP + 73]);
+    door.admit(&item).unwrap();
+    fake.publish(CUT);
+    let (_scratch, mut file) = ScratchFile::new();
+    let cut = CutId::new(CUT).unwrap();
+    let range = door.read_to(SESSION, &cut, &mut file).unwrap();
+    assert_eq!(range.end_offset, item.end_offset);
+    assert_eq!(range.digest, item.digest);
+    // Hash the file, not the source buffer, so a sink that silently discards
+    // bytes cannot pass this assertion merely by hashing the network pages.
+    use std::io::{Read, Seek};
+    file.rewind().unwrap();
+    let mut actual = DigestWriter::new(std::io::sink());
+    let mut page = vec![0; PAYLOAD_CAP];
+    loop {
+        let n = file.read(&mut page).unwrap();
+        if n == 0 {
+            break;
+        }
+        actual.write_all(&page[..n]).unwrap();
+    }
+    assert_eq!(actual.finish().1, item.digest);
+    fake.corrupt_digest();
+    assert_eq!(
+        door.read_to(SESSION, &cut, &mut file).err().unwrap().code,
+        RefusalCode::DigestMismatch
+    );
+}
+
+/// A fake that discards payloads rather than retaining a test-sized session log.
+#[derive(Default)]
+struct DiscardClient(Mutex<(u64, usize)>);
+impl Client for DiscardClient {
+    fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        let mut state = self.0.lock().unwrap();
+        match method {
+            "session.admit" => {
+                assert_eq!(params["fromOffset"], state.0);
+                let bytes = unhex(params["bytes"].as_str().unwrap()).unwrap();
+                assert!(bytes.len() <= 1_048_576);
+                state.0 += bytes.len() as u64;
+                state.1 += 1;
+            }
+            "session.cover" => {}
+            _ => panic!("unexpected operation {method}"),
+        }
+        Ok(json!({"durableOffset":state.0,"cloudOffset":state.0}))
+    }
+}
+
+#[test]
+fn door_file_backed_64_mib_source_uses_only_capped_reads() {
+    use thalamus_harness::agent_data::FileSource;
+    struct CappedSource {
+        file: FileSource,
+        read_bytes: std::cell::Cell<u64>,
+        max_read: std::cell::Cell<usize>,
+    }
+    impl CutSource for CappedSource {
+        fn len(&self) -> u64 {
+            self.file.len()
+        }
+        fn digest(&self) -> &str {
+            self.file.digest()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                buf.len() <= 1_048_576,
+                "source buffer exceeds raw payload cap"
+            );
+            self.max_read.set(self.max_read.get().max(buf.len()));
+            let n = self.file.read_at(offset, buf)?;
+            self.read_bytes.set(self.read_bytes.get() + n as u64);
+            Ok(n)
+        }
+    }
+    let (_scratch, file) = ScratchFile::new();
+    let mut writer = DigestWriter::new(file);
+    let page = vec![47; 1_048_576];
+    for _ in 0..64 {
+        writer.write_all(&page).unwrap();
+    }
+    let (file, hash) = writer.finish();
+    let source = CappedSource {
+        file: FileSource::new(file, 64 * 1_048_576, hash).unwrap(),
+        read_bytes: std::cell::Cell::new(0),
+        max_read: std::cell::Cell::new(0),
+    };
+    let door = EngramDoor::new(DiscardClient::default());
+    let probe = AllocationProbe::start();
+    door.admit_source(SESSION, STREAM, &source).unwrap();
+    let largest = probe.largest();
+    drop(probe);
+    // Hex encoding needs 2*cap bytes, and String growth may reserve up to 4*cap.
+    assert!(
+        largest <= 4 * PAYLOAD_CAP,
+        "transfer allocated {largest} bytes at once"
+    );
+    assert_eq!(source.max_read.get(), 1_048_576);
+    assert_eq!(source.read_bytes.get(), source.len());
+    assert_eq!(*door.client.0.lock().unwrap(), (source.len(), 64));
 }
